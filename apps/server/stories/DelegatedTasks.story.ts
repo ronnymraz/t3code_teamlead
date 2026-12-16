@@ -21,8 +21,11 @@ import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/Code
 import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunch from "../src/orchestration-v2/ThreadLaunchService.ts";
 import * as ProjectService from "../src/project/ProjectService.ts";
+import * as WorktreeSetupTracker from "../src/project/WorktreeSetupTracker.ts";
 import * as ProviderRegistryMock from "../src/provider/testUtils/providerRegistryMock.ts";
+import * as TextGeneration from "../src/textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
@@ -35,7 +38,17 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
     const model = "test-model";
+    const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
+    let branchNumber = 0;
     const layer = OrchestratorMcpService.layer.pipe(
+      Layer.provideMerge(
+        Layer.fresh(ThreadLaunch.layer).pipe(
+          Layer.updateService(TextGeneration.TextGeneration, (service) => ({
+            ...service,
+            generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
+          })),
+        ),
+      ),
       Layer.provideMerge(
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
@@ -80,6 +93,16 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       yield* run("init", "-b", "main");
       yield* run("config", "user.email", "worker@example.test");
       yield* run("config", "user.name", "Worker");
+      if (scenario !== "ordinary review") {
+        yield* fs.writeFileString(
+          `${workspaceRoot}/t3.json`,
+          `{"scripts":[
+            {"name":"Dev server","command":"echo dev"},
+            {"name":"Setup Worktree","command":"touch setup-ran","runOnWorktreeCreate":true}
+          ]}`,
+        );
+        yield* run("add", "t3.json");
+      }
       yield* run("commit", "--allow-empty", "-m", "proposed");
       const proposed = yield* head(workspaceRoot);
       if (scenario !== "implementation") yield* run("branch", "reviewed", proposed);
@@ -99,7 +122,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         title: "Lead",
         ...(scenario === "ordinary review" ? {} : { teamleadRole: "lead" as const }),
         modelSelection: { instanceId, model },
-        runtimeMode: "approval-required",
+        runtimeMode,
         interactionMode: "default",
         branch: "main",
         worktreePath: null,
@@ -159,6 +182,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
         assert.notProperty(worker, "branchProvenance");
         const child = yield* preparedChild(worker.childThreadId);
+        assert.isUndefined(worker.setup);
         assert.equal(child.runs[0]?.status, "starting");
         assert.deepEqual(child.runs[0]?.workspacePreparation, {
           type: "worktree",
@@ -178,11 +202,11 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
 
       const refreshed = { ...request, expectedBaseSha: expectedBaseSha.toUpperCase() };
-      const escalation = yield* service
-        .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
-        .pipe(Effect.flip);
-      assert.equal(escalation.code, "runtime_mode_escalation_denied");
       if (scenario === "implementation") {
+        const escalation = yield* service
+          .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
+          .pipe(Effect.flip);
+        assert.equal(escalation.code, "runtime_mode_escalation_denied");
         const missing = yield* service
           .delegateTask(scope, {
             ...refreshed,
@@ -218,6 +242,12 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         sibling ? 2 : 1,
       );
       const child = yield* preparedChild(childThreadId);
+      const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const setupStage = (yield* setupTracker.get(childThreadId))?.stages.find(
+        (stage) => stage.id === "setup-script",
+      );
+      assert.equal(setupStage?.status, "skipped");
+      assert.isNull(setupStage?.detail);
       assert.equal(child.runs[0]?.status, "starting");
       assert.deepEqual(child.runs[0]?.workspacePreparation, {
         type: "worktree",
@@ -236,6 +266,11 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       if (cwd === null) return assert.fail("Missing worker worktree");
       assert.notEqual(cwd, workspaceRoot);
       assert.equal(yield* head(cwd), expectedBaseSha);
+      assert.match(child.thread.branch ?? "", /^t3\/worker-\d+$/);
+      assert.equal(
+        (yield* run("-C", cwd, "branch", "--show-current")).stdout.trim(),
+        child.thread.branch,
+      );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
       if (sibling) {
         if (sibling.childThreadId === null) return assert.fail("Missing sibling worker");
@@ -250,12 +285,16 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.equal((yield* run("status", "--porcelain", "--branch")).stdout, parentStatus);
         assert.equal(yield* fs.readFileString(`${workspaceRoot}/uncommitted`), "local edits");
       }
-      assert.equal(child.thread.runtimeMode, "approval-required");
+      assert.equal(child.thread.runtimeMode, runtimeMode);
       assert.isUndefined(child.thread.teamleadRole);
       const brief = child.messages[0]!.text;
       assert.include(brief, request.task);
       assert.include(brief, "structured question tool");
       if (scenario === "review") {
+        assert.equal(worker.setup?.status, "not-configured");
+        assert.equal(worker.setup?.actionName, "Setup Worktree");
+        assert.include(worker.setup?.next, "Settings > Projects > Actions");
+        assert.isFalse(yield* fs.exists(`${cwd}/setup-ran`));
         const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });
         assert.equal(reviewed.commitSha, proposed);
         assert.include(brief, "read-only");
@@ -264,7 +303,23 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.include(brief, "file:line");
         assert.include(brief, "exit codes");
         assert.notInclude(brief, "commit locally");
+
+        // A different saved setup action takes precedence even while the file action is importable.
+        yield* projects.update({
+          commandId: CommandId.make("save-setup"),
+          projectId,
+          scripts: [
+            {
+              id: "setup",
+              name: "Local setup",
+              command: "true",
+              icon: "configure",
+              runOnWorktreeCreate: true,
+            },
+          ],
+        });
       } else {
+        assert.isUndefined(worker.setup);
         assert.include(brief, "branch, commit SHA");
         assert.include(brief, "Do not delegate, push, merge");
         assert.notInclude(brief, "CHANGES REQUESTED");
@@ -308,6 +363,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         expectedBaseSha: latest,
       });
       if (moved.childThreadId === null) return assert.fail("Missing second worker");
+      assert.isUndefined(moved.setup);
       const failed = yield* preparedChild(moved.childThreadId);
       assert.equal(failed.runs[0]?.status, "failed");
       assert.isNull(failed.thread.worktreePath, "Wrong checkout was recorded before verification");
@@ -318,6 +374,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
   },
 );
 
+// Adjusting TestClock once disables Effect's "not advancing" warning, which server
+// background timers can trigger after one real second even when no step waits on time.
+const runningParent = (parent: ThreadId, prompt: string) => [
+  ...Story.runningTurn(parent, prompt),
+  Story.advance("1 second"),
+];
+
 describe("Spec: Delegated Completion Delivery", () => {
   const story = Story.make({ name: "delegated-completion" });
 
@@ -325,7 +388,7 @@ describe("Spec: Delegated Completion Delivery", () => {
     const parent = Thread.ref("steer-parent");
     const child = Thread.ref("steer-child");
     return story(
-      Story.runningTurn(parent, "delegate a review"),
+      runningParent(parent, "delegate a review"),
       Story.when(Thread.delegate(parent, "review diff", { as: child, completionWake: "always" })),
       Story.turnStarts(child),
       Story.emit(Provider.turnCompleted(parent)),
@@ -358,7 +421,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const parent = Thread.ref("wake-parent");
       const child = Thread.ref("wake-child");
       return story(
-        Story.runningTurn(parent, "delegate a review"),
+        runningParent(parent, "delegate a review"),
         Story.when(Thread.delegate(parent, "review diff", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /review diff/),
 
@@ -390,7 +453,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const first = Thread.ref("batch-first");
       const second = Thread.ref("batch-second");
       return story(
-        Story.runningTurn(parent, "spawn two workers"),
+        runningParent(parent, "spawn two workers"),
         Story.when(Thread.delegate(parent, "worker one", { as: first, completionWake: "always" })),
         Story.turnStarts(first, /worker one/),
 
@@ -438,7 +501,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const parent = Thread.ref("idempotent-parent");
       const child = Thread.ref("idempotent-child");
       return story(
-        Story.runningTurn(parent, "start task"),
+        runningParent(parent, "start task"),
         Story.when(Thread.delegate(parent, "child job", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /child job/),
         Story.emit(Provider.turnCompleted(parent)),
@@ -473,7 +536,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const round1 = Thread.ref("interrupt-wake-round1");
       const round2 = Thread.ref("interrupt-wake-round2");
       return story(
-        Story.runningTurn(parent, "kick off round 1"),
+        runningParent(parent, "kick off round 1"),
         Story.when(Thread.delegate(parent, "round 1", { as: round1, completionWake: "always" })),
         Story.turnStarts(round1, /round 1/),
         Story.emit(Provider.turnCompleted(parent)),
@@ -512,7 +575,7 @@ describe("Spec: Delegated Completion Delivery", () => {
     const parent = Thread.ref("self-queued-parent");
     const child = Thread.ref("self-queued-child");
     return story(
-      Story.runningTurn(parent, "delegate multi-step child"),
+      runningParent(parent, "delegate multi-step child"),
       Story.when(Thread.delegate(parent, "step 1", { as: child, completionWake: "always" })),
       Story.turnStarts(child, /step 1/),
       Story.emit(Provider.turnCompleted(parent)),
@@ -552,6 +615,7 @@ describe("Spec: Teamlead workers", () => {
   const delegate = [
     Story.when(Thread.create(lead, { teamleadRole: "lead" }), Thread.send(lead, "delegate")),
     Story.turnStarts(lead),
+    Story.advance("1 second"),
     Story.when(Thread.delegate(lead, "first task", { as: worker })),
   ];
   const startTeam = [...delegate, Story.turnStarts(worker)];
@@ -720,6 +784,7 @@ describe("Spec: Teamlead workers", () => {
         Story.when(Thread.create(lead, { teamleadRole: "lead", branch: "team", worktreePath })),
         Story.when(Thread.send(lead, "delegate")),
         Story.turnStarts(lead),
+        Story.advance("1 second"),
         Story.when(Thread.delegate(lead, "first task", { as: worker })),
         Story.turnStarts(worker),
         Story.emit(Provider.assistantMessage(worker, "WORK_IN_PROGRESS")),
@@ -810,7 +875,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       const parent = Thread.ref("hold-child-parent");
       const child = Thread.ref("hold-child-worker");
       return autoContinueStory(
-        Story.runningTurn(parent, "delegate resilient worker"),
+        runningParent(parent, "delegate resilient worker"),
         Story.when(Thread.delegate(parent, "deep audit", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /deep audit/),
         Story.emit(Provider.turnCompleted(parent)),
@@ -836,7 +901,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     const parent = Thread.ref("no-cont-child-parent");
     const child = Thread.ref("no-cont-child-worker");
     return noContinueStory(
-      Story.runningTurn(parent, "delegate worker"),
+      runningParent(parent, "delegate worker"),
       Story.when(Thread.delegate(parent, "work", { as: child, completionWake: "always" })),
       Story.turnStarts(child, /work/),
       Story.emit(Provider.turnCompleted(parent)),
@@ -857,7 +922,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       const parent = Thread.ref("stop-race-parent");
       const child = Thread.ref("stop-race-child");
       return noContinueStory(
-        Story.runningTurn(parent, "Delegate the work"),
+        runningParent(parent, "Delegate the work"),
         Story.when(Thread.delegate(parent, "Do the work", { as: child, completionWake: "always" })),
         Story.turnStarts(child),
         Story.emit(Provider.turnCompleted(parent)),
@@ -913,6 +978,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       Story.call(Provider.ensureThread, { threadId: parent }),
       Story.succeed(Provider.ensureThread),
       Story.turnStarts(parent, "Delegate a review"),
+      Story.advance("1 second"),
 
       Story.when(
         Thread.delegate(parent, "Review the change", { as: child, completionWake: "always" }),

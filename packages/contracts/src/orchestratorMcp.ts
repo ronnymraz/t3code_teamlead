@@ -314,6 +314,13 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   waitTimedOut: Schema.Boolean.annotate({
     description: "True only on the timed-out wait call. The child keeps running.",
   }),
+  setup: Schema.optional(
+    Schema.Struct({
+      status: Schema.Literal("not-configured"),
+      actionName: Schema.String,
+      next: Schema.String,
+    }),
+  ),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;

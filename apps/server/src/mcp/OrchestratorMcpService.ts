@@ -78,6 +78,7 @@ import {
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { resolveProjectScripts, setupProjectScript } from "@t3tools/shared/projectScripts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -93,8 +94,10 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -130,10 +133,13 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
+import { cutGraphemes } from "../project/WorktreeSetupTracker.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { projectCommandsForAgent } from "../workspace/TaskFolders.ts";
 import {
   clientModeCeiling,
   type McpInvocationScope,
@@ -1550,6 +1556,7 @@ const make = Effect.gen(function* () {
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const projects = yield* ProjectService.ProjectService;
+  const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -1568,6 +1575,41 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+
+  // Preparation runs in the background. Report configuration at launch without waiting for checkout.
+  const missingWorktreeSetup = Effect.fn("OrchestratorMcpService.missingWorktreeSetup")(function* (
+    project: Effect.Success<ReturnType<typeof requireProject>>,
+    parent: OrchestrationV2ThreadProjection["thread"],
+  ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult["setup"]> {
+    if (
+      projectCommandsForAgent(
+        parent.linkOrigin,
+        parent,
+        serverSettings.managedPolicy?.limits?.maxRuntimeMode,
+      ) !== "permitted"
+    )
+      return;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+    if (settings === null) return;
+    const scripts = resolveProjectScripts(settings, project);
+    if (setupProjectScript(scripts)) return;
+    const file = Option.getOrUndefined(yield* projectFiles.load(project.workspaceRoot));
+    const action = file?.scripts?.find(
+      (candidate) =>
+        candidate.runOnWorktreeCreate &&
+        !scripts.some(
+          (saved) =>
+            saved.command === candidate.command ||
+            saved.name.toLowerCase() === candidate.name.toLowerCase(),
+        ),
+    );
+    if (!action) return;
+    return {
+      status: "not-configured",
+      actionName: cutGraphemes(action.name, 128),
+      next: "Setup skipped because no setup action is configured. Tell the user they can review and import this t3.json action in Settings > Projects > Actions for future worktrees.",
+    };
+  });
 
   const projectDefaultModelSelection = Effect.fn(
     "OrchestratorMcpService.projectDefaultModelSelection",
@@ -3384,11 +3426,11 @@ const make = Effect.gen(function* () {
         input.interactionMode,
       );
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (
-        input.isolation === "worktree" &&
-        !isRetryOfAcceptedDelegation &&
-        (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
-      ) {
+      const project =
+        input.isolation === "worktree" && !isRetryOfAcceptedDelegation
+          ? yield* requireProject(parent.thread.projectId)
+          : undefined;
+      if (project !== undefined && (yield* threadLaunch.isNonGitProject(parent.thread.projectId))) {
         if (isLead) {
           return yield* failure(
             "invalid_request",
@@ -3415,8 +3457,7 @@ const make = Effect.gen(function* () {
           baseRef: parent.thread.branch ?? "HEAD",
           ...(repositories === undefined ? {} : { repositories }),
         };
-      } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
-        const project = yield* requireProject(parent.thread.projectId);
+      } else if (project !== undefined) {
         const base = yield* gitDriver
           .resolveCommit({
             cwd: parent.thread.worktreePath ?? project.workspaceRoot,
@@ -3469,6 +3510,7 @@ const make = Effect.gen(function* () {
           startFromOrigin: false,
         };
       }
+      const setup = project && (yield* missingWorktreeSetup(project, parent.thread));
       const parentNodeId = parentRun.rootNodeId;
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
@@ -3535,9 +3577,10 @@ const make = Effect.gen(function* () {
               runId: childRunEvent.event.payload.id,
             });
           }
-          return yield* input.mode === "wait"
+          const task = yield* input.mode === "wait"
             ? awaitTask(scope, taskId, key, input.timeoutMs, restore)
             : restore(readTask(scope, taskId, false, true));
+          return setup === undefined ? task : { ...task, setup };
         }),
       );
     }),
@@ -4490,6 +4533,8 @@ export const layer: Layer.Layer<
   OrchestratorMcpService,
   never,
   | SecureRandom.SecureRandom
+  | FileSystem.FileSystem
+  | Path.Path
   | ThreadManagementService.ThreadManagementService
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver
@@ -4500,4 +4545,4 @@ export const layer: Layer.Layer<
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
-> = Layer.effect(OrchestratorMcpService, make);
+> = Layer.effect(OrchestratorMcpService, make).pipe(Layer.provide(T3ProjectFileLoader.layer));
