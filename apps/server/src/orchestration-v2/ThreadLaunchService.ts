@@ -1281,7 +1281,7 @@ const make = Effect.gen(function* () {
       yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
         worktreePath === null || (yield* projectCommandsNow) !== "permitted"
-          ? ({ status: "no-script" } as const)
+          ? ({ status: "skipped" } as const)
           : yield* setupScripts
               .runForThread({
                 threadId,
@@ -1359,7 +1359,14 @@ const make = Effect.gen(function* () {
           yield* setupTracker.stageStatus(threadId, "setup-script", "done");
         }
       } else {
-        yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
+        yield* setupTracker.stageStatus(
+          threadId,
+          "setup-script",
+          "skipped",
+          setup.status === "no-script" && input.askedByAgent
+            ? "No setup action configured"
+            : undefined,
+        );
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);

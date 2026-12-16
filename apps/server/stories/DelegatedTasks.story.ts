@@ -23,6 +23,7 @@ import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../src/orchestration-v2/ThreadLaunchService.ts";
 import * as ProjectService from "../src/project/ProjectService.ts";
+import * as WorktreeSetupTracker from "../src/project/WorktreeSetupTracker.ts";
 import * as ProviderRegistryMock from "../src/provider/testUtils/providerRegistryMock.ts";
 import * as TextGeneration from "../src/textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
@@ -37,6 +38,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
     const model = "test-model";
+    const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
     let branchNumber = 0;
     const layer = OrchestratorMcpService.layer.pipe(
       Layer.provideMerge(
@@ -91,6 +93,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       yield* run("init", "-b", "main");
       yield* run("config", "user.email", "worker@example.test");
       yield* run("config", "user.name", "Worker");
+      if (scenario === "review") {
+        yield* fs.writeFileString(
+          `${workspaceRoot}/t3.json`,
+          '{"scripts":[{"name":"Setup Worktree","command":"touch setup-ran","runOnWorktreeCreate":true}]}',
+        );
+        yield* run("add", "t3.json");
+      }
       yield* run("commit", "--allow-empty", "-m", "proposed");
       const proposed = yield* head(workspaceRoot);
       if (scenario !== "implementation") yield* run("branch", "reviewed", proposed);
@@ -110,7 +119,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         title: "Lead",
         ...(scenario === "ordinary review" ? {} : { teamleadRole: "lead" as const }),
         modelSelection: { instanceId, model },
-        runtimeMode: "approval-required",
+        runtimeMode,
         interactionMode: "default",
         branch: "main",
         worktreePath: null,
@@ -169,6 +178,8 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         });
         if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
         const child = yield* preparedChild(worker.childThreadId);
+        assert.equal(worker.setup?.status, "not-configured");
+        assert.isUndefined(worker.setup?.actionName);
         assert.equal(child.runs[0]?.status, "starting");
         assert.deepEqual(child.runs[0]?.workspacePreparation, {
           type: "worktree",
@@ -188,11 +199,11 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
 
       const refreshed = { ...request, expectedBaseSha: expectedBaseSha.toUpperCase() };
-      const escalation = yield* service
-        .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
-        .pipe(Effect.flip);
-      assert.equal(escalation.code, "runtime_mode_escalation_denied");
       if (scenario === "implementation") {
+        const escalation = yield* service
+          .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
+          .pipe(Effect.flip);
+        assert.equal(escalation.code, "runtime_mode_escalation_denied");
         const missing = yield* service
           .delegateTask(scope, {
             ...refreshed,
@@ -228,6 +239,11 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         sibling ? 2 : 1,
       );
       const child = yield* preparedChild(childThreadId);
+      const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const setupStage = (yield* setupTracker.get(childThreadId))?.stages.find(
+        (stage) => stage.id === "setup-script",
+      );
+      assert.equal(setupStage?.status, "skipped");
       assert.equal(child.runs[0]?.status, "starting");
       assert.deepEqual(child.runs[0]?.workspacePreparation, {
         type: "worktree",
@@ -258,12 +274,17 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.equal((yield* run("status", "--porcelain", "--branch")).stdout, parentStatus);
         assert.equal(yield* fs.readFileString(`${workspaceRoot}/uncommitted`), "local edits");
       }
-      assert.equal(child.thread.runtimeMode, "approval-required");
+      assert.equal(child.thread.runtimeMode, runtimeMode);
       assert.isUndefined(child.thread.teamleadRole);
       const brief = child.messages[0]!.text;
       assert.include(brief, request.task);
       assert.include(brief, "structured question tool");
       if (scenario === "review") {
+        assert.equal(worker.setup?.status, "not-configured");
+        assert.equal(worker.setup?.actionName, "Setup Worktree");
+        assert.include(worker.setup?.next, "Settings > Projects > Actions");
+        assert.include(setupStage?.detail, "No setup action configured");
+        assert.isFalse(yield* fs.exists(`${cwd}/setup-ran`));
         const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });
         assert.equal(reviewed.commitSha, proposed);
         assert.include(brief, "read-only");
@@ -273,6 +294,8 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.include(brief, "exit codes");
         assert.notInclude(brief, "commit locally");
       } else {
+        assert.isUndefined(worker.setup);
+        assert.isNull(setupStage?.detail);
         assert.include(brief, "branch, commit SHA");
         assert.include(brief, "Do not delegate, push, merge");
         assert.notInclude(brief, "CHANGES REQUESTED");
