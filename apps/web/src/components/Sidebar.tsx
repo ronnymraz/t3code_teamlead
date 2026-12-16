@@ -146,6 +146,7 @@ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerAdvanceToNextThread } from "../advanceToNextThread";
 import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
 import {
+  canStartTeamleadIn,
   resolveThreadActionProjectRef,
   startNewTeamleadInProject,
   startNewThreadFromContext,
@@ -1369,7 +1370,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           api.contextMenu.show(
             [
               { id: "new-thread", label: gt`New thread` },
-              { id: "new-teamlead", label: gt`New Teamlead` },
+              ...(canStartTeamleadIn(projectFolderTargetRef(group), serverConfigs)
+                ? [{ id: "new-teamlead", label: gt`New Teamlead` }]
+                : []),
               { id: "copy-path", label: gt`Copy path` },
               ...(canPinProject(group)
                 ? [
@@ -3668,14 +3671,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       scopedProjectGroups: boringSidebarEnabled ? [] : scopedProjectGroups,
       viewed: newThreadContext.activeThread ?? newThreadContext.activeDraftThread,
     }) ?? resolveThreadActionProjectRef(newThreadActionContext);
-  const handleNewTeamleadClick =
-    teamleadProjectRef !== null &&
-    serverConfigs.get(teamleadProjectRef.environmentId)?.teamleadLeadThreads === true
-      ? () => {
-          if (isMobile) setOpenMobile(false);
-          void startNewTeamleadInProject(handleNewThread, teamleadProjectRef);
-        }
-      : null;
+  const handleNewTeamleadClick = canStartTeamleadIn(teamleadProjectRef, serverConfigs)
+    ? () => {
+        if (isMobile) setOpenMobile(false);
+        void startNewTeamleadInProject(handleNewThread, teamleadProjectRef);
+      }
+    : null;
 
   const newThreadShortcutLabel =
     shortcutLabelForCommand(keybindings, "chat.new") ??

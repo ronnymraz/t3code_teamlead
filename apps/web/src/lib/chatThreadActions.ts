@@ -122,14 +122,12 @@ export async function startNewTeamleadInProject(
   await handleNewThread(projectRef, { teamleadRole: "lead" });
 }
 
-/** "New Teamlead" for the project in view, like `startNewThreadFromContext`. */
-export async function startNewTeamleadFromContext(
-  context: ChatThreadActionContext,
-): Promise<boolean> {
-  const projectRef = resolveThreadActionProjectRef(context);
-  if (!projectRef) {
-    return false;
-  }
-  await startNewTeamleadInProject(context.handleNewThread, projectRef);
-  return true;
+/** Every "New Teamlead" entry point offers it only where the project's server keeps the role. */
+export function canStartTeamleadIn(
+  projectRef: ScopedProjectRef | null,
+  serverConfigs: ReadonlyMap<EnvironmentId, { readonly teamleadLeadThreads?: boolean | undefined }>,
+): projectRef is ScopedProjectRef {
+  return (
+    projectRef !== null && serverConfigs.get(projectRef.environmentId)?.teamleadLeadThreads === true
+  );
 }

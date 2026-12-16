@@ -167,7 +167,8 @@ import { hasAnyThreadSubagents } from "@t3tools/client-runtime/state/thread-suba
 import { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
 import {
   resolveThreadActionProjectRef,
-  startNewTeamleadFromContext,
+  canStartTeamleadIn,
+  startNewTeamleadInProject,
   startNewThreadFromContext,
   threadHasStarted,
 } from "../lib/chatThreadActions";
@@ -598,7 +599,8 @@ function OpenCommandPaletteDialog(props: {
       )
     : undefined;
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
-  const activeThreadServerConfig = useServerConfigs().get(
+  const serverConfigs = useServerConfigs();
+  const activeThreadServerConfig = serverConfigs.get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
   const canShareActiveThreadWithGuest = useAtomValue(
@@ -1597,6 +1599,14 @@ function OpenCommandPaletteDialog(props: {
           });
         },
       });
+    }
+    const teamleadProjectRef = resolveThreadActionProjectRef({
+      activeDraftThread,
+      activeThread: activeThread ?? undefined,
+      defaultProjectRef,
+      handleNewThread,
+    });
+    if (activeProjectTitle && canStartTeamleadIn(teamleadProjectRef, serverConfigs)) {
       actionItems.push({
         kind: "action",
         value: "action:new-teamlead",
@@ -1613,12 +1623,7 @@ function OpenCommandPaletteDialog(props: {
         description: gt`A lead that plans the work with you and runs tasks in worker threads`,
         icon: <UsersIcon className={ITEM_ICON_CLASS} />,
         run: async () => {
-          await startNewTeamleadFromContext({
-            activeDraftThread,
-            activeThread: activeThread ?? undefined,
-            defaultProjectRef,
-            handleNewThread,
-          });
+          await startNewTeamleadInProject(handleNewThread, teamleadProjectRef);
         },
       });
     }
