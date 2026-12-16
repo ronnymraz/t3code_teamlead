@@ -93,10 +93,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       yield* run("init", "-b", "main");
       yield* run("config", "user.email", "worker@example.test");
       yield* run("config", "user.name", "Worker");
-      if (scenario === "review") {
+      if (scenario !== "ordinary review") {
         yield* fs.writeFileString(
           `${workspaceRoot}/t3.json`,
-          '{"scripts":[{"name":"Setup Worktree","command":"touch setup-ran","runOnWorktreeCreate":true}]}',
+          `{"scripts":[
+            {"name":"Dev server","command":"echo dev"},
+            {"name":"Setup Worktree","command":"touch setup-ran","runOnWorktreeCreate":true}
+          ]}`,
         );
         yield* run("add", "t3.json");
       }
@@ -178,8 +181,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         });
         if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
         const child = yield* preparedChild(worker.childThreadId);
-        assert.equal(worker.setup?.status, "not-configured");
-        assert.isUndefined(worker.setup?.actionName);
+        assert.isUndefined(worker.setup);
         assert.equal(child.runs[0]?.status, "starting");
         assert.deepEqual(child.runs[0]?.workspacePreparation, {
           type: "worktree",
@@ -244,6 +246,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         (stage) => stage.id === "setup-script",
       );
       assert.equal(setupStage?.status, "skipped");
+      assert.isNull(setupStage?.detail);
       assert.equal(child.runs[0]?.status, "starting");
       assert.deepEqual(child.runs[0]?.workspacePreparation, {
         type: "worktree",
@@ -283,7 +286,6 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.equal(worker.setup?.status, "not-configured");
         assert.equal(worker.setup?.actionName, "Setup Worktree");
         assert.include(worker.setup?.next, "Settings > Projects > Actions");
-        assert.include(setupStage?.detail, "No setup action configured");
         assert.isFalse(yield* fs.exists(`${cwd}/setup-ran`));
         const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });
         assert.equal(reviewed.commitSha, proposed);
@@ -293,9 +295,23 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.include(brief, "file:line");
         assert.include(brief, "exit codes");
         assert.notInclude(brief, "commit locally");
+
+        // A different saved setup action takes precedence even while the file action is importable.
+        yield* projects.update({
+          commandId: CommandId.make("save-setup"),
+          projectId,
+          scripts: [
+            {
+              id: "setup",
+              name: "Local setup",
+              command: "true",
+              icon: "configure",
+              runOnWorktreeCreate: true,
+            },
+          ],
+        });
       } else {
         assert.isUndefined(worker.setup);
-        assert.isNull(setupStage?.detail);
         assert.include(brief, "branch, commit SHA");
         assert.include(brief, "Do not delegate, push, merge");
         assert.notInclude(brief, "CHANGES REQUESTED");
@@ -315,6 +331,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         expectedBaseSha: latest,
       });
       if (moved.childThreadId === null) return assert.fail("Missing second worker");
+      assert.isUndefined(moved.setup);
       const failed = yield* preparedChild(moved.childThreadId);
       assert.equal(failed.runs[0]?.status, "failed");
       assert.isNull(failed.thread.worktreePath, "Wrong checkout was recorded before verification");
@@ -325,8 +342,8 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
   },
 );
 
-// The server schedules background timers from startup. Give delegation a later timestamp
-// than the parent turn without waiting for wall time or firing idle timeouts.
+// Adjusting TestClock once disables Effect's "not advancing" warning, which server
+// background timers can trigger after one real second even when no step waits on time.
 const runningParent = (parent: ThreadId, prompt: string) => [
   ...Story.runningTurn(parent, prompt),
   Story.advance("1 second"),

@@ -316,7 +316,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   setup: Schema.optional(
     Schema.Struct({
       status: Schema.Literal("not-configured"),
-      actionName: Schema.optional(Schema.String),
+      actionName: Schema.String,
       next: Schema.String,
     }),
   ),
