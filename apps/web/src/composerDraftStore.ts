@@ -708,6 +708,7 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      teamleadRole?: OrchestrationV2TeamleadRole | null;
     },
   ) => void;
   setDraftThreadContext: (

@@ -838,8 +838,13 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
-    // An older server would drop the role and start an ordinary agent.
-    const sendsTeamleadRole = isLocalDraftThread ? draftThread?.teamleadRole : undefined;
+    // Read live: the role can be removed while this send was held. An older server would
+    // drop the role and start an ordinary agent.
+    const readLiveTeamleadRole = () =>
+      isLocalDraftThread && draftId !== null
+        ? useComposerDraftStore.getState().getDraftSession(draftId)?.teamleadRole
+        : undefined;
+    const sendsTeamleadRole = readLiveTeamleadRole();
     const teamleadBlock =
       sendsTeamleadRole === undefined
         ? null
@@ -1259,6 +1264,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const draftChangedDuringPreparation = () => {
       if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
         return true;
+      if (readLiveTeamleadRole() !== sendsTeamleadRole) return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       return composerDraftContentChanged(draftBeforePreparation, draft);
     };
