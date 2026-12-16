@@ -122,6 +122,37 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
     }),
   );
 
+  it.effect("shares an interrupt only for the same provider session, thread and turn", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:interrupt-target");
+      const request = {
+        type: "provider-turn.interrupt" as const,
+        providerSessionId: ProviderSessionId.make("session:original"),
+        providerThreadId: ProviderThreadId.make("provider-thread:original"),
+        providerTurnId: ProviderTurnId.make("turn:original"),
+      };
+      yield* outbox.enqueue([
+        {
+          id: "effect:interrupt-target",
+          commandId: CommandId.make("command:interrupt-target"),
+          threadId,
+          request,
+        },
+      ]);
+      assert.isTrue(yield* outbox.hasUnsettledTurnInterrupt(threadId, request));
+      for (const change of [
+        { providerSessionId: ProviderSessionId.make("session:replacement") },
+        { providerThreadId: ProviderThreadId.make("provider-thread:other") },
+        { providerTurnId: ProviderTurnId.make("turn:next") },
+      ]) {
+        assert.isFalse(
+          yield* outbox.hasUnsettledTurnInterrupt(threadId, { ...request, ...change }),
+        );
+      }
+    }).pipe(Effect.provide(layerIsolatedOutbox)),
+  );
+
   it.effect("interrupts a running process-bound effect when it is cancelled", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;

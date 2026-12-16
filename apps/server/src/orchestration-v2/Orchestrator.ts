@@ -16556,7 +16556,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A failed interrupt may have written part of its events, so they are kept apart.
       if (Exit.isSuccess(interrupted)) {
         const written = yield* Ref.get(interruptEvents);
-        const enqueued = yield* Ref.get(interruptEffects);
+        // Two Stops have distinct command ids. Share only the in-flight provider call,
+        // so each Stop still holds new work and reaches newly delegated children.
+        const enqueued = yield* Effect.filter(
+          yield* Ref.get(interruptEffects),
+          ({ threadId, request }) =>
+            request.type === "provider-turn.interrupt" && request.subagent === undefined
+              ? effectOutbox.hasUnsettledTurnInterrupt(threadId, request).pipe(
+                  // A duplicate interrupt is safer than losing Stop to a failed lookup.
+                  Effect.orElseSucceed(() => false),
+                  Effect.map((pending) => !pending),
+                )
+              : Effect.succeed(true),
+        );
         yield* Ref.update(events, (existing) => [...existing, ...written]);
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
         yield* cancelIdleOrphans({ command, events, projection });
