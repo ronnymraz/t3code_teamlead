@@ -1353,6 +1353,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
+    roleLabel: thread.teamleadRole === "lead" ? gt`Teamlead lead` : null,
     statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
@@ -2359,10 +2360,12 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   onFileDropThreads: (threadRef: ScopedThreadRef, files: File[]) => void;
 }) {
   const messages = useMessages();
+  const gt = useGT();
   const thread =
     useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
+    roleLabel: thread.teamleadRole === "lead" ? gt`Teamlead lead` : null,
     statusLabel: null,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isRouteActive,
@@ -2533,6 +2536,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                 <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
               ) : null}
             </span>
+            {thread.teamleadRole === "lead" ? <TeamleadLabel compact /> : null}
             <span id={`${props.resultId}-pr`} className="contents">
               <ThreadSearchPullRequestNumber
                 thread={thread}

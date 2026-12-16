@@ -1440,6 +1440,17 @@ describe("sidebar thread card layout", () => {
     )!;
     expect(leadRow.querySelector('[role="img"][aria-label="Teamlead lead"]')).not.toBeNull();
     expect(namedRow.querySelector('[data-testid="teamlead-label"]')).toBeNull();
+    expect(leadRow.querySelector('[aria-label^="Plan the release, Teamlead lead"]')).not.toBeNull();
+
+    // Search results keep the role, so two similar titles stay apart.
+    await userEvent.type(screen.getByRole("combobox", { name: "Search threads" }), "Plan");
+    const results = screen.container.querySelector<HTMLElement>("#sidebar-thread-search-results");
+    await vi.waitFor(() =>
+      expect(
+        results?.querySelector('[aria-label^="Plan the release, Teamlead lead"]'),
+      ).not.toBeNull(),
+    );
+    expect(results?.querySelector('[data-testid="teamlead-label"]')).not.toBeNull();
   });
 
   it("shows New Teamlead in the header only when the project's server runs leads", async () => {

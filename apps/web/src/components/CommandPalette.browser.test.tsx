@@ -198,6 +198,39 @@ describe("CommandPalette open intents", () => {
     );
   });
 
+  it("marks a lead thread in the thread list, unlike a thread merely named Teamlead", async () => {
+    const project = makeProject("server");
+    setup({
+      projects: [project],
+      threads: [
+        makeThreadFixture({
+          id: ThreadId.make("lead"),
+          environmentId: project.environmentId,
+          projectId: project.id,
+          title: "Ship the release",
+          teamleadRole: "lead",
+        }),
+        makeThreadFixture({
+          id: ThreadId.make("named"),
+          environmentId: project.environmentId,
+          projectId: project.id,
+          title: "Ship the Teamlead docs",
+        }),
+      ],
+    });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({ query: "Ship" });
+    await expect
+      .element(page.getByRole("option", { name: /Ship the release.*Teamlead lead/ }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("option", { name: /Ship the Teamlead docs/ }))
+      .toBeVisible();
+    expect(
+      page.getByRole("option", { name: /Ship the Teamlead docs.*Teamlead lead/ }).query(),
+    ).toBeNull();
+  });
+
   it("lets Shift+Home and Shift+End select text in the search input", async () => {
     setup({ projects: [makeProject("server"), makeProject("lima")] });
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
