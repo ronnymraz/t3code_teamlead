@@ -1514,6 +1514,7 @@ export const layer: Layer.Layer<
         !(yield* providerSessions.isLive(providerSessionId));
       const sessionResult = yield* Effect.result(
         providerSessions.open({
+          teamleadRole: projection.thread.teamleadRole,
           threadId: projection.thread.id,
           providerSessionId,
           modelSelection: run.modelSelection,
