@@ -1508,10 +1508,11 @@ export const layer: Layer.Layer<
       });
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
-      const opensFreshSession =
-        brokenNativeThread &&
+      const coldSession =
+        (brokenNativeThread || projection.thread.teamleadRole === "lead") &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      const opensFreshSession = brokenNativeThread && coldSession;
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           teamleadRole: projection.thread.teamleadRole,
@@ -2809,6 +2810,17 @@ export const layer: Layer.Layer<
       } = handoffContext;
       // A cold start has lost the adapter's delivery flags. Only accepted turns in this
       // native conversation since its last successful compact can still carry instructions.
+      const compactedRuns =
+        coldSession && projection.thread.teamleadRole === "lead" && nativeInputRunIds.size > 0
+          ? new Set(
+              (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+                turnItemTypes: ["compaction"],
+                turnItemStatuses: ["completed"],
+              })).turnItems
+                .filter((item) => item.providerThreadId === providerThread.id)
+                .map((item) => item.runId),
+            )
+          : undefined;
       const nativeLeadHistory =
         (): ProviderAdapter.ProviderAdapterTurnInput["nativeLeadHistory"] => {
           if (projection.thread.teamleadRole !== "lead") return undefined;
@@ -2816,6 +2828,7 @@ export const layer: Layer.Layer<
           for (let index = projection.runs.length - 1; index >= 0; index--) {
             const previous = projection.runs[index]!;
             if (previous.status === "rolled_back" || !nativeInputRunIds.has(previous.id)) continue;
+            if (compactedRuns?.has(previous.id)) break;
             const command = slashCommands.get(previous.userMessageId);
             if (command === undefined) return "prompt";
             if (/^\/(?:compact|compress)(?:\s|$)/iu.test(command.trimStart())) {

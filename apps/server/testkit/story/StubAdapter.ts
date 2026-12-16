@@ -33,6 +33,7 @@ export interface StoryProviderConfig {
   };
   readonly scriptOpenSession?: boolean;
   readonly scriptEnsureThread?: boolean;
+  readonly replacementNativeThreadId?: string;
   readonly scriptResumeThread?: boolean;
   readonly supportsResumeTurn?: boolean;
   readonly backgroundTasksEndWithProcess?: true;
@@ -121,7 +122,7 @@ export const make = (input: {
         threadId: ThreadId,
         at: DateTime.Utc,
         forkedFrom: OrchestrationV2ProviderThread["forkedFrom"],
-        forceNewNativeThread = false,
+        nativeThreadId?: string,
       ): OrchestrationV2ProviderThread => ({
         id: providerThreadIdOf(threadId),
         driver,
@@ -131,7 +132,9 @@ export const make = (input: {
         ownerNodeId: null,
         nativeThreadRef: {
           driver,
-          nativeId: `native:${forceNewNativeThread ? "fresh:" : forkedFrom === null ? "" : "fork:"}${instanceId}:${threadId}`,
+          nativeId:
+            nativeThreadId ??
+            `native:${forkedFrom === null ? "" : "fork:"}${instanceId}:${threadId}`,
           strength: "strong",
         },
         nativeConversationHeadRef: null,
@@ -199,7 +202,12 @@ export const make = (input: {
           if (input.config.scriptEnsureThread) {
             yield* calls.suspend("ensureThread", { ...base, threadId });
           }
-          return newProviderThread(threadId, now, null, forceNewNativeThread);
+          return newProviderThread(
+            threadId,
+            now,
+            null,
+            forceNewNativeThread ? input.config.replacementNativeThreadId : undefined,
+          );
         }),
         resumeThread: Effect.fn("Story.StubAdapter.resumeThread")(function* ({ providerThread }) {
           if (input.config.scriptResumeThread) {

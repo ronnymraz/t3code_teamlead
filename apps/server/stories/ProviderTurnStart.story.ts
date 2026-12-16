@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
 import {
   T3_TEAMLEAD_INSTRUCTIONS,
   t3CodeOrchestrationSections,
@@ -99,9 +99,48 @@ describe("Spec: Provider turn startup", () => {
     );
   });
 
+  it.effect.each(["completed", "failed"] as const)(
+    "restores lead history after restart with a %s provider compaction",
+    (status) => {
+      const thread = Thread.ref("lead-auto-compact");
+      return story(
+        Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+        Story.when(Thread.send(thread, "Plan work")),
+        Story.turnStarts(thread, "Plan work"),
+        Story.emit(
+          Provider.turnItem(thread, {
+            id: "auto-compact",
+            type: "compaction",
+            driver: ProviderDriverKind.make("codex"),
+            status,
+          }),
+        ),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+        Story.when(Thread.send(thread, "Continue")),
+        Story.call(Provider.startTurn, {
+          threadId: thread,
+          nativeLeadHistory: status === "completed" ? "empty" : "prompt",
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+        Story.when(Thread.send(thread, "Review")),
+        Story.call(Provider.startTurn, { threadId: thread, nativeLeadHistory: "prompt" }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+      );
+    },
+  );
+
   it.effect("resets lead history when a lost native session is replaced during turn start", () => {
     const thread = Thread.ref("lead-recovery");
-    return story(
+    const recovery = Story.make({
+      name: "lead-recovery",
+      providers: { codex: { replacementNativeThreadId: "recovered" } },
+    });
+    return recovery(
       Story.when(Thread.create(thread, { teamleadRole: "lead" })),
       Story.when(Thread.send(thread, "Plan work")),
       Story.turnStarts(thread, "Plan work"),
