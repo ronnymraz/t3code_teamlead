@@ -1,6 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
+import {
+  T3_TEAMLEAD_INSTRUCTIONS,
+  t3CodeOrchestrationSections,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -12,6 +16,90 @@ describe("Spec: Provider turn startup", () => {
     name: "provider-turn-start",
     providers: { codex: { supportsResumeTurn: true } },
   });
+
+  it.effect(
+    "keeps the lead agreement on the parent across a child wake and resume, outside chat history",
+    () => {
+      const parent = Thread.ref("lead");
+      const worker = Thread.ref("worker");
+      const ordinary = Thread.ref("ordinary");
+      const start = (threadId: ThreadId, text: string | RegExp) => [
+        Story.call(Provider.startTurn, {
+          threadId,
+          text,
+          orchestration:
+            threadId === parent ? [T3_TEAMLEAD_INSTRUCTIONS] : t3CodeOrchestrationSections(),
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(threadId)),
+      ];
+      const request = "Act as Teamlead and plan the change";
+      return story(
+        Story.when(Thread.create(ordinary, { title: "Teamlead" })),
+        Story.when(Thread.send(ordinary, request)),
+        start(ordinary, request),
+        Story.emit(Provider.turnCompleted(ordinary)),
+
+        Story.when(Thread.create(parent, { teamleadRole: "lead" })),
+        Story.when(Thread.send(parent, request)),
+        start(parent, request),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.send(parent, "Confirmed")),
+        start(parent, "Confirmed"),
+        Story.when(
+          Thread.delegate(parent, "Implement it", { as: worker, completionWake: "always" }),
+        ),
+        start(worker, /Implement it/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.emit(Provider.assistantMessage(worker, "READY_FOR_REVIEW")),
+        Story.emit(Provider.turnCompleted(worker)),
+        start(parent, /READY_FOR_REVIEW/),
+        Story.emit(Provider.turnInterrupted(parent)),
+        Story.when(Thread.continue(parent)),
+        Story.call(Provider.resumeTurn, {
+          threadId: parent,
+          orchestration: [T3_TEAMLEAD_INSTRUCTIONS],
+        }),
+        Story.succeed(Provider.resumeTurn),
+        Story.emit(Provider.turnRunning(parent)),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.projection(parent, ({ messages }) => {
+          assert.deepEqual(
+            messages.filter((m) => m.createdBy === "user" && m.text).map((m) => m.text),
+            [request, "Confirmed"],
+          );
+          for (const message of messages) assert.notInclude(message.text, "## T3 Teamlead");
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "forks a lead from visible history so the native session cannot pass on the role",
+    () => {
+      const parent = Thread.ref("lead-fork-source");
+      const fork = Thread.ref("ordinary-fork");
+      return story(
+        Story.when(Thread.create(parent, { teamleadRole: "lead" })),
+        Story.when(Thread.send(parent, "Plan work")),
+        Story.turnStarts(parent, "Plan work"),
+        Story.emit(Provider.assistantMessage(parent, "VISIBLE_PLAN")),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.fork(parent, fork)),
+        Story.when(Thread.send(fork, "Discuss")),
+        Story.call(Provider.startTurn, {
+          threadId: fork,
+          text: /^(?![\s\S]*## T3 Teamlead)[\s\S]*VISIBLE_PLAN[\s\S]*Discuss$/,
+          orchestration: t3CodeOrchestrationSections(),
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(fork)),
+        Story.projection(fork, ({ contextTransfers }) => {
+          assert.equal(contextTransfers[0]?.resolution?.strategy, "portable_context");
+        }),
+      );
+    },
+  );
 
   it.effect.each([true, false])(
     "continues the original request with native acceptance = %s",

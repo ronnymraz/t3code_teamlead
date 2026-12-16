@@ -11,6 +11,7 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -210,7 +211,10 @@ export const make = (input: {
                 turn: ProviderAdapter.ProviderAdapterResumeTurnInput,
               ) {
                 const startedAt = yield* DateTime.now;
-                yield* calls.suspend("resumeTurn", threadOf(turn.providerThread));
+                yield* calls.suspend("resumeTurn", {
+                  ...threadOf(turn.providerThread),
+                  orchestration: t3CodeOrchestrationSections(true, turn.appThread),
+                });
                 rememberTurn(turn, startedAt);
               }),
             }
@@ -218,6 +222,7 @@ export const make = (input: {
         startTurn: Effect.fn("Story.StubAdapter.startTurn")(function* (turn) {
           const startedAt = yield* DateTime.now;
           yield* calls.suspend("startTurn", {
+            orchestration: t3CodeOrchestrationSections(true, turn.appThread),
             ...base,
             threadId: turn.threadId,
             runId: turn.runId,

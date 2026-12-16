@@ -35,10 +35,12 @@ interface ResumeThreadCallView extends CallViewBase {
 }
 
 interface ResumeTurnCallView extends CallViewBase {
+  readonly orchestration: ReadonlyArray<string>;
   readonly providerThreadId: ProviderThreadId;
 }
 
 export interface StartTurnCallView extends CallViewBase {
+  readonly orchestration: ReadonlyArray<string>;
   readonly runId: RunId;
   readonly messageId: MessageId;
   readonly text: string;
