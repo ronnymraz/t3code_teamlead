@@ -15,9 +15,11 @@ import {
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2ProviderThreadNativeMetadata,
+  type OrchestrationV2TeamleadRole,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadLaunchInput,
   type ProviderDriverKind,
+  ProviderInstanceId,
   type ProviderInteractionMode,
   type ThreadGroup,
   type ThreadToolOverrides,
@@ -67,6 +69,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -140,6 +143,8 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /** Starts the new thread as a Teamlead lead; see `ThreadLaunchLeadRoleError` for who may. */
+  readonly teamleadRole?: OrchestrationV2TeamleadRole;
 }
 
 type PreparationInput = Pick<
@@ -274,6 +279,29 @@ export class ThreadLaunchRepositoryUnusableError extends Schema.TaggedError<Thre
   }
 }
 
+const LEAD_ROLE_REFUSALS = {
+  "existing-thread":
+    "A Teamlead lead starts as a new thread. An existing thread cannot become one.",
+  "creation-source":
+    "Only a person can start a Teamlead lead, from the web, desktop or mobile app.",
+  "derived-thread": "Imported, linked, delegated and workflow threads cannot be Teamlead leads.",
+  provider: "This provider cannot run a Teamlead lead because it cannot use T3 tools.",
+} as const;
+
+export class ThreadLaunchLeadRoleError extends Schema.TaggedError<ThreadLaunchLeadRoleError>()(
+  "ThreadLaunchLeadRoleError",
+  {
+    reason: Schema.Literals(["existing-thread", "creation-source", "derived-thread", "provider"]),
+    commandId: CommandId,
+    projectId: ProjectId,
+    providerInstanceId: ProviderInstanceId,
+  },
+) {
+  override get message(): string {
+    return LEAD_ROLE_REFUSALS[this.reason];
+  }
+}
+
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,
   {
@@ -281,7 +309,9 @@ export class ThreadLaunchService extends Context.Service<
       input: ThreadLaunchInput,
     ) => Effect.Effect<
       ThreadLaunchResult,
-      ThreadLaunchError | ThreadManagement.ThreadManagementProviderInstanceDisabledError
+      | ThreadLaunchError
+      | ThreadLaunchLeadRoleError
+      | ThreadManagement.ThreadManagementProviderInstanceDisabledError
     >;
     /** Check a new worktree's base ref and branch name before creation for early errors; launch otherwise accepts and reports these failures inside the thread. */
     readonly checkWorktreeBase: (
@@ -358,6 +388,7 @@ const make = Effect.gen(function* () {
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
@@ -1544,6 +1575,41 @@ const make = Effect.gen(function* () {
     );
   });
 
+  // A lead coordinates work through T3's tools, so it needs a person's new thread on a provider
+  // that can call them. The orchestrator refuses a thread id that is already taken.
+  const checkLeadRole = Effect.fn("ThreadLaunchService.checkLeadRole")(function* (
+    input: ThreadLaunchInput,
+  ) {
+    const refuse = (reason: ThreadLaunchLeadRoleError["reason"]) =>
+      new ThreadLaunchLeadRoleError({
+        reason,
+        commandId: input.commandId,
+        projectId: input.projectId,
+        providerInstanceId: input.modelSelection.instanceId,
+      });
+    if (input.reuseExistingThread === true) return yield* refuse("existing-thread");
+    if (
+      input.createdBy !== "user" ||
+      (input.creationSource !== "web" && input.creationSource !== "mobile")
+    ) {
+      return yield* refuse("creation-source");
+    }
+    if (
+      input.importedNativeThread !== undefined ||
+      input.linkOrigin !== undefined ||
+      input.delegatedFrom !== undefined ||
+      input.workflowRun !== undefined
+    ) {
+      return yield* refuse("derived-thread");
+    }
+    const usesT3Tools = yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
+      Effect.flatMap((adapter) => adapter.getCapabilities()),
+      Effect.map((capabilities) => capabilities.tools.supportsMcpTools),
+      Effect.orElseSucceed(() => false),
+    );
+    if (!usesT3Tools) return yield* refuse("provider");
+  });
+
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
       // Scratch has no Git repository. Normalize before folder allocation so
@@ -1579,6 +1645,10 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         instanceId: input.modelSelection.instanceId,
       });
+      // An accepted launch replays as it was accepted.
+      if (input.teamleadRole !== undefined && Option.isNone(launchReceipt)) {
+        yield* checkLeadRole(input);
+      }
       // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
       const reusableLaunchReceipt =
         input.threadId === undefined &&
@@ -1689,6 +1759,7 @@ const make = Effect.gen(function* () {
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+              ...(input.teamleadRole === undefined ? {} : { teamleadRole: input.teamleadRole }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
               ...(initialMessage === undefined

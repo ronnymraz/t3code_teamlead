@@ -104,11 +104,13 @@ export function withCreationProvenance(
   switch (command.type) {
     case "thread.create": {
       // Only the server stamps a link's origin or folds in a first message, so a client cannot.
+      // A lead role comes only through launchThread, which checks who may start one.
       const {
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
         initialMessage: _initialMessage,
         workflowRun: _workflowRun,
+        teamleadRole: _teamleadRole,
         ...rest
       } = command;
       return { ...rest, ...provenance };
