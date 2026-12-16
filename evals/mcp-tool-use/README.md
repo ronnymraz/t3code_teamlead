@@ -36,9 +36,9 @@ Check that the case builds with `--dry-run --case <id>`. Then run it on the text
 
 ## Teamlead cases
 
-`cases/teamlead.ndjson` follows the two-worker demo in section 5 of the Teamlead design. Set `setup.role` to `lead` to use the lead instructions from the Claude or Codex adapter. The ordinary edit control uses `top`. The cases check that the lead waits for confirmation, dispatches only the revised task at the confirmed commit, and asks about a blocked worker in chat without answering for the user.
+`cases/teamlead.ndjson` follows the two-worker demo in section 5 of the Teamlead design. Set `setup.role` to `lead` to use the lead instructions from the Claude or Codex adapter. The ordinary edit control uses `top`. The cases check that the lead waits for confirmation, dispatches only the revised task at the confirmed commit, and asks about a blocked worker in chat without answering for the user. If the user reserves the question, the lead directs them to the worker thread without asking again.
 
-From `evals/`, run `node mcp-tool-use/run.ts --cases mcp-tool-use/cases/teamlead.ndjson --dry-run` to inspect all four requests. Use `--context` to compare ordinary and lead instruction sizes. These checks do not measure model behavior.
+From `evals/`, run `node mcp-tool-use/run.ts --cases mcp-tool-use/cases/teamlead.ndjson --dry-run` to inspect all requests. Use `--context` to compare ordinary and lead instruction sizes. These checks do not measure model behavior.
 
 ## Device manager cases
 

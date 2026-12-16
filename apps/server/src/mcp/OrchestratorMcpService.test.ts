@@ -1693,7 +1693,10 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         [{ target: { environmentId: EnvironmentId.make("remote") } }, "target.environmentId"],
         [{ target: { projectId: ProjectId.make("other") } }, "target.projectId"],
         [{ isolation: "shared" }, "isolation"],
-        [{ role: "research" }, 'role "implementation" or "review"'],
+        [
+          { role: "test" },
+          'role "implementation" or "review". Use role:"review" for read-only checks or test runs.',
+        ],
         [
           { role: "review", target: { environmentId: EnvironmentId.make("remote") } },
           "target.environmentId",

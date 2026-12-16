@@ -1172,6 +1172,19 @@ function threadDetailPullRequests(
   return summary;
 }
 
+function workerBranchProvenance(runs: ReadonlyArray<OrchestrationV2Run>) {
+  // Only Teamlead pins the initial worktree. Its generated name can change before the worker starts.
+  const preparation = runs[0]?.ordinal === 1 ? runs[0].workspacePreparation : undefined;
+  return preparation?.type === "worktree" &&
+    preparation.verifyBaseCommit &&
+    preparation.branch === undefined
+    ? {
+        branchProvenance:
+          "T3 creates the worker's initial branch and may rename it during setup. The worker does not create it.",
+      }
+    : {};
+}
+
 function threadDetail(
   scope: McpInvocationScope,
   projection: Pick<
@@ -1220,6 +1233,7 @@ function threadDetail(
           },
         }),
     branch: projection.thread.branch,
+    ...workerBranchProvenance(projection.runs),
     worktreePath: projection.thread.worktreePath,
     parentThreadId: projection.thread.lineage.parentThreadId,
     relationshipToParent: projection.thread.lineage.relationshipToParent,
@@ -1796,10 +1810,13 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       return { parent, target, shell, runCount: target.runs.length } as const;
     }
-    // Long threads hold thousands of runs; the read shows only the recent and active ones.
+    // Keep the worker's original worktree preparation even when recent runs omit its first turn.
     const [records, runCount] = yield* Effect.all([
       threadManagement.getProjectThreadRecords(input, ["runs", "runtimeRequests"], {
         latestRunLimit: runLimit,
+        ...(shell.lineage.relationshipToParent === "subagent" && shell.creationSource === "mcp"
+          ? { includeFirstRun: true }
+          : {}),
         runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
         runtimeRequestStatuses: ["pending"],
       }),
@@ -2279,6 +2296,7 @@ const make = Effect.gen(function* () {
         childControls.thread.title,
       ),
       childRunId: childRun?.id ?? null,
+      ...workerBranchProvenance(childControls.runs),
       childNodeId: task.id,
       status,
       workState,
@@ -3292,7 +3310,7 @@ const make = Effect.gen(function* () {
         if (input.role !== "implementation" && input.role !== "review") {
           return yield* failure(
             "invalid_request",
-            'Teamlead workers require role "implementation" or "review".',
+            'Teamlead workers require role "implementation" or "review". Use role:"review" for read-only checks or test runs.',
           );
         }
         if (input.mode !== "async") {
