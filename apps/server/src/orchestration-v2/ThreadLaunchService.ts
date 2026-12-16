@@ -18,6 +18,7 @@ import {
   type OrchestrationV2TeamleadRole,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadLaunchInput,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInteractionMode,
@@ -1066,6 +1067,21 @@ const make = Effect.gen(function* () {
           : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
+      const verifyBase = Effect.gen(function* () {
+        if (input.expectedBaseSha === undefined) return;
+        const fail = mapError(input, "provision-worktree", threadId);
+        if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
+        const { commitSha } = yield* gitDriver
+          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
+          .pipe(Effect.mapError(fail));
+        if (commitSha !== input.expectedBaseSha) {
+          return yield* fail(
+            `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
+          );
+        }
+      });
+      yield* verifyBase;
+
       // Do not rewrite reused worktrees; that could undo the original branch rename.
       if (reused === undefined) {
         // An existing worktree launched without a branch records its checkout's. Kept out of
@@ -1306,18 +1322,7 @@ const make = Effect.gen(function* () {
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
-      if (input.expectedBaseSha !== undefined) {
-        const fail = mapError(input, "provision-worktree", threadId);
-        if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
-        const { commitSha } = yield* gitDriver
-          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
-          .pipe(Effect.mapError(fail));
-        if (commitSha !== input.expectedBaseSha) {
-          return yield* fail(
-            `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
-          );
-        }
-      }
+      yield* verifyBase;
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
@@ -2028,22 +2033,12 @@ const make = Effect.gen(function* () {
     input: ThreadLaunchPreparationInput,
     thread: OrchestrationV2ThreadProjection["thread"],
     run: OrchestrationV2ThreadProjection["runs"][number],
-    workspacePreparation: ThreadLaunchWorkspaceStrategy,
+    workspacePreparation: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ) {
     const { messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [run.userMessageId],
     });
     const message = messages.find((candidate) => candidate.id === run.userMessageId);
-    // Worktree preparation can be retried independently of MCP. The accepted lead
-    // delegation stored the proposed commit as baseRef, even for a reused checkout.
-    const expectedBaseSha =
-      workspacePreparation.type === "worktree" &&
-      thread.lineage.relationshipToParent === "subagent" &&
-      thread.lineage.parentThreadId !== null &&
-      (yield* threads.getThreadRecords(thread.lineage.parentThreadId, [])).thread.teamleadRole ===
-        "lead"
-        ? workspacePreparation.baseRef
-        : undefined;
     const reuse =
       workspacePreparation.type === "worktree" &&
       thread.worktreePath !== null &&
@@ -2062,7 +2057,9 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
-        ...(expectedBaseSha === undefined ? {} : { expectedBaseSha }),
+        ...(workspacePreparation.type === "worktree" && workspacePreparation.verifyBaseCommit
+          ? { expectedBaseSha: workspacePreparation.baseRef }
+          : {}),
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),

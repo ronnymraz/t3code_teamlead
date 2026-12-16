@@ -3289,10 +3289,10 @@ const make = Effect.gen(function* () {
             'Teamlead workers require isolation "worktree".',
           );
         }
-        if (input.role !== "implementation") {
+        if (input.role !== "implementation" && input.role !== "review") {
           return yield* failure(
             "invalid_request",
-            'Teamlead workers require role "implementation".',
+            'Teamlead workers require role "implementation" or "review".',
           );
         }
         if (input.mode !== "async") {
@@ -3447,6 +3447,7 @@ const make = Effect.gen(function* () {
         workspaceStrategy = {
           type: "worktree",
           baseRef: branchAtBase ? branch : base.commitSha,
+          ...(isLead ? { verifyBaseCommit: true } : {}),
           startFromOrigin: false,
         };
       }

@@ -927,7 +927,11 @@ const ExistingWorkspaceLaunchStrategies = [
 ] as const;
 export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
   ...ExistingWorkspaceLaunchStrategies,
-  WorktreeLaunchStrategy,
+  WorktreeLaunchStrategy.mapFields((fields) => ({
+    ...fields,
+    // A pinned baseRef must still match HEAD when preparation is retried without the caller.
+    verifyBaseCommit: Schema.optional(Schema.Literal(true)),
+  })),
 ]);
 export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
   typeof OrchestrationV2ThreadLaunchWorkspaceStrategy.Type;

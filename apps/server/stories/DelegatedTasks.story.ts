@@ -28,9 +28,9 @@ import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
-it.live(
-  "pins a Teamlead worker to the proposed commit and replays its receipt after HEAD moves",
-  () => {
+it.live.each(["implementation", "review", "ordinary review"] as const)(
+  "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
+  (scenario) => {
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
     const model = "test-model";
@@ -81,6 +81,7 @@ it.live(
       yield* run("config", "user.name", "Worker");
       yield* run("commit", "--allow-empty", "-m", "proposed");
       const proposed = yield* head(workspaceRoot);
+      if (scenario !== "implementation") yield* run("branch", "reviewed", proposed);
       const projectId = ProjectId.make("project:teamlead");
       const threadId = ThreadId.make("thread:lead");
       yield* projects.create({
@@ -95,7 +96,7 @@ it.live(
         threadId,
         projectId,
         title: "Lead",
-        teamleadRole: "lead",
+        ...(scenario === "ordinary review" ? {} : { teamleadRole: "lead" as const }),
         modelSelection: { instanceId, model },
         runtimeMode: "approval-required",
         interactionMode: "default",
@@ -113,8 +114,11 @@ it.live(
         issuedAt: 1,
       };
       const request = yield* decodeDelegateTask({
-        task: "Implement the approved change.",
-        role: "implementation",
+        task:
+          scenario === "implementation"
+            ? "Implement the approved change."
+            : `Review branch reviewed at ${proposed}.`,
+        role: scenario === "implementation" ? "implementation" : "review",
         mode: "async",
         isolation: "worktree",
         clientRequestId: "worker-1",
@@ -135,15 +139,43 @@ it.live(
         createdBy: "user",
         creationSource: "web",
       });
+      const preparedChild = (id: ThreadId) =>
+        orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.andThen(orchestrator.getThreadProjection(id)),
+        );
       yield* run("commit", "--allow-empty", "-m", "moved");
       const expectedBaseSha = yield* head(workspaceRoot);
+      if (scenario === "ordinary review") {
+        const worker = yield* service.delegateTask(scope, {
+          ...request,
+          expectedBaseSha: undefined,
+        });
+        if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
+        const child = yield* preparedChild(worker.childThreadId);
+        assert.equal(child.runs[0]?.status, "starting");
+        assert.deepEqual(child.runs[0]?.workspacePreparation, {
+          type: "worktree",
+          baseRef: "main",
+          startFromOrigin: false,
+        });
+        assert.equal(
+          child.messages[0]?.text,
+          `Act as the review sub-agent for this task.\n\n${request.task}`,
+        );
+        return;
+      }
       const drift = yield* service.delegateTask(scope, request).pipe(Effect.flip);
       assert.equal(drift.code, "invalid_request");
       assert.include(drift.message, proposed);
       assert.include(drift.message, expectedBaseSha);
       assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
 
-      const refreshed = { ...request, expectedBaseSha };
+      const refreshed = { ...request, expectedBaseSha: expectedBaseSha.toUpperCase() };
       const escalation = yield* service
         .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
         .pipe(Effect.flip);
@@ -159,20 +191,12 @@ it.live(
       const replay = yield* service.delegateTask(scope, { ...request, expectedBaseSha: undefined });
       assert.equal(replay.taskId, worker.taskId);
       assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
-      const preparedChild = (id: ThreadId) =>
-        orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
-          Stream.filter(
-            ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.andThen(orchestrator.getThreadProjection(id)),
-        );
       const child = yield* preparedChild(childThreadId);
       assert.equal(child.runs[0]?.status, "starting");
       assert.deepEqual(child.runs[0]?.workspacePreparation, {
         type: "worktree",
         baseRef: expectedBaseSha,
+        verifyBaseCommit: true,
         startFromOrigin: false,
       });
       const cwd = child.thread.worktreePath;
@@ -185,8 +209,20 @@ it.live(
       const brief = child.messages[0]!.text;
       assert.include(brief, request.task);
       assert.include(brief, "structured question tool");
-      assert.include(brief, "branch, commit SHA");
-      assert.include(brief, "Do not delegate, push, merge");
+      if (scenario === "review") {
+        const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });
+        assert.equal(reviewed.commitSha, proposed);
+        assert.include(brief, "read-only");
+        assert.include(brief, "no edits or commits");
+        assert.include(brief, "APPROVE or CHANGES REQUESTED");
+        assert.include(brief, "file:line");
+        assert.include(brief, "exit codes");
+        assert.notInclude(brief, "commit locally");
+      } else {
+        assert.include(brief, "branch, commit SHA");
+        assert.include(brief, "Do not delegate, push, merge");
+        assert.notInclude(brief, "CHANGES REQUESTED");
+      }
 
       // A post-checkout hook can move HEAD even when Git was given an immutable commit.
       const hooks = `${workspaceRoot}/.git/hooks`;
@@ -204,6 +240,7 @@ it.live(
       if (moved.childThreadId === null) return assert.fail("Missing second worker");
       const failed = yield* preparedChild(moved.childThreadId);
       assert.equal(failed.runs[0]?.status, "failed");
+      assert.isNull(failed.thread.worktreePath, "Wrong checkout was recorded before verification");
       const error = failed.turnItems.find((item) => item.type === "error");
       assert.include(error?.failure.message, latest);
       assert.include(error?.failure.message, expectedBaseSha);
