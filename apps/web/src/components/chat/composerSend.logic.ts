@@ -119,6 +119,16 @@ export function multipleModelSendBlock(input: {
   return null;
 }
 
+/** Why a lead draft cannot be sent as it stands, or null when it can. */
+export function teamleadDraftSendBlock(input: {
+  readonly serverSupportsLeads: boolean;
+  readonly multipleModels: boolean;
+}): "server-outdated" | "multiple-models" | null {
+  if (!input.serverSupportsLeads) return "server-outdated";
+  if (input.multipleModels) return "multiple-models";
+  return null;
+}
+
 /** Why a message sent over pending approvals did not go out, or null to stop quietly. */
 export function approvalRedirectNotice(
   input: {

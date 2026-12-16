@@ -7,7 +7,9 @@ import {
   composerDraftContentChanged,
   environmentsReadingEveryThread,
   multipleModelSendBlock,
+  teamleadDraftSendBlock,
 } from "./composerSend.logic";
+import { teamleadDraftBannerItem } from "./ComposerTeamleadDraft";
 
 const local = EnvironmentId.make("local");
 const localThread = threadContextRecord(scopeThreadRef(local, ThreadId.make("a")), "Local");
@@ -66,6 +68,48 @@ it("detects draft edits during upload preparation without treating upload metada
       images: [{ ...image, file: new File(["after"], "a.png", { type: "image/png" }) }],
     }),
   ).toBe(true);
+});
+
+describe("teamleadDraftSendBlock", () => {
+  it("keeps a lead draft from a server that would start an ordinary thread, and from several models", () => {
+    expect(teamleadDraftSendBlock({ serverSupportsLeads: true, multipleModels: false })).toBeNull();
+    expect(teamleadDraftSendBlock({ serverSupportsLeads: false, multipleModels: false })).toBe(
+      "server-outdated",
+    );
+    expect(teamleadDraftSendBlock({ serverSupportsLeads: true, multipleModels: true })).toBe(
+      "multiple-models",
+    );
+  });
+
+  it("explains the lead draft before its first send, with a way to remove the role", () => {
+    const onRemove = () => {};
+    const banner = (serverSupportsLeads: boolean, isGitRepo: boolean | undefined) =>
+      teamleadDraftBannerItem({
+        serverSupportsLeads,
+        isGitRepo,
+        environmentLabel: "Studio",
+        onRemove,
+      });
+
+    expect(banner(true, true)).toMatchObject({
+      variant: "info",
+      title: "Sends as a Teamlead lead",
+      dismissLabel: "Remove the Teamlead role",
+      onDismiss: onRemove,
+    });
+    expect(banner(true, false)).toMatchObject({
+      variant: "warning",
+      description:
+        "This folder is not a Git repository, so the lead's workers cannot run in separate worktrees.",
+    });
+    expect(banner(false, true)).toMatchObject({
+      variant: "warning",
+      title: "This server cannot start a Teamlead lead",
+      description:
+        "Update T3 Code on Studio to send this as a lead, or remove the Teamlead role to send an ordinary thread.",
+      onDismiss: onRemove,
+    });
+  });
 });
 
 describe("multipleModelSendBlock", () => {

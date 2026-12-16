@@ -1388,6 +1388,59 @@ describe("sidebar thread card layout", () => {
     expect(badge?.textContent).toBe("4");
     expect(withoutBadgeRow.querySelector('[role="img"][aria-label*="subagent"]')).toBeNull();
   });
+
+  it("labels only a lead thread as Teamlead, not one merely named Teamlead", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    const proj = project("t3code");
+    const lead = makeThreadFixture({
+      environmentId: proj.environmentId,
+      id: ThreadId.make("thread-lead"),
+      projectId: proj.id,
+      title: "Plan the release",
+      teamleadRole: "lead",
+    });
+    const namedTeamlead = makeThreadFixture({
+      environmentId: proj.environmentId,
+      id: ThreadId.make("thread-named-teamlead"),
+      projectId: proj.id,
+      title: "Teamlead",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([lead, namedTeamlead]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByText(lead.title)).toBeVisible();
+    const leadRow = screen.container.querySelector<HTMLElement>(
+      '[data-thread-item$="thread-lead"]',
+    )!;
+    const namedRow = screen.container.querySelector<HTMLElement>(
+      '[data-thread-item$="thread-named-teamlead"]',
+    )!;
+    expect(leadRow.querySelector('[role="img"][aria-label="Teamlead lead"]')).not.toBeNull();
+    expect(namedRow.querySelector('[data-testid="teamlead-label"]')).toBeNull();
+  });
 });
 
 describe("sidebar thread group collapse", () => {

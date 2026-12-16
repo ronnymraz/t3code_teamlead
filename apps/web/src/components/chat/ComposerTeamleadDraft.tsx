@@ -4,16 +4,6 @@ import { UsersIcon } from "lucide-react";
 import type { MessageResolver } from "../../i18n/messages";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 
-/** Why a lead draft cannot be sent as it stands, or null when it can. */
-export function teamleadDraftSendBlock(input: {
-  readonly serverSupportsLeads: boolean;
-  readonly multipleModels: boolean;
-}): "server-outdated" | "multiple-models" | null {
-  if (!input.serverSupportsLeads) return "server-outdated";
-  if (input.multipleModels) return "multiple-models";
-  return null;
-}
-
 export function teamleadServerOutdatedCopy(environmentLabel: string, resolve: MessageResolver) {
   return {
     title: resolve(msg("This server cannot start a Teamlead lead")),

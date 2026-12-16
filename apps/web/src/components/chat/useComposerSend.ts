@@ -119,14 +119,11 @@ import {
   composerDraftContentChanged,
   loadBalancingSendWarning,
   multipleModelSendBlock,
+  teamleadDraftSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
-import {
-  teamleadDraftSendBlock,
-  teamleadMultipleModelsCopy,
-  teamleadServerOutdatedCopy,
-} from "./ComposerTeamleadDraft";
+import { teamleadMultipleModelsCopy, teamleadServerOutdatedCopy } from "./ComposerTeamleadDraft";
 import type { SideChatMessage } from "./useSideChat";
 import { type ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
