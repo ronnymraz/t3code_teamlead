@@ -294,6 +294,10 @@ export interface EffectOutboxV2Shape {
   readonly hasUnsettledCheckpointCapture: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, EffectOutboxError>;
+  readonly hasUnsettledTurnInterrupt: (
+    threadId: ThreadId,
+    target: Extract<OrchestrationEffectRequestV2, { type: "provider-turn.interrupt" }>,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   /** With a message id, only the steers that deliver that message. */
   readonly listUnsettledSteerEffectIds: (
     threadId: ThreadId,
@@ -576,6 +580,30 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             Effect.mapError(
               (cause) =>
                 new EffectOutboxError({ operation: "has-unsettled-checkpoint-capture", cause }),
+            ),
+          ),
+      ),
+      hasUnsettledTurnInterrupt: Effect.fn("EffectOutbox.hasUnsettledTurnInterrupt")(
+        (threadId, target) =>
+          sql`
+            SELECT 1
+            FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${threadId}
+              AND status IN ('pending', 'running')
+              AND effect_type = 'provider-turn.interrupt'
+              AND json_extract(payload_json, '$.subagent') IS NULL
+              AND json_extract(payload_json, '$.providerSessionId') = ${target.providerSessionId}
+              AND json_extract(payload_json, '$.providerThreadId') = ${target.providerThreadId}
+              AND json_extract(payload_json, '$.providerTurnId') = ${target.providerTurnId}
+            LIMIT 1
+          `,
+        (effect) =>
+          effect.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map((rows) => rows.length > 0),
+            Effect.mapError(
+              (cause) =>
+                new EffectOutboxError({ operation: "has-unsettled-turn-interrupt", cause }),
             ),
           ),
       ),

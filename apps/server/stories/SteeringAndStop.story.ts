@@ -483,6 +483,11 @@ describe("Spec: Thread Stop & Held Queues", () => {
             ),
           );
         }),
+
+        // Once the timed-out call settles, the same turn can be stopped again.
+        Story.when(Thread.stop(t1)),
+        Story.turnInterrupts(t1),
+        Story.runs(t1, ["interrupted"]),
       );
     },
   );
