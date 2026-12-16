@@ -1106,7 +1106,7 @@ describe("composerDraftStore project draft thread mapping", () => {
     ).toBe(otherDraftId);
   });
 
-  it("keeps an empty ordinary draft, which can own a terminal, when a lead loses its role", () => {
+  it("keeps an empty ordinary draft, which can own a terminal, when a lead loses its role", async () => {
     const store = useComposerDraftStore.getState();
     const logicalKey = scopedProjectKey(projectRef);
     store.setProjectDraftThreadId(projectRef, draftId, { threadId });
@@ -1134,6 +1134,36 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(Object.keys(reloaded.draftThreadsByThreadKey).toSorted()).toEqual(
       [draftId, otherDraftId].toSorted(),
     );
+
+    // From saved bytes: the former lead's terminal opens only after its last draft save.
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    vi.useFakeTimers();
+    vi.resetModules();
+    try {
+      const drafts = (await import("./composerDraftStore")).useComposerDraftStore;
+      const terminals = (await import("./terminalUiStateStore")).useTerminalUiStateStore;
+      drafts.getState().setProjectDraftThreadId(projectRef, draftId, { threadId });
+      drafts.getState().setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+        threadId: otherThreadId,
+        teamleadRole: "lead",
+      });
+      terminals.getState().setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, threadId), true);
+      drafts.getState().removeDraftTeamleadRole(otherDraftId);
+      await vi.advanceTimersByTimeAsync(300);
+      terminals
+        .getState()
+        .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, otherThreadId), true);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.resetModules();
+      const reloadedDrafts = (await import("./composerDraftStore")).useComposerDraftStore;
+      expect(Object.keys(reloadedDrafts.getState().draftThreadsByThreadKey).toSorted()).toEqual(
+        [draftId, otherDraftId].toSorted(),
+      );
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 
   it("rotates a failed bootstrap thread id without losing its draft", () => {

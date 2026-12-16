@@ -4948,6 +4948,22 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
 composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
 
+// Which sessions persist depends on terminal state, so a terminal opening or closing saves
+// drafts too; otherwise a save made before the terminal opened would drop its unmapped draft.
+useTerminalUiStateStore.subscribe((next, previous) => {
+  const nextKeys = Object.keys(next.terminalUiStateByThreadKey);
+  const previousKeys = previous.terminalUiStateByThreadKey;
+  if (
+    nextKeys.length === Object.keys(previousKeys).length &&
+    nextKeys.every((key) => previousKeys[key] !== undefined)
+  )
+    return;
+  void composerPersistStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, {
+    state: { capturedState: composerDraftStore.getState() },
+    version: COMPOSER_DRAFT_STORAGE_VERSION,
+  });
+});
+
 export const useComposerDraftStore = composerDraftStore;
 
 export function subscribeComposerDraftModelReconciliation(input: {
