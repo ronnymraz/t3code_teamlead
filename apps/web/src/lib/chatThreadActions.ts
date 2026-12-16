@@ -26,6 +26,7 @@ interface NewThreadHandler {
       worktreePath?: string | null;
       envMode?: DraftThreadEnvMode;
       startFromOrigin?: boolean;
+      teamleadRole?: "lead";
     },
   ): Promise<unknown>;
 }
@@ -111,4 +112,22 @@ export async function startNewThreadFromContext(
 
   await context.handleNewThread(projectRef);
   return true;
+}
+
+/** "New Teamlead": opens the project's lead draft. Every entry point goes through here. */
+export async function startNewTeamleadInProject(
+  handleNewThread: NewThreadHandler,
+  projectRef: ScopedProjectRef,
+): Promise<void> {
+  await handleNewThread(projectRef, { teamleadRole: "lead" });
+}
+
+/** Every "New Teamlead" entry point offers it only where the project's server keeps the role. */
+export function canStartTeamleadIn(
+  projectRef: ScopedProjectRef | null,
+  serverConfigs: ReadonlyMap<EnvironmentId, { readonly teamleadLeadThreads?: boolean | undefined }>,
+): projectRef is ScopedProjectRef {
+  return (
+    projectRef !== null && serverConfigs.get(projectRef.environmentId)?.teamleadLeadThreads === true
+  );
 }

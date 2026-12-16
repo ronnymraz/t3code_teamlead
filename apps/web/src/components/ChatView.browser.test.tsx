@@ -369,6 +369,67 @@ it.each(["new", "existing"] as const)(
   },
 );
 
+it("a lead draft launches as a lead, keeps its role when refused, and sends as ordinary once removed while held", async () => {
+  using _environment = installFakeEnvironment([], { teamleadLeadThreads: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-teamlead-send");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+      threadId: ThreadId.make("thread-teamlead-send"),
+      teamleadRole: "lead",
+    });
+  const refused = holdRpc<OrchestrationV2ThreadLaunchInput>(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await expect.element(page.getByText("Sends as a Teamlead lead")).toBeVisible();
+
+  await userEvent.click(editor);
+  await insertText("Plan the release");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(refused.calls).toHaveLength(1));
+  expect(refused.calls[0]?.teamleadRole).toBe("lead");
+  refused.release();
+  await expect.element(editor).toHaveTextContent("Plan the release");
+  await expect.element(page.getByText("Sends as a Teamlead lead")).toBeVisible();
+  expect(useComposerDraftStore.getState().getDraftSession(draftId)?.teamleadRole).toBe("lead");
+  refused[Symbol.dispose]();
+
+  // Removing the role while the send waits for an image makes that send an ordinary thread.
+  using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.interrupt,
+  );
+  const compressed = Promise.withResolvers<void>();
+  compression.gate = compressed.promise;
+  using _compression = { [Symbol.dispose]: () => (compression.gate = null) };
+  using _uploads = acceptAttachmentUploads();
+  await userEvent.click(editor);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Sending once image is ready")).toBeVisible();
+  await page.getByRole("button", { name: "Remove the Teamlead role" }).click();
+  await expect.element(page.getByText("Sends as a Teamlead lead")).not.toBeInTheDocument();
+  compressed.resolve();
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
+  expect(launch.calls[0]).not.toHaveProperty("teamleadRole");
+  launch.release();
+});
+
 it("a file picked after the phone composer collapses still attaches", async () => {
   const thread = threadWithHistory("thread-40993", 1);
   using _environment = installFakeEnvironment([thread]);

@@ -14255,5 +14255,10 @@
     "”."
   ],
   "1d39176684bf17b3": "Det gick inte att infoga färdighetens instruktioner. Välj en fullständig, läsbar lokal färdighetsfil.",
-  "184a922d82984a2b": "Färdighetens instruktioner skulle göra meddelandet för långt att skicka. Korta ner utkastet eller välj en kortare färdighet."
+  "184a922d82984a2b": "Färdighetens instruktioner skulle göra meddelandet för långt att skicka. Korta ner utkastet eller välj en kortare färdighet.",
+  "e7574b194b654c5a": [
+    "T3 Code på ",
+    ["host"],
+    " är för gammalt för att starta en Teamlead-lead. Uppdatera det och skicka sedan igen."
+  ]
 }

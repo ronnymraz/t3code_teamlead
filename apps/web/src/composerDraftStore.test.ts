@@ -94,6 +94,7 @@ import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { formatTerminalContextReference, type TerminalContextDraft } from "./lib/terminalContext";
 import { createDeferredStorage } from "./lib/storage";
 import { questionAttachmentDraftId } from "./questionAttachments";
+import { useTerminalUiStateStore } from "./terminalUiStateStore";
 
 function makeImage(input: {
   id: string;
@@ -1051,6 +1052,145 @@ describe("composerDraftStore project draft thread mapping", () => {
     });
     expect(hydrated.draftThreadsByThreadKey[draftId]?.group).toBeUndefined();
     expect(hydrated.logicalProjectDraftThreadKeyByLogicalProjectKey[logicalKey]).toBe(draftId);
+  });
+
+  it("keeps a lead draft apart from the ordinary draft, through a reload and its removal", () => {
+    const store = useComposerDraftStore.getState();
+    const logicalKey = scopedProjectKey(projectRef);
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setPrompt(draftId, "ordinary draft");
+    store.addImage(draftId, makeImage({ id: "img-ordinary", previewUrl: "blob:ordinary" }));
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+      threadId: otherThreadId,
+      teamleadRole: "lead",
+    });
+    store.setPrompt(otherDraftId, "plan two tasks");
+
+    const next = useComposerDraftStore.getState();
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey, undefined, "lead")?.draftId).toBe(
+      otherDraftId,
+    );
+    expect(next.getDraftSession(draftId)?.teamleadRole).toBeUndefined();
+
+    const hydrated = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(JSON.stringify(partializeComposerDraftStoreState(next))),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(hydrated.draftThreadsByThreadKey[otherDraftId]?.teamleadRole).toBe("lead");
+    expect(hydrated.logicalProjectDraftThreadKeyByLogicalProjectKey[logicalKey]).toBe(draftId);
+
+    // Removing the role keeps the lead draft's text, and the populated ordinary draft its place.
+    next.removeDraftTeamleadRole(otherDraftId);
+    const removed = useComposerDraftStore.getState();
+    expect(removed.getDraftSession(otherDraftId)?.teamleadRole).toBeUndefined();
+    expect(removed.getComposerDraft(otherDraftId)?.prompt).toBe("plan two tasks");
+    expect(removed.getDraftSessionByLogicalProjectKey(logicalKey, undefined, "lead")).toBeNull();
+    expect(removed.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
+    expect(removed.getComposerDraft(draftId)).toMatchObject({
+      prompt: "ordinary draft",
+      images: [expect.objectContaining({ id: "img-ordinary" })],
+    });
+  });
+
+  it("makes a lead draft the ordinary draft when its role is removed only if that slot is free", () => {
+    const store = useComposerDraftStore.getState();
+    const logicalKey = scopedProjectKey(projectRef);
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+      threadId: otherThreadId,
+      teamleadRole: "lead",
+    });
+    store.removeDraftTeamleadRole(otherDraftId);
+    expect(
+      useComposerDraftStore.getState().getDraftSessionByLogicalProjectKey(logicalKey)?.draftId,
+    ).toBe(otherDraftId);
+  });
+
+  it("keeps an empty ordinary draft, which can own a terminal, when a lead loses its role", async () => {
+    const store = useComposerDraftStore.getState();
+    const logicalKey = scopedProjectKey(projectRef);
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+      threadId: otherThreadId,
+      teamleadRole: "lead",
+    });
+    using stack = new DisposableStack();
+    for (const id of [threadId, otherThreadId]) {
+      const ref = scopeThreadRef(TEST_ENVIRONMENT_ID, id);
+      useTerminalUiStateStore.getState().setTerminalOpen(ref, true);
+      stack.defer(() => useTerminalUiStateStore.getState().removeTerminalUiState(ref));
+    }
+
+    store.removeDraftTeamleadRole(otherDraftId);
+
+    const next = useComposerDraftStore.getState();
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
+    expect(next.getDraftSession(otherDraftId)?.teamleadRole).toBeUndefined();
+    // Both drafts own a terminal, so both survive a reload, mapped or not.
+    const reloaded = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(JSON.stringify(partializeComposerDraftStoreState(next))),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(Object.keys(reloaded.draftThreadsByThreadKey).toSorted()).toEqual(
+      [draftId, otherDraftId].toSorted(),
+    );
+
+    // From saved bytes: the former lead's terminal opens only after its last draft save.
+    const savedBytes = createMemoryStorage();
+    vi.stubGlobal("localStorage", savedBytes);
+    const composerWrites = vi.spyOn(savedBytes, "setItem");
+    const composerWriteCount = () =>
+      composerWrites.mock.calls.filter(([key]) => key === COMPOSER_DRAFT_STORAGE_KEY).length;
+    vi.useFakeTimers();
+    vi.resetModules();
+    try {
+      const drafts = (await import("./composerDraftStore")).useComposerDraftStore;
+      const terminals = (await import("./terminalUiStateStore")).useTerminalUiStateStore;
+      drafts.getState().setProjectDraftThreadId(projectRef, draftId, { threadId });
+      drafts.getState().setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+        threadId: otherThreadId,
+        teamleadRole: "lead",
+      });
+      terminals.getState().setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, threadId), true);
+      drafts.getState().removeDraftTeamleadRole(otherDraftId);
+      await vi.advanceTimersByTimeAsync(300);
+      // A terminal on any other thread writes no drafts.
+      const writesBefore = composerWriteCount();
+      terminals
+        .getState()
+        .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("unrelated")), true);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(composerWriteCount()).toBe(writesBefore);
+      // Nor does one on an unmapped draft whose text already keeps it.
+      const populatedDraftId = DraftId.make("draft-populated-unmapped");
+      const populatedThreadId = ThreadId.make("thread-populated-unmapped");
+      drafts.getState().setLogicalProjectDraftThreadId(logicalKey, projectRef, populatedDraftId, {
+        threadId: populatedThreadId,
+        teamleadRole: "lead",
+      });
+      drafts.getState().setPrompt(populatedDraftId, "kept by its text");
+      drafts.getState().removeDraftTeamleadRole(populatedDraftId);
+      await vi.advanceTimersByTimeAsync(300);
+      const writesBeforePopulated = composerWriteCount();
+      terminals
+        .getState()
+        .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, populatedThreadId), true);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(composerWriteCount()).toBe(writesBeforePopulated);
+      terminals
+        .getState()
+        .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, otherThreadId), true);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.resetModules();
+      const reloadedDrafts = (await import("./composerDraftStore")).useComposerDraftStore;
+      expect(Object.keys(reloadedDrafts.getState().draftThreadsByThreadKey).toSorted()).toEqual(
+        [draftId, otherDraftId, populatedDraftId].toSorted(),
+      );
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 
   it("rotates a failed bootstrap thread id without losing its draft", () => {

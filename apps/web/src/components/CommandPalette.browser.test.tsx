@@ -16,6 +16,7 @@ const entities = vi.hoisted(() => ({
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
   handleNewThread: vi.fn(async () => undefined),
+  serverConfigs: new Map() as ReadonlyMap<EnvironmentId, unknown>,
 }));
 vi.mock("../state/server", async (original) => {
   const actual = await original<typeof import("../state/server")>();
@@ -46,6 +47,7 @@ vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
   useProjects: () => entities.projects,
   useVisibleThreadShells: () => entities.threads,
+  useServerConfigs: () => entities.serverConfigs as never,
 }));
 
 function setup(state: Partial<typeof entities> = {}) {
@@ -56,6 +58,7 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.projects = state.projects ?? [];
   entities.threads = state.threads ?? [];
   entities.activeThread = state.activeThread;
+  entities.serverConfigs = state.serverConfigs ?? new Map();
   entities.handleNewThread.mockClear();
 }
 
@@ -163,6 +166,69 @@ describe("CommandPalette open intents", () => {
         projectId: ProjectId.make("lima"),
       }),
     );
+  });
+
+  it("offers New Teamlead only where the project's server runs leads", async () => {
+    const local = EnvironmentId.make("local");
+    setup({ projects: [makeProject("server")] });
+    {
+      await using _older = await render(<CommandPalette>{null}</CommandPalette>);
+      openCommandPalette({ query: "server" });
+      await expect
+        .element(page.getByRole("option", { name: /New thread in server/ }))
+        .toBeVisible();
+      expect(page.getByRole("option", { name: /New Teamlead/ }).query()).toBeNull();
+    }
+
+    setup({
+      projects: [makeProject("server")],
+      serverConfigs: new Map([
+        [local, { environment: { capabilities: {} }, teamleadLeadThreads: true }],
+      ]),
+    });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({ query: "teamlead" });
+    await page.getByRole("option", { name: /New Teamlead in server/ }).click();
+
+    await vi.waitFor(() =>
+      expect(entities.handleNewThread).toHaveBeenCalledWith(
+        { environmentId: local, projectId: ProjectId.make("server") },
+        { teamleadRole: "lead" },
+      ),
+    );
+  });
+
+  it("marks a lead thread in the thread list, unlike a thread merely named Teamlead", async () => {
+    const project = makeProject("server");
+    setup({
+      projects: [project],
+      threads: [
+        makeThreadFixture({
+          id: ThreadId.make("lead"),
+          environmentId: project.environmentId,
+          projectId: project.id,
+          title: "Ship the release",
+          teamleadRole: "lead",
+        }),
+        makeThreadFixture({
+          id: ThreadId.make("named"),
+          environmentId: project.environmentId,
+          projectId: project.id,
+          title: "Ship the Teamlead docs",
+        }),
+      ],
+    });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({ query: "Ship" });
+    await expect
+      .element(page.getByRole("option", { name: /Ship the release.*Teamlead lead/ }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("option", { name: /Ship the Teamlead docs/ }))
+      .toBeVisible();
+    expect(
+      page.getByRole("option", { name: /Ship the Teamlead docs.*Teamlead lead/ }).query(),
+    ).toBeNull();
   });
 
   it("lets Shift+Home and Shift+End select text in the search input", async () => {

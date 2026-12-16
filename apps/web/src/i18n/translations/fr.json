@@ -23772,5 +23772,34 @@
   ],
   "1d39176684bf17b3": "Impossible d'insérer les instructions de la compétence. Choisissez un fichier de compétence local complet et lisible.",
   "215ec8bfe5df602c": "Insertion des instructions de la compétence dans ce message en cours.",
-  "3f03e263cdc77407": "Renvoyez quand elles apparaissent dans le brouillon."
+  "3f03e263cdc77407": "Renvoyez quand elles apparaissent dans le brouillon.",
+  "e7574b194b654c5a": [
+    "T3 Code sur ",
+    ["host"],
+    " est trop ancien pour lancer un lead Teamlead. Mettez-le à jour, puis renvoyez."
+  ],
+  "e91df8be1c0a1995": ["Nouveau Teamlead dans ", ["project"]],
+  "82de812bbe15b076": "Un lead qui planifie le travail avec vous et exécute les tâches dans des fils de workers",
+  "3d01d3317e1b220e": [
+    "Nouveau Teamlead dans",
+    " ",
+    { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }
+  ],
+  "5e0af112eed4d37f": "Nouveau Teamlead",
+  "0c77bc831cd8666e": "Ce serveur ne peut pas lancer de lead Teamlead",
+  "1deae99788d7b85c": [
+    "Mettez à jour T3 Code sur ",
+    ["host"],
+    " pour envoyer ceci en tant que lead, ou retirez le rôle Teamlead pour envoyer un fil ordinaire."
+  ],
+  "cb0277214c084e4d": "Un lead Teamlead utilise un seul modèle",
+  "b44b390a8085016f": "Choisissez un modèle, ou retirez le rôle Teamlead pour envoyer à plusieurs modèles.",
+  "d1230ebd9f8d5b36": "Retirer le rôle Teamlead",
+  "25ac09f15f100664": "Envoyé en tant que lead Teamlead",
+  "ebeab72a64e8fdf3": "Ce dossier n'est pas un dépôt Git, les workers du lead ne peuvent donc pas travailler dans des worktrees séparés.",
+  "9e6ef2f9e38157a9": "Le lead planifie le travail avec vous et exécute les tâches dans des fils de workers. Le modèle, le checkout de base et les autorisations ci-dessous s'appliquent au lead.",
+  "2f563f7371656783": "Lead Teamlead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
+  "3ae47b7dffcb32b8": "Lead Teamlead",
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Aucune machine connectée avec ce projet ne peut démarrer un lead Teamlead. Choisissez une machine dans le compositeur ou retirez le rôle Teamlead."
 }

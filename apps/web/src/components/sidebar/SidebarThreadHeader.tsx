@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { HistoryIcon, SearchIcon, SquarePenIcon, UsersIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -24,6 +24,8 @@ export interface SidebarThreadHeaderProps {
   newThreadShortcutLabel: string | null | undefined;
   newThreadInProjectShortcutLabel: string | null | undefined;
   showNewThreadInProjectHint: boolean;
+  /** Null hides the button: no project in view, or its server cannot run leads. */
+  onNewTeamlead: (() => void) | null;
   searchInputRef: RefObject<HTMLInputElement | null>;
   searchQuery: string;
   onSearchQueryChange: (value: string) => void;
@@ -42,6 +44,7 @@ export function SidebarThreadHeader({
   newThreadShortcutLabel,
   newThreadInProjectShortcutLabel,
   showNewThreadInProjectHint,
+  onNewTeamlead,
   searchInputRef,
   searchQuery,
   onSearchQueryChange,
@@ -151,6 +154,22 @@ export function SidebarThreadHeader({
         >
           <SquarePenIcon />
         </SidebarHeaderIconButton>
+        {onNewTeamlead ? (
+          <SidebarHeaderIconButton
+            label={gt`New Teamlead`}
+            tooltip={
+              <span className="flex flex-col gap-0.5">
+                <span>{gt`New Teamlead`}</span>
+                <span className="text-muted-foreground">
+                  {gt`A lead that plans the work with you and runs tasks in worker threads`}
+                </span>
+              </span>
+            }
+            onClick={onNewTeamlead}
+          >
+            <UsersIcon />
+          </SidebarHeaderIconButton>
+        ) : null}
       </div>
     </div>
   );

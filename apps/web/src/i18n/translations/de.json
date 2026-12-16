@@ -23735,5 +23735,34 @@
   ],
   "1d39176684bf17b3": "Die Skill-Anweisungen konnten nicht eingefügt werden. Wähle eine vollständige, lesbare lokale Skill-Datei.",
   "215ec8bfe5df602c": "Die Skill-Anweisungen werden noch in diese Nachricht eingefügt.",
-  "3f03e263cdc77407": "Sende erneut, sobald sie im Entwurf erscheinen."
+  "3f03e263cdc77407": "Sende erneut, sobald sie im Entwurf erscheinen.",
+  "e7574b194b654c5a": [
+    "T3 Code auf ",
+    ["host"],
+    " ist zu alt, um einen Teamlead-Lead zu starten. Aktualisiere es und sende dann erneut."
+  ],
+  "e91df8be1c0a1995": ["Neuer Teamlead in ", ["project"]],
+  "82de812bbe15b076": "Ein Lead, der die Arbeit mit dir plant und Aufgaben in Worker-Threads ausführt",
+  "3d01d3317e1b220e": [
+    "Neuer Teamlead in",
+    " ",
+    { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }
+  ],
+  "5e0af112eed4d37f": "Neuer Teamlead",
+  "0c77bc831cd8666e": "Dieser Server kann keinen Teamlead-Lead starten",
+  "1deae99788d7b85c": [
+    "Aktualisiere T3 Code auf ",
+    ["host"],
+    ", um dies als Lead zu senden, oder entferne die Teamlead-Rolle, um einen normalen Thread zu senden."
+  ],
+  "cb0277214c084e4d": "Ein Teamlead-Lead verwendet ein Modell",
+  "b44b390a8085016f": "Wähle ein Modell oder entferne die Teamlead-Rolle, um an mehrere Modelle zu senden.",
+  "d1230ebd9f8d5b36": "Teamlead-Rolle entfernen",
+  "25ac09f15f100664": "Wird als Teamlead-Lead gesendet",
+  "ebeab72a64e8fdf3": "Dieser Ordner ist kein Git-Repository, daher können die Worker des Leads nicht in eigenen Worktrees arbeiten.",
+  "9e6ef2f9e38157a9": "Der Lead plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus. Modell, Basis-Checkout und Berechtigungen unten gelten für den Lead.",
+  "2f563f7371656783": "Teamlead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
+  "3ae47b7dffcb32b8": "Teamlead-Lead",
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Keine verbundene Maschine mit diesem Projekt kann einen Teamlead-Lead starten. Wähle im Composer eine Maschine oder entferne die Teamlead-Rolle."
 }

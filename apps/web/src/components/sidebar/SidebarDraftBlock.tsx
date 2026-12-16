@@ -39,6 +39,7 @@ import {
 } from "./SidebarThreadRow";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { resolveSidebarRowLines, type SidebarRowLayout } from "./sidebarRowLayout";
+import { TeamleadLabel } from "../chat/TeamleadLabel";
 
 /**
  * As tall as a thread card with something for every item on the layout, but never shorter than the
@@ -127,6 +128,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   draftId: DraftId;
   composer: ComposerThreadDraftState | null;
   terminalLabel: string | null;
+  isTeamleadLead: boolean;
   project: ProjectFaviconProject | null;
   projectIconFallbacks: ReadonlyArray<ProjectFaviconProject>;
   projectDisplayName: string | null;
@@ -183,6 +185,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
           )}`;
   const accessibility = resolveSidebarRowAccessibility({
     title: preview,
+    roleLabel: props.isTeamleadLead ? gt`Teamlead lead` : null,
     statusLabel: gt`Unsent draft`,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
@@ -257,6 +260,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
             >
               {props.projectDisplayName}
             </span>
+            {props.isTeamleadLead ? <TeamleadLabel compact /> : null}
             <span
               className={cn(
                 "ml-auto flex h-5 min-w-5 shrink-0 items-center justify-end",
@@ -402,6 +406,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
             draftId={draftId}
             composer={composer}
             terminalLabel={draftTerminalLabel(session, props.terminalLabels)}
+            isTeamleadLead={session.teamleadRole === "lead"}
             project={props.projectByKey.get(projectKey) ?? null}
             projectIconFallbacks={
               props.projectIconFallbacksByKey?.get(projectKey) ?? EMPTY_PROJECTS

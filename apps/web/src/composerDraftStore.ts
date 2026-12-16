@@ -32,6 +32,7 @@ import {
   ThreadContextRecord,
   ThreadGroup,
   sameThreadGroup,
+  OrchestrationV2TeamleadRole,
   EnvironmentContextRecord,
   type ServerProvider,
   type ScopedProjectRef,
@@ -115,6 +116,7 @@ import { UnifiedSettings } from "@t3tools/contracts/settings";
 
 const isElementContextDetails = Schema.is(ElementContextDetails);
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
+import { useTerminalUiStateStore } from "./terminalUiStateStore";
 const isRuntimeMode = Schema.is(RuntimeMode);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const isReviewCommentContext = Schema.is(ReviewCommentContextSchema);
@@ -483,6 +485,7 @@ const PersistedDraftThreadState = Schema.Struct({
   ),
   worktreeRepositories: Schema.optionalKey(Schema.Array(Schema.String)),
   group: Schema.optionalKey(ThreadGroup),
+  teamleadRole: Schema.optionalKey(OrchestrationV2TeamleadRole),
   promotedTo: Schema.optionalKey(
     Schema.NullOr(
       Schema.Struct({
@@ -594,6 +597,11 @@ export interface DraftSessionState {
    * own draft for the project: it is never the one an ordinary New thread opens.
    */
   group?: ThreadGroup;
+  /**
+   * Sends the draft as a Teamlead lead. A lead draft is the project's own lead draft: it is never
+   * the one an ordinary New thread opens, and removing the role makes it an ordinary draft.
+   */
+  teamleadRole?: OrchestrationV2TeamleadRole;
   promotedTo?: ScopedThreadRef | null;
 }
 
@@ -642,10 +650,11 @@ interface ComposerDraftStoreState {
   >;
   stickyActiveProvider: ProviderInstanceId | null;
   getComposerDraft: (target: ComposerThreadTarget) => ComposerThreadDraftState | null;
-  /** The project's ordinary draft, or its draft for the group `groupId`. */
+  /** The project's ordinary draft, its draft for the group `groupId`, or its lead draft. */
   getDraftSessionByLogicalProjectKey: (
     logicalProjectKey: string,
     groupId?: string,
+    teamleadRole?: OrchestrationV2TeamleadRole,
   ) => ProjectDraftSession | null;
   getDraftThreadByProjectRef: (projectRef: ScopedProjectRef) => ProjectDraftSession | null;
   getDraftSessionByProjectRef: (projectRef: ScopedProjectRef) => ProjectDraftSession | null;
@@ -675,8 +684,15 @@ interface ComposerDraftStoreState {
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
       /** Omitted keeps the draft's group. */
       group?: ThreadGroup | null;
+      /** Omitted keeps the draft's role. */
+      teamleadRole?: OrchestrationV2TeamleadRole | null;
     },
   ) => void;
+  /**
+   * Removes a draft's lead role before it is sent. The draft becomes the project's ordinary draft
+   * unless that one holds the user's content, which stays as it is.
+   */
+  removeDraftTeamleadRole: (draftId: DraftId) => void;
   setProjectDraftThreadId: (
     projectRef: ScopedProjectRef,
     draftId: DraftId,
@@ -693,6 +709,7 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      teamleadRole?: OrchestrationV2TeamleadRole | null;
     },
   ) => void;
   setDraftThreadContext: (
@@ -1627,15 +1644,26 @@ function logicalProjectDraftKey(logicalProjectKey: string): string {
 }
 
 const GROUP_DRAFT_KEY_SEPARATOR = "\ngroup:";
+const TEAMLEAD_DRAFT_KEY_SUFFIX = "\nteamlead:lead";
 
 /**
- * The key a project's draft is mapped under. A group draft has its own key, so a logical project
- * keeps one ordinary draft and one draft for each group.
+ * The key a project's draft is mapped under. Group and lead drafts have their own keys, so a
+ * logical project keeps one ordinary draft, one lead draft and one draft for each group.
  */
-function draftMappingKey(logicalProjectKey: string, groupId: string | undefined): string {
-  return groupId === undefined
-    ? logicalProjectKey
-    : `${logicalProjectKey}${GROUP_DRAFT_KEY_SEPARATOR}${groupId}`;
+function draftMappingKey(
+  logicalProjectKey: string,
+  groupId: string | undefined,
+  teamleadRole?: OrchestrationV2TeamleadRole,
+): string {
+  const groupKey =
+    groupId === undefined
+      ? logicalProjectKey
+      : `${logicalProjectKey}${GROUP_DRAFT_KEY_SEPARATOR}${groupId}`;
+  return teamleadRole === undefined ? groupKey : `${groupKey}${TEAMLEAD_DRAFT_KEY_SUFFIX}`;
+}
+
+function isOrdinaryDraftMappingKey(key: string): boolean {
+  return !key.includes(GROUP_DRAFT_KEY_SEPARATOR) && !key.endsWith(TEAMLEAD_DRAFT_KEY_SUFFIX);
 }
 
 export function composerTargetKey(target: ScopedThreadRef | DraftId): string {
@@ -1823,6 +1851,7 @@ function createDraftThreadState(
     loadBalancedEnvironmentId?: EnvironmentId | null;
     checkoutPullRequest?: DraftCheckoutPullRequest | null;
     group?: ThreadGroup | null;
+    teamleadRole?: OrchestrationV2TeamleadRole | null;
   },
 ): DraftThreadState {
   const projectChanged =
@@ -1853,6 +1882,8 @@ function createDraftThreadState(
     projectChanged,
   );
   const group = options?.group === undefined ? existingThread?.group : options.group;
+  const teamleadRole =
+    options?.teamleadRole === undefined ? existingThread?.teamleadRole : options.teamleadRole;
   return {
     threadId,
     environmentId: projectRef.environmentId,
@@ -1885,6 +1916,7 @@ function createDraftThreadState(
       ? { worktreeRepositories: existingThread.worktreeRepositories }
       : {}),
     ...(group ? { group } : {}),
+    ...(teamleadRole ? { teamleadRole } : {}),
     promotedTo: null,
   };
 }
@@ -1949,6 +1981,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     checkoutPullRequestsEqual(left.checkoutPullRequest, right.checkoutPullRequest) &&
     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
     sameThreadGroup(left.group, right.group) &&
+    left.teamleadRole === right.teamleadRole &&
     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
   );
 }
@@ -2144,6 +2177,7 @@ function normalizePersistedDraftThreads(
             }
           : {}),
         ...(isThreadGroup(candidateDraftThread.group) ? { group: candidateDraftThread.group } : {}),
+        ...(candidateDraftThread.teamleadRole === "lead" ? { teamleadRole: "lead" as const } : {}),
         promotedTo,
       };
     }
@@ -2164,8 +2198,8 @@ function normalizePersistedDraftThreads(
       const parsedThreadRef = parseScopedThreadKey(threadKeyOrId);
       const threadKey = normalizeLegacyComposerStorageKey(threadKeyOrId);
       logicalProjectDraftThreadKeyByLogicalProjectKey[logicalProjectKey] = threadKey;
-      // A group draft's key is not its logical project key, so it repairs no draft.
-      if (logicalProjectKey.includes(GROUP_DRAFT_KEY_SEPARATOR)) continue;
+      // A group or lead draft's key is not its logical project key, so it repairs no draft.
+      if (!isOrdinaryDraftMappingKey(logicalProjectKey)) continue;
       const existingDraftThread = draftThreadsByThreadKey[threadKey];
       if (parsedThreadRef) {
         environmentIdByThreadId.set(parsedThreadRef.threadId, parsedThreadRef.environmentId);
@@ -2512,11 +2546,16 @@ export function partializeComposerDraftStoreState(
   const mappedDraftKeys = new Set(
     Object.values(state.logicalProjectDraftThreadKeyByLogicalProjectKey),
   );
+  // An unmapped draft can still own a terminal; the terminal store keeps its state by thread.
+  const terminalThreadKeys = useTerminalUiStateStore.getState().terminalUiStateByThreadKey;
   const keptSessionKeys = new Set(
     Object.entries(state.draftThreadsByThreadKey)
       .filter(
         ([threadKey, draftThread]) =>
           mappedDraftKeys.has(threadKey) ||
+          terminalThreadKeys[
+            scopedThreadKey(scopeThreadRef(draftThread.environmentId, draftThread.threadId))
+          ] !== undefined ||
           isDraftThreadPromoting(draftThread) ||
           composerDraftHasUserContent(state.draftsByThreadKey[threadKey]) ||
           state.sendingDraftsByThreadKey[threadKey] !== undefined ||
@@ -3002,6 +3041,9 @@ function toHydratedDraftThreadState(
       ? { worktreeRepositories: persistedDraftThread.worktreeRepositories }
       : {}),
     ...(persistedDraftThread.group ? { group: persistedDraftThread.group } : {}),
+    ...(persistedDraftThread.teamleadRole
+      ? { teamleadRole: persistedDraftThread.teamleadRole }
+      : {}),
     promotedTo: persistedDraftThread.promotedTo
       ? scopeThreadRef(
           persistedDraftThread.promotedTo.environmentId as EnvironmentId,
@@ -3028,14 +3070,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         stickyOptionsByModelByProvider: {},
         stickyActiveProvider: null,
         getComposerDraft: (target) => getComposerDraftState(get(), target),
-        getDraftSessionByLogicalProjectKey: (logicalProjectKey, groupId) => {
+        getDraftSessionByLogicalProjectKey: (logicalProjectKey, groupId, teamleadRole) => {
           const normalizedLogicalProjectKey = logicalProjectDraftKey(logicalProjectKey);
           if (normalizedLogicalProjectKey.length === 0) {
             return null;
           }
           const draftId =
             get().logicalProjectDraftThreadKeyByLogicalProjectKey[
-              draftMappingKey(normalizedLogicalProjectKey, groupId)
+              draftMappingKey(normalizedLogicalProjectKey, groupId, teamleadRole)
             ];
           if (!draftId) {
             return null;
@@ -3132,6 +3174,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const mappingKey = draftMappingKey(
               normalizedLogicalProjectKey,
               nextDraftThread.group?.id,
+              nextDraftThread.teamleadRole,
             );
             const previousThreadKeyForLogicalProject =
               state.logicalProjectDraftThreadKeyByLogicalProjectKey[mappingKey];
@@ -3208,6 +3251,31 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               draftThreadsByThreadKey: nextDraftThreadsByThreadKey,
               logicalProjectDraftThreadKeyByLogicalProjectKey:
                 nextLogicalProjectDraftThreadKeyByLogicalProjectKey,
+            };
+          });
+        },
+        removeDraftTeamleadRole: (draftId) => {
+          set((state) => {
+            const existing = state.draftThreadsByThreadKey[draftId];
+            if (existing?.teamleadRole === undefined || isDraftThreadPromoting(existing)) {
+              return state;
+            }
+            const { teamleadRole: _removed, ...ordinaryDraftThread } = existing;
+            const nextMappings = Object.fromEntries(
+              Object.entries(state.logicalProjectDraftThreadKeyByLogicalProjectKey).filter(
+                ([, mappedDraftId]) => mappedDraftId !== draftId,
+              ),
+            );
+            // An ordinary draft keeps its place even when empty: it can own a terminal, which this
+            // store cannot see. This draft then stays reachable by its route.
+            const ordinaryKey = draftMappingKey(existing.logicalProjectKey, existing.group?.id);
+            if (nextMappings[ordinaryKey] === undefined) nextMappings[ordinaryKey] = draftId;
+            return {
+              draftThreadsByThreadKey: {
+                ...state.draftThreadsByThreadKey,
+                [draftId]: ordinaryDraftThread,
+              },
+              logicalProjectDraftThreadKeyByLogicalProjectKey: nextMappings,
             };
           });
         },
@@ -3303,6 +3371,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
               ...(worktreeRepositories ? { worktreeRepositories } : {}),
               ...(existing.group ? { group: existing.group } : {}),
+              ...(existing.teamleadRole ? { teamleadRole: existing.teamleadRole } : {}),
               promotedTo: existing.promotedTo ?? null,
             };
             const isUnchanged =
@@ -4878,6 +4947,60 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 );
 
 composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
+
+// An unmapped draft persists while its thread has terminal state, so when one of those threads
+// gains or loses terminal state the drafts are saved again. Only those threads are watched, and
+// only while such a draft exists; other terminal changes do no work here.
+let unwatchDraftTerminals: (() => void) | null = null;
+const watchUnmappedDraftTerminals = (state: ComposerDraftStoreState) => {
+  const mapped = new Set(Object.values(state.logicalProjectDraftThreadKeyByLogicalProjectKey));
+  const watched = Object.entries(state.draftThreadsByThreadKey).flatMap(([draftKey, draftThread]) =>
+    mapped.has(draftKey) || isDraftThreadPromoting(draftThread)
+      ? []
+      : [
+          {
+            draftKey,
+            threadKey: scopedThreadKey(
+              scopeThreadRef(draftThread.environmentId, draftThread.threadId),
+            ),
+          },
+        ],
+  );
+  unwatchDraftTerminals?.();
+  unwatchDraftTerminals =
+    watched.length === 0
+      ? null
+      : useTerminalUiStateStore.subscribe((next, previous) => {
+          const nextTerminals = next.terminalUiStateByThreadKey;
+          const previousTerminals = previous.terminalUiStateByThreadKey;
+          if (
+            nextTerminals === previousTerminals ||
+            watched.every(
+              ({ draftKey, threadKey }) =>
+                (nextTerminals[threadKey] === undefined) ===
+                  (previousTerminals[threadKey] === undefined) ||
+                // Content already keeps this draft.
+                composerDraftHasUserContent(
+                  composerDraftStore.getState().draftsByThreadKey[draftKey],
+                ),
+            )
+          )
+            return;
+          void composerPersistStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, {
+            state: { capturedState: composerDraftStore.getState() },
+            version: COMPOSER_DRAFT_STORAGE_VERSION,
+          });
+        });
+};
+watchUnmappedDraftTerminals(composerDraftStore.getState());
+composerDraftStore.subscribe((next, previous) => {
+  if (
+    next.draftThreadsByThreadKey !== previous.draftThreadsByThreadKey ||
+    next.logicalProjectDraftThreadKeyByLogicalProjectKey !==
+      previous.logicalProjectDraftThreadKeyByLogicalProjectKey
+  )
+    watchUnmappedDraftTerminals(next);
+});
 
 export const useComposerDraftStore = composerDraftStore;
 

@@ -119,9 +119,12 @@ import {
   composerDraftContentChanged,
   loadBalancingSendWarning,
   multipleModelSendBlock,
+  serverAcceptsTeamleadRole,
+  teamleadDraftSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
+import { teamleadMultipleModelsCopy, teamleadServerOutdatedCopy } from "./ComposerTeamleadDraft";
 import type { SideChatMessage } from "./useSideChat";
 import { type ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
@@ -284,6 +287,7 @@ interface ComposerSendInput {
   readonly openUsageLimits: UsageLimitsPanel["open"];
   readonly clearUsageLimitsFor: UsageLimitsPanel["clearFor"];
   readonly needsLoadBalancing: boolean;
+  readonly leadHostMissing: boolean;
   readonly loadBalancing: DraftEnvironmentRouting["loadBalancing"];
   readonly refreshBeforeSend: DraftEnvironmentRouting["refreshBeforeSend"];
   readonly readPendingEnvironmentChange: DraftEnvironmentRouting["readPendingEnvironmentChange"];
@@ -384,6 +388,7 @@ export function useComposerSend(input: ComposerSendInput) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    leadHostMissing,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -571,6 +576,7 @@ export function useComposerSend(input: ComposerSendInput) {
             ),
             draftEnvironmentId: environmentId,
             linkedEnvironments,
+            leadHostMissing,
           },
           m,
         ),
@@ -831,6 +837,37 @@ export function useComposerSend(input: ComposerSendInput) {
           description: m(
             msg("Multiple models need a new thread in a Git project. Each gets its own worktree."),
           ),
+        }),
+      );
+      return;
+    }
+    // Read live: the role can be removed while this send was held. An older server would
+    // drop the role and start an ordinary agent.
+    const readLiveTeamleadRole = () =>
+      isLocalDraftThread && draftId !== null
+        ? useComposerDraftStore.getState().getDraftSession(draftId)?.teamleadRole
+        : undefined;
+    const sendsTeamleadRole = readLiveTeamleadRole();
+    const teamleadBlock =
+      sendsTeamleadRole === undefined
+        ? null
+        : teamleadDraftSendBlock({
+            // Unknown until the config loads; client-runtime checks it before launching.
+            serverSupportsLeads: serverAcceptsTeamleadRole(
+              readEnvironmentPresentation(activeThread.environmentId)?.serverConfig ?? null,
+            ),
+            multipleModels: multipleModelSelections !== null,
+          });
+    if (teamleadBlock !== null) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          ...(teamleadBlock === "server-outdated"
+            ? teamleadServerOutdatedCopy(
+                readEnvironmentPresentation(activeThread.environmentId)?.entry.target.label ?? "",
+                m,
+              )
+            : teamleadMultipleModelsCopy(m)),
         }),
       );
       return;
@@ -1230,6 +1267,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const draftChangedDuringPreparation = () => {
       if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
         return true;
+      if (readLiveTeamleadRole() !== sendsTeamleadRole) return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       return composerDraftContentChanged(draftBeforePreparation, draft);
     };
@@ -1649,6 +1687,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
                       ...(sendGroup ? { group: sendGroup } : {}),
+                      ...(sendsTeamleadRole ? { teamleadRole: sendsTeamleadRole } : {}),
                     },
                   }
                 : {

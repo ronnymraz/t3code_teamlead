@@ -9,7 +9,7 @@ import { act, render, stubGlobal } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { toastManager } from "./ui/toast";
 import { openCommandPalette } from "../commandPaletteBus";
-import { DraftId } from "../composerDraftStore";
+import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { filesystemEnvironment } from "../state/filesystem";
 import { projectEnvironment } from "../state/projects";
@@ -282,5 +282,28 @@ it.each([
   );
   expect(scopes.openDraft).toHaveBeenLastCalledWith(
     expect.objectContaining({ environmentId, projectId: opened?.input.projectId }),
+    {},
+  );
+});
+
+it("opens the added project's lead draft from an empty lead draft", async () => {
+  setup();
+  const draftId = DraftId.make("draft-empty-lead-add-project");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(
+      scopeProjectRef(environmentId, ProjectId.make("project-old")),
+      draftId,
+      {
+        teamleadRole: "lead",
+      },
+    );
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await submitProjectAdd("Local folder", "/workspace/lead-target", draftId);
+  await vi.waitFor(() => expect(scopes.openDraft).toHaveBeenCalledTimes(1));
+  const projectId = scopes.addProject.mock.calls[0]?.[0]?.input.projectId;
+  expect(scopes.openDraft).toHaveBeenCalledWith(
+    expect.objectContaining({ environmentId, projectId }),
+    { teamleadRole: "lead" },
   );
 });

@@ -25365,5 +25365,30 @@
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "215ec8bfe5df602c": "Nadal trwa wstawianie instrukcji umiejętności do tej wiadomości.",
-  "3f03e263cdc77407": "Wyślij ponownie, gdy pojawią się w wersji roboczej."
+  "3f03e263cdc77407": "Wyślij ponownie, gdy pojawią się w wersji roboczej.",
+  "e7574b194b654c5a": [
+    "T3 Code na ",
+    ["host"],
+    " jest za stary, aby uruchomić lidera Teamlead. Zaktualizuj go, a potem wyślij ponownie."
+  ],
+  "e91df8be1c0a1995": ["Nowy Teamlead w ", ["project"]],
+  "82de812bbe15b076": "Lider, który planuje z tobą pracę i wykonuje zadania w wątkach workerów",
+  "3d01d3317e1b220e": ["Nowy Teamlead w", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
+  "5e0af112eed4d37f": "Nowy Teamlead",
+  "0c77bc831cd8666e": "Ten serwer nie może uruchomić lidera Teamlead",
+  "1deae99788d7b85c": [
+    "Zaktualizuj T3 Code na ",
+    ["host"],
+    ", aby wysłać to jako lidera, albo usuń rolę Teamlead, aby wysłać zwykły wątek."
+  ],
+  "cb0277214c084e4d": "Lider Teamlead używa jednego modelu",
+  "b44b390a8085016f": "Wybierz jeden model albo usuń rolę Teamlead, aby wysłać do kilku modeli.",
+  "d1230ebd9f8d5b36": "Usuń rolę Teamlead",
+  "25ac09f15f100664": "Wysyłane jako lider Teamlead",
+  "ebeab72a64e8fdf3": "Ten folder nie jest repozytorium Git, więc workery lidera nie mogą pracować w osobnych worktree.",
+  "9e6ef2f9e38157a9": "Lider planuje z tobą pracę i wykonuje zadania w wątkach workerów. Model, bazowy checkout i uprawnienia poniżej dotyczą lidera.",
+  "2f563f7371656783": "Lider Teamlead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
+  "3ae47b7dffcb32b8": "Lider Teamlead",
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Żadna połączona maszyna z tym projektem nie może uruchomić leada Teamlead. Wybierz maszynę w edytorze lub usuń rolę Teamlead."
 }

@@ -67,9 +67,19 @@ export function environmentsReadingEveryThread(input: ThreadReaders): Environmen
 
 /** Why a send waits for the user to pick a machine when no machine was chosen automatically. */
 export function loadBalancingSendWarning(
-  input: ThreadReaders & { readonly pending: boolean },
+  input: ThreadReaders & { readonly pending: boolean; readonly leadHostMissing?: boolean },
   resolve: MessageResolver = mSource,
 ) {
+  if (input.leadHostMissing === true) {
+    return {
+      title: resolve(msg("Choose a machine to continue")),
+      description: resolve(
+        msg(
+          "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role.",
+        ),
+      ),
+    };
+  }
   if (input.pending) {
     return {
       title: resolve(msg("Checking machine resources")),
@@ -116,6 +126,23 @@ export function multipleModelSendBlock(input: {
   ) {
     return "needs-new-git-thread";
   }
+  return null;
+}
+
+/** False only for a loaded config from a server that would drop a lead's role. */
+export function serverAcceptsTeamleadRole(
+  config: { readonly teamleadLeadThreads?: boolean } | null,
+): boolean {
+  return config === null || config.teamleadLeadThreads === true;
+}
+
+/** Why a lead draft cannot be sent as it stands, or null when it can. */
+export function teamleadDraftSendBlock(input: {
+  readonly serverSupportsLeads: boolean;
+  readonly multipleModels: boolean;
+}): "server-outdated" | "multiple-models" | null {
+  if (!input.serverSupportsLeads) return "server-outdated";
+  if (input.multipleModels) return "multiple-models";
   return null;
 }
 

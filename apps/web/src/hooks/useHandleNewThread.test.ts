@@ -28,6 +28,7 @@ const testState = vi.hoisted(() => {
   } | null = null;
   let openDraftRoute: { readonly kind: "draft"; readonly draftId: string } | null = null;
   let openDraftGroup: { readonly id: string; readonly name: string } | undefined;
+  let openDraftTeamleadRole: "lead" | undefined;
   let draftHasExplicitModelPick = false;
   const router = {
     state: {
@@ -55,6 +56,7 @@ const testState = vi.hoisted(() => {
             runtimeMode: "full-access",
             interactionMode: "default",
             ...(openDraftGroup ? { group: openDraftGroup } : {}),
+            ...(openDraftTeamleadRole ? { teamleadRole: openDraftTeamleadRole } : {}),
           },
     ),
     getDraftThread: vi.fn(() => null),
@@ -98,9 +100,14 @@ const testState = vi.hoisted(() => {
     get openDraftRoute() {
       return openDraftRoute;
     },
-    openEmptyDraft(draftId: string, group?: typeof openDraftGroup) {
+    openEmptyDraft(
+      draftId: string,
+      group?: typeof openDraftGroup,
+      teamleadRole?: typeof openDraftTeamleadRole,
+    ) {
       openDraftRoute = { kind: "draft", draftId };
       openDraftGroup = group;
+      openDraftTeamleadRole = teamleadRole;
     },
     get targetSettings() {
       return targetSettings;
@@ -115,6 +122,7 @@ const testState = vi.hoisted(() => {
       storedDraft = nextStoredDraft;
       openDraftRoute = null;
       openDraftGroup = undefined;
+      openDraftTeamleadRole = undefined;
       draftHasExplicitModelPick = false;
       draftSession = {
         environmentId: "environment-ssh",
@@ -367,9 +375,54 @@ describe("useNewThreadHandler with a thread group", () => {
     expect(testState.draftStore.getDraftSessionByLogicalProjectKey).toHaveBeenLastCalledWith(
       "remote-project",
       ask?.id,
+      undefined,
     );
     const written = testState.draftStore.setLogicalProjectDraftThreadId.mock.lastCall?.[3];
     expect(written?.group).toEqual(reuses ? undefined : ask);
+  });
+});
+
+describe("useNewThreadHandler with a lead role", () => {
+  const projectRef = { environmentId: "environment-ssh", projectId: "project-remote" } as never;
+
+  it.each([
+    // New Teamlead never takes over the open ordinary draft, nor New thread the lead's.
+    { name: "a lead from an ordinary draft", open: undefined, ask: "lead", reuses: false },
+    { name: "an ordinary thread from a lead draft", open: "lead", ask: undefined, reuses: false },
+    { name: "a lead from the lead draft", open: "lead", ask: "lead", reuses: true },
+  ] as const)("$name reuses the open empty draft: $reuses", async ({ open, ask, reuses }) => {
+    testState.reset(null);
+    testState.openEmptyDraft("draft-open", undefined, open);
+
+    const opened = await useNewThreadHandler()(projectRef, ask ? { teamleadRole: ask } : undefined);
+
+    expect(opened?.draftId).toBe(reuses ? "draft-open" : "draft-delayed");
+    expect(testState.draftStore.getDraftSessionByLogicalProjectKey).toHaveBeenLastCalledWith(
+      "remote-project",
+      undefined,
+      ask,
+    );
+    const written = testState.draftStore.setLogicalProjectDraftThreadId.mock.lastCall?.[3];
+    expect(written?.teamleadRole).toEqual(reuses ? undefined : ask);
+  });
+
+  it("reopens the project's stored lead draft", async () => {
+    testState.reset({
+      draftId: "draft-lead",
+      environmentId: "environment-ssh",
+      promotedTo: null,
+      threadId: "thread-lead",
+    });
+
+    const opened = await useNewThreadHandler()(projectRef, { teamleadRole: "lead" });
+
+    expect(opened).toEqual({ draftId: "draft-lead", threadId: "thread-lead" });
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenLastCalledWith(
+      "remote-project",
+      projectRef,
+      "draft-lead",
+      expect.objectContaining({ teamleadRole: "lead" }),
+    );
   });
 });
 

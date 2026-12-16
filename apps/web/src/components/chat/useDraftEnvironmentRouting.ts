@@ -144,12 +144,15 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       (!composerHasAttachments &&
         !draftThread?.promotedTo &&
         environmentById.get(balancedId)?.connection.phase !== "connected"));
+  // A lead goes only to hosts that keep its role; a manual pick still meets the send guard.
+  const isLeadDraft = draftThread?.teamleadRole === "lead";
   const eligibleEnvironmentIds = automaticEnvironment
     ? logicalProjectEnvironments
         .filter((candidate) => {
           const environment = environmentById.get(candidate.environmentId);
           return (
             environment?.connection.phase === "connected" &&
+            (!isLeadDraft || environment.serverConfig?.teamleadLeadThreads === true) &&
             (loadBalancingSettings.loadBalancingWeights[candidate.environmentId] ?? 50) > 0 &&
             providersByEnvironment
               .get(candidate.environmentId)
@@ -178,6 +181,8 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         })
         .map((candidate) => candidate.environmentId)
     : [];
+  const leadHostMissing =
+    isLeadDraft && automaticEnvironment && eligibleEnvironmentIds.length === 0;
   const draftEnvironmentId = automaticEnvironment ? (draftThread?.environmentId ?? null) : null;
   const linkedEnvironments = useLinkedEnvironments(draftEnvironmentId);
   const loadBalancingCandidates = environmentsReadingEveryThread({
@@ -289,6 +294,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
               candidateEnvironmentIds: loadBalancingCandidates,
               draftEnvironmentId,
               linkedEnvironments,
+              leadHostMissing,
             },
             m,
           ),
@@ -644,6 +650,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
 
   return {
     needsLoadBalancing,
+    leadHostMissing,
     loadBalancing,
     refreshBeforeSend,
     onAutoEnvironmentStable,

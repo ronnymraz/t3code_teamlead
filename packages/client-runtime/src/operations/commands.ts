@@ -1,5 +1,6 @@
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
+import { TeamleadLeadThreadsUnsupportedError } from "../errors/orchestration.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import {
   type ThreadLinkedPullRequest,
@@ -16,6 +17,7 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
   type OrchestrationV2GetThreadProjectionInput,
+  type OrchestrationV2TeamleadRole,
   type PlanId,
   type ProjectId,
   type ProjectIconOverride,
@@ -47,6 +49,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   currentSession,
+  type EnvironmentRpcInput,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
   isLostTransportCause,
@@ -197,6 +200,8 @@ interface StartThreadBootstrap {
     readonly createdAt: string;
     /** The group the new thread starts in. */
     readonly group?: ThreadGroup;
+    /** Starts the thread as a Teamlead lead. Refused, never dropped, by a server without leads. */
+    readonly teamleadRole?: OrchestrationV2TeamleadRole;
   };
   /**
    * Avoids a round trip to fetch thread metadata when preparing a worktree for a loaded thread.
@@ -873,6 +878,25 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
   });
 });
 
+// An older server decodes `teamleadRole` away and would start an ordinary thread, so the
+// check and the launch use one session: a reconnect between them could reach another server.
+const launchLeadInOneSession = Effect.fnUntraced(function* (
+  input: EnvironmentRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.launchThread>,
+) {
+  const session = yield* currentSession();
+  const config = yield* session.initialConfig;
+  if (config.teamleadLeadThreads !== true) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    return yield* new TeamleadLeadThreadsUnsupportedError({
+      environmentId: supervisor.target.environmentId,
+      ...translatableMessage(
+        msg`T3 Code on ${{ host: supervisor.target.label }} is too old to start a Teamlead lead. Update it, then send again.`,
+      ),
+    });
+  }
+  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.launchThread, input);
+});
+
 // Servers without native resume dispatch command.text verbatim; newer ones clear
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
@@ -932,7 +956,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
-    const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+    const launchInput: EnvironmentRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.launchThread> = {
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
@@ -945,13 +969,19 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       interactionMode: input.interactionMode,
       workspaceStrategy,
       ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
+      ...(bootstrap?.teamleadRole === undefined ? {} : { teamleadRole: bootstrap.teamleadRole }),
       initialMessage: {
         messageId: input.message.messageId,
         text: input.message.text,
         ...(context ? { context } : {}),
         attachments,
       },
-    });
+    };
+    // Each attempt resolves its session again: a resend can reach another server.
+    const launch =
+      bootstrap?.teamleadRole === undefined
+        ? request(ORCHESTRATION_V2_WS_METHODS.launchThread, launchInput)
+        : launchLeadInOneSession(launchInput);
     return yield* resend ? resendAfterSocketLoss(launch, maxResends) : launch;
   }
 

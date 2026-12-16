@@ -74,6 +74,8 @@ import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
+import { teamleadDraftBannerItem } from "./chat/ComposerTeamleadDraft";
+import { serverAcceptsTeamleadRole } from "./chat/composerSend.logic";
 import { heldComposerSendBannerItem } from "./chat/ComposerHeldSendBanner";
 import { armFreshSession, disarmFreshSession, useFreshSessionArmed } from "./chat/freshSessionArms";
 import {
@@ -2233,6 +2235,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const {
     needsLoadBalancing,
+    leadHostMissing,
     loadBalancing,
     refreshBeforeSend,
     onAutoEnvironmentStable,
@@ -3191,6 +3194,23 @@ export default function ChatView(props: ChatViewProps) {
       freshSessionPending && activePendingApproval === null
         ? [freshSessionBannerItem(() => disarmFreshSession(routeThreadKey), messages)]
         : [];
+    const teamleadDraftItems =
+      isLocalDraftThread && draftId !== null && draftThread?.teamleadRole === "lead"
+        ? [
+            teamleadDraftBannerItem(
+              {
+                // Unknown until the config loads; the launch itself checks it then.
+                serverSupportsLeads: serverAcceptsTeamleadRole(
+                  activeEnvironment?.serverConfig ?? null,
+                ),
+                isGitRepo: knownIsGitRepo,
+                environmentLabel: activeEnvironment?.label ?? "",
+                onRemove: () => useComposerDraftStore.getState().removeDraftTeamleadRole(draftId),
+              },
+              messages,
+            ),
+          ]
+        : [];
     const heldSendItems = composerSendHeld
       ? [
           heldComposerSendBannerItem(
@@ -3208,6 +3228,7 @@ export default function ChatView(props: ChatViewProps) {
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
+        ...teamleadDraftItems,
         ...heldSendItems,
         ...systemComposerBannerItems,
         ...handoffItems,
@@ -3221,6 +3242,7 @@ export default function ChatView(props: ChatViewProps) {
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
+      ...teamleadDraftItems,
       ...heldSendItems,
       ...systemComposerBannerItems,
       ...handoffItems,
@@ -3598,6 +3620,7 @@ export default function ChatView(props: ChatViewProps) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    leadHostMissing,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -4119,6 +4142,7 @@ export default function ChatView(props: ChatViewProps) {
                   ? null
                   : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
               }
+              isTeamleadLead={activeThreadShell?.teamleadRole === "lead"}
               activeProject={activeProject ?? null}
               parentThreadLink={headerParentThreadLink}
               onOpenThread={onOpenRelatedThreadStable}

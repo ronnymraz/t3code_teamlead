@@ -1388,6 +1388,125 @@ describe("sidebar thread card layout", () => {
     expect(badge?.textContent).toBe("4");
     expect(withoutBadgeRow.querySelector('[role="img"][aria-label*="subagent"]')).toBeNull();
   });
+
+  it("labels only a lead thread as Teamlead, not one merely named Teamlead", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    const proj = project("t3code");
+    const lead = makeThreadFixture({
+      environmentId: proj.environmentId,
+      id: ThreadId.make("thread-lead"),
+      projectId: proj.id,
+      title: "Plan the release",
+      teamleadRole: "lead",
+    });
+    const namedTeamlead = makeThreadFixture({
+      environmentId: proj.environmentId,
+      id: ThreadId.make("thread-named-teamlead"),
+      projectId: proj.id,
+      title: "Teamlead",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([lead, namedTeamlead]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByText(lead.title)).toBeVisible();
+    const leadRow = screen.container.querySelector<HTMLElement>(
+      '[data-thread-item$="thread-lead"]',
+    )!;
+    const namedRow = screen.container.querySelector<HTMLElement>(
+      '[data-thread-item$="thread-named-teamlead"]',
+    )!;
+    expect(leadRow.querySelector('[role="img"][aria-label="Teamlead lead"]')).not.toBeNull();
+    expect(namedRow.querySelector('[data-testid="teamlead-label"]')).toBeNull();
+    expect(leadRow.querySelector('[aria-label^="Plan the release, Teamlead lead"]')).not.toBeNull();
+
+    // Search results keep the role, so two similar titles stay apart.
+    await userEvent.type(screen.getByRole("combobox", { name: "Search threads" }), "Plan");
+    const results = screen.container.querySelector<HTMLElement>("#sidebar-thread-search-results");
+    await vi.waitFor(() =>
+      expect(
+        results?.querySelector('[aria-label^="Plan the release, Teamlead lead"]'),
+      ).not.toBeNull(),
+    );
+    expect(results?.querySelector('[data-testid="teamlead-label"]')).not.toBeNull();
+  });
+
+  it("shows New Teamlead in the header only when the project's server runs leads", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    const proj = project("t3code");
+    const handleNewThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
+      defaultProjectFallbackReady: true,
+      handleNewThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    const renderWith = (teamleadLeadThreads: boolean | undefined) => {
+      vi.mocked(useServerConfigs).mockReturnValue(
+        new Map([
+          [
+            proj.environmentId,
+            {
+              environment: { environmentId: proj.environmentId },
+              ...(teamleadLeadThreads === undefined ? {} : { teamleadLeadThreads }),
+            } as never,
+          ],
+        ]),
+      );
+      return render(
+        <SidebarProvider>
+          <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </div>
+        </SidebarProvider>,
+      );
+    };
+
+    {
+      await using older = await renderWith(undefined);
+      await expect.element(older.getByRole("button", { name: "New thread" })).toBeVisible();
+      expect(older.container.querySelector('[aria-label="New Teamlead"]')).toBeNull();
+    }
+
+    await using screen = await renderWith(true);
+    await screen.getByRole("button", { name: "New Teamlead" }).click();
+    expect(handleNewThread).toHaveBeenCalledWith(
+      { environmentId: proj.environmentId, projectId: proj.id },
+      { teamleadRole: "lead" },
+    );
+  });
 });
 
 describe("sidebar thread group collapse", () => {
