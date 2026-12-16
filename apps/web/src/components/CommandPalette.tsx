@@ -87,6 +87,7 @@ import {
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
+  UsersIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
@@ -166,6 +167,7 @@ import { hasAnyThreadSubagents } from "@t3tools/client-runtime/state/thread-suba
 import { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
 import {
   resolveThreadActionProjectRef,
+  startNewTeamleadFromContext,
   startNewThreadFromContext,
   threadHasStarted,
 } from "../lib/chatThreadActions";
@@ -1593,6 +1595,30 @@ function OpenCommandPaletteDialog(props: {
         shortcutCommand: "chat.newLocal",
         run: async () => {
           await startNewThreadFromContext({
+            activeDraftThread,
+            activeThread: activeThread ?? undefined,
+            defaultProjectRef,
+            handleNewThread,
+          });
+        },
+      });
+      actionItems.push({
+        kind: "action",
+        value: "action:new-teamlead",
+        searchTerms: ["teamlead", "lead", "team", "delegate", "workers", "plan"],
+        title: (
+          <T>
+            New Teamlead in{" "}
+            <span className="font-semibold">
+              <Var>{activeProjectTitle}</Var>
+            </span>
+          </T>
+        ),
+        searchTitle: gt`New Teamlead in ${{ project: activeProjectTitle }}`,
+        description: gt`A lead that plans the work with you and runs tasks in worker threads`,
+        icon: <UsersIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await startNewTeamleadFromContext({
             activeDraftThread,
             activeThread: activeThread ?? undefined,
             defaultProjectRef,

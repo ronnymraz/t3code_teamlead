@@ -14402,5 +14402,10 @@
     "»."
   ],
   "1d39176684bf17b3": "No se pudieron insertar las instrucciones de la habilidad. Elige un archivo de habilidad local completo y legible.",
-  "184a922d82984a2b": "Estas instrucciones de la habilidad harían que el mensaje fuera demasiado largo para enviarlo. Acorta el borrador o elige una habilidad más corta."
+  "184a922d82984a2b": "Estas instrucciones de la habilidad harían que el mensaje fuera demasiado largo para enviarlo. Acorta el borrador o elige una habilidad más corta.",
+  "e7574b194b654c5a": [
+    "T3 Code en ",
+    ["host"],
+    " es demasiado antiguo para iniciar un lead de Teamlead. Actualízalo y vuelve a enviar."
+  ]
 }

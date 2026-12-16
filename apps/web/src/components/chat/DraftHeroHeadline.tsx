@@ -166,8 +166,11 @@ export function DraftHeroHeadline({
     pendingScratchRef.current = null;
     if (!moveDraftToProject(draftId, project)) {
       const projectRef = scopeProjectRef(project.environmentId, project.id);
-      const group = useComposerDraftStore.getState().getDraftSession(draftId)?.group;
-      return group ? openProjectDraft(projectRef, { group }) : openProjectDraft(projectRef);
+      const session = useComposerDraftStore.getState().getDraftSession(draftId);
+      return openProjectDraft(projectRef, {
+        ...(session?.group ? { group: session.group } : {}),
+        ...(session?.teamleadRole ? { teamleadRole: session.teamleadRole } : {}),
+      });
     }
   };
   const startScratch = async (): Promise<boolean> => {

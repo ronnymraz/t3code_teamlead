@@ -23673,5 +23673,29 @@
   ],
   "1d39176684bf17b3": "Não foi possível inserir as instruções da habilidade. Escolha um arquivo de habilidade local completo e legível.",
   "215ec8bfe5df602c": "Ainda inserindo as instruções da habilidade nesta mensagem.",
-  "3f03e263cdc77407": "Envie novamente quando elas aparecerem no rascunho."
+  "3f03e263cdc77407": "Envie novamente quando elas aparecerem no rascunho.",
+  "e7574b194b654c5a": [
+    "O T3 Code em ",
+    ["host"],
+    " é antigo demais para iniciar um lead do Teamlead. Atualize-o e envie de novo."
+  ],
+  "e91df8be1c0a1995": ["Novo Teamlead em ", ["project"]],
+  "82de812bbe15b076": "Um lead que planeja o trabalho com você e executa tarefas em threads de workers",
+  "3d01d3317e1b220e": ["Novo Teamlead em", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
+  "5e0af112eed4d37f": "Novo Teamlead",
+  "0c77bc831cd8666e": "Este servidor não pode iniciar um lead do Teamlead",
+  "1deae99788d7b85c": [
+    "Atualize o T3 Code em ",
+    ["host"],
+    " para enviar isto como lead, ou remova o papel de Teamlead para enviar uma thread comum."
+  ],
+  "cb0277214c084e4d": "Um lead do Teamlead usa um modelo",
+  "b44b390a8085016f": "Escolha um modelo, ou remova o papel de Teamlead para enviar a vários modelos.",
+  "d1230ebd9f8d5b36": "Remover o papel de Teamlead",
+  "25ac09f15f100664": "Enviado como lead do Teamlead",
+  "ebeab72a64e8fdf3": "Esta pasta não é um repositório Git, então os workers do lead não podem trabalhar em worktrees separados.",
+  "9e6ef2f9e38157a9": "O lead planeja o trabalho com você e executa tarefas em threads de workers. O modelo, o checkout base e as permissões abaixo valem para o lead.",
+  "2f563f7371656783": "Lead do Teamlead: planeja o trabalho com você e executa tarefas em threads de workers.",
+  "3ae47b7dffcb32b8": "Lead do Teamlead",
+  "39d2c401782cb142": "Teamlead"
 }

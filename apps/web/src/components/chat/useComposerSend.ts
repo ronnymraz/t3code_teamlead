@@ -122,6 +122,11 @@ import {
   referencedThreadContexts,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
+import {
+  teamleadDraftSendBlock,
+  teamleadMultipleModelsCopy,
+  teamleadServerOutdatedCopy,
+} from "./ComposerTeamleadDraft";
 import type { SideChatMessage } from "./useSideChat";
 import { type ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
@@ -831,6 +836,31 @@ export function useComposerSend(input: ComposerSendInput) {
           description: m(
             msg("Multiple models need a new thread in a Git project. Each gets its own worktree."),
           ),
+        }),
+      );
+      return;
+    }
+    // An older server would drop the role and start an ordinary agent.
+    const sendsTeamleadRole = isLocalDraftThread ? draftThread?.teamleadRole : undefined;
+    const teamleadBlock =
+      sendsTeamleadRole === undefined
+        ? null
+        : teamleadDraftSendBlock({
+            serverSupportsLeads:
+              readEnvironmentPresentation(activeThread.environmentId)?.serverConfig
+                ?.teamleadLeadThreads === true,
+            multipleModels: multipleModelSelections !== null,
+          });
+    if (teamleadBlock !== null) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          ...(teamleadBlock === "server-outdated"
+            ? teamleadServerOutdatedCopy(
+                readEnvironmentPresentation(activeThread.environmentId)?.entry.target.label ?? "",
+                m,
+              )
+            : teamleadMultipleModelsCopy(m)),
         }),
       );
       return;
@@ -1649,6 +1679,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
                       ...(sendGroup ? { group: sendGroup } : {}),
+                      ...(sendsTeamleadRole ? { teamleadRole: sendsTeamleadRole } : {}),
                     },
                   }
                 : {

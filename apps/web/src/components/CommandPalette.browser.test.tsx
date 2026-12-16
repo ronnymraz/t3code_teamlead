@@ -165,6 +165,21 @@ describe("CommandPalette open intents", () => {
     );
   });
 
+  it("opens the project's lead draft from New Teamlead", async () => {
+    setup({ projects: [makeProject("server")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({ query: "teamlead" });
+    await page.getByRole("option", { name: /New Teamlead in server/ }).click();
+
+    await vi.waitFor(() =>
+      expect(entities.handleNewThread).toHaveBeenCalledWith(
+        { environmentId: EnvironmentId.make("local"), projectId: ProjectId.make("server") },
+        { teamleadRole: "lead" },
+      ),
+    );
+  });
+
   it("lets Shift+Home and Shift+End select text in the search input", async () => {
     setup({ projects: [makeProject("server"), makeProject("lima")] });
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
