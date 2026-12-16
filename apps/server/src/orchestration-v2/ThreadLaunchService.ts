@@ -18,6 +18,7 @@ import {
   type OrchestrationV2TeamleadRole,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadLaunchInput,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInteractionMode,
@@ -59,7 +60,7 @@ import {
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -158,6 +159,7 @@ type PreparationInput = Pick<
   | "projectCheckStartedAt"
 > & {
   readonly reusedWorktree?: { readonly baseRef: string };
+  readonly expectedBaseSha?: string;
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -396,6 +398,7 @@ const make = Effect.gen(function* () {
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
+  const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
@@ -1105,6 +1108,21 @@ const make = Effect.gen(function* () {
           : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
+      const verifyBase = Effect.gen(function* () {
+        if (input.expectedBaseSha === undefined) return;
+        const fail = mapError(input, "provision-worktree", threadId);
+        if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
+        const { commitSha } = yield* gitDriver
+          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
+          .pipe(Effect.mapError(fail));
+        if (commitSha !== input.expectedBaseSha) {
+          return yield* fail(
+            `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
+          );
+        }
+      });
+      yield* verifyBase;
+
       // Do not rewrite reused worktrees; that could undo the original branch rename.
       if (reused === undefined) {
         // An existing worktree launched without a branch records its checkout's. Kept out of
@@ -1345,6 +1363,7 @@ const make = Effect.gen(function* () {
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
+      yield* verifyBase;
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
@@ -2111,7 +2130,7 @@ const make = Effect.gen(function* () {
     input: ThreadLaunchPreparationInput,
     thread: OrchestrationV2ThreadProjection["thread"],
     run: OrchestrationV2ThreadProjection["runs"][number],
-    workspacePreparation: ThreadLaunchWorkspaceStrategy,
+    workspacePreparation: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ) {
     const { messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [run.userMessageId],
@@ -2135,6 +2154,9 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
+        ...(workspacePreparation.type === "worktree" && workspacePreparation.verifyBaseCommit
+          ? { expectedBaseSha: workspacePreparation.baseRef }
+          : {}),
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
