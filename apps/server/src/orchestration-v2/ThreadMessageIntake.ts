@@ -6,6 +6,7 @@ import {
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { extractedTextPath } from "../attachmentPaths.ts";
@@ -316,6 +317,26 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
   if (input.threadId === undefined) {
     return yield* new AttachmentClaims.AttachmentClaimError({
       message: "Uploaded attachments need a thread id at launch.",
+    });
+  }
+  // A retry of an accepted launch replays its stored files; the uploads may have expired since.
+  const committed = yield* launches.committedInitialMessage({ ...input, threadId: input.threadId });
+  if (Option.isSome(committed)) {
+    return yield* launches.launch({
+      ...input,
+      initialMessage: {
+        ...input.initialMessage,
+        attachments: committed.value.attachments,
+        ...(input.initialMessage.context
+          ? {
+              context: remapComposerContextAttachments(
+                input.initialMessage.context,
+                input.initialMessage.attachments,
+                committed.value.attachments,
+              ),
+            }
+          : {}),
+      },
     });
   }
   const claimed = yield* AttachmentClaims.claimPendingAttachments({
