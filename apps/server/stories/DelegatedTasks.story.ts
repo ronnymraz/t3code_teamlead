@@ -1,9 +1,253 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  OrchestratorMcpDelegateTaskInput,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import type { McpInvocationScope } from "../src/mcp/McpInvocationContext.ts";
+import * as OrchestratorMcpService from "../src/mcp/OrchestratorMcpService.ts";
+import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../src/project/ProjectService.ts";
+import * as ProviderRegistryMock from "../src/provider/testUtils/providerRegistryMock.ts";
+import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
+import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+
+const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
+
+it.live.each(["implementation", "review", "ordinary review"] as const)(
+  "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
+  (scenario) => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const driver = ProviderDriverKind.make("codex");
+    const model = "test-model";
+    const layer = OrchestratorMcpService.layer.pipe(
+      Layer.provideMerge(
+        McpToolkitSupport.makeMcpTestBaseLayer({
+          name: "teamlead-delegation",
+          adapterRegistry: ProviderAdapterRegistry.layerSingle({
+            instanceId,
+            driver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+            openSession: () => Effect.die("Provider execution is disabled in this test."),
+          }),
+          providerRegistry: ProviderRegistryMock.layer([
+            {
+              instanceId,
+              driver,
+              enabled: true,
+              installed: true,
+              version: "test",
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: "2026-06-17T00:00:00.000Z",
+              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+              slashCommands: [],
+              skills: [],
+            },
+          ]),
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const workspaceRoot = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-" }),
+      );
+      const run = (...args: string[]) =>
+        git.execute({ operation: "teamlead-test", cwd: workspaceRoot, args });
+      const head = (cwd: string) =>
+        git.resolveCommit({ cwd, revision: "HEAD" }).pipe(Effect.map((commit) => commit.commitSha));
+      yield* run("init", "-b", "main");
+      yield* run("config", "user.email", "worker@example.test");
+      yield* run("config", "user.name", "Worker");
+      yield* run("commit", "--allow-empty", "-m", "proposed");
+      const proposed = yield* head(workspaceRoot);
+      if (scenario !== "implementation") yield* run("branch", "reviewed", proposed);
+      const projectId = ProjectId.make("project:teamlead");
+      const threadId = ThreadId.make("thread:lead");
+      yield* projects.create({
+        commandId: CommandId.make("project"),
+        projectId,
+        title: "Teamlead",
+        workspaceRoot,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-lead"),
+        threadId,
+        projectId,
+        title: "Lead",
+        ...(scenario === "ordinary review" ? {} : { teamleadRole: "lead" as const }),
+        modelSelection: { instanceId, model },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("env-local"),
+        requestNamespace: "session:lead",
+        thread: { threadId, providerSessionId: "session:lead", providerInstanceId: instanceId },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const request = yield* decodeDelegateTask({
+        task:
+          scenario === "implementation"
+            ? "Implement the approved change."
+            : `Review branch reviewed at ${proposed}.`,
+        role: scenario === "implementation" ? "implementation" : "review",
+        mode: "async",
+        isolation: "worktree",
+        clientRequestId: "worker-1",
+        expectedBaseSha: proposed,
+      });
+      assert.equal(
+        (yield* service.delegateTask(scope, request).pipe(Effect.flip)).code,
+        "parent_not_active",
+      );
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-lead"),
+        threadId,
+        messageId: MessageId.make("lead-message"),
+        text: "Delegate the change",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const preparedChild = (id: ThreadId) =>
+        orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.andThen(orchestrator.getThreadProjection(id)),
+        );
+      yield* run("commit", "--allow-empty", "-m", "moved");
+      const expectedBaseSha = yield* head(workspaceRoot);
+      if (scenario === "ordinary review") {
+        const worker = yield* service.delegateTask(scope, {
+          ...request,
+          expectedBaseSha: undefined,
+        });
+        if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
+        const child = yield* preparedChild(worker.childThreadId);
+        assert.equal(child.runs[0]?.status, "starting");
+        assert.deepEqual(child.runs[0]?.workspacePreparation, {
+          type: "worktree",
+          baseRef: "main",
+          startFromOrigin: false,
+        });
+        assert.equal(
+          child.messages[0]?.text,
+          `Act as the review sub-agent for this task.\n\n${request.task}`,
+        );
+        return;
+      }
+      const drift = yield* service.delegateTask(scope, request).pipe(Effect.flip);
+      assert.equal(drift.code, "invalid_request");
+      assert.include(drift.message, proposed);
+      assert.include(drift.message, expectedBaseSha);
+      assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
+
+      const refreshed = { ...request, expectedBaseSha: expectedBaseSha.toUpperCase() };
+      const escalation = yield* service
+        .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
+        .pipe(Effect.flip);
+      assert.equal(escalation.code, "runtime_mode_escalation_denied");
+      yield* fs.writeFileString(`${workspaceRoot}/uncommitted`, "local edits");
+      const worker = yield* service.delegateTask(scope, refreshed);
+      const childThreadId = worker.childThreadId;
+      if (childThreadId === null) return assert.fail("Missing local worker");
+      yield* run("commit", "--allow-empty", "-m", "after acceptance");
+      const retry = yield* service.delegateTask(scope, refreshed);
+      assert.equal(retry.taskId, worker.taskId);
+      assert.equal(retry.childThreadId, childThreadId);
+      const replay = yield* service.delegateTask(scope, { ...request, expectedBaseSha: undefined });
+      assert.equal(replay.taskId, worker.taskId);
+      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
+      const child = yield* preparedChild(childThreadId);
+      assert.equal(child.runs[0]?.status, "starting");
+      assert.deepEqual(child.runs[0]?.workspacePreparation, {
+        type: "worktree",
+        baseRef: expectedBaseSha,
+        verifyBaseCommit: true,
+        startFromOrigin: false,
+      });
+      const cwd = child.thread.worktreePath;
+      if (cwd === null) return assert.fail("Missing worker worktree");
+      assert.notEqual(cwd, workspaceRoot);
+      assert.equal(yield* head(cwd), expectedBaseSha);
+      assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
+      assert.equal(child.thread.runtimeMode, "approval-required");
+      assert.isUndefined(child.thread.teamleadRole);
+      const brief = child.messages[0]!.text;
+      assert.include(brief, request.task);
+      assert.include(brief, "structured question tool");
+      if (scenario === "review") {
+        const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });
+        assert.equal(reviewed.commitSha, proposed);
+        assert.include(brief, "read-only");
+        assert.include(brief, "no edits or commits");
+        assert.include(brief, "APPROVE or CHANGES REQUESTED");
+        assert.include(brief, "file:line");
+        assert.include(brief, "exit codes");
+        assert.notInclude(brief, "commit locally");
+      } else {
+        assert.include(brief, "branch, commit SHA");
+        assert.include(brief, "Do not delegate, push, merge");
+        assert.notInclude(brief, "CHANGES REQUESTED");
+      }
+
+      // A post-checkout hook can move HEAD even when Git was given an immutable commit.
+      const hooks = `${workspaceRoot}/.git/hooks`;
+      yield* fs.makeDirectory(hooks, { recursive: true });
+      yield* run("config", "core.hooksPath", hooks);
+      const hook = `${hooks}/post-checkout`;
+      yield* fs.writeFileString(hook, "#!/bin/sh\ngit update-ref HEAD HEAD^\n");
+      yield* fs.chmod(hook, 0o755);
+      const latest = yield* head(workspaceRoot);
+      const moved = yield* service.delegateTask(scope, {
+        ...request,
+        clientRequestId: "worker-2",
+        expectedBaseSha: latest,
+      });
+      if (moved.childThreadId === null) return assert.fail("Missing second worker");
+      const failed = yield* preparedChild(moved.childThreadId);
+      assert.equal(failed.runs[0]?.status, "failed");
+      assert.isNull(failed.thread.worktreePath, "Wrong checkout was recorded before verification");
+      const error = failed.turnItems.find((item) => item.type === "error");
+      assert.include(error?.failure.message, latest);
+      assert.include(error?.failure.message, expectedBaseSha);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
 
 describe("Spec: Delegated Completion Delivery", () => {
   const story = Story.make({ name: "delegated-completion" });

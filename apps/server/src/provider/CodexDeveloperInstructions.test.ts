@@ -10,10 +10,17 @@ describe("buildCodexAdditionalContext", () => {
   describe.each([
     { model: "custom-model", modelName: "Custom 🦊 Model", reasoningEffort: "xhigh" },
   ])("with runtime $model", (runtime) => {
-    it.each([{ browser: true, device: true }])(
-      "keeps every entry within Codex's per-entry cap with tools %j",
-      (availability) => {
-        const context = buildCodexAdditionalContext(runtime, availability);
+    it.each([undefined, "lead"] as const)(
+      "keeps every entry within Codex's per-entry cap with role %s",
+      (teamleadRole) => {
+        const context = buildCodexAdditionalContext(
+          { ...runtime, teamleadRole },
+          { browser: true, device: true, homeWidgets: true },
+        );
+        NodeAssert.equal(
+          Object.values(context).filter((entry) => entry.value.includes("## T3 Teamlead")).length,
+          teamleadRole === "lead" ? 1 : 0,
+        );
 
         for (const [key, entry] of Object.entries(context)) {
           // Codex counts ceil(UTF-8 bytes / 4) tokens, excluding keys and wrappers.

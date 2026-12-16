@@ -137,6 +137,8 @@ export interface IdAllocatorV2Derive {
   readonly delegatedTaskNode: (input: { readonly commandId: CommandId }) => NodeId;
   readonly delegatedTaskThread: (input: { readonly commandId: CommandId }) => ThreadId;
   readonly delegatedTaskMessage: (input: { readonly commandId: CommandId }) => MessageId;
+  /** A launch's first message when its caller names none, so a retry names the same one. */
+  readonly launchMessage: (input: { readonly commandId: CommandId }) => MessageId;
   readonly delegatedTaskTurnItem: (input: { readonly commandId: CommandId }) => TurnItemId;
   readonly createdThreadTurnItem: (input: { readonly commandId: CommandId }) => TurnItemId;
   readonly threadFromProviderThread: (input: {
@@ -301,6 +303,7 @@ export const derive: IdAllocatorV2Derive = {
     ThreadId.make(`${DELEGATED_TASK_THREAD_PREFIX}${encodePart(input.commandId)}`),
   delegatedTaskMessage: (input) =>
     MessageId.make(joinId("message", "delegated-task", input.commandId)),
+  launchMessage: (input) => MessageId.make(joinId("message", "launch", input.commandId)),
   delegatedTaskTurnItem: (input) =>
     TurnItemId.make(joinId("turn-item", "delegated-task", input.commandId)),
   createdThreadTurnItem: (input) =>

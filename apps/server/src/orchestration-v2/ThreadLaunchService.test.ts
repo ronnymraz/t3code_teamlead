@@ -1,6 +1,11 @@
+// oxlint-disable effecttsgo/node-builtin-import -- seeds and expires an upload file synchronously, as the upload sweep does
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
+  ChatAttachmentId,
   CommandId,
   MessageId,
   ProjectId,
@@ -16,14 +21,18 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import { createPendingAttachmentId, sweepStalePendingAttachments } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -35,10 +44,13 @@ import {
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import { EVENT_LOG_PRUNE_MARK } from "../persistence/OrchestrationEventStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
@@ -73,6 +85,11 @@ interface LaunchFixtureOptions {
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>;
+  /** Runs as a launch starts, before it reads its receipt. */
+  readonly onProjectRead?: Effect.Effect<void>;
+  /** Runs after a new root launch reads its receipt and before it claims a thread. */
+  readonly onFolderForThread?: Effect.Effect<void>;
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -98,7 +115,9 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     prefix: "t3-launch-test-",
     name: "thread-launch",
     baseDir: options.workspaceRoot,
-    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter, noMcpAdapter]),
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
+      options.adapters ?? [codexAdapter, noMcpAdapter],
+    ),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -107,7 +126,11 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       Effect.map(ProjectService.ProjectService, (service) =>
         ProjectService.ProjectService.of({
           ...service,
-          getById: (id) => Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
+          getById: (id) =>
+            Effect.andThen(
+              options.onProjectRead ?? Effect.void,
+              Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
+            ),
           getByWorkspaceRoot: () => Effect.succeedSome(project),
         }),
       ),
@@ -146,7 +169,8 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
           scratchRoot: Effect.succeedNone,
           settledScratchRoot: Effect.succeedNone,
           isScratchProject: () => Effect.succeed(false),
-          folderForThread: () => Effect.succeedNone,
+          folderForThread: () =>
+            Effect.andThen(options.onFolderForThread ?? Effect.void, Effect.succeedNone),
           namedProjectsRoot: "/projects",
         }),
       ),
@@ -155,7 +179,11 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
   const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
   return {
     setupCalls,
-    layer: Layer.merge(layerLaunch, EffectOutbox.layer.pipe(Layer.provide(overrides))),
+    layer: Layer.mergeAll(
+      layerLaunch,
+      EffectOutbox.layer.pipe(Layer.provide(overrides)),
+      ProjectionMaintenance.layer.pipe(Layer.provide(overrides)),
+    ),
   };
 };
 
@@ -276,19 +304,13 @@ it.live("bounds concurrent first launches to one thread per command and replays 
           [launches.launch(request).pipe(Effect.exit), launches.launch(request).pipe(Effect.exit)],
           { concurrency: "unbounded" },
         );
-        const winner = results.find(Exit.isSuccess);
-        assert.isDefined(winner);
-        const threadId = winner!.value.threadId;
-        for (const result of results) {
-          if (Exit.isSuccess(result)) {
-            assert.equal(result.value.threadId, threadId);
-            continue;
-          }
-          const error = Cause.findErrorOption(result.cause).pipe(Option.getOrThrow);
-          assert.equal(error._tag, "ThreadLaunchError");
-          const retried = yield* launches.launch(request);
-          assert.equal(retried.threadId, threadId);
-        }
+        // A retry that overlaps the first attempt, with no thread id of its own, gets its thread.
+        const threadIds = results.map((result) => {
+          if (Exit.isFailure(result)) throw Cause.squash(result.cause);
+          return result.value.threadId;
+        });
+        const threadId = threadIds[0]!;
+        assert.deepEqual(threadIds, [threadId, threadId]);
 
         const replayed = yield* launches.launch(request);
         assert.equal(replayed.threadId, threadId);
@@ -306,6 +328,37 @@ it.live("bounds concurrent first launches to one thread per command and replays 
         yield* Deferred.succeed(allowSetup, undefined);
         const settled = yield* preparationSettled(threadId);
         assert.equal(settled.runs[0]?.status, "starting");
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  ),
+);
+
+it.live("overlapping retries of a launch without a thread id both return its one thread", () =>
+  withGitRepo("launch-overlap-", ({ repo }) =>
+    Effect.gen(function* () {
+      // The first attempt holds after reading no receipt until the retry has started.
+      const arrivals = yield* Ref.make(0);
+      const retryStarted = yield* Deferred.make<void>();
+      const fixture = makeLaunchFixture({
+        workspaceRoot: repo,
+        onProjectRead: Ref.updateAndGet(arrivals, (count) => count + 1).pipe(
+          Effect.flatMap((count) =>
+            count === 2 ? Deferred.succeed(retryStarted, undefined) : Effect.void,
+          ),
+        ),
+        onFolderForThread: Deferred.await(retryStarted),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const request = launchInput({ command: "command:launch:overlap", message: "Once" });
+        const results = yield* Effect.all([launches.launch(request), launches.launch(request)], {
+          concurrency: "unbounded",
+        });
+        assert.equal(results[0].threadId, results[1].threadId);
+        assert.deepEqual(results.map((result) => result.resumed).toSorted(), [false, true]);
+        const projection = yield* threads.getThreadProjection(results[0].threadId);
+        assert.equal(projection.runs.length, 1);
       }).pipe(Effect.provide(fixture.layer));
     }),
   ),
@@ -712,8 +765,18 @@ it.live("refuses a new worktree whose explicit branch already exists", () =>
 
 it.live("a lead launch keeps its role on retry and starts only as a person's new thread", () =>
   withGitRepo("launch-lead-role-", ({ repo }) => {
+    let codexUsesMcp = true;
+    const countingCodex: ProviderAdapter.ProviderAdapter["Service"] = {
+      ...codexAdapter,
+      getCapabilities: () =>
+        Effect.sync(() => ({
+          ...CodexProviderCapabilities,
+          tools: { ...CodexProviderCapabilities.tools, supportsMcpTools: codexUsesMcp },
+        })),
+    };
     const fixture = makeLaunchFixture({
       workspaceRoot: repo,
+      adapters: [countingCodex, noMcpAdapter],
       serverSettings: {
         providerInstances: { [noMcpInstanceId]: { driver: noMcpAdapter.driver, enabled: true } },
       },
@@ -727,11 +790,19 @@ it.live("a lead launch keeps its role on retry and starts only as a person's new
       };
       const created = yield* launches.launch(lead);
       assert.equal(created.projection.thread.teamleadRole, "lead");
-      // A lost response is retried with the same command and returns the same lead.
+      assert.equal(created.projection.runs.length, 1);
+      // A lost response is retried with the same command and returns the same lead and run,
+      // even once the provider no longer qualifies: the accepted launch is not checked again.
+      codexUsesMcp = false;
       const retried = yield* launches.launch(lead);
       assert.equal(retried.threadId, created.threadId);
       assert.isTrue(retried.resumed);
+      assert.deepEqual(
+        retried.projection.runs.map((run) => run.id),
+        created.projection.runs.map((run) => run.id),
+      );
       assert.equal((yield* threads.getThreadShell(created.threadId))?.teamleadRole, "lead");
+      codexUsesMcp = true;
 
       const ordinary = yield* launches.launch({
         ...launchInput({ command: "command:launch:ordinary", thread: "thread:ordinary" }),
@@ -761,18 +832,148 @@ it.live("a lead launch keeps its role on retry and starts only as a person's new
           yield* refusal({ modelSelection: { instanceId: noMcpInstanceId, model: "m" } }, "no-mcp"),
           // Converting an existing thread by naming it is refused like any taken thread id.
           yield* refusal({ threadId: ordinary.threadId }, "existing"),
+          // So is repeating the ordinary thread's accepted launch as a lead with a first message.
+          yield* refusal(
+            {
+              commandId: CommandId.make("command:launch:ordinary"),
+              threadId: ordinary.threadId,
+              title: "Teamlead",
+            },
+            "repeat-ordinary",
+          ),
+          // Or as a lead reuse of that empty thread under its accepted command.
+          yield* refusal(
+            {
+              commandId: CommandId.make("command:launch:ordinary"),
+              threadId: ordinary.threadId,
+              reuseExistingThread: true,
+            },
+            "reuse-ordinary",
+          ),
         ],
-        ["existing-thread", "creation-source", "creation-source", "provider", "ThreadLaunchError"],
+        [
+          "existing-thread",
+          "creation-source",
+          "creation-source",
+          "provider",
+          "ThreadLaunchError",
+          "changed-launch",
+          "existing-thread",
+        ],
       );
       const listed = yield* threads.listProjectThreads({ projectId, includeSubagents: false });
       assert.deepEqual(listed.map((thread) => thread.id).toSorted(), [
         created.threadId,
         ordinary.threadId,
       ]);
-      assert.notProperty(
-        (yield* threads.getThreadProjection(ordinary.threadId)).thread,
-        "teamleadRole",
+      const ordinaryAfter = yield* threads.getThreadProjection(ordinary.threadId);
+      assert.notProperty(ordinaryAfter.thread, "teamleadRole");
+      assert.equal(ordinaryAfter.runs.length, 0);
+    }).pipe(Effect.provide(fixture.layer));
+  }),
+);
+
+it.live("a lead needs a Git project, while an ordinary launch there still starts", () =>
+  withGitRepo("launch-lead-plain-", ({ tmp }) => {
+    const fixture = makeLaunchFixture({ workspaceRoot: tmp });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const refused = yield* launches
+        .launch({ ...launchInput({ command: "command:plain:lead" }), teamleadRole: "lead" })
+        .pipe(Effect.flip);
+      assert.equal(refused._tag, "ThreadLaunchLeadRoleError");
+      if (refused._tag === "ThreadLaunchLeadRoleError") assert.equal(refused.reason, "non-git");
+      const ordinary = yield* launches.launch(launchInput({ command: "command:plain:ordinary" }));
+      assert.notProperty(ordinary.projection.thread, "teamleadRole");
+    }).pipe(Effect.provide(fixture.layer));
+  }),
+);
+
+it.live("a retry after the event log is pruned returns the accepted launch's run", () =>
+  withGitRepo("launch-pruned-retry-", ({ repo }) => {
+    const fixture = makeLaunchFixture({ workspaceRoot: repo });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const withoutMessageId = (input: ThreadLaunch.ThreadLaunchInput) => {
+        const { messageId: _messageId, ...message } = input.initialMessage!;
+        return { ...input, initialMessage: message };
+      };
+      const requests = [
+        launchInput({ command: "command:pruned:explicit", thread: "thread:a", message: "One" }),
+        withoutMessageId(
+          launchInput({ command: "command:pruned:omitted", thread: "thread:b", message: "Two" }),
+        ),
+        // A launch accepted without a message, then repeated with one, adds that first message.
+        launchInput({ command: "command:pruned:empty", thread: "thread:c" }),
+      ];
+      const first = yield* Effect.forEach(requests, (request) => launches.launch(request));
+      assert.deepEqual(
+        first.map((result) => result.projection.runs.length),
+        [1, 1, 0],
+      );
+      const filled = yield* launches.launch(
+        launchInput({ command: "command:pruned:empty", thread: "thread:c", message: "Three" }),
+      );
+      assert.isFalse(filled.resumed);
+      assert.equal(filled.projection.runs.length, 1);
+      const accepted = [first[0]!, first[1]!, filled];
+      // The empty launch's own preparation can still hold the command when its message lands.
+      for (const result of first.slice(0, 2)) yield* preparationSettled(result.threadId);
+
+      yield* maintenance.pruneEventStore();
+      yield* sql`
+        UPDATE orchestration_v2_projection_metadata SET updated_at = '2000-01-01T00:00:00.000Z'
+        WHERE projection_name = ${EVENT_LOG_PRUNE_MARK}
+      `;
+      assert.isAbove((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
+      const retried = yield* Effect.forEach(
+        [
+          requests[0]!,
+          requests[1]!,
+          launchInput({ command: "command:pruned:empty", thread: "thread:c", message: "Three" }),
+        ],
+        (request) => launches.launch(request),
+      );
+      assert.deepEqual(
+        retried.map((result) => [result.resumed, result.projection.runs.map((run) => run.id)]),
+        accepted.map((result) => [true, result.projection.runs.map((run) => run.id)]),
       );
     }).pipe(Effect.provide(fixture.layer));
+  }),
+);
+
+it.live("a retry of an accepted launch uses its stored files once the upload expired", () =>
+  withGitRepo("launch-expired-upload-", ({ repo }) => {
+    const fixture = makeLaunchFixture({ workspaceRoot: repo });
+    return Effect.gen(function* () {
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const pendingId = ChatAttachmentId.make(createPendingAttachmentId());
+      NodeFS.mkdirSync(attachmentsDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(attachmentsDir, `${pendingId}.png`), new Uint8Array([1]));
+      const request: ThreadLaunch.ThreadLaunchInput = {
+        ...launchInput({ command: "command:upload", thread: "thread:upload", message: "Look" }),
+        initialMessage: {
+          messageId: MessageId.make("command:upload:message"),
+          text: "Look",
+          attachments: [
+            { type: "image", id: pendingId, name: "one.png", mimeType: "image/png", sizeBytes: 1 },
+          ],
+        },
+      };
+      const first = yield* ThreadMessageIntake.launchThread(request);
+      yield* preparationSettled(first.threadId);
+      sweepStalePendingAttachments({ attachmentsDir, nowMs: Number.MAX_SAFE_INTEGER });
+      assert.isFalse(NodeFS.existsSync(NodePath.join(attachmentsDir, `${pendingId}.png`)));
+
+      const retried = yield* ThreadMessageIntake.launchThread(request);
+      assert.isTrue(retried.resumed);
+      assert.deepEqual(
+        retried.projection.runs.map((run) => run.id),
+        first.projection.runs.map((run) => run.id),
+      );
+      assert.deepEqual(retried.projection.messages, first.projection.messages);
+    }).pipe(Effect.provide(Layer.provideMerge(DocumentText.layer, fixture.layer)));
   }),
 );

@@ -296,6 +296,26 @@ describe("CodexAdapter runtime policy", () => {
     }),
   );
 
+  it.effect("keeps one lead agreement in Codex application context without MCP", () =>
+    Effect.gen(function* () {
+      const params = yield* CodexAdapter.buildCodexTurnStartParams({
+        nativeThreadId: "native-lead",
+        codexInput: [{ type: "text", text: "Plan work" }],
+        runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        hasT3Mcp: false,
+        teamleadRole: "lead",
+      });
+      const leads = Object.values(params.additionalContext ?? {}).filter((entry) =>
+        entry.value.includes("## T3 Teamlead"),
+      );
+      assert.deepEqual(
+        leads.map((entry) => entry.kind),
+        ["application"],
+      );
+    }),
+  );
+
   it.effect("sends MCP app model context as untrusted Codex context", () =>
     Effect.gen(function* () {
       const policy = { runtimeMode: "full-access", interactionMode: "default", cwd: null } as const;

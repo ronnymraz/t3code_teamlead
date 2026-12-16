@@ -10178,7 +10178,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               capabilities: forkCapabilities,
               sameProvider:
                 pendingForkTransfer.sourceProviderInstanceId === modelSelection.instanceId,
+              // Native history can include the lead agreement. Only the portable transcript is role-free.
               hasStrongNativeSource:
+                sourceProjection?.thread.teamleadRole === projection.thread.teamleadRole &&
                 sourceProviderThread?.nativeThreadRef?.strength === "strong" &&
                 !sourceSessionLostForkHistory,
               hasNativeTurnBoundary: sourceProviderTurn?.nativeTurnRef != null,

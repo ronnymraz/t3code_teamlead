@@ -24,6 +24,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { T3_TEAMLEAD_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   OPENCODE_2_STILL_STOPPING,
@@ -337,6 +338,7 @@ const dirModels = (dir: string) =>
   );
 const withInstructions = (
   entries: ReadonlyArray<ProviderReplayEntry>,
+  expected = "<any>",
 ): ReadonlyArray<ProviderReplayEntry> => {
   const first = entries.findIndex(
     (e) =>
@@ -370,7 +372,7 @@ const withInstructions = (
         ...req("session.instructions.entry.put", {
           sessionID: SESSION,
           key: "t3-code",
-          value: "<any>",
+          value: expected,
         }),
         ...entries.slice(at),
       ];
@@ -458,6 +460,7 @@ const nativeGoal = (status: "active" | "paused" | "complete") => ({
 
 type ReplayOpts = Parameters<typeof openCode2ReplayAdapter>[1];
 type ResumedOpts = ReplayOpts & {
+  readonly expectedInstructions?: string;
   readonly version?: "2.2.1" | "2.2.5" | "2.2.6";
   readonly shellRecovery?: ReadonlyArray<ProviderReplayEntry>;
   readonly lastRunOrdinal?: number;
@@ -497,15 +500,18 @@ const openResumed = Effect.fn("openResumed")(function* (
           : opts.version === "2.2.6"
             ? req("job.list", { kind: "shell" }, { data: [] })
             : emptyShells)),
-      ...withInstructions([
-        ...(opts?.supervised
-          ? [
-              ...req("agent.list", "<any>", agentList),
-              ...req("session.update", { sessionID: SESSION, permissions: supervisedRules }),
-            ]
-          : []),
-        ...entries,
-      ]),
+      ...withInstructions(
+        [
+          ...(opts?.supervised
+            ? [
+                ...req("agent.list", "<any>", agentList),
+                ...req("session.update", { sessionID: SESSION, permissions: supervisedRules }),
+              ]
+            : []),
+          ...entries,
+        ],
+        opts?.expectedInstructions,
+      ),
     ],
     opts,
   );
@@ -2875,6 +2881,21 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         );
         assert.equal(answer?.type === "assistant_message" ? answer.phase : null, "final_answer");
       }),
+  );
+
+  it.effect("keeps the lead agreement in OpenCode session instructions without MCP", () =>
+    Effect.gen(function* () {
+      const { thread } = yield* openResumed([...promptSeq(), execOk()], {
+        expectedInstructions: [
+          buildRuntimeInstructions({ harness: "OpenCode", model: bigPickle.model }),
+          T3_TEAMLEAD_INSTRUCTIONS,
+        ].join("\n\n"),
+      });
+      assert.equal(
+        (yield* thread.turn("Plan work", { teamleadRole: "lead" })).terminal.status,
+        "completed",
+      );
+    }),
   );
 
   it.effect(

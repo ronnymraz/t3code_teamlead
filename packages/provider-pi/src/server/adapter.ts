@@ -498,6 +498,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
           const launch = buildPiRpcLaunch({
+            teamleadRole: input.teamleadRole,
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
             environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },

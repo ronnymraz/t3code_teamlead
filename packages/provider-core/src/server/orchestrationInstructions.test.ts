@@ -4,10 +4,105 @@ import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  T3_TEAMLEAD_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
+
+describe("T3 Teamlead", () => {
+  it("keeps the agreement in native history without appending another copy on follow-up", () => {
+    const state = {
+      teamleadRole: "lead",
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: false,
+    } as const;
+    const prompt = "Delegate the approved task";
+    const cursor = (orchestrationDelivered: boolean) =>
+      t3OrchestrationPrompt({
+        ...state,
+        prompt,
+        orchestrationDelivered,
+        deviceInstructionsDelivered: false,
+        browserInstructionsDelivered: false,
+      });
+    const acp = t3AcpPromptWithInstructions({ state, prompt });
+    assert.include(acp, "ACP fallback");
+    for (const text of [
+      acp,
+      cursor(false),
+      t3OrchestrationSystemPrompt(true, false, false, "lead")!,
+    ]) {
+      assert.lengthOf(text.split(T3_TEAMLEAD_INSTRUCTIONS), 2);
+      assert.include(text, "T3 tools may load late");
+      assert.notInclude(text, "Fix small review findings yourself");
+    }
+    assert.equal(cursor(true), prompt);
+    assert.equal(t3AcpPromptWithInstructions({ state, prompt, previousState: state }), prompt);
+    assert.equal(t3AcpPromptWithInstructions({ state, prompt: "/compact" }), "/compact");
+    const changed = t3AcpPromptWithInstructions({
+      state: { ...state, interactionMode: "plan" },
+      prompt,
+      previousState: state,
+    });
+    assert.include(changed, "interaction mode: Plan");
+    assert.notInclude(changed, T3_TEAMLEAD_INSTRUCTIONS);
+    assert.notInclude(
+      t3AcpPromptWithInstructions({ state, prompt, resumedWithInstructions: true }),
+      T3_TEAMLEAD_INSTRUCTIONS,
+    );
+    assert.equal(
+      t3OrchestrationSystemPrompt(false, false, false, "lead"),
+      T3_TEAMLEAD_INSTRUCTIONS,
+    );
+  });
+
+  it("replaces the ordinary delegation rules only for the lead, even without native subagents", () => {
+    for (const native of [true, false]) {
+      const ordinary = t3CodeOrchestrationSections(native).join("\n");
+      const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
+      assert.include(lead, "## T3 Teamlead");
+      const options = { themeRouting: true, widgetRouting: true };
+      const sections = t3CodeOrchestrationSections(native, { ...options, teamleadRole: "lead" });
+      assert.deepEqual(sections, [
+        T3_TEAMLEAD_INSTRUCTIONS,
+        ...t3CodeOrchestrationSections(native, options).slice(1),
+      ]);
+      assert.include(sections.join("\n"), "t3_widget_set");
+      assert.include(sections.join("\n"), "t3_theme_read");
+      assert.notInclude(ordinary, "## T3 Teamlead");
+      for (const rule of ["Fix small review findings yourself", "As a subagent or child"]) {
+        assert.include(ordinary, rule);
+        assert.notInclude(lead, rule);
+      }
+      assert.equal(ordinary.includes("use your native tool"), native);
+      assert.notInclude(lead, "use your native tool");
+      for (const rule of [
+        ".teamlead/memory/MEMORY.md",
+        "confirmation",
+        'role:"implementation"',
+        'isolation:"worktree"',
+        'mode:"async"',
+        'role:"review"',
+        "Refuse remote targets",
+        "If unsure, ask here.",
+        "expectedBaseSha",
+        "t3_pending_request",
+        "permission prompts",
+        "P1",
+        "P2",
+        "P3",
+        "diff",
+        "SHA",
+        "closing",
+      ])
+        assert.include(lead, rule);
+    }
+  });
+});
 
 describe("T3 device instructions", () => {
   it.each([

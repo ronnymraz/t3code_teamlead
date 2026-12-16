@@ -443,6 +443,7 @@ export const layer: Layer.Layer<
       });
       const existingSession = context.providerSession;
       const session = yield* sessions.open({
+        teamleadRole: context.thread.teamleadRole,
         threadId: input.threadId,
         providerSessionId: providerThread.providerSessionId,
         modelSelection,

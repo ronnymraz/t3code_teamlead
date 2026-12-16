@@ -3267,9 +3267,39 @@ const make = Effect.gen(function* () {
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
+      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task").pipe(
+        // RemoteDelegation has always reported a failed caller read as thread_not_found.
+        Effect.mapError((error) =>
+          environmentId !== undefined && error.code === "orchestration_error"
+            ? failure("thread_not_found", "The calling thread was not found.")
+            : error,
+        ),
+      );
+      const isLead = parent.thread.teamleadRole === "lead";
+      if (isLead) {
+        if (environmentId !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "Teamlead workers must run locally. Omit target.environmentId.",
+          );
+        }
+        if (input.isolation !== "worktree") {
+          return yield* failure(
+            "invalid_request",
+            'Teamlead workers require isolation "worktree".',
+          );
+        }
+        if (input.role !== "implementation" && input.role !== "review") {
+          return yield* failure(
+            "invalid_request",
+            'Teamlead workers require role "implementation" or "review".',
+          );
+        }
+        if (input.mode !== "async") {
+          return yield* failure("invalid_request", 'Teamlead workers require mode "async".');
+        }
+      }
       if (input.target !== undefined && environmentId !== undefined) {
-        yield* requireCapability(callerScope);
-        const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
@@ -3280,14 +3310,15 @@ const make = Effect.gen(function* () {
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);
       }
-      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
       if (
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
       ) {
         return yield* failure(
           "invalid_request",
-          "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
+          isLead
+            ? "Teamlead workers must run in this thread's project. Omit target.projectId."
+            : "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
       const parentRun =
@@ -3311,6 +3342,12 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      if (isLead && !isRetryOfAcceptedDelegation && input.expectedBaseSha === undefined) {
+        return yield* failure(
+          "invalid_request",
+          "Teamlead workers require expectedBaseSha with the proposed parent HEAD commit SHA.",
+        );
+      }
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
@@ -3334,6 +3371,12 @@ const make = Effect.gen(function* () {
         !isRetryOfAcceptedDelegation &&
         (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
       ) {
+        if (isLead) {
+          return yield* failure(
+            "invalid_request",
+            "Teamlead workers require a Git project with a committed HEAD.",
+          );
+        }
         const repositories = yield* threadLaunch
           .childWorktreeRepositories({
             projectId: parent.thread.projectId,
@@ -3366,6 +3409,12 @@ const make = Effect.gen(function* () {
               failure("invalid_request", "Unable to resolve the parent checkout commit."),
             ),
           );
+        if (isLead && input.expectedBaseSha?.toLowerCase() !== base.commitSha) {
+          return yield* failure(
+            "invalid_request",
+            `Teamlead expectedBaseSha ${input.expectedBaseSha} differs from parent HEAD ${base.commitSha}. Refresh the plan before delegating.`,
+          );
+        }
         // Launch preparation creates the worktree from the project root, so a
         // parent checkout in another repository (such as a Git folder inside
         // Scratch) would hand it a commit it cannot find.
@@ -3376,7 +3425,9 @@ const make = Effect.gen(function* () {
               Effect.mapError(() =>
                 failure(
                   "invalid_request",
-                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  isLead
+                    ? `Teamlead project does not contain the parent checkout's commit ${base.commitSha}.`
+                    : `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
                 ),
               ),
             );
@@ -3385,6 +3436,7 @@ const make = Effect.gen(function* () {
         // parent's branch when it still points at the parent's commit.
         const branch = parent.thread.branch;
         const branchAtBase =
+          !isLead &&
           branch !== null &&
           (yield* gitDriver
             .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
@@ -3395,6 +3447,7 @@ const make = Effect.gen(function* () {
         workspaceStrategy = {
           type: "worktree",
           baseRef: branchAtBase ? branch : base.commitSha,
+          ...(isLead ? { verifyBaseCommit: true } : {}),
           startFromOrigin: false,
         };
       }
@@ -3415,7 +3468,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: taskPrompt(input),
+              task: taskPrompt(input, parent.thread.teamleadRole),
               ...(title === undefined ? {} : { title }),
               modelSelection: target.modelSelection,
               runtimeMode,

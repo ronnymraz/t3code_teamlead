@@ -1,4 +1,4 @@
-import type { AgentFeedbackMode } from "@t3tools/contracts";
+import type { AgentFeedbackMode, OrchestrationV2AppThread } from "@t3tools/contracts";
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
@@ -33,6 +33,7 @@ const toolInstructions = (tools: T3CodeToolAvailability): string =>
     .join("\n\n");
 
 export interface CodexRuntimeInfo {
+  readonly teamleadRole?: OrchestrationV2AppThread["teamleadRole"];
   readonly agentFeedback?: AgentFeedbackMode;
   readonly model: string;
   readonly modelName?: string | undefined;
@@ -50,6 +51,7 @@ export function buildCodexAdditionalContext(
   return {
     ...Object.fromEntries(
       t3CodeOrchestrationSections(availability.nativeSubagents, {
+        teamleadRole: runtime.teamleadRole,
         themeRouting: true,
         widgetRouting: availability.homeWidgets === true,
       }).map((section, index) => [
