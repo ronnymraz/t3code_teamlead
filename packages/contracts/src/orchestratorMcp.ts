@@ -284,6 +284,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   ),
   link: Schema.optional(Schema.String),
   childRunId: Schema.NullOr(RunId),
+  branchProvenance: Schema.optional(Schema.String),
   childNodeId: NodeId,
   status: OrchestratorMcpDelegatedTaskStatus.annotate({
     description:
@@ -547,6 +548,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   titleRegeneration: Schema.NullOr(ThreadTitleRegeneration),
   lastTitleRegeneration: Schema.optional(Schema.NullOr(LastThreadTitleRegeneration)),
   branch: Schema.NullOr(Schema.String),
+  branchProvenance: Schema.optional(Schema.String),
   worktreePath: Schema.NullOr(Schema.String),
   parentThreadId: Schema.NullOr(ThreadId),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),

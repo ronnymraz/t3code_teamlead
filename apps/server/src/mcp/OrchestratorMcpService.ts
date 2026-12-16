@@ -1172,6 +1172,19 @@ function threadDetailPullRequests(
   return summary;
 }
 
+function workerBranchProvenance(runs: ReadonlyArray<OrchestrationV2Run>) {
+  // Only Teamlead pins the initial worktree. Its generated name can change before the worker starts.
+  const preparation = runs[0]?.workspacePreparation;
+  return preparation?.type === "worktree" &&
+    preparation.verifyBaseCommit &&
+    preparation.branch === undefined
+    ? {
+        branchProvenance:
+          "T3 creates the worker's initial branch and may rename it during setup. The worker does not create it.",
+      }
+    : {};
+}
+
 function threadDetail(
   scope: McpInvocationScope,
   projection: Pick<
@@ -1220,6 +1233,7 @@ function threadDetail(
           },
         }),
     branch: projection.thread.branch,
+    ...workerBranchProvenance(projection.runs),
     worktreePath: projection.thread.worktreePath,
     parentThreadId: projection.thread.lineage.parentThreadId,
     relationshipToParent: projection.thread.lineage.relationshipToParent,
@@ -2279,6 +2293,7 @@ const make = Effect.gen(function* () {
         childControls.thread.title,
       ),
       childRunId: childRun?.id ?? null,
+      ...workerBranchProvenance(childControls.runs),
       childNodeId: task.id,
       status,
       workState,

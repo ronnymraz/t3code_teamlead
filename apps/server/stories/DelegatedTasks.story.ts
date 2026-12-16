@@ -157,6 +157,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
           expectedBaseSha: undefined,
         });
         if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
+        assert.notProperty(worker, "branchProvenance");
         const child = yield* preparedChild(worker.childThreadId);
         assert.equal(child.runs[0]?.status, "starting");
         assert.deepEqual(child.runs[0]?.workspacePreparation, {
@@ -225,6 +226,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         startFromOrigin: false,
       });
       const cwd = child.thread.worktreePath;
+      assert.equal(
+        worker.branchProvenance,
+        "T3 creates the worker's initial branch and may rename it during setup. The worker does not create it.",
+      );
+      const detail = yield* service.readThread(scope, { threadId: childThreadId });
+      assert.equal(detail.thread.branch, child.thread.branch);
+      assert.equal(detail.thread.branchProvenance, worker.branchProvenance);
       if (cwd === null) return assert.fail("Missing worker worktree");
       assert.notEqual(cwd, workspaceRoot);
       assert.equal(yield* head(cwd), expectedBaseSha);
