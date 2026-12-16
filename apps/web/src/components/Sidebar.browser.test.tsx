@@ -1441,6 +1441,61 @@ describe("sidebar thread card layout", () => {
     expect(leadRow.querySelector('[role="img"][aria-label="Teamlead lead"]')).not.toBeNull();
     expect(namedRow.querySelector('[data-testid="teamlead-label"]')).toBeNull();
   });
+
+  it("shows New Teamlead in the header only when the project's server runs leads", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    const proj = project("t3code");
+    const handleNewThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
+      defaultProjectFallbackReady: true,
+      handleNewThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    const renderWith = (teamleadLeadThreads: boolean | undefined) => {
+      vi.mocked(useServerConfigs).mockReturnValue(
+        new Map([
+          [
+            proj.environmentId,
+            {
+              environment: { environmentId: proj.environmentId },
+              ...(teamleadLeadThreads === undefined ? {} : { teamleadLeadThreads }),
+            } as never,
+          ],
+        ]),
+      );
+      return render(
+        <SidebarProvider>
+          <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </div>
+        </SidebarProvider>,
+      );
+    };
+
+    {
+      await using older = await renderWith(undefined);
+      await expect.element(older.getByRole("button", { name: "New thread" })).toBeVisible();
+      expect(older.container.querySelector('[aria-label="New Teamlead"]')).toBeNull();
+    }
+
+    await using screen = await renderWith(true);
+    await screen.getByRole("button", { name: "New Teamlead" }).click();
+    expect(handleNewThread).toHaveBeenCalledWith(
+      { environmentId: proj.environmentId, projectId: proj.id },
+      { teamleadRole: "lead" },
+    );
+  });
 });
 
 describe("sidebar thread group collapse", () => {
