@@ -4954,24 +4954,35 @@ composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.
 let unwatchDraftTerminals: (() => void) | null = null;
 const watchUnmappedDraftTerminals = (state: ComposerDraftStoreState) => {
   const mapped = new Set(Object.values(state.logicalProjectDraftThreadKeyByLogicalProjectKey));
-  const watchedThreadKeys = Object.entries(state.draftThreadsByThreadKey).flatMap(
-    ([draftKey, draftThread]) =>
-      mapped.has(draftKey) || isDraftThreadPromoting(draftThread)
-        ? []
-        : [scopedThreadKey(scopeThreadRef(draftThread.environmentId, draftThread.threadId))],
+  const watched = Object.entries(state.draftThreadsByThreadKey).flatMap(([draftKey, draftThread]) =>
+    mapped.has(draftKey) || isDraftThreadPromoting(draftThread)
+      ? []
+      : [
+          {
+            draftKey,
+            threadKey: scopedThreadKey(
+              scopeThreadRef(draftThread.environmentId, draftThread.threadId),
+            ),
+          },
+        ],
   );
   unwatchDraftTerminals?.();
   unwatchDraftTerminals =
-    watchedThreadKeys.length === 0
+    watched.length === 0
       ? null
       : useTerminalUiStateStore.subscribe((next, previous) => {
           const nextTerminals = next.terminalUiStateByThreadKey;
           const previousTerminals = previous.terminalUiStateByThreadKey;
           if (
             nextTerminals === previousTerminals ||
-            watchedThreadKeys.every(
-              (key) =>
-                (nextTerminals[key] === undefined) === (previousTerminals[key] === undefined),
+            watched.every(
+              ({ draftKey, threadKey }) =>
+                (nextTerminals[threadKey] === undefined) ===
+                  (previousTerminals[threadKey] === undefined) ||
+                // Content already keeps this draft.
+                composerDraftHasUserContent(
+                  composerDraftStore.getState().draftsByThreadKey[draftKey],
+                ),
             )
           )
             return;

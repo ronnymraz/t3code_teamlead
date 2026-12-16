@@ -1161,6 +1161,22 @@ describe("composerDraftStore project draft thread mapping", () => {
         .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("unrelated")), true);
       await vi.advanceTimersByTimeAsync(300);
       expect(composerWriteCount()).toBe(writesBefore);
+      // Nor does one on an unmapped draft whose text already keeps it.
+      const populatedDraftId = DraftId.make("draft-populated-unmapped");
+      const populatedThreadId = ThreadId.make("thread-populated-unmapped");
+      drafts.getState().setLogicalProjectDraftThreadId(logicalKey, projectRef, populatedDraftId, {
+        threadId: populatedThreadId,
+        teamleadRole: "lead",
+      });
+      drafts.getState().setPrompt(populatedDraftId, "kept by its text");
+      drafts.getState().removeDraftTeamleadRole(populatedDraftId);
+      await vi.advanceTimersByTimeAsync(300);
+      const writesBeforePopulated = composerWriteCount();
+      terminals
+        .getState()
+        .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, populatedThreadId), true);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(composerWriteCount()).toBe(writesBeforePopulated);
       terminals
         .getState()
         .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, otherThreadId), true);
@@ -1168,7 +1184,7 @@ describe("composerDraftStore project draft thread mapping", () => {
       vi.resetModules();
       const reloadedDrafts = (await import("./composerDraftStore")).useComposerDraftStore;
       expect(Object.keys(reloadedDrafts.getState().draftThreadsByThreadKey).toSorted()).toEqual(
-        [draftId, otherDraftId].toSorted(),
+        [draftId, otherDraftId, populatedDraftId].toSorted(),
       );
     } finally {
       vi.useRealTimers();
