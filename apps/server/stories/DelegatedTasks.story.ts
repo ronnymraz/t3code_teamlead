@@ -21,8 +21,10 @@ import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/Code
 import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunch from "../src/orchestration-v2/ThreadLaunchService.ts";
 import * as ProjectService from "../src/project/ProjectService.ts";
 import * as ProviderRegistryMock from "../src/provider/testUtils/providerRegistryMock.ts";
+import * as TextGeneration from "../src/textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
@@ -35,7 +37,16 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
     const model = "test-model";
+    let branchNumber = 0;
     const layer = OrchestratorMcpService.layer.pipe(
+      Layer.provideMerge(
+        Layer.fresh(ThreadLaunch.layer).pipe(
+          Layer.updateService(TextGeneration.TextGeneration, (service) => ({
+            ...service,
+            generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
+          })),
+        ),
+      ),
       Layer.provideMerge(
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
@@ -228,6 +239,11 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       if (cwd === null) return assert.fail("Missing worker worktree");
       assert.notEqual(cwd, workspaceRoot);
       assert.equal(yield* head(cwd), expectedBaseSha);
+      assert.match(child.thread.branch ?? "", /^t3\/worker-\d+$/);
+      assert.equal(
+        (yield* run("-C", cwd, "branch", "--show-current")).stdout.trim(),
+        child.thread.branch,
+      );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
       if (sibling) {
         if (sibling.childThreadId === null) return assert.fail("Missing sibling worker");
