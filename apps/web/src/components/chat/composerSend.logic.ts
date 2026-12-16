@@ -119,6 +119,13 @@ export function multipleModelSendBlock(input: {
   return null;
 }
 
+/** False only for a loaded config from a server that would drop a lead's role. */
+export function serverAcceptsTeamleadRole(
+  config: { readonly teamleadLeadThreads?: boolean } | null,
+): boolean {
+  return config === null || config.teamleadLeadThreads === true;
+}
+
 /** Why a lead draft cannot be sent as it stands, or null when it can. */
 export function teamleadDraftSendBlock(input: {
   readonly serverSupportsLeads: boolean;

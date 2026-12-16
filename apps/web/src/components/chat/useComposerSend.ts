@@ -119,6 +119,7 @@ import {
   composerDraftContentChanged,
   loadBalancingSendWarning,
   multipleModelSendBlock,
+  serverAcceptsTeamleadRole,
   teamleadDraftSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
@@ -843,9 +844,10 @@ export function useComposerSend(input: ComposerSendInput) {
       sendsTeamleadRole === undefined
         ? null
         : teamleadDraftSendBlock({
-            serverSupportsLeads:
-              readEnvironmentPresentation(activeThread.environmentId)?.serverConfig
-                ?.teamleadLeadThreads === true,
+            // Unknown until the config loads; client-runtime checks it before launching.
+            serverSupportsLeads: serverAcceptsTeamleadRole(
+              readEnvironmentPresentation(activeThread.environmentId)?.serverConfig ?? null,
+            ),
             multipleModels: multipleModelSelections !== null,
           });
     if (teamleadBlock !== null) {

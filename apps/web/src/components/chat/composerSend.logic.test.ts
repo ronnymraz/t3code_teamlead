@@ -7,6 +7,7 @@ import {
   composerDraftContentChanged,
   environmentsReadingEveryThread,
   multipleModelSendBlock,
+  serverAcceptsTeamleadRole,
   teamleadDraftSendBlock,
 } from "./composerSend.logic";
 import { teamleadDraftBannerItem } from "./ComposerTeamleadDraft";
@@ -79,6 +80,12 @@ describe("teamleadDraftSendBlock", () => {
     expect(teamleadDraftSendBlock({ serverSupportsLeads: true, multipleModels: true })).toBe(
       "multiple-models",
     );
+  });
+
+  it("treats only a loaded config without leads as a server that would drop the role", () => {
+    expect(serverAcceptsTeamleadRole(null)).toBe(true);
+    expect(serverAcceptsTeamleadRole({ teamleadLeadThreads: true })).toBe(true);
+    expect(serverAcceptsTeamleadRole({})).toBe(false);
   });
 
   it("explains the lead draft before its first send, with a way to remove the role", () => {

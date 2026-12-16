@@ -75,6 +75,7 @@ import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
 import { teamleadDraftBannerItem } from "./chat/ComposerTeamleadDraft";
+import { serverAcceptsTeamleadRole } from "./chat/composerSend.logic";
 import { heldComposerSendBannerItem } from "./chat/ComposerHeldSendBanner";
 import { armFreshSession, disarmFreshSession, useFreshSessionArmed } from "./chat/freshSessionArms";
 import {
@@ -3197,7 +3198,10 @@ export default function ChatView(props: ChatViewProps) {
         ? [
             teamleadDraftBannerItem(
               {
-                serverSupportsLeads: activeEnvironment?.serverConfig?.teamleadLeadThreads === true,
+                // Unknown until the config loads; the launch itself checks it then.
+                serverSupportsLeads: serverAcceptsTeamleadRole(
+                  activeEnvironment?.serverConfig ?? null,
+                ),
                 isGitRepo: knownIsGitRepo,
                 environmentLabel: activeEnvironment?.label ?? "",
                 onRemove: () => useComposerDraftStore.getState().removeDraftTeamleadRole(draftId),
