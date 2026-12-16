@@ -16560,11 +16560,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* Ref.get(interruptEffects),
           ({ threadId, request }) =>
             request.type === "provider-turn.interrupt" && request.subagent === undefined
-              ? effectOutbox
-                  .hasUnsettledTurnInterrupt(threadId, request)
-                  .pipe(Effect.map((pending) => !pending))
+              ? effectOutbox.hasUnsettledTurnInterrupt(threadId, request).pipe(
+                  // A duplicate interrupt is safer than losing Stop to a failed lookup.
+                  Effect.orElseSucceed(() => false),
+                  Effect.map((pending) => !pending),
+                )
               : Effect.succeed(true),
-        ).pipe(mapDispatchError(command));
+        );
         yield* Ref.update(events, (existing) => [...existing, ...written]);
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
         yield* cancelIdleOrphans({ command, events, projection });
