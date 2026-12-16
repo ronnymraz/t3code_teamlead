@@ -405,6 +405,7 @@ const layerStartupDependencies = (options: {
             )),
         checkWorktreeBase: () => Effect.void,
         isNonGitProject: () => Effect.succeed(false),
+        committedInitialMessage: () => Effect.succeedNone,
         childWorktreeRepositories: () => Effect.undefined,
         resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
         retryPreparation: () =>

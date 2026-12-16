@@ -114,6 +114,13 @@ export const OrchestrationV2CreationSource = Schema.Literals([
 export type OrchestrationV2CreationSource = typeof OrchestrationV2CreationSource.Type;
 
 export const OrchestrationV2ThreadHistoryOrigin = Schema.Literals(["native", "v1_import"]);
+
+/**
+ * Set only when a person starts a new top-level thread as a Teamlead lead. Absent means a
+ * standard thread. Forks, side chats, imports and delegated children never inherit it.
+ */
+export const OrchestrationV2TeamleadRole = Schema.Literal("lead");
+export type OrchestrationV2TeamleadRole = typeof OrchestrationV2TeamleadRole.Type;
 export type OrchestrationV2ThreadHistoryOrigin = typeof OrchestrationV2ThreadHistoryOrigin.Type;
 
 const OrchestrationV2CreationFields = {
@@ -615,6 +622,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
+  teamleadRole: Schema.optional(OrchestrationV2TeamleadRole),
   /** Local branches from a previous move. The original child threads stay on the source. */
   movedSubagentBranches: Schema.optional(Schema.Array(GitRefName)),
   lineage: OrchestrationV2AppThreadLineage,
@@ -2716,6 +2724,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
+  teamleadRole: Schema.optional(OrchestrationV2TeamleadRole),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2814,6 +2823,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   delegatedFrom: OrchestrationV2ThreadShell.fields.delegatedFrom,
   workflowRun: OrchestrationV2ThreadShell.fields.workflowRun,
   handoff: OrchestrationV2ThreadShell.fields.handoff,
+  teamleadRole: OrchestrationV2ThreadShell.fields.teamleadRole,
   latestRunId: Schema.optionalKey(OrchestrationV2ThreadShell.fields.latestRunId),
   latestRunRequestedAt: OrchestrationV2ThreadShell.fields.latestRunRequestedAt,
   latestRunStartedAt: OrchestrationV2ThreadShell.fields.latestRunStartedAt,
@@ -3544,6 +3554,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only a person's `launchThread` sets this; a client's thread.create never carries one. */
+    teamleadRole: Schema.optional(OrchestrationV2TeamleadRole),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -4507,6 +4519,12 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   ]),
   /** The group a new thread starts in. Ignored for an existing thread or while Thread groups is off. */
   group: Schema.optional(ThreadGroup),
+  /**
+   * Starts a new thread as a Teamlead lead. Only for a new thread from a person's web or mobile
+   * client on a provider that can use T3 tools; servers that do not advertise
+   * `ServerConfig.teamleadLeadThreads` drop it.
+   */
+  teamleadRole: Schema.optional(OrchestrationV2TeamleadRole),
   initialMessage: Schema.optional(
     Schema.Struct({
       messageId: Schema.optional(MessageId),
