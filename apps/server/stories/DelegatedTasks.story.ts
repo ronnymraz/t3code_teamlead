@@ -325,6 +325,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
   },
 );
 
+// The server schedules background timers from startup. Give delegation a later timestamp
+// than the parent turn without waiting for wall time or firing idle timeouts.
+const runningParent = (parent: ThreadId, prompt: string) => [
+  ...Story.runningTurn(parent, prompt),
+  Story.advance("1 second"),
+];
+
 describe("Spec: Delegated Completion Delivery", () => {
   const story = Story.make({ name: "delegated-completion" });
 
@@ -332,7 +339,7 @@ describe("Spec: Delegated Completion Delivery", () => {
     const parent = Thread.ref("steer-parent");
     const child = Thread.ref("steer-child");
     return story(
-      Story.runningTurn(parent, "delegate a review"),
+      runningParent(parent, "delegate a review"),
       Story.when(Thread.delegate(parent, "review diff", { as: child, completionWake: "always" })),
       Story.turnStarts(child),
       Story.emit(Provider.turnCompleted(parent)),
@@ -365,7 +372,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const parent = Thread.ref("wake-parent");
       const child = Thread.ref("wake-child");
       return story(
-        Story.runningTurn(parent, "delegate a review"),
+        runningParent(parent, "delegate a review"),
         Story.when(Thread.delegate(parent, "review diff", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /review diff/),
 
@@ -397,7 +404,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const first = Thread.ref("batch-first");
       const second = Thread.ref("batch-second");
       return story(
-        Story.runningTurn(parent, "spawn two workers"),
+        runningParent(parent, "spawn two workers"),
         Story.when(Thread.delegate(parent, "worker one", { as: first, completionWake: "always" })),
         Story.turnStarts(first, /worker one/),
 
@@ -445,7 +452,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const parent = Thread.ref("idempotent-parent");
       const child = Thread.ref("idempotent-child");
       return story(
-        Story.runningTurn(parent, "start task"),
+        runningParent(parent, "start task"),
         Story.when(Thread.delegate(parent, "child job", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /child job/),
         Story.emit(Provider.turnCompleted(parent)),
@@ -480,7 +487,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       const round1 = Thread.ref("interrupt-wake-round1");
       const round2 = Thread.ref("interrupt-wake-round2");
       return story(
-        Story.runningTurn(parent, "kick off round 1"),
+        runningParent(parent, "kick off round 1"),
         Story.when(Thread.delegate(parent, "round 1", { as: round1, completionWake: "always" })),
         Story.turnStarts(round1, /round 1/),
         Story.emit(Provider.turnCompleted(parent)),
@@ -519,7 +526,7 @@ describe("Spec: Delegated Completion Delivery", () => {
     const parent = Thread.ref("self-queued-parent");
     const child = Thread.ref("self-queued-child");
     return story(
-      Story.runningTurn(parent, "delegate multi-step child"),
+      runningParent(parent, "delegate multi-step child"),
       Story.when(Thread.delegate(parent, "step 1", { as: child, completionWake: "always" })),
       Story.turnStarts(child, /step 1/),
       Story.emit(Provider.turnCompleted(parent)),
@@ -559,6 +566,7 @@ describe("Spec: Teamlead workers", () => {
   const delegate = [
     Story.when(Thread.create(lead, { teamleadRole: "lead" }), Thread.send(lead, "delegate")),
     Story.turnStarts(lead),
+    Story.advance("1 second"),
     Story.when(Thread.delegate(lead, "first task", { as: worker })),
   ];
   const startTeam = [...delegate, Story.turnStarts(worker)];
@@ -727,6 +735,7 @@ describe("Spec: Teamlead workers", () => {
         Story.when(Thread.create(lead, { teamleadRole: "lead", branch: "team", worktreePath })),
         Story.when(Thread.send(lead, "delegate")),
         Story.turnStarts(lead),
+        Story.advance("1 second"),
         Story.when(Thread.delegate(lead, "first task", { as: worker })),
         Story.turnStarts(worker),
         Story.emit(Provider.assistantMessage(worker, "WORK_IN_PROGRESS")),
@@ -817,7 +826,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       const parent = Thread.ref("hold-child-parent");
       const child = Thread.ref("hold-child-worker");
       return autoContinueStory(
-        Story.runningTurn(parent, "delegate resilient worker"),
+        runningParent(parent, "delegate resilient worker"),
         Story.when(Thread.delegate(parent, "deep audit", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /deep audit/),
         Story.emit(Provider.turnCompleted(parent)),
@@ -843,7 +852,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     const parent = Thread.ref("no-cont-child-parent");
     const child = Thread.ref("no-cont-child-worker");
     return noContinueStory(
-      Story.runningTurn(parent, "delegate worker"),
+      runningParent(parent, "delegate worker"),
       Story.when(Thread.delegate(parent, "work", { as: child, completionWake: "always" })),
       Story.turnStarts(child, /work/),
       Story.emit(Provider.turnCompleted(parent)),
@@ -864,7 +873,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       const parent = Thread.ref("stop-race-parent");
       const child = Thread.ref("stop-race-child");
       return noContinueStory(
-        Story.runningTurn(parent, "Delegate the work"),
+        runningParent(parent, "Delegate the work"),
         Story.when(Thread.delegate(parent, "Do the work", { as: child, completionWake: "always" })),
         Story.turnStarts(child),
         Story.emit(Provider.turnCompleted(parent)),
@@ -920,6 +929,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       Story.call(Provider.ensureThread, { threadId: parent }),
       Story.succeed(Provider.ensureThread),
       Story.turnStarts(parent, "Delegate a review"),
+      Story.advance("1 second"),
 
       Story.when(
         Thread.delegate(parent, "Review the change", { as: child, completionWake: "always" }),
