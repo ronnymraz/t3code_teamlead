@@ -61,6 +61,7 @@ describe("T3 Teamlead", () => {
   });
 
   it("replaces the ordinary delegation rules only for the lead, even without native subagents", () => {
+    assert.isBelow(new TextEncoder().encode(T3_TEAMLEAD_INSTRUCTIONS).byteLength, 4_000);
     for (const native of [true, false]) {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");
       const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
@@ -95,6 +96,7 @@ describe("T3 Teamlead", () => {
         "P1",
         "P2",
         "P3",
+        "Recovery. If a worker ends `failed` because its provider process died, it keeps its worktree, commits and history. Resume it with `t3_thread_send` to the same child instead of delegating again, track the new `taskId` and tell the user you resumed it.",
         "diff",
         "SHA",
         "closing",
