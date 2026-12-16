@@ -18,6 +18,6 @@ The lead reviews each worker's changes, commits and test results and flags anyth
 
 ## Stop or resume work
 
-Choose **Stop** in the lead thread to stop that team. Other teams keep running. Interrupting just the lead's turn from the command line leaves its workers running.
+Choose **Stop** in the lead thread to stop that team. Other teams keep running.
 
 If the lead crashes, workers running separately keep going and notify the lead when they finish. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. The lead reports the failure and resumes the work in the same worker thread.
