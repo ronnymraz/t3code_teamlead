@@ -917,6 +917,7 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
     // the statuses match.
     for (const [filter, expected] of [
       [{ latestRunLimit: 2 }, [4, 5]],
+      [{ latestRunLimit: 2, includeFirstRun: true }, [1, 4, 5]],
       [{ latestRunLimit: 2, runStatuses: ["rolled_back"] as const }, [1, 4, 5]],
       [{ includeLatestExecutedRun: true, runStatuses: ["rolled_back"] as const }, [1, 4]],
       [{ includeLatestRun: true, runStatuses: ["rolled_back"] as const }, [1, 4]],

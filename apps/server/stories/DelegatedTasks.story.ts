@@ -268,6 +268,30 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.include(brief, "branch, commit SHA");
         assert.include(brief, "Do not delegate, push, merge");
         assert.notInclude(brief, "CHANGES REQUESTED");
+
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("interrupt-worker"),
+          threadId: childThreadId,
+          runId: child.runs[0]!.id,
+        });
+        yield* service.sendToThread(scope, {
+          threadId: childThreadId,
+          message: "Resume the work.",
+        });
+        const outside = yield* service.readThread(
+          {
+            ...scope,
+            thread: undefined,
+            client: { sessionId: "reader", label: "Reader", access: "read-only" },
+          },
+          { threadId: childThreadId },
+        );
+        assert.deepEqual(
+          outside.recentRuns.map((run) => run.ordinal),
+          [2],
+        );
+        assert.equal(outside.thread.branchProvenance, worker.branchProvenance);
       }
 
       // A post-checkout hook can move HEAD even when Git was given an immutable commit.

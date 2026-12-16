@@ -1174,7 +1174,7 @@ function threadDetailPullRequests(
 
 function workerBranchProvenance(runs: ReadonlyArray<OrchestrationV2Run>) {
   // Only Teamlead pins the initial worktree. Its generated name can change before the worker starts.
-  const preparation = runs[0]?.workspacePreparation;
+  const preparation = runs[0]?.ordinal === 1 ? runs[0].workspacePreparation : undefined;
   return preparation?.type === "worktree" &&
     preparation.verifyBaseCommit &&
     preparation.branch === undefined
@@ -1810,10 +1810,13 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       return { parent, target, shell, runCount: target.runs.length } as const;
     }
-    // Long threads hold thousands of runs; the read shows only the recent and active ones.
+    // Keep the worker's original worktree preparation even when recent runs omit its first turn.
     const [records, runCount] = yield* Effect.all([
       threadManagement.getProjectThreadRecords(input, ["runs", "runtimeRequests"], {
         latestRunLimit: runLimit,
+        ...(shell.lineage.relationshipToParent === "subagent" && shell.creationSource === "mcp"
+          ? { includeFirstRun: true }
+          : {}),
         runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
         runtimeRequestStatuses: ["pending"],
       }),
