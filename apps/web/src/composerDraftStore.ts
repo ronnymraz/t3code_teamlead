@@ -4948,20 +4948,47 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
 composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
 
-// Which sessions persist depends on terminal state, so a terminal opening or closing saves
-// drafts too; otherwise a save made before the terminal opened would drop its unmapped draft.
-useTerminalUiStateStore.subscribe((next, previous) => {
-  const nextKeys = Object.keys(next.terminalUiStateByThreadKey);
-  const previousKeys = previous.terminalUiStateByThreadKey;
+// An unmapped draft persists while its thread has terminal state, so when one of those threads
+// gains or loses terminal state the drafts are saved again. Only those threads are watched, and
+// only while such a draft exists; other terminal changes do no work here.
+let unwatchDraftTerminals: (() => void) | null = null;
+const watchUnmappedDraftTerminals = (state: ComposerDraftStoreState) => {
+  const mapped = new Set(Object.values(state.logicalProjectDraftThreadKeyByLogicalProjectKey));
+  const watchedThreadKeys = Object.entries(state.draftThreadsByThreadKey).flatMap(
+    ([draftKey, draftThread]) =>
+      mapped.has(draftKey) || isDraftThreadPromoting(draftThread)
+        ? []
+        : [scopedThreadKey(scopeThreadRef(draftThread.environmentId, draftThread.threadId))],
+  );
+  unwatchDraftTerminals?.();
+  unwatchDraftTerminals =
+    watchedThreadKeys.length === 0
+      ? null
+      : useTerminalUiStateStore.subscribe((next, previous) => {
+          const nextTerminals = next.terminalUiStateByThreadKey;
+          const previousTerminals = previous.terminalUiStateByThreadKey;
+          if (
+            nextTerminals === previousTerminals ||
+            watchedThreadKeys.every(
+              (key) =>
+                (nextTerminals[key] === undefined) === (previousTerminals[key] === undefined),
+            )
+          )
+            return;
+          void composerPersistStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, {
+            state: { capturedState: composerDraftStore.getState() },
+            version: COMPOSER_DRAFT_STORAGE_VERSION,
+          });
+        });
+};
+watchUnmappedDraftTerminals(composerDraftStore.getState());
+composerDraftStore.subscribe((next, previous) => {
   if (
-    nextKeys.length === Object.keys(previousKeys).length &&
-    nextKeys.every((key) => previousKeys[key] !== undefined)
+    next.draftThreadsByThreadKey !== previous.draftThreadsByThreadKey ||
+    next.logicalProjectDraftThreadKeyByLogicalProjectKey !==
+      previous.logicalProjectDraftThreadKeyByLogicalProjectKey
   )
-    return;
-  void composerPersistStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, {
-    state: { capturedState: composerDraftStore.getState() },
-    version: COMPOSER_DRAFT_STORAGE_VERSION,
-  });
+    watchUnmappedDraftTerminals(next);
 });
 
 export const useComposerDraftStore = composerDraftStore;

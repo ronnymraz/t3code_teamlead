@@ -1136,7 +1136,11 @@ describe("composerDraftStore project draft thread mapping", () => {
     );
 
     // From saved bytes: the former lead's terminal opens only after its last draft save.
-    vi.stubGlobal("localStorage", createMemoryStorage());
+    const savedBytes = createMemoryStorage();
+    vi.stubGlobal("localStorage", savedBytes);
+    const composerWrites = vi.spyOn(savedBytes, "setItem");
+    const composerWriteCount = () =>
+      composerWrites.mock.calls.filter(([key]) => key === COMPOSER_DRAFT_STORAGE_KEY).length;
     vi.useFakeTimers();
     vi.resetModules();
     try {
@@ -1150,6 +1154,13 @@ describe("composerDraftStore project draft thread mapping", () => {
       terminals.getState().setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, threadId), true);
       drafts.getState().removeDraftTeamleadRole(otherDraftId);
       await vi.advanceTimersByTimeAsync(300);
+      // A terminal on any other thread writes no drafts.
+      const writesBefore = composerWriteCount();
+      terminals
+        .getState()
+        .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("unrelated")), true);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(composerWriteCount()).toBe(writesBefore);
       terminals
         .getState()
         .setTerminalOpen(scopeThreadRef(TEST_ENVIRONMENT_ID, otherThreadId), true);
