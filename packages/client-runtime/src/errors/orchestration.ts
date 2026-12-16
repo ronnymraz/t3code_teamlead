@@ -4,6 +4,8 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
+import { MarkedText } from "./translatable.ts";
+
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
 const isOrchestrationV2ThreadLaunchError = Schema.is(OrchestrationV2ThreadLaunchError);
 
@@ -22,3 +24,13 @@ export function wasBootstrapThreadNotCreated(error: unknown): boolean {
 export function wasLaunchThreadIdTaken(error: unknown): boolean {
   return isOrchestrationV2ThreadLaunchError(error) && error.threadIdTaken === true;
 }
+
+/** The client refused to send a lead launch to a server that would drop its role. */
+export class TeamleadLeadThreadsUnsupportedError extends Schema.TaggedError<TeamleadLeadThreadsUnsupportedError>()(
+  "TeamleadLeadThreadsUnsupportedError",
+  {
+    environmentId: Schema.String,
+    message: Schema.String,
+    i18nMessage: Schema.optionalKey(MarkedText),
+  },
+) {}

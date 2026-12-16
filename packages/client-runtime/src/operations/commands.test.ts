@@ -43,6 +43,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { isLostTransportCause } from "../rpc/client.ts";
+import { TeamleadLeadThreadsUnsupportedError } from "../errors/orchestration.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
@@ -84,6 +85,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projectionRequests?: ThreadId[];
   readonly projectionInputs?: OrchestrationV2GetThreadProjectionInput[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseTeamleadLeadThreads?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -135,6 +137,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
         },
       },
+      ...(input.advertiseTeamleadLeadThreads === true ? { teamleadLeadThreads: true } : {}),
     } as never),
     subscribeServerConfig: (input = {}) => client.subscribeServerConfig(input),
     ready: Effect.void,
@@ -298,6 +301,72 @@ describe("V2 environment commands", () => {
           branch: "feature",
         },
       });
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("launches a lead only on a server that keeps the role", () =>
+    Effect.gen(function* () {
+      const launchWith = Effect.fn("TestEnvironmentCommands.launchWith")(function* (
+        teamleadRole: "lead" | undefined,
+        advertiseTeamleadLeadThreads: boolean,
+      ) {
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands: [],
+          projects: [],
+          launches,
+          advertiseTeamleadLeadThreads,
+        });
+        const exit = yield* startThreadTurn({
+          commandId: CommandId.make("launch-lead"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("message-lead"),
+            role: "user",
+            text: "Plan two tasks",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId: ProjectId.make("project-1"),
+              title: "Thread",
+              modelSelection: v2Projection.thread.modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-06-20T00:00:00.000Z",
+              ...(teamleadRole === undefined ? {} : { teamleadRole }),
+            },
+          },
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.exit,
+        );
+        return { exit, launches };
+      });
+
+      const lead = yield* launchWith("lead", true);
+      assert.isTrue(Exit.isSuccess(lead.exit));
+      expect(lead.launches[0]?.teamleadRole).toBe("lead");
+
+      const standard = yield* launchWith(undefined, true);
+      assert.isTrue(Exit.isSuccess(standard.exit));
+      expect(standard.launches[0]).not.toHaveProperty("teamleadRole");
+
+      // An older server would drop the role and start an ordinary agent, so nothing is sent.
+      const olderServer = yield* launchWith("lead", false);
+      expect(olderServer.launches).toEqual([]);
+      assert.isTrue(Exit.isFailure(olderServer.exit));
+      const error = Exit.isFailure(olderServer.exit)
+        ? Cause.squash(olderServer.exit.cause)
+        : undefined;
+      assert.instanceOf(error, TeamleadLeadThreadsUnsupportedError);
+      expect(error.message).toBe(
+        "T3 Code on Test environment is too old to start a Teamlead lead. Update it, then send again.",
+      );
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

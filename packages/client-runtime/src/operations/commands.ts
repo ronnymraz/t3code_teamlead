@@ -1,5 +1,6 @@
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
+import { TeamleadLeadThreadsUnsupportedError } from "../errors/orchestration.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import {
   type ThreadLinkedPullRequest,
@@ -16,6 +17,7 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
   type OrchestrationV2GetThreadProjectionInput,
+  type OrchestrationV2TeamleadRole,
   type PlanId,
   type ProjectId,
   type ProjectIconOverride,
@@ -197,6 +199,8 @@ interface StartThreadBootstrap {
     readonly createdAt: string;
     /** The group the new thread starts in. */
     readonly group?: ThreadGroup;
+    /** Starts the thread as a Teamlead lead. Refused, never dropped, by a server without leads. */
+    readonly teamleadRole?: OrchestrationV2TeamleadRole;
   };
   /**
    * Avoids a round trip to fetch thread metadata when preparing a worktree for a loaded thread.
@@ -873,6 +877,19 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
   });
 });
 
+// An older server decodes `teamleadRole` away and would start an ordinary thread.
+const requireTeamleadLeadThreads = Effect.gen(function* () {
+  const config = yield* getInitialServerConfig();
+  if (config.teamleadLeadThreads === true) return;
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  return yield* new TeamleadLeadThreadsUnsupportedError({
+    environmentId: supervisor.target.environmentId,
+    ...translatableMessage(
+      msg`T3 Code on ${{ host: supervisor.target.label }} is too old to start a Teamlead lead. Update it, then send again.`,
+    ),
+  });
+});
+
 // Servers without native resume dispatch command.text verbatim; newer ones clear
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
@@ -932,7 +949,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
-    const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+    const launchRequest = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
@@ -945,6 +962,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       interactionMode: input.interactionMode,
       workspaceStrategy,
       ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
+      ...(bootstrap?.teamleadRole === undefined ? {} : { teamleadRole: bootstrap.teamleadRole }),
       initialMessage: {
         messageId: input.message.messageId,
         text: input.message.text,
@@ -952,6 +970,11 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         attachments,
       },
     });
+    // Checked on every attempt: a resend can reach a different server after a reconnect.
+    const launch =
+      bootstrap?.teamleadRole === undefined
+        ? launchRequest
+        : requireTeamleadLeadThreads.pipe(Effect.andThen(launchRequest));
     return yield* resend ? resendAfterSocketLoss(launch, maxResends) : launch;
   }
 
