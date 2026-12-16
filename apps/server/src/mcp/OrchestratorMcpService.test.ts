@@ -1666,6 +1666,20 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     thread: { title: "Child" },
   });
 
+  it.effect("keeps the remote delegation error when the calling thread is gone", () =>
+    Effect.gen(function* () {
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const error = yield* service
+        .delegateTask(scope, {
+          task: "Review the change.",
+          target: { environmentId: EnvironmentId.make("remote") },
+        })
+        .pipe(Effect.flip);
+      assert.equal(error.code, "thread_not_found");
+      assert.equal(error.message, "The calling thread was not found.");
+    }).pipe(Effect.provide(layerOrchestratorMcp())),
+  );
+
   it.effect("rejects unmanaged Teamlead workers before local or remote dispatch", () =>
     Effect.gen(function* () {
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;

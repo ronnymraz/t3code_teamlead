@@ -3262,13 +3262,20 @@ const make = Effect.gen(function* () {
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
-      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-      const isLead = parent.thread.teamleadRole === "lead";
       const title = firstLineTitle(input.title);
       const environmentId =
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
+      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task").pipe(
+        // RemoteDelegation has always reported a failed caller read as thread_not_found.
+        Effect.mapError((error) =>
+          environmentId !== undefined && error.code === "orchestration_error"
+            ? failure("thread_not_found", "The calling thread was not found.")
+            : error,
+        ),
+      );
+      const isLead = parent.thread.teamleadRole === "lead";
       if (isLead) {
         if (environmentId !== undefined) {
           return yield* failure(
