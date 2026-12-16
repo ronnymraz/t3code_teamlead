@@ -990,8 +990,10 @@ export const layer: Layer.Layer<
       const deliveredAttemptIds = new Set(
         projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
       );
-      const slashCommandMessageIds = new Set(
-        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
+      const slashCommands = new Map(
+        projection.messages
+          .filter(isSlashCommandMessage)
+          .map((message) => [message.id, message.text]),
       );
       let deliveredRuns: ReadonlySet<RunId> | undefined;
       const deliveredRunIds = () =>
@@ -1041,9 +1043,7 @@ export const layer: Layer.Layer<
       const deferredRewoundHandoff =
         isRewoundBoundaryHandoff &&
         firstHandoff.delivery === undefined &&
-        keptAcceptedAfterFirstHandoff.every((source) =>
-          slashCommandMessageIds.has(source.userMessageId),
-        )
+        keptAcceptedAfterFirstHandoff.every((source) => slashCommands.has(source.userMessageId))
           ? firstHandoff
           : undefined;
       const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
@@ -1073,7 +1073,7 @@ export const layer: Layer.Layer<
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
                     // Slash command turns defer history to the next turn.
-                    slashCommandMessageIds.has(source.userMessageId))),
+                    slashCommands.has(source.userMessageId))),
             )));
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
@@ -2807,6 +2807,25 @@ export const layer: Layer.Layer<
         legacyInputRunIds,
         budget,
       } = handoffContext;
+      // A cold start has lost the adapter's delivery flags. Only accepted turns in this
+      // native conversation since its last successful compact can still carry instructions.
+      const nativeLeadHistory =
+        (): ProviderAdapter.ProviderAdapterTurnInput["nativeLeadHistory"] => {
+          if (projection.thread.teamleadRole !== "lead") return undefined;
+          let commands = false;
+          for (let index = projection.runs.length - 1; index >= 0; index--) {
+            const previous = projection.runs[index]!;
+            if (previous.status === "rolled_back" || !nativeInputRunIds.has(previous.id)) continue;
+            const command = slashCommands.get(previous.userMessageId);
+            if (command === undefined) return "prompt";
+            if (/^\/(?:compact|compress)(?:\s|$)/iu.test(command.trimStart())) {
+              if (previous.status === "completed") break;
+            } else {
+              commands = true;
+            }
+          }
+          return commands ? "commands" : "empty";
+        };
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       const sideChatHandoffForThread = (targetThread: OrchestrationV2ProviderThread) => {
         if (run.freshContext === true) return undefined;
@@ -3344,7 +3363,13 @@ export const layer: Layer.Layer<
             deliveredItemIds: freshContext.deliveredItemIds,
             retryHandoff: yield* prepareRetryHandoff(freshContext),
           };
-          yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
+          yield* startWithHandoffs({
+            ...turnInput,
+            ...(turnInput.nativeLeadHistory === undefined
+              ? {}
+              : { nativeLeadHistory: "empty" as const }),
+            providerThread: recoveredThread,
+          });
           return recoveredThread;
         },
         Effect.mapError((cause) =>
@@ -3391,6 +3416,7 @@ export const layer: Layer.Layer<
         ),
         providerTurnOrdinal: nextProviderTurnOrdinal(projection, providerThread.id, attempt.id),
         resume: manualResume && unsentResumeMessage === undefined,
+        nativeLeadHistory: nativeLeadHistory(),
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||
           (legacyInputRunIds.size > 0 &&

@@ -74,6 +74,29 @@ describe("Spec: Provider turn startup", () => {
     },
   );
 
+  it.effect("tells a resumed provider which prompts the lead history still contains", () => {
+    const thread = Thread.ref("lead-commands");
+    const send = (text: string, nativeLeadHistory: "empty" | "commands" | "prompt") => [
+      Story.when(Thread.send(thread, text)),
+      Story.call(Provider.startTurn, { threadId: thread, text, nativeLeadHistory }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnCompleted(thread)),
+    ];
+    return story(
+      Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+      send("/skill", "empty"),
+      send("Plan work", "commands"),
+      send("Confirmed", "prompt"),
+      Story.when(Thread.send(thread, "/compact")),
+      Story.call(Provider.compactThread, { threadId: thread }),
+      Story.succeed(Provider.compactThread),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnCompleted(thread)),
+      send("Review results", "empty"),
+    );
+  });
+
   it.effect(
     "forks a lead from visible history so the native session cannot pass on the role",
     () => {

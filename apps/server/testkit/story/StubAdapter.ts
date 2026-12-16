@@ -222,6 +222,7 @@ export const make = (input: {
         startTurn: Effect.fn("Story.StubAdapter.startTurn")(function* (turn) {
           const startedAt = yield* DateTime.now;
           yield* calls.suspend("startTurn", {
+            nativeLeadHistory: turn.nativeLeadHistory,
             orchestration: t3CodeOrchestrationSections(true, turn.appThread),
             ...base,
             threadId: turn.threadId,

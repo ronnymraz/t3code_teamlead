@@ -40,6 +40,7 @@ interface ResumeTurnCallView extends CallViewBase {
 }
 
 export interface StartTurnCallView extends CallViewBase {
+  readonly nativeLeadHistory: ProviderAdapter.ProviderAdapterTurnInput["nativeLeadHistory"];
   readonly orchestration: ReadonlyArray<string>;
   readonly runId: RunId;
   readonly messageId: MessageId;

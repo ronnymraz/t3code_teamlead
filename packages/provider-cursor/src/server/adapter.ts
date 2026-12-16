@@ -3000,7 +3000,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               known?.agent === agent.nativeThreadId
                 ? known
                 : {
-                    orchestration: turnInput.nativeThreadHasTurns ?? turnInput.runOrdinal > 1,
+                    orchestration:
+                      turnInput.nativeLeadHistory === undefined
+                        ? (turnInput.nativeThreadHasTurns ?? turnInput.runOrdinal > 1)
+                        : turnInput.nativeLeadHistory !== "empty",
                     device: false,
                     browser: false,
                     backgroundWait: false,
