@@ -148,9 +148,16 @@ export const providerOptionDescriptors = (
 ): ReadonlyArray<ProviderOptionDescriptor> =>
   provider?.models.flatMap((model) => model.capabilities?.optionDescriptors ?? []) ?? [];
 
+const workerAgreement = `Teamlead worker agreement
+Work only in your assigned worktree and scope. Follow project instructions. Do not delegate, push, merge or remove the worktree.
+For a blocking decision, use your provider's structured question tool. Give options and a recommendation. Leave permission prompts to the user.
+Verify the done criteria and commit locally. Report the branch, commit SHA, clean or dirty status, checks and evidence, and any remaining risks or gaps.`;
+
 /** The task as its child receives it, with the role the caller asked for. */
-export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+export function taskPrompt(input: OrchestratorMcpDelegateTaskInput, parentRole?: "lead"): string {
+  const prompt =
+    input.role === undefined || input.role === "general"
+      ? input.task
+      : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+  return parentRole === "lead" ? `${prompt}\n\n${workerAgreement}` : prompt;
 }

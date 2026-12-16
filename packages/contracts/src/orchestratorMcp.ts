@@ -198,6 +198,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  expectedBaseSha: Schema.optional(
+    Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/)),
+  ).annotate({
+    description:
+      "Required for Teamlead workers only. Full parent HEAD commit SHA from the proposed plan.",
+  }),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
