@@ -56,6 +56,17 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
   openSession: () => Effect.die("provider execution is disabled in launch tests"),
 };
 
+const noMcpInstanceId = ProviderInstanceId.make("no-mcp");
+const noMcpAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+  ...codexAdapter,
+  instanceId: noMcpInstanceId,
+  getCapabilities: () =>
+    Effect.succeed({
+      ...CodexProviderCapabilities,
+      tools: { ...CodexProviderCapabilities.tools, supportsMcpTools: false },
+    }),
+};
+
 interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
@@ -87,7 +98,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     prefix: "t3-launch-test-",
     name: "thread-launch",
     baseDir: options.workspaceRoot,
-    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter]),
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter, noMcpAdapter]),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -697,4 +708,71 @@ it.live("refuses a new worktree whose explicit branch already exists", () =>
       }).pipe(Effect.provide(fixture.layer));
     }),
   ),
+);
+
+it.live("a lead launch keeps its role on retry and starts only as a person's new thread", () =>
+  withGitRepo("launch-lead-role-", ({ repo }) => {
+    const fixture = makeLaunchFixture({
+      workspaceRoot: repo,
+      serverSettings: {
+        providerInstances: { [noMcpInstanceId]: { driver: noMcpAdapter.driver, enabled: true } },
+      },
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const lead: ThreadLaunch.ThreadLaunchInput = {
+        ...launchInput({ command: "command:launch:lead", thread: "thread:lead", message: "Plan" }),
+        teamleadRole: "lead",
+      };
+      const created = yield* launches.launch(lead);
+      assert.equal(created.projection.thread.teamleadRole, "lead");
+      // A lost response is retried with the same command and returns the same lead.
+      const retried = yield* launches.launch(lead);
+      assert.equal(retried.threadId, created.threadId);
+      assert.isTrue(retried.resumed);
+      assert.equal((yield* threads.getThreadShell(created.threadId))?.teamleadRole, "lead");
+
+      const ordinary = yield* launches.launch({
+        ...launchInput({ command: "command:launch:ordinary", thread: "thread:ordinary" }),
+        title: "Teamlead",
+      });
+      assert.notProperty(ordinary.projection.thread, "teamleadRole");
+
+      const refusal = (overrides: Partial<ThreadLaunch.ThreadLaunchInput>, command: string) =>
+        launches
+          .launch({
+            ...lead,
+            commandId: CommandId.make(command),
+            threadId: ThreadId.make(`thread:${command}`),
+            ...overrides,
+          })
+          .pipe(
+            Effect.flip,
+            Effect.map((error) =>
+              error._tag === "ThreadLaunchLeadRoleError" ? error.reason : error._tag,
+            ),
+          );
+      assert.deepEqual(
+        [
+          yield* refusal({ threadId: ordinary.threadId, reuseExistingThread: true }, "reuse"),
+          yield* refusal({ createdBy: "agent", creationSource: "mcp" }, "agent"),
+          yield* refusal({ creationSource: "server" }, "server"),
+          yield* refusal({ modelSelection: { instanceId: noMcpInstanceId, model: "m" } }, "no-mcp"),
+          // Converting an existing thread by naming it is refused like any taken thread id.
+          yield* refusal({ threadId: ordinary.threadId }, "existing"),
+        ],
+        ["existing-thread", "creation-source", "creation-source", "provider", "ThreadLaunchError"],
+      );
+      const listed = yield* threads.listProjectThreads({ projectId, includeSubagents: false });
+      assert.deepEqual(listed.map((thread) => thread.id).toSorted(), [
+        created.threadId,
+        ordinary.threadId,
+      ]);
+      assert.notProperty(
+        (yield* threads.getThreadProjection(ordinary.threadId)).thread,
+        "teamleadRole",
+      );
+    }).pipe(Effect.provide(fixture.layer));
+  }),
 );

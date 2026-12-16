@@ -158,6 +158,7 @@ export const Thread = {
       readonly interactionMode?: ProviderInteractionMode;
       readonly branch?: string;
       readonly worktreePath?: string;
+      readonly teamleadRole?: "lead";
     } = {},
   ): CommandBuilder => ({
     _tag: "CommandBuilder",
@@ -175,6 +176,7 @@ export const Thread = {
         interactionMode: options.interactionMode ?? "default",
         branch: options.branch ?? null,
         worktreePath: options.worktreePath ?? null,
+        ...(options.teamleadRole === undefined ? {} : { teamleadRole: options.teamleadRole }),
         createdBy: "user",
         creationSource: "web",
       }),
