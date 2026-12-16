@@ -49,9 +49,12 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
         Story.reconcile("startup"),
         Story.call(Provider.startTurn, { threadId: lead }),
         Story.succeed(Provider.startTurn),
+        Story.runs(worker, ["cancelled"]),
         Story.projection(lead, (p) => {
           assert.equal(p.thread.title, "Renamed lead");
           assert.equal(p.thread.teamleadRole, "lead");
+          assert.lengthOf(p.subagents, 1);
+          assert.equal(p.subagents[0]?.status, "cancelled");
         }),
         Story.shell(lead, (shell) => assert.equal(shell.teamleadRole, "lead")),
         Story.projection(worker, (p) => assert.notProperty(p.thread, "teamleadRole")),

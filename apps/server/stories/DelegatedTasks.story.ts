@@ -181,17 +181,41 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
         .pipe(Effect.flip);
       assert.equal(escalation.code, "runtime_mode_escalation_denied");
+      if (scenario === "implementation") {
+        const missing = yield* service
+          .delegateTask(scope, {
+            ...refreshed,
+            target: { providerInstanceId: ProviderInstanceId.make("missing-worker") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(missing.code, "provider_unavailable");
+        assert.include(missing.message, "missing-worker is not registered");
+        assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
+      }
       yield* fs.writeFileString(`${workspaceRoot}/uncommitted`, "local edits");
+      const parentStatus = (yield* run("status", "--porcelain", "--branch")).stdout;
       const worker = yield* service.delegateTask(scope, refreshed);
       const childThreadId = worker.childThreadId;
       if (childThreadId === null) return assert.fail("Missing local worker");
+      const sibling =
+        scenario === "implementation"
+          ? yield* service.delegateTask(scope, {
+              ...refreshed,
+              task: "Implement the second approved change.",
+              clientRequestId: "sibling",
+            })
+          : undefined;
+      assert.equal(yield* head(workspaceRoot), expectedBaseSha);
       yield* run("commit", "--allow-empty", "-m", "after acceptance");
       const retry = yield* service.delegateTask(scope, refreshed);
       assert.equal(retry.taskId, worker.taskId);
       assert.equal(retry.childThreadId, childThreadId);
       const replay = yield* service.delegateTask(scope, { ...request, expectedBaseSha: undefined });
       assert.equal(replay.taskId, worker.taskId);
-      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
+      assert.lengthOf(
+        (yield* orchestrator.getThreadProjection(threadId)).subagents,
+        sibling ? 2 : 1,
+      );
       const child = yield* preparedChild(childThreadId);
       assert.equal(child.runs[0]?.status, "starting");
       assert.deepEqual(child.runs[0]?.workspacePreparation, {
@@ -205,6 +229,19 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       assert.notEqual(cwd, workspaceRoot);
       assert.equal(yield* head(cwd), expectedBaseSha);
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
+      if (sibling) {
+        if (sibling.childThreadId === null) return assert.fail("Missing sibling worker");
+        const other = yield* preparedChild(sibling.childThreadId);
+        assert.equal(other.runs[0]?.status, "starting");
+        const otherCwd = other.thread.worktreePath;
+        if (otherCwd === null) return assert.fail("Missing sibling worktree");
+        assert.notEqual(otherCwd, cwd);
+        assert.notEqual(otherCwd, workspaceRoot);
+        assert.equal(yield* head(otherCwd), expectedBaseSha);
+        assert.isFalse(yield* fs.exists(`${otherCwd}/uncommitted`));
+        assert.equal((yield* run("status", "--porcelain", "--branch")).stdout, parentStatus);
+        assert.equal(yield* fs.readFileString(`${workspaceRoot}/uncommitted`), "local edits");
+      }
       assert.equal(child.thread.runtimeMode, "approval-required");
       assert.isUndefined(child.thread.teamleadRole);
       const brief = child.messages[0]!.text;
@@ -469,8 +506,14 @@ describe("Spec: Delegated Completion Delivery", () => {
   });
 });
 
-describe("Spec: Teamlead Stop", () => {
+describe("Spec: Teamlead workers", () => {
   const story = Story.make({ name: "teamlead-stop", continueThreadsAfterServerUpdate: true });
+  const separateSessions = Story.make({
+    name: "teamlead-separate-sessions",
+    providers: {
+      codex: { capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } } },
+    },
+  });
   const lead = Thread.ref("lead");
   const worker = Thread.ref("worker");
   const second = Thread.ref("second");
@@ -480,6 +523,34 @@ describe("Spec: Teamlead Stop", () => {
     Story.when(Thread.delegate(lead, "first task", { as: worker })),
   ];
   const startTeam = [...delegate, Story.turnStarts(worker)];
+
+  it.effect(
+    "delivers one answer to the blocked worker while its sibling finishes independently",
+    () =>
+      separateSessions(
+        ...startTeam,
+        Story.when(Thread.delegate(lead, "second task", { as: second })),
+        Story.turnStarts(second),
+        Story.emit(Provider.userInputRequest(worker, { id: "history" })),
+        Story.emit(Provider.turnCompleted(second)),
+        Story.call(Provider.steerTurn, { threadId: lead }),
+        Story.succeed(Provider.steerTurn),
+        Story.runs(second, ["completed"]),
+        Story.projection(worker, (p) => assert.equal(p.runtimeRequests[0]?.status, "pending")),
+        Story.when(Thread.respond(worker, "history", { answers: { limit: "10" } })),
+        Story.call(Provider.respondToRuntimeRequest, {
+          threadId: worker,
+          answers: { limit: "10" },
+        }),
+        Story.succeed(Provider.respondToRuntimeRequest),
+        Story.when(Thread.respond(worker, "history", { answers: { limit: "20" } })),
+        Story.rejected("OrchestratorDispatchError", /is resolved/),
+        Story.emit(Provider.turnCompleted(worker)),
+        Story.call(Provider.steerTurn, { threadId: lead }),
+        Story.succeed(Provider.steerTurn),
+        Story.runs(worker, ["completed"]),
+      ),
+  );
 
   it.effect("interrupts both local workers and closes their live requests", () =>
     story(
@@ -646,14 +717,8 @@ describe("Spec: Teamlead Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("a worker on a separate session finishes and wakes the lead after process loss", () => {
-    const separateSessions = Story.make({
-      name: "teamlead-separate-sessions",
-      providers: {
-        codex: { capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } } },
-      },
-    });
-    return separateSessions(
+  it.effect("a worker on a separate session finishes and wakes the lead after process loss", () =>
+    separateSessions(
       ...startTeam,
       Story.emit(Provider.streamFailed(lead, { cause: "provider process exited" })),
       Story.call(Provider.interruptTurn, { threadId: lead }),
@@ -665,8 +730,8 @@ describe("Spec: Teamlead Stop", () => {
       Story.turnStarts(lead, /SURVIVED_PROCESS_LOSS/),
       Story.emit(Provider.turnCompleted(lead)),
       Story.projection(lead, (p) => assert.equal(p.subagents[0]?.status, "completed")),
-    );
-  });
+    ),
+  );
 
   it.effect("continues both active turns after server restart and returns the worker result", () =>
     story(
@@ -674,7 +739,11 @@ describe("Spec: Teamlead Stop", () => {
       Story.reconcile("startup"),
       Story.turnStarts(lead),
       Story.turnStarts(worker),
+      Story.runs(lead, ["cancelled", "running"]),
+      Story.runs(worker, ["cancelled", "running"]),
       Story.projection(lead, (p) => {
+        assert.equal(p.thread.teamleadRole, "lead");
+        assert.lengthOf(p.subagents, 1);
         assert.equal(p.subagents[0]?.status, "running");
         assert.isUndefined(p.subagents[0]?.cancelledRunId);
       }),
@@ -683,6 +752,8 @@ describe("Spec: Teamlead Stop", () => {
       Story.emit(Provider.turnCompleted(worker)),
       Story.turnStarts(lead, /RESUMED/),
       Story.emit(Provider.turnCompleted(lead)),
+      Story.runs(lead, ["cancelled", "completed", "completed"]),
+      Story.runs(worker, ["cancelled", "completed"]),
     ),
   );
 });
