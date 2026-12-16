@@ -3260,38 +3260,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 ([, mappedDraftId]) => mappedDraftId !== draftId,
               ),
             );
-            const nextDraftThreadsByThreadKey: Record<string, DraftThreadState> = {
-              ...state.draftThreadsByThreadKey,
-              [draftId]: ordinaryDraftThread,
-            };
-            let nextDraftsByThreadKey = state.draftsByThreadKey;
+            // An ordinary draft keeps its place even when empty: it can own a terminal, which this
+            // store cannot see. This draft then stays reachable by its route.
             const ordinaryKey = draftMappingKey(existing.logicalProjectKey, existing.group?.id);
-            const occupantKey = nextMappings[ordinaryKey];
-            const occupant =
-              occupantKey === undefined ? undefined : state.draftThreadsByThreadKey[occupantKey];
-            const occupantStays =
-              occupantKey !== undefined &&
-              occupant !== undefined &&
-              (isDraftThreadPromoting(occupant) ||
-                composerDraftHasUserContent(state.draftsByThreadKey[occupantKey]) ||
-                draftThreadHasOpenPreview(occupant));
-            // A populated ordinary draft keeps its place; this one stays reachable by its route.
-            if (!occupantStays) {
-              nextMappings[ordinaryKey] = draftId;
-              if (
-                occupantKey !== undefined &&
-                !isComposerThreadKeyInUse(nextMappings, occupantKey)
-              ) {
-                delete nextDraftThreadsByThreadKey[occupantKey];
-                if (state.draftsByThreadKey[occupantKey] !== undefined) {
-                  nextDraftsByThreadKey = { ...state.draftsByThreadKey };
-                  delete nextDraftsByThreadKey[occupantKey];
-                }
-              }
-            }
+            if (nextMappings[ordinaryKey] === undefined) nextMappings[ordinaryKey] = draftId;
             return {
-              draftsByThreadKey: nextDraftsByThreadKey,
-              draftThreadsByThreadKey: nextDraftThreadsByThreadKey,
+              draftThreadsByThreadKey: {
+                ...state.draftThreadsByThreadKey,
+                [draftId]: ordinaryDraftThread,
+              },
               logicalProjectDraftThreadKeyByLogicalProjectKey: nextMappings,
             };
           });

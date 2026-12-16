@@ -1092,7 +1092,20 @@ describe("composerDraftStore project draft thread mapping", () => {
     });
   });
 
-  it("makes a lead draft the ordinary draft when its role is removed and that slot is empty", () => {
+  it("makes a lead draft the ordinary draft when its role is removed only if that slot is free", () => {
+    const store = useComposerDraftStore.getState();
+    const logicalKey = scopedProjectKey(projectRef);
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+      threadId: otherThreadId,
+      teamleadRole: "lead",
+    });
+    store.removeDraftTeamleadRole(otherDraftId);
+    expect(
+      useComposerDraftStore.getState().getDraftSessionByLogicalProjectKey(logicalKey)?.draftId,
+    ).toBe(otherDraftId);
+  });
+
+  it("keeps an empty ordinary draft, which can own a terminal, when a lead loses its role", () => {
     const store = useComposerDraftStore.getState();
     const logicalKey = scopedProjectKey(projectRef);
     store.setProjectDraftThreadId(projectRef, draftId, { threadId });
@@ -1104,8 +1117,12 @@ describe("composerDraftStore project draft thread mapping", () => {
     store.removeDraftTeamleadRole(otherDraftId);
 
     const next = useComposerDraftStore.getState();
-    expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(otherDraftId);
-    expect(next.getDraftSession(draftId)).toBeNull();
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
+    expect(next.getDraftSession(otherDraftId)?.teamleadRole).toBeUndefined();
+    // Mapped, so it also survives a reload.
+    expect(Object.keys(partializeComposerDraftStoreState(next).draftThreadsByThreadKey)).toContain(
+      draftId,
+    );
   });
 
   it("rotates a failed bootstrap thread id without losing its draft", () => {
