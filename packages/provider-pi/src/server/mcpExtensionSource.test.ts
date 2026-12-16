@@ -96,11 +96,9 @@ describe("Pi orchestration prompt section", () => {
       const bridge = await loadMcpBridge({ teamleadRole: "lead", withoutMcp });
       const hook = bridge.handlers.get("before_agent_start")!;
       const sections: Record<string, string> = {};
+      const ctx = { ui: { notify: assert.fail }, isProjectTrusted: () => true };
       for (const systemPrompt of ["Initial", "Follow-up"]) {
-        await hook(
-          { systemPrompt, systemPromptOptions: { sections } },
-          { ui: { notify: assert.fail } },
-        );
+        await hook({ systemPrompt, systemPromptOptions: { sections } }, ctx);
         assert.isDefined(sections.t3_code_orchestration);
         assert.lengthOf(sections.t3_code_orchestration.split("## T3 Teamlead"), 2);
         assert.notInclude(sections.t3_code_orchestration, "Fix small review findings yourself");

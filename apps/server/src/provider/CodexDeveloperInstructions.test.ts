@@ -15,7 +15,7 @@ describe("buildCodexAdditionalContext", () => {
       (teamleadRole) => {
         const context = buildCodexAdditionalContext(
           { ...runtime, teamleadRole },
-          { browser: true, device: true },
+          { browser: true, device: true, homeWidgets: true },
         );
         NodeAssert.equal(
           Object.values(context).filter((entry) => entry.value.includes("## T3 Teamlead")).length,
