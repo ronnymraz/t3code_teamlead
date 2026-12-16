@@ -722,15 +722,90 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
     }),
   );
 
+  const liveQuestion = Effect.fn("Test.liveQuestion")(function* (threadId: ThreadId) {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sessionId = ProviderSessionId.make(`session:${threadId}`);
+    const requestId = RuntimeRequestId.make(`request:${threadId}`);
+    const nodeId = NodeId.make(`node:${threadId}`);
+    const now = yield* DateTime.now;
+    const event = { threadId, occurredAt: now };
+    yield* projections.apply({
+      ...event,
+      id: EventId.make(`${threadId}:session`),
+      type: "provider-session.attached",
+      payload: {
+        id: sessionId,
+        driver: adapter.driver,
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: "/repo",
+        model: "gpt-5",
+        capabilities: CodexProviderCapabilities,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    yield* projections.apply({
+      ...event,
+      id: EventId.make(`${threadId}:request`),
+      type: "runtime-request.updated",
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "live", providerSessionId: sessionId },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    yield* projections.apply({
+      ...event,
+      id: EventId.make(`${threadId}:item`),
+      type: "turn-item.updated",
+      payload: {
+        id: TurnItemId.make(`item:${threadId}`),
+        threadId,
+        runId: null,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "waiting",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "user_input_request",
+        requestId,
+        questions: [
+          {
+            id: "colour",
+            header: "Colour",
+            question: "Which colour?",
+            options: [
+              { label: "Red", description: "Red" },
+              { label: "Green", description: "Green" },
+            ],
+            multiSelect: false,
+          },
+        ],
+      },
+    });
+
+    return { requestId, sessionId };
+  });
+
   it.effect("records an agent's answer to a live question as the agent's, not the user's", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threadId = ThreadId.make("thread:live-question-agent-answer");
-      const sessionId = ProviderSessionId.make("session:live-question-agent-answer");
-      const requestId = RuntimeRequestId.make("request:live-question-agent-answer");
-      const nodeId = NodeId.make("node:live-question-agent-answer");
-      const now = yield* DateTime.now;
       yield* orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make("create:live-question-agent-answer"),
@@ -745,76 +820,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         createdBy: "user",
         creationSource: "web",
       });
-      const event = { threadId, occurredAt: now };
-      yield* projections.apply({
-        ...event,
-        id: EventId.make("live-question-agent-answer:session"),
-        type: "provider-session.attached",
-        payload: {
-          id: sessionId,
-          driver: adapter.driver,
-          providerInstanceId: instanceId,
-          status: "ready",
-          cwd: "/repo",
-          model: "gpt-5",
-          capabilities: CodexProviderCapabilities,
-          createdAt: now,
-          updatedAt: now,
-          lastError: null,
-        },
-      });
-      yield* projections.apply({
-        ...event,
-        id: EventId.make("live-question-agent-answer:request"),
-        type: "runtime-request.updated",
-        payload: {
-          id: requestId,
-          nodeId,
-          providerTurnId: null,
-          nativeRequestRef: null,
-          kind: "user_input",
-          status: "pending",
-          responseCapability: { type: "live", providerSessionId: sessionId },
-          createdAt: now,
-          resolvedAt: null,
-        },
-      });
-      yield* projections.apply({
-        ...event,
-        id: EventId.make("live-question-agent-answer:item"),
-        type: "turn-item.updated",
-        payload: {
-          id: TurnItemId.make("item:live-question-agent-answer"),
-          threadId,
-          runId: null,
-          nodeId,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 1,
-          status: "waiting",
-          title: null,
-          startedAt: now,
-          completedAt: null,
-          updatedAt: now,
-          type: "user_input_request",
-          requestId,
-          questions: [
-            {
-              id: "colour",
-              header: "Colour",
-              question: "Which colour?",
-              options: [
-                { label: "Red", description: "Red" },
-                { label: "Green", description: "Green" },
-              ],
-              multiSelect: false,
-            },
-          ],
-        },
-      });
-
+      const { requestId } = yield* liveQuestion(threadId);
       const answered = yield* call(trusted, "t3_pending_request", {
         action: "respond",
         threadId,
@@ -830,5 +836,128 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       assert.equal(reply?.createdBy, "agent");
       assert.equal(reply?.creationSource, "mcp");
     }),
+  );
+
+  it.effect(
+    "rejects a lead's late answer after a direct child reply and leaves approvals pending",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parentThreadId = ThreadId.make("thread:question-lead");
+        const modes = {
+          modelSelection: { instanceId, model: "gpt-5" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        } as const;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:question-lead"),
+          threadId: parentThreadId,
+          projectId,
+          title: "Lead",
+          teamleadRole: "lead",
+          ...modes,
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start:question-lead"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:question-lead"),
+          text: "Delegate the colour change.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate:colour"),
+          parentThreadId,
+          parentNodeId: run.rootNodeId!,
+          parentRunId: run.id,
+          task: "Change the colour.",
+          completionWake: "always",
+          ...modes,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const threadId = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!
+          .childThreadId!;
+        const { requestId, sessionId } = yield* liveQuestion(threadId);
+        const approvalId = RuntimeRequestId.make("command-approval");
+        const now = yield* DateTime.now;
+        yield* projections.apply({
+          threadId,
+          occurredAt: now,
+          id: EventId.make("approval:colour"),
+          type: "runtime-request.updated",
+          payload: {
+            id: approvalId,
+            nodeId: NodeId.make("node:command-approval"),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "live", providerSessionId: sessionId },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        const lead: McpInvocationContext.McpInvocationScope = {
+          environmentId: boxEnvironmentId,
+          requestNamespace: "session:question-lead",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "session:question-lead",
+            providerInstanceId: instanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 0,
+        };
+        const read = yield* call(lead, "t3_pending_request", {
+          action: "read",
+          threadId,
+          requestId,
+        });
+        assert.isFalse(read.isError);
+        yield* orchestrator.dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("direct:colour"),
+          threadId,
+          requestId,
+          answers: { colour: "Red" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+        for (const [id, reason] of [
+          [requestId, "already answered"],
+          [approvalId, "not found"],
+        ] as const) {
+          const result = yield* call(lead, "t3_pending_request", {
+            action: "respond",
+            threadId,
+            requestId: id,
+            answers: { colour: "Green" },
+          });
+          assert.equal(failureCode(result), "invalid_request");
+          assert.include(JSON.stringify(result.content), reason);
+        }
+        assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+        assert.deepEqual((yield* projections.getRuntimeRequest(threadId, requestId))?.answers, {
+          colour: "Red",
+        });
+        assert.equal(
+          (yield* projections.getRuntimeRequest(threadId, approvalId))?.status,
+          "pending",
+        );
+      }),
   );
 });
