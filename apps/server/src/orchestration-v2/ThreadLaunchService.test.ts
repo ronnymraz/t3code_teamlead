@@ -841,6 +841,15 @@ it.live("a lead launch keeps its role on retry and starts only as a person's new
             },
             "repeat-ordinary",
           ),
+          // Or as a lead reuse of that empty thread under its accepted command.
+          yield* refusal(
+            {
+              commandId: CommandId.make("command:launch:ordinary"),
+              threadId: ordinary.threadId,
+              reuseExistingThread: true,
+            },
+            "reuse-ordinary",
+          ),
         ],
         [
           "existing-thread",
@@ -849,6 +858,7 @@ it.live("a lead launch keeps its role on retry and starts only as a person's new
           "provider",
           "ThreadLaunchError",
           "changed-launch",
+          "existing-thread",
         ],
       );
       const listed = yield* threads.listProjectThreads({ projectId, includeSubagents: false });
@@ -909,7 +919,8 @@ it.live("a retry after the event log is pruned returns the accepted launch's run
       assert.isFalse(filled.resumed);
       assert.equal(filled.projection.runs.length, 1);
       const accepted = [first[0]!, first[1]!, filled];
-      for (const result of accepted) yield* preparationSettled(result.threadId);
+      // The empty launch's own preparation can still hold the command when its message lands.
+      for (const result of first.slice(0, 2)) yield* preparationSettled(result.threadId);
 
       yield* maintenance.pruneEventStore();
       yield* sql`

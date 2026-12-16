@@ -1628,7 +1628,6 @@ const make = Effect.gen(function* () {
         projectId: input.projectId,
         providerInstanceId: input.modelSelection.instanceId,
       });
-    if (input.reuseExistingThread === true) return yield* refuse("existing-thread");
     if (
       input.createdBy !== "user" ||
       (input.creationSource !== "web" && input.creationSource !== "mobile")
@@ -1679,6 +1678,15 @@ const make = Effect.gen(function* () {
           input,
           "update-thread",
         )("Reusing an existing thread requires a thread id.");
+      }
+      // Whatever an earlier attempt of this command did, reuse never makes a thread a lead.
+      if (input.reuseExistingThread === true && input.teamleadRole !== undefined) {
+        return yield* new ThreadLaunchLeadRoleError({
+          reason: "existing-thread",
+          commandId: input.commandId,
+          projectId: input.projectId,
+          providerInstanceId: input.modelSelection.instanceId,
+        });
       }
       return yield* launchLocks.withLock(
         input.commandId,
