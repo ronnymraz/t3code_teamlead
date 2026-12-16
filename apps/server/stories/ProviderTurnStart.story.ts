@@ -28,7 +28,9 @@ describe("Spec: Provider turn startup", () => {
           threadId,
           text,
           orchestration:
-            threadId === parent ? [T3_TEAMLEAD_INSTRUCTIONS] : t3CodeOrchestrationSections(),
+            threadId === parent
+              ? [T3_TEAMLEAD_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)]
+              : t3CodeOrchestrationSections(),
         }),
         Story.succeed(Provider.startTurn),
         Story.emit(Provider.turnRunning(threadId)),
@@ -58,7 +60,7 @@ describe("Spec: Provider turn startup", () => {
         Story.when(Thread.continue(parent)),
         Story.call(Provider.resumeTurn, {
           threadId: parent,
-          orchestration: [T3_TEAMLEAD_INSTRUCTIONS],
+          orchestration: [T3_TEAMLEAD_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)],
         }),
         Story.succeed(Provider.resumeTurn),
         Story.emit(Provider.turnRunning(parent)),

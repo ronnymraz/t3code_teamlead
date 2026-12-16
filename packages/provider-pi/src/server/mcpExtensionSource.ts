@@ -113,6 +113,7 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const TEAMLEAD_ROLE_ENV = ${JSON.stringify(T3_PI_TEAMLEAD_ROLE_ENV)};
 const TEAMLEAD_INSTRUCTIONS = ${JSON.stringify(T3_TEAMLEAD_INSTRUCTIONS)};
+const TEAMLEAD_ORCHESTRATION = TEAMLEAD_INSTRUCTIONS + "\\n\\n" + ${JSON.stringify(t3CodeOrchestrationSections().slice(1).join("\n\n"))};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const BROWSER_TOOLS_ENV = ${JSON.stringify(T3_MCP_BROWSER_TOOLS_ENV)};
@@ -883,7 +884,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const orchestration = lead ? TEAMLEAD_INSTRUCTIONS : pi.getActiveTools().includes("subagent") ? ORCHESTRATION_INSTRUCTIONS : DELEGATE_ONLY_INSTRUCTIONS;
+    const orchestration = lead ? TEAMLEAD_ORCHESTRATION : pi.getActiveTools().includes("subagent") ? ORCHESTRATION_INSTRUCTIONS : DELEGATE_ONLY_INSTRUCTIONS;
     const instructions = orchestration + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS + (env(BROWSER_TOOLS_ENV) === "1" ? "\\n\\n" + BROWSER_INSTRUCTIONS : "");
     return withInstructions(event, instructions);
   });

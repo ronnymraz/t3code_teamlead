@@ -30,12 +30,14 @@ describe("T3 Teamlead", () => {
         browserInstructionsDelivered: false,
       });
     const acp = t3AcpPromptWithInstructions({ state, prompt });
+    assert.include(acp, "ACP fallback");
     for (const text of [
       acp,
       cursor(false),
       t3OrchestrationSystemPrompt(true, false, false, "lead")!,
     ]) {
       assert.lengthOf(text.split(T3_TEAMLEAD_INSTRUCTIONS), 2);
+      assert.include(text, "T3 tools may load late");
       assert.notInclude(text, "Fix small review findings yourself");
     }
     assert.equal(cursor(true), prompt);
@@ -63,6 +65,14 @@ describe("T3 Teamlead", () => {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");
       const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
       assert.include(lead, "## T3 Teamlead");
+      const options = { themeRouting: true, widgetRouting: true };
+      const sections = t3CodeOrchestrationSections(native, { ...options, teamleadRole: "lead" });
+      assert.deepEqual(sections, [
+        T3_TEAMLEAD_INSTRUCTIONS,
+        ...t3CodeOrchestrationSections(native, options).slice(1),
+      ]);
+      assert.include(sections.join("\n"), "t3_widget_set");
+      assert.include(sections.join("\n"), "t3_theme_read");
       assert.notInclude(ordinary, "## T3 Teamlead");
       for (const rule of ["Fix small review findings yourself", "As a subagent or child"]) {
         assert.include(ordinary, rule);
@@ -76,6 +86,9 @@ describe("T3 Teamlead", () => {
         'role:"implementation"',
         'isolation:"worktree"',
         'mode:"async"',
+        'role:"review"',
+        "Refuse remote targets",
+        "If unsure, ask here.",
         "expectedBaseSha",
         "t3_pending_request",
         "permission prompts",
