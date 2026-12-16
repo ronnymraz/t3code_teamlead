@@ -497,6 +497,22 @@ describe("Spec: Thread Stop & Held Queues", () => {
     providers: { claudeAgent: { driver: "claudeAgent" } },
   });
 
+  it.effect("a pending native subagent stop still lets Stop interrupt the parent turn", () => {
+    const parent = Thread.ref("stop-parent");
+    const child = Thread.ref("stopping-native-child");
+    const nativeTaskId = "pending-native-stop";
+    return claudeStory(
+      Story.runningTurn(parent, "spawn a worker"),
+      Story.emit(Provider.nativeChild(parent, { child, status: "running", nativeTaskId })),
+      Story.when(Thread.stopSubagent(parent, child)),
+      Story.call(Provider.stopSubagent, { threadId: parent, nativeTaskId }),
+      Story.when(Thread.stop(parent)),
+      Story.succeed(Provider.stopSubagent, undefined),
+      Story.turnInterrupts(parent),
+      Story.runs(parent, ["interrupted"]),
+    );
+  });
+
   it.effect("settles a stopped native subagent only when the provider confirms its outcome", () => {
     const confirmedParent = Thread.ref("stop-native-confirmed-parent");
     const confirmedChild = Thread.ref("stop-native-confirmed-child");

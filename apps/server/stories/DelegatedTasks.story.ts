@@ -1,5 +1,7 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
@@ -250,7 +252,7 @@ describe("Spec: Teamlead Stop", () => {
         Story.runs(child, ["interrupted"]),
         Story.projection(child, (p) => {
           assert.lengthOf(p.runtimeRequests, 1);
-          assert.notEqual(p.runtimeRequests[0]?.status, "pending");
+          assert.equal(p.runtimeRequests[0]?.status, "cancelled");
         }),
       ]),
       Story.runs(lead, ["interrupted"]),
@@ -264,19 +266,16 @@ describe("Spec: Teamlead Stop", () => {
     ),
   );
 
-  it.effect("leaves an ordinary parent's worker running on run interrupt", () => {
-    const parent = Thread.ref("ordinary-parent");
-    return story(
-      Story.runningTurn(parent, "delegate"),
-      Story.when(Thread.delegate(parent, "work", { as: worker })),
-      Story.turnStarts(worker),
-      Story.when(Thread.interrupt(parent)),
-      Story.turnInterrupts(parent),
+  it.effect("leaves a lead's worker running on plain run interrupt", () =>
+    story(
+      ...startTeam,
+      Story.when(Thread.interrupt(lead)),
+      Story.turnInterrupts(lead),
       Story.runs(worker, ["running"]),
       Story.emit(Provider.turnCompleted(worker)),
-      Story.projection(parent, (p) => assert.equal(p.subagents[0]?.status, "completed")),
-    );
-  });
+      Story.projection(lead, (p) => assert.equal(p.subagents[0]?.status, "completed")),
+    ),
+  );
 
   it.effect("stops only the selected team and keeps a result that beats cancellation", () => {
     const nested = Thread.ref("nested");
@@ -350,10 +349,10 @@ describe("Spec: Teamlead Stop", () => {
     ),
   );
 
-  it.effect("keeps the worker running after a failed lead turn and wakes the lead", () =>
+  it.effect("delivers a worker result after the lead turn fails on a live provider stream", () =>
     story(
       ...startTeam,
-      Story.emit(Provider.turnFailed(lead, { message: "provider exited" })),
+      Story.emit(Provider.turnFailed(lead, { message: "invalid response" })),
       Story.runs(lead, ["failed"]),
       Story.runs(worker, ["running"]),
       Story.emit(Provider.assistantMessage(worker, "SURVIVED")),
@@ -363,6 +362,67 @@ describe("Spec: Teamlead Stop", () => {
       Story.projection(lead, (p) => assert.equal(p.subagents[0]?.status, "completed")),
     ),
   );
+
+  it.effect("keeps worker history and reports failure when the shared provider process exits", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "teamlead-shared-" });
+      const progress = `${worktreePath}/progress.txt`;
+      yield* fs.writeFileString(progress, "saved changes");
+      yield* story(
+        Story.when(Thread.create(lead, { teamleadRole: "lead", branch: "team", worktreePath })),
+        Story.when(Thread.send(lead, "delegate")),
+        Story.turnStarts(lead),
+        Story.when(Thread.delegate(lead, "first task", { as: worker })),
+        Story.turnStarts(worker),
+        Story.emit(Provider.assistantMessage(worker, "WORK_IN_PROGRESS")),
+        Story.emit(Provider.streamFailed(lead, { cause: "provider process exited" })),
+        // Both stream consumers try to clean up their lost turns on the dead session.
+        ...[lead, worker].flatMap((threadId) => [
+          Story.call(Provider.interruptTurn, { threadId }),
+          Story.fail(Provider.interruptTurn, Provider.interruptError("provider already exited")),
+        ]),
+        Story.runs(worker, ["failed"]),
+        Story.projection(worker, (p) => {
+          assert.equal(p.thread.worktreePath, worktreePath);
+          assert.equal(p.thread.branch, "team");
+          assert.isTrue(p.messages.some((message) => message.text === "WORK_IN_PROGRESS"));
+          assert.isFalse(p.turnItems.some((item) => item.type === "run_interrupt_request"));
+        }),
+        Story.turnStarts(lead, /failed/i),
+        Story.emit(Provider.turnCompleted(lead)),
+        Story.runs(lead, ["failed", "completed"]),
+        Story.projection(lead, (p) => {
+          assert.equal(p.subagents[0]?.status, "failed");
+          assert.isUndefined(p.subagents[0]?.cancelledRunId);
+          assert.equal(p.subagents[0]?.completionDelivery?.state, "delivered");
+        }),
+      );
+      assert.equal(yield* fs.readFileString(progress), "saved changes");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a worker on a separate session finishes and wakes the lead after process loss", () => {
+    const separateSessions = Story.make({
+      name: "teamlead-separate-sessions",
+      providers: {
+        codex: { capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } } },
+      },
+    });
+    return separateSessions(
+      ...startTeam,
+      Story.emit(Provider.streamFailed(lead, { cause: "provider process exited" })),
+      Story.call(Provider.interruptTurn, { threadId: lead }),
+      Story.fail(Provider.interruptTurn, Provider.interruptError("provider already exited")),
+      Story.runs(lead, ["failed"]),
+      Story.runs(worker, ["running"]),
+      Story.emit(Provider.assistantMessage(worker, "SURVIVED_PROCESS_LOSS")),
+      Story.emit(Provider.turnCompleted(worker)),
+      Story.turnStarts(lead, /SURVIVED_PROCESS_LOSS/),
+      Story.emit(Provider.turnCompleted(lead)),
+      Story.projection(lead, (p) => assert.equal(p.subagents[0]?.status, "completed")),
+    );
+  });
 
   it.effect("continues both active turns after server restart and returns the worker result", () =>
     story(
