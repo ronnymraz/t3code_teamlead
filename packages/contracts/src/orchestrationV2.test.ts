@@ -17,6 +17,8 @@ import {
 import {
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
+  OrchestrationV2AppThreadJson,
+  OrchestrationV2DomainEventJson,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
@@ -260,6 +262,52 @@ describe("orchestration V2 contracts", () => {
     expect(decodeLegacy(bare)).toEqual({ kind: "synchronized" });
 
     expect(() => decode({ kind: "synchronized", throughSequence: -1 })).toThrow();
+  });
+
+  it("stores a lead role only on lead threads and reads threads stored before it as standard", () => {
+    const codec = Schema.fromJsonString(OrchestrationV2AppThreadJson);
+    const decode = Schema.decodeUnknownSync(codec);
+    const encode = Schema.encodeSync(codec);
+    const decodeEvent = Schema.decodeUnknownSync(OrchestrationV2DomainEventJson);
+    const storedBeforeRoles = {
+      createdBy: "user",
+      creationSource: "web",
+      id: "thread-1",
+      projectId: "project-1",
+      title: "Teamlead",
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "thread-1" },
+      forkedFrom: null,
+      createdAt: DateTime.formatIso(now),
+      updatedAt: DateTime.formatIso(now),
+      archivedAt: null,
+      deletedAt: null,
+    };
+
+    const standard = decode(JSON.stringify(storedBeforeRoles));
+    expect(standard).not.toHaveProperty("teamleadRole");
+    expect(JSON.parse(encode(standard))).not.toHaveProperty("teamleadRole");
+
+    const lead = decode(JSON.stringify({ ...storedBeforeRoles, teamleadRole: "lead" }));
+    expect(lead.teamleadRole).toBe("lead");
+    expect(decode(encode(lead)).teamleadRole).toBe("lead");
+    const created = decodeEvent({
+      id: "event-1",
+      type: "thread.created",
+      threadId: "thread-1",
+      occurredAt: DateTime.formatIso(now),
+      payload: { ...storedBeforeRoles, teamleadRole: "lead" },
+    });
+    expect(created.type === "thread.created" && created.payload.teamleadRole).toBe("lead");
+    expect(() =>
+      decode(JSON.stringify({ ...storedBeforeRoles, teamleadRole: "worker" })),
+    ).toThrow();
   });
 
   it("decodes persisted capability snapshots that predate runtimePolicy", () => {

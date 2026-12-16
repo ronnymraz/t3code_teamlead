@@ -29,6 +29,37 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     },
   );
 
+  it.effect(
+    "keeps a lead's role through a rename and a restart, but not on its child or fork",
+    () => {
+      const lead = Thread.ref("restart-lead");
+      const worker = Thread.ref("restart-lead-worker");
+      const fork = Thread.ref("restart-lead-fork");
+      return noContinueStory(
+        Story.when(Thread.create(lead, { teamleadRole: "lead" })),
+        Story.when(Thread.send(lead, "split the work")),
+        Story.turnStarts(lead, "split the work"),
+        Story.when(Thread.delegate(lead, "worker task", { as: worker })),
+        Story.turnStarts(worker, /worker task/),
+        Story.emit(Provider.turnCompleted(lead)),
+        Story.when(Thread.fork(lead, fork)),
+        Story.when(Thread.updateMetadata(lead, { title: "Renamed lead" })),
+
+        // The restart cuts the worker, whose result wakes the lead.
+        Story.reconcile("startup"),
+        Story.call(Provider.startTurn, { threadId: lead }),
+        Story.succeed(Provider.startTurn),
+        Story.projection(lead, (p) => {
+          assert.equal(p.thread.title, "Renamed lead");
+          assert.equal(p.thread.teamleadRole, "lead");
+        }),
+        Story.shell(lead, (shell) => assert.equal(shell.teamleadRole, "lead")),
+        Story.projection(worker, (p) => assert.notProperty(p.thread, "teamleadRole")),
+        Story.projection(fork, (p) => assert.notProperty(p.thread, "teamleadRole")),
+      );
+    },
+  );
+
   it.effect("cancels an interrupted turn without continuing when continuation is disabled", () => {
     const t1 = Thread.ref("restart-disabled");
     return noContinueStory(
