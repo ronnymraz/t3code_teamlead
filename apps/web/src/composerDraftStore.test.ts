@@ -94,6 +94,7 @@ import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { formatTerminalContextReference, type TerminalContextDraft } from "./lib/terminalContext";
 import { createDeferredStorage } from "./lib/storage";
 import { questionAttachmentDraftId } from "./questionAttachments";
+import { useTerminalUiStateStore } from "./terminalUiStateStore";
 
 function makeImage(input: {
   id: string;
@@ -1113,15 +1114,25 @@ describe("composerDraftStore project draft thread mapping", () => {
       threadId: otherThreadId,
       teamleadRole: "lead",
     });
+    using stack = new DisposableStack();
+    for (const id of [threadId, otherThreadId]) {
+      const ref = scopeThreadRef(TEST_ENVIRONMENT_ID, id);
+      useTerminalUiStateStore.getState().setTerminalOpen(ref, true);
+      stack.defer(() => useTerminalUiStateStore.getState().removeTerminalUiState(ref));
+    }
 
     store.removeDraftTeamleadRole(otherDraftId);
 
     const next = useComposerDraftStore.getState();
     expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
     expect(next.getDraftSession(otherDraftId)?.teamleadRole).toBeUndefined();
-    // Mapped, so it also survives a reload.
-    expect(Object.keys(partializeComposerDraftStoreState(next).draftThreadsByThreadKey)).toContain(
-      draftId,
+    // Both drafts own a terminal, so both survive a reload, mapped or not.
+    const reloaded = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(JSON.stringify(partializeComposerDraftStoreState(next))),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(Object.keys(reloaded.draftThreadsByThreadKey).toSorted()).toEqual(
+      [draftId, otherDraftId].toSorted(),
     );
   });
 
