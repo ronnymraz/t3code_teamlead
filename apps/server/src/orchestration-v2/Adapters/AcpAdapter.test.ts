@@ -1274,6 +1274,27 @@ describe("AcpAdapter", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("sends the lead agreement on the first non-command prompt and after compaction", () =>
+    Effect.gen(function* () {
+      const acp = yield* openAcpHarness({ flavor: { supportsCompaction: true } });
+      const send = Effect.fn("lead.send")(function* (text: string, ordinal: number) {
+        const input = yield* acp.turnInputFor(acp.thread.currentProviderThread(), text, ordinal);
+        yield* acp.harness.session.startTurn({
+          ...input,
+          nativeThreadHasTurns: ordinal > 1,
+          appThread: { ...input.appThread, teamleadRole: "lead" },
+        });
+        yield* acp.harness.awaitEventOf("turn.terminal", (event) => event.runOrdinal === ordinal);
+        return promptText(acp.controller().prompts().at(-1));
+      });
+      assert.equal(yield* send("/repro-skill", 1), "/repro-skill");
+      assert.lengthOf((yield* send("Plan work", 2)).split("## T3 Teamlead"), 2);
+      assert.equal(yield* send("Confirmed", 3), "Confirmed");
+      assert.equal(yield* send("/compact", 4), "/compact");
+      assert.lengthOf((yield* send("Continue", 5)).split("## T3 Teamlead"), 2);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("sends a bare /compact prompt and clears context usage", () =>
     Effect.gen(function* () {
       const commandsReady = yield* Deferred.make<void>();

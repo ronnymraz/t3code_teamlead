@@ -4,6 +4,7 @@ import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  T3_TEAMLEAD_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
   t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
@@ -11,6 +12,52 @@ import {
 } from "./orchestrationInstructions.ts";
 
 describe("T3 Teamlead", () => {
+  it("keeps the agreement in native history without appending another copy on follow-up", () => {
+    const state = {
+      teamleadRole: "lead",
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: false,
+    } as const;
+    const prompt = "Delegate the approved task";
+    const cursor = (orchestrationDelivered: boolean) =>
+      t3OrchestrationPrompt({
+        ...state,
+        prompt,
+        orchestrationDelivered,
+        deviceInstructionsDelivered: false,
+        browserInstructionsDelivered: false,
+      });
+    const acp = t3AcpPromptWithInstructions({ state, prompt });
+    for (const text of [
+      acp,
+      cursor(false),
+      t3OrchestrationSystemPrompt(true, false, false, "lead")!,
+    ]) {
+      assert.lengthOf(text.split(T3_TEAMLEAD_INSTRUCTIONS), 2);
+      assert.notInclude(text, "Fix small review findings yourself");
+    }
+    assert.equal(cursor(true), prompt);
+    assert.equal(t3AcpPromptWithInstructions({ state, prompt, previousState: state }), prompt);
+    assert.equal(t3AcpPromptWithInstructions({ state, prompt: "/compact" }), "/compact");
+    const changed = t3AcpPromptWithInstructions({
+      state: { ...state, interactionMode: "plan" },
+      prompt,
+      previousState: state,
+    });
+    assert.include(changed, "interaction mode: Plan");
+    assert.notInclude(changed, T3_TEAMLEAD_INSTRUCTIONS);
+    assert.notInclude(
+      t3AcpPromptWithInstructions({ state, prompt, resumedWithInstructions: true }),
+      T3_TEAMLEAD_INSTRUCTIONS,
+    );
+    assert.equal(
+      t3OrchestrationSystemPrompt(false, false, false, "lead"),
+      T3_TEAMLEAD_INSTRUCTIONS,
+    );
+  });
+
   it("replaces the ordinary delegation rules only for the lead, even without native subagents", () => {
     for (const native of [true, false]) {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");

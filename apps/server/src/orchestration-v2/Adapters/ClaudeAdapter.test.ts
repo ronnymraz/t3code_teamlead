@@ -46,6 +46,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { T3_TEAMLEAD_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -1401,6 +1402,38 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           }),
         );
         assert.equal(missingImport._tag, "ProviderAdapterResumeThreadError");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "keeps one Teamlead system section across prompts, a child wake and query replacement",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* (yield* McpProviderSessions.McpProviderSessions).set(makeMcpSession(h.threadId));
+        for (const [text, options] of [
+          ["Plan work", {}],
+          ["Confirmed", {}],
+          ["Child needs a decision", { createdBy: "agent", creationSource: "server" }],
+          ["Resume work", { nativeThreadHasTurns: true }],
+        ] as const) {
+          if ("nativeThreadHasTurns" in options) {
+            yield* h.runtime.interruptTurn({
+              providerThread: h.lastProviderThread(),
+              providerTurnId: h.lastProviderTurn().id,
+              requestRuntimeRestart: true,
+            });
+          }
+          yield* h.startTurn(text, { appThread: { teamleadRole: "lead" }, ...options });
+          const prompt = h.claude.latestOptions()?.systemPrompt;
+          const append = typeof prompt === "object" && "append" in prompt ? prompt.append : "";
+          assert.isDefined(append);
+          assert.lengthOf(append.split(T3_TEAMLEAD_INSTRUCTIONS), 2);
+          assert.notInclude(append, "Fix small review findings yourself");
+          assert.notInclude(encodeJsonString(h.claude.offers()), "## T3 Teamlead");
+          yield* h.finishTurn();
+        }
+        assert.equal(h.claude.processCount(), 2);
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

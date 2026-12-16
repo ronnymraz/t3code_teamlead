@@ -1,4 +1,4 @@
-import type { ProviderInteractionMode } from "@t3tools/contracts";
+import type { OrchestrationV2TeamleadRole, ProviderInteractionMode } from "@t3tools/contracts";
 import type { McpToolExposureMode } from "./mcpSession.ts";
 
 // In the evals only an OpenAI model (GPT-6 Luna) edited files when asked to restyle T3 Code, so
@@ -24,7 +24,7 @@ You supervise this team and talk with the user. Workers implement. Never impleme
 - Finish. Plan confirmation covers scoped local work only. Keep work available for inspection. Ask separately and wait for explicit user approval per task and action before publishing (including pushes and PRs), merging, updating issues, cleaning up or closing.`;
 
 export interface T3CodeOrchestrationOptions {
-  readonly teamleadRole?: "lead" | undefined;
+  readonly teamleadRole?: OrchestrationV2TeamleadRole | undefined;
   readonly themeRouting?: boolean;
   readonly widgetRouting?: boolean;
 }
@@ -119,6 +119,7 @@ const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
 export interface T3AcpInstructionState {
+  readonly teamleadRole?: OrchestrationV2TeamleadRole | undefined;
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
@@ -131,11 +132,13 @@ export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  readonly resumedWithInstructions?: boolean;
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
+    input.previousState.teamleadRole === input.state.teamleadRole &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
@@ -143,27 +146,35 @@ export function t3AcpPromptWithInstructions(input: {
   ) {
     return input.prompt;
   }
+  const lead = input.state.teamleadRole === "lead";
   const instructions = [
     input.state.interactionMode === "plan"
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+    ...(lead && input.previousState?.teamleadRole !== "lead" && !input.resumedWithInstructions
+      ? [T3_TEAMLEAD_INSTRUCTIONS]
+      : []),
     ...(input.state.hasT3Mcp
       ? [
           ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          ...(lead ? [] : [T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim()]),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),
-          T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+          ...(lead ? [] : [T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS]),
         ]
       : []),
   ];
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean, hasBrowserTools: boolean) =>
-  T3_CODE_ORCHESTRATION_INSTRUCTIONS +
+const orchestrationInstructions = (
+  hasDeviceTools: boolean,
+  hasBrowserTools: boolean,
+  teamleadRole?: OrchestrationV2TeamleadRole,
+) =>
+  (teamleadRole === "lead" ? T3_TEAMLEAD_INSTRUCTIONS : T3_CODE_ORCHESTRATION_INSTRUCTIONS) +
   (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "") +
   (hasDeviceTools ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : "");
 
@@ -173,6 +184,7 @@ function prependT3OrchestrationInstructions(prompt: string, instructions: string
 
 /** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
 export function t3OrchestrationPrompt(input: {
+  readonly teamleadRole?: OrchestrationV2TeamleadRole | undefined;
   readonly prompt: string;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
@@ -184,7 +196,11 @@ export function t3OrchestrationPrompt(input: {
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
 }): string {
-  if (!input.hasT3Mcp) return input.prompt;
+  if (!input.hasT3Mcp) {
+    return input.teamleadRole === "lead" && !input.orchestrationDelivered
+      ? prependT3OrchestrationInstructions(input.prompt, T3_TEAMLEAD_INSTRUCTIONS)
+      : input.prompt;
+  }
   const instructions = [
     ...(input.orchestrationDelivered
       ? [
@@ -195,7 +211,13 @@ export function t3OrchestrationPrompt(input: {
             ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
             : undefined,
         ]
-      : [orchestrationInstructions(input.hasDeviceTools, input.hasBrowserTools)]),
+      : [
+          orchestrationInstructions(
+            input.hasDeviceTools,
+            input.hasBrowserTools,
+            input.teamleadRole,
+          ),
+        ]),
     input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
   ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
   return instructions.length === 0
@@ -207,6 +229,8 @@ export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
+  teamleadRole?: OrchestrationV2TeamleadRole,
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, hasBrowserTools) : undefined;
+  if (!hasT3Mcp) return teamleadRole === "lead" ? T3_TEAMLEAD_INSTRUCTIONS : undefined;
+  return orchestrationInstructions(hasDeviceTools, hasBrowserTools, teamleadRole);
 }

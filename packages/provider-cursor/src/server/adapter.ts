@@ -2895,6 +2895,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             return { message: "/compress", prompt: undefined, runtimeInstructions: undefined };
           }
           const newText = t3OrchestrationPrompt({
+            teamleadRole: turnInput.appThread.teamleadRole,
             prompt: yield* providerMessageTextWithAttachmentPaths({
               text: yield* resolveCursorSkillText(
                 rawText,
@@ -3160,7 +3161,11 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             if (resume === undefined) {
               yield* Ref.set(told, {
                 agent: agent.nativeThreadId,
-                orchestration: !compacted && (delivered.orchestration || mcpServers !== undefined),
+                orchestration:
+                  !compacted &&
+                  (delivered.orchestration ||
+                    mcpServers !== undefined ||
+                    turnInput.appThread.teamleadRole === "lead"),
                 device: !compacted && hasDeviceTools,
                 browser: !compacted && hasBrowserTools,
                 backgroundWait:
