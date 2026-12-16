@@ -3292,7 +3292,7 @@ const make = Effect.gen(function* () {
         if (input.role !== "implementation" && input.role !== "review") {
           return yield* failure(
             "invalid_request",
-            'Teamlead workers require role "implementation" or "review".',
+            'Teamlead workers require role "implementation" or "review". Use role:"review" for read-only checks or test runs.',
           );
         }
         if (input.mode !== "async") {
