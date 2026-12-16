@@ -22,7 +22,7 @@ export function TeamleadLabel({ compact = false }: { readonly compact?: boolean 
         side="top"
         label={description}
       >
-        <UsersIcon aria-hidden className="size-3 shrink-0 text-muted-foreground/65" />
+        <UsersIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
       </SharedTooltipTrigger>
     );
   }
@@ -32,7 +32,9 @@ export function TeamleadLabel({ compact = false }: { readonly compact?: boolean 
       label={description}
     >
       <UsersIcon aria-hidden />
-      <T>Teamlead</T>
+      <span className="@max-[16rem]/breadcrumb:sr-only">
+        <T>Teamlead</T>
+      </span>
     </SharedTooltipTrigger>
   );
 }

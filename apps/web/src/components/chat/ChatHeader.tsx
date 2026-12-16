@@ -60,7 +60,7 @@ interface ChatHeaderProps {
   activeThreadId: ThreadId;
   activeThreadTitle: string;
   activeThreadLinkOrigin?: string | null | undefined;
-  /** The thread was started as a Teamlead lead. */
+  /** The draft or saved thread has the lead role. */
   isTeamleadLead?: boolean | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -283,6 +283,7 @@ export const ChatHeader = memo(function ChatHeader({
       <ProjectFavicon project={activeProject} className="size-3.5" />
       <MiddleTruncate
         data-slot="workspace-breadcrumb-text"
+        className={isTeamleadLead ? "@max-[16rem]/breadcrumb:sr-only" : undefined}
         value={activeProjectName ?? ""}
         showTitle={false}
         variant="cap-aligned"
@@ -294,17 +295,17 @@ export const ChatHeader = memo(function ChatHeader({
       ref={breadcrumbContainerRef}
       className={cn(
         "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : "pr-24",
+        rightPanelOpen ? "pr-10" : "pr-28 sm:pr-24",
       )}
       onContextMenu={handleHeaderContextMenu}
     >
       <WorkspaceBreadcrumb
         ariaLabel={gt`Thread breadcrumb`}
-        className="flex-1 overflow-clip [overflow-clip-margin:2px]"
+        className="@container/breadcrumb flex-1 overflow-clip [overflow-clip-margin:2px]"
       >
         {activeProject ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className={cn("shrink", isTeamleadLead && "max-w-2/5")}>
               {onNewThreadInProject === undefined ? (
                 <SharedTooltipTrigger
                   render={
@@ -373,7 +374,7 @@ export const ChatHeader = memo(function ChatHeader({
             </WorkspaceBreadcrumbSeparator>
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1">
+        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-1.5">
           {renamingTitle !== null ? (
             <input
               autoFocus
@@ -424,7 +425,7 @@ export const ChatHeader = memo(function ChatHeader({
               render={
                 <h2
                   aria-label={activeThreadTitle}
-                  className="min-w-0 flex-1"
+                  className="min-w-0"
                   dir={textDirection(activeThreadTitle)}
                 />
               }

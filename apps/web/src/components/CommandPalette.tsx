@@ -1621,6 +1621,7 @@ function OpenCommandPaletteDialog(props: {
         ),
         searchTitle: gt`New Teamlead in ${{ project: activeProjectTitle }}`,
         description: gt`A lead that plans the work with you and runs tasks in worker threads`,
+        descriptionBelow: true,
         icon: <UsersIcon className={ITEM_ICON_CLASS} />,
         run: async () => {
           await startNewTeamleadInProject(handleNewThread, teamleadProjectRef);

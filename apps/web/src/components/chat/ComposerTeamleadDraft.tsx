@@ -34,6 +34,7 @@ export function teamleadDraftBannerItem(
 ): ComposerBannerStackItem {
   const shared = {
     id: "teamlead-draft",
+    wrapDescription: true,
     icon: <UsersIcon />,
     dismissLabel: resolve(msg("Remove the Teamlead role")),
     onDismiss: input.onRemove,

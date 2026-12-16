@@ -20,6 +20,7 @@ export interface ComposerBannerStackItem {
   readonly icon: ReactNode;
   readonly title: ReactNode;
   readonly description?: ReactNode;
+  readonly wrapDescription?: boolean;
   readonly children?: ReactNode;
   readonly actions?: ReactNode;
   readonly dismissLabel?: string;
@@ -204,7 +205,11 @@ function NoticeCard({
                   ? gt`Show details: ${{ title: item.title }}`
                   : gt`Show notice details`
               }
-              className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
+              className={
+                item.wrapDescription
+                  ? "w-0 min-w-0 grow whitespace-normal wrap-anywhere text-muted-foreground @max-[560px]:sr-only"
+                  : "w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
+              }
             >
               {item.description}
             </NoticeText>

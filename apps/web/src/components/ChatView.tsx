@@ -3132,6 +3132,26 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const isTeamleadDraft = isLocalDraftThread && draftThread?.teamleadRole === "lead";
+  const teamleadDraftItems =
+    isTeamleadDraft && draftId !== null
+      ? [
+          teamleadDraftBannerItem(
+            {
+              serverSupportsLeads: serverAcceptsTeamleadRole(
+                activeEnvironment?.serverConfig ?? null,
+              ),
+              isGitRepo: knownIsGitRepo,
+              environmentLabel: activeEnvironment?.label ?? "",
+              onRemove: () => {
+                useComposerDraftStore.getState().removeDraftTeamleadRole(draftId);
+                setThreadError(activeThreadId, null);
+              },
+            },
+            messages,
+          ),
+        ]
+      : EMPTY_COMPOSER_BANNER_ITEMS;
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
     const fallbackSelection = draftFallback?.selection;
@@ -3194,23 +3214,7 @@ export default function ChatView(props: ChatViewProps) {
       freshSessionPending && activePendingApproval === null
         ? [freshSessionBannerItem(() => disarmFreshSession(routeThreadKey), messages)]
         : [];
-    const teamleadDraftItems =
-      isLocalDraftThread && draftId !== null && draftThread?.teamleadRole === "lead"
-        ? [
-            teamleadDraftBannerItem(
-              {
-                // Unknown until the config loads; the launch itself checks it then.
-                serverSupportsLeads: serverAcceptsTeamleadRole(
-                  activeEnvironment?.serverConfig ?? null,
-                ),
-                isGitRepo: knownIsGitRepo,
-                environmentLabel: activeEnvironment?.label ?? "",
-                onRemove: () => useComposerDraftStore.getState().removeDraftTeamleadRole(draftId),
-              },
-              messages,
-            ),
-          ]
-        : [];
+    const attachedRoleItems = isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : teamleadDraftItems;
     const heldSendItems = composerSendHeld
       ? [
           heldComposerSendBannerItem(
@@ -3228,7 +3232,7 @@ export default function ChatView(props: ChatViewProps) {
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
-        ...teamleadDraftItems,
+        ...attachedRoleItems,
         ...heldSendItems,
         ...systemComposerBannerItems,
         ...handoffItems,
@@ -3242,7 +3246,7 @@ export default function ChatView(props: ChatViewProps) {
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
-      ...teamleadDraftItems,
+      ...attachedRoleItems,
       ...heldSendItems,
       ...systemComposerBannerItems,
       ...handoffItems,
@@ -4142,7 +4146,7 @@ export default function ChatView(props: ChatViewProps) {
                   ? null
                   : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
               }
-              isTeamleadLead={activeThreadShell?.teamleadRole === "lead"}
+              isTeamleadLead={isTeamleadDraft || activeThreadShell?.teamleadRole === "lead"}
               activeProject={activeProject ?? null}
               parentThreadLink={headerParentThreadLink}
               onOpenThread={onOpenRelatedThreadStable}
@@ -4482,7 +4486,7 @@ export default function ChatView(props: ChatViewProps) {
                                 scrollToEndShown={showScrollToBottom && !isThreadFindActive}
                                 bannerItems={
                                   isDraftHeroState || composerBannerItems.length === 0
-                                    ? EMPTY_COMPOSER_BANNER_ITEMS
+                                    ? teamleadDraftItems
                                     : composerBannerItems
                                 }
                                 resumeCompactionTokens={resumeCompactionTokens}
