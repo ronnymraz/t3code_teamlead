@@ -5,9 +5,44 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
+
+describe("T3 Teamlead", () => {
+  it("replaces the ordinary delegation rules only for the lead, even without native subagents", () => {
+    for (const native of [true, false]) {
+      const ordinary = t3CodeOrchestrationSections(native).join("\n");
+      const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
+      assert.include(lead, "## T3 Teamlead");
+      assert.notInclude(ordinary, "## T3 Teamlead");
+      for (const rule of ["Fix small review findings yourself", "As a subagent or child"]) {
+        assert.include(ordinary, rule);
+        assert.notInclude(lead, rule);
+      }
+      assert.equal(ordinary.includes("use your native tool"), native);
+      assert.notInclude(lead, "use your native tool");
+      for (const rule of [
+        ".teamlead/memory/MEMORY.md",
+        "confirmation",
+        'role:"implementation"',
+        'isolation:"worktree"',
+        'mode:"async"',
+        "expectedBaseSha",
+        "t3_pending_request",
+        "permission prompts",
+        "P1",
+        "P2",
+        "P3",
+        "diff",
+        "SHA",
+        "closing",
+      ])
+        assert.include(lead, rule);
+    }
+  });
+});
 
 describe("T3 device instructions", () => {
   it.each([
