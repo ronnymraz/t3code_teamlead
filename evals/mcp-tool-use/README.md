@@ -34,6 +34,12 @@ Cases are JSON lines in `cases/`, one file per area. The case schema in `run.ts`
 
 Check that the case builds with `--dry-run --case <id>`. Then run it on the text before your fix, where it must fail, and on the text after, where it must pass.
 
+## Teamlead cases
+
+`cases/teamlead.ndjson` follows the two-worker demo in section 5 of the Teamlead design. Set `setup.role` to `lead` to use the lead instructions from the Claude or Codex adapter. The ordinary edit control uses `top`. The cases check that the lead waits for confirmation, dispatches only the revised task at the confirmed commit, and asks about a blocked worker in chat without answering for the user.
+
+From `evals/`, run `node mcp-tool-use/run.ts --cases mcp-tool-use/cases/teamlead.ndjson --dry-run` to inspect all four requests. Use `--context` to compare ordinary and lead instruction sizes. These checks do not measure model behavior.
+
 ## Device manager cases
 
 `cases/device-manager.ndjson` ports nine mechanisms from the [device-routing investigation described in #25661](https://github.com/pingdotgg/t3code/pull/25661) and adds seven cases from t3dotgg’s 2026-10-26 fleet device investigation, and two from [#36192](https://github.com/pingdotgg/t3code/issues/36192). All prompts, files, hosts and prior turns are authored Acme data; the fleet cases cite finding ids without carrying source transcripts or identifiers.
