@@ -1274,6 +1274,44 @@ describe("AcpAdapter", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect.each(["prompt", "commands"] as const)(
+    "restores the lead agreement on cold ACP startup with %s history",
+    (nativeLeadHistory) =>
+      Effect.gen(function* () {
+        const acp = yield* openAcpHarness();
+        yield* acp.thread.turn("Continue", {
+          teamleadRole: "lead",
+          nativeThreadHasTurns: true,
+          nativeLeadHistory,
+        });
+        const sent = promptText(acp.controller().prompts().at(-1));
+        assert.lengthOf(sent.split("## T3 Teamlead"), nativeLeadHistory === "prompt" ? 1 : 2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("sends the lead agreement on the first non-command prompt and after compaction", () =>
+    Effect.gen(function* () {
+      const acp = yield* openAcpHarness({ flavor: { supportsCompaction: true } });
+      const send = Effect.fn("lead.send")(function* (
+        text: string,
+        ordinal: number,
+        nativeLeadHistory: "empty" | "commands" | "prompt",
+      ) {
+        yield* acp.thread.turn(text, {
+          teamleadRole: "lead",
+          nativeThreadHasTurns: ordinal > 1,
+          nativeLeadHistory,
+        });
+        return promptText(acp.controller().prompts().at(-1));
+      });
+      assert.equal(yield* send("/repro-skill", 1, "empty"), "/repro-skill");
+      assert.lengthOf((yield* send("Plan work", 2, "commands")).split("## T3 Teamlead"), 2);
+      assert.equal(yield* send("Confirmed", 3, "prompt"), "Confirmed");
+      assert.equal(yield* send("/compact", 4, "prompt"), "/compact");
+      assert.lengthOf((yield* send("Continue", 5, "empty")).split("## T3 Teamlead"), 2);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("sends a bare /compact prompt and clears context usage", () =>
     Effect.gen(function* () {
       const commandsReady = yield* Deferred.make<void>();

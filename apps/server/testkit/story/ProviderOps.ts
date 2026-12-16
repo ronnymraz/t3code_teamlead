@@ -22,6 +22,7 @@ interface CallViewBase {
 }
 
 interface OpenSessionCallView extends CallViewBase {
+  readonly teamleadRole: ProviderAdapter.ProviderAdapterOpenSessionInput["teamleadRole"];
   readonly providerSessionId: ProviderSessionId;
   readonly model: string;
   readonly cwd: string | null;
@@ -35,10 +36,13 @@ interface ResumeThreadCallView extends CallViewBase {
 }
 
 interface ResumeTurnCallView extends CallViewBase {
+  readonly orchestration: ReadonlyArray<string>;
   readonly providerThreadId: ProviderThreadId;
 }
 
 export interface StartTurnCallView extends CallViewBase {
+  readonly nativeLeadHistory: ProviderAdapter.ProviderAdapterTurnInput["nativeLeadHistory"];
+  readonly orchestration: ReadonlyArray<string>;
   readonly runId: RunId;
   readonly messageId: MessageId;
   readonly text: string;

@@ -955,6 +955,7 @@ function codexTurnTrigger(
 
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnStartParams")(
   function* (input: {
+    readonly teamleadRole?: ProviderAdapter.ProviderAdapterTurnInput["appThread"]["teamleadRole"];
     readonly nativeThreadId: string;
     readonly codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
@@ -999,15 +1000,16 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
       ]),
     );
     const t3Context =
-      input.hasT3Mcp === true
+      input.hasT3Mcp === true || input.teamleadRole === "lead"
         ? buildCodexAdditionalContext(
             {
+              teamleadRole: input.teamleadRole,
               model: input.modelSelection.model,
               reasoningEffort: effort ?? undefined,
               agentFeedback: input.agentFeedback ?? "off",
             },
             {
-              browser: input.browserToolsAvailable ?? true,
+              browser: input.hasT3Mcp === true && (input.browserToolsAvailable ?? true),
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
@@ -9005,6 +9007,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }).pipe(withAppServerDeadline("thread/resume"));
             }
             const turnStartParams = yield* buildCodexTurnStartParams({
+              teamleadRole: turnInput.appThread.teamleadRole,
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               models,
               nativeThreadId: threadId,

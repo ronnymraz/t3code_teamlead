@@ -724,6 +724,34 @@ describe("CursorAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
   );
 
+  it.effect.each(["empty", "commands", "prompt"] as const)(
+    "restores the lead agreement on cold Cursor startup with %s history",
+    (nativeLeadHistory) =>
+      Effect.gen(function* () {
+        const sent: string[] = [];
+        const { thread } = yield* openCursorHarness({
+          agentId: "native-cursor-lead",
+          onSend: ({ input, agentId, runId }) =>
+            Effect.sync(() => {
+              sent.push(typeof input.message === "string" ? input.message : input.message.text);
+              return {
+                agentId,
+                runId,
+                wait: Effect.succeed(cursorRunResult("finished")),
+                cancel: Effect.void,
+              };
+            }),
+        });
+        yield* thread.turn("Continue", {
+          teamleadRole: "lead",
+          nativeThreadHasTurns: true,
+          nativeLeadHistory,
+        });
+        assert.lengthOf(sent, 1);
+        assert.lengthOf(sent[0]!.split("## T3 Teamlead"), nativeLeadHistory === "empty" ? 2 : 1);
+      }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
+  );
+
   it.effect("carries a dropped prompt forward, and resumes a checkpointed one natively", () =>
     Effect.gen(function* () {
       const sentMessages: Array<string> = [];

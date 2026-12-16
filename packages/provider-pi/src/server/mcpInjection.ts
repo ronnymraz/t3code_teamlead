@@ -1,4 +1,4 @@
-import { trimUnescapedCliArgEdges } from "@t3tools/contracts";
+import { type OrchestrationV2TeamleadRole, trimUnescapedCliArgEdges } from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,6 +11,7 @@ import {
   T3_MCP_BROWSER_TOOLS_ENV,
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
+  T3_PI_TEAMLEAD_ROLE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
 } from "./mcpExtensionSource.ts";
 
@@ -252,6 +253,7 @@ export const materializePiT3McpExtension = Effect.fn("materializePiT3McpExtensio
 });
 
 export function buildPiRpcLaunch(input: {
+  readonly teamleadRole?: OrchestrationV2TeamleadRole | undefined;
   readonly launchArgs: ReadonlyArray<string>;
   readonly environment: NodeJS.ProcessEnv;
   readonly mcpSession: McpProviderSessionConfig | undefined;
@@ -302,6 +304,9 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_MCP_BROWSER_TOOLS_ENV];
+  delete environment[T3_PI_TEAMLEAD_ROLE_ENV];
+  if (hasT3Extension && input.teamleadRole === "lead")
+    environment[T3_PI_TEAMLEAD_ROLE_ENV] = "lead";
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
 
   return {

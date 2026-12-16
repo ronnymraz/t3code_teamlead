@@ -2541,10 +2541,13 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
           ),
         },
       });
-      yield* (yield* b.thread.startTurn("hello")).steer("also cover README");
+      yield* (yield* b.thread.startTurn("hello", { teamleadRole: "lead" })).steer(
+        "also cover README",
+      );
       const [start, steer] = promptInputs;
       assert.deepInclude(start, { agent: "plan", variant: "high" });
       assert.include(start?.system ?? "", "OpenCode");
+      assert.include(start?.system ?? "", "## T3 Teamlead");
       assert.deepEqual(
         { agent: steer?.agent, variant: steer?.variant, system: steer?.system },
         { agent: start?.agent, variant: start?.variant, system: start?.system },

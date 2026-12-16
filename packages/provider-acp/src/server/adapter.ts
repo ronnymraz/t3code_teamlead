@@ -12117,6 +12117,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const toolExposure = mcpToolExposureMode(flavor.deferMcpTools);
           const instructionState = {
+            teamleadRole: turnInput.appThread.teamleadRole,
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
@@ -12158,6 +12159,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const text = t3AcpPromptWithInstructions({
             prompt: messageText,
             state: instructionState,
+            resumedWithInstructions:
+              compactionMarker === undefined && turnInput.nativeLeadHistory === "prompt",
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
               : { previousState: previousInstructionState }),

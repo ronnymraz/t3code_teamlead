@@ -1,6 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
+import {
+  T3_TEAMLEAD_INSTRUCTIONS,
+  t3CodeOrchestrationSections,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -12,6 +16,202 @@ describe("Spec: Provider turn startup", () => {
     name: "provider-turn-start",
     providers: { codex: { supportsResumeTurn: true } },
   });
+
+  it.effect(
+    "keeps the lead agreement on the parent across a child wake and resume, outside chat history",
+    () => {
+      const parent = Thread.ref("lead");
+      const worker = Thread.ref("worker");
+      const ordinary = Thread.ref("ordinary");
+      const start = (threadId: ThreadId, text: string | RegExp) => [
+        Story.call(Provider.startTurn, {
+          threadId,
+          text,
+          orchestration:
+            threadId === parent
+              ? [T3_TEAMLEAD_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)]
+              : t3CodeOrchestrationSections(),
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(threadId)),
+      ];
+      const request = "Act as Teamlead and plan the change";
+      return story(
+        Story.when(Thread.create(ordinary, { title: "Teamlead" })),
+        Story.when(Thread.send(ordinary, request)),
+        start(ordinary, request),
+        Story.emit(Provider.turnCompleted(ordinary)),
+
+        Story.when(Thread.create(parent, { teamleadRole: "lead" })),
+        Story.when(Thread.send(parent, request)),
+        start(parent, request),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.send(parent, "Confirmed")),
+        start(parent, "Confirmed"),
+        Story.when(
+          Thread.delegate(parent, "Implement it", { as: worker, completionWake: "always" }),
+        ),
+        start(worker, /Implement it/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.emit(Provider.assistantMessage(worker, "READY_FOR_REVIEW")),
+        Story.emit(Provider.turnCompleted(worker)),
+        start(parent, /READY_FOR_REVIEW/),
+        Story.emit(Provider.turnInterrupted(parent)),
+        Story.when(Thread.continue(parent)),
+        Story.call(Provider.resumeTurn, {
+          threadId: parent,
+          orchestration: [T3_TEAMLEAD_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)],
+        }),
+        Story.succeed(Provider.resumeTurn),
+        Story.emit(Provider.turnRunning(parent)),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.projection(parent, ({ messages }) => {
+          assert.deepEqual(
+            messages.filter((m) => m.createdBy === "user" && m.text).map((m) => m.text),
+            [request, "Confirmed"],
+          );
+          for (const message of messages) assert.notInclude(message.text, "## T3 Teamlead");
+        }),
+      );
+    },
+  );
+
+  it.effect("tells a resumed provider which prompts the lead history still contains", () => {
+    const thread = Thread.ref("lead-commands");
+    const send = (text: string, nativeLeadHistory: "empty" | "commands" | "prompt") => [
+      Story.when(Thread.send(thread, text)),
+      Story.call(Provider.startTurn, { threadId: thread, text, nativeLeadHistory }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnCompleted(thread)),
+    ];
+    return story(
+      Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+      send("/skill", "empty"),
+      send("Plan work", "commands"),
+      send("Confirmed", "prompt"),
+      Story.when(Thread.send(thread, "/compact")),
+      Story.call(Provider.compactThread, { threadId: thread }),
+      Story.succeed(Provider.compactThread),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnCompleted(thread)),
+      send("Review results", "empty"),
+    );
+  });
+
+  it.effect.each(["completed", "failed"] as const)(
+    "restores lead history after restart with a %s provider compaction",
+    (status) => {
+      const thread = Thread.ref("lead-auto-compact");
+      return story(
+        Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+        Story.when(Thread.send(thread, "Plan work")),
+        Story.turnStarts(thread, "Plan work"),
+        Story.emit(
+          Provider.turnItem(thread, {
+            id: "auto-compact",
+            type: "compaction",
+            driver: ProviderDriverKind.make("codex"),
+            status,
+          }),
+        ),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+        Story.when(Thread.send(thread, "Continue")),
+        Story.call(Provider.startTurn, {
+          threadId: thread,
+          nativeLeadHistory: status === "completed" ? "empty" : "prompt",
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+        Story.when(Thread.send(thread, "Review")),
+        Story.call(Provider.startTurn, { threadId: thread, nativeLeadHistory: "prompt" }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+      );
+    },
+  );
+
+  it.effect("resets lead history when a lost native session is replaced during turn start", () => {
+    const thread = Thread.ref("lead-recovery");
+    const recovery = Story.make({
+      name: "lead-recovery",
+      providers: { codex: { replacementNativeThreadId: "recovered" } },
+    });
+    return recovery(
+      Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+      Story.when(Thread.send(thread, "Plan work")),
+      Story.turnStarts(thread, "Plan work"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.when(Thread.send(thread, "Confirmed")),
+      Story.call(Provider.startTurn, { threadId: thread, nativeLeadHistory: "prompt" }),
+      Story.fail(
+        Provider.startTurn,
+        Provider.startError({ _tag: "AcpInputStreamEndedError" }, { refusedBeforePrompt: true }),
+      ),
+      Story.call(Provider.startTurn, {
+        threadId: thread,
+        text: /Confirmed/,
+        nativeLeadHistory: "empty",
+      }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnCompleted(thread)),
+    );
+  });
+
+  it.effect("opens Pi with the lead role on cold rollback", () => {
+    const thread = Thread.ref("lead-rollback");
+    const pi = Story.make({
+      name: "pi-lead-rollback",
+      providers: { codex: { driver: "pi", scriptOpenSession: true } },
+    });
+    const open = [
+      Story.call(Provider.openSession, { threadId: thread, teamleadRole: "lead" }),
+      Story.succeed(Provider.openSession),
+    ];
+    return pi(
+      Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+      Story.when(Thread.send(thread, "Plan work")),
+      open,
+      Story.turnStarts(thread, "Plan work"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.emit(Provider.streamEnded(thread)),
+      Story.when(Thread.rollback(thread, 0, { restoreFiles: false })),
+      open,
+      Story.call(Provider.rollbackThread, { threadId: thread }),
+      Story.succeed(Provider.rollbackThread),
+    );
+  });
+
+  it.effect(
+    "forks a lead from visible history so the native session cannot pass on the role",
+    () => {
+      const parent = Thread.ref("lead-fork-source");
+      const fork = Thread.ref("ordinary-fork");
+      return story(
+        Story.when(Thread.create(parent, { teamleadRole: "lead" })),
+        Story.when(Thread.send(parent, "Plan work")),
+        Story.turnStarts(parent, "Plan work"),
+        Story.emit(Provider.assistantMessage(parent, "VISIBLE_PLAN")),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.fork(parent, fork)),
+        Story.when(Thread.send(fork, "Discuss")),
+        Story.call(Provider.startTurn, {
+          threadId: fork,
+          text: /^(?![\s\S]*## T3 Teamlead)[\s\S]*VISIBLE_PLAN[\s\S]*Discuss$/,
+          orchestration: t3CodeOrchestrationSections(),
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(fork)),
+        Story.projection(fork, ({ contextTransfers }) => {
+          assert.equal(contextTransfers[0]?.resolution?.strategy, "portable_context");
+        }),
+      );
+    },
+  );
 
   it.effect.each([true, false])(
     "continues the original request with native acceptance = %s",

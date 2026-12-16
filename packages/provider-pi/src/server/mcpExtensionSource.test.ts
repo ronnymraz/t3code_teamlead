@@ -90,6 +90,23 @@ async function loadHooks(
 }
 
 describe("Pi orchestration prompt section", () => {
+  it.each([true, false])(
+    "keeps one lead section on repeated agent starts (without MCP = %s)",
+    async (withoutMcp) => {
+      const bridge = await loadMcpBridge({ teamleadRole: "lead", withoutMcp });
+      const hook = bridge.handlers.get("before_agent_start")!;
+      const sections: Record<string, string> = {};
+      const ctx = { ui: { notify: assert.fail }, isProjectTrusted: () => true };
+      for (const systemPrompt of ["Initial", "Follow-up"]) {
+        await hook({ systemPrompt, systemPromptOptions: { sections } }, ctx);
+        assert.isDefined(sections.t3_code_orchestration);
+        assert.lengthOf(sections.t3_code_orchestration.split("## T3 Teamlead"), 2);
+        assert.notInclude(sections.t3_code_orchestration, "Fix small review findings yourself");
+        if (!withoutMcp) assert.include(sections.t3_code_orchestration, "T3 tools may load late");
+      }
+    },
+  );
+
   it.each([
     {
       name: "on Pi builds without prompt sections",
