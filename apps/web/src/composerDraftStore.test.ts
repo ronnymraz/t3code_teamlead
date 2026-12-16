@@ -1053,6 +1053,61 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(hydrated.logicalProjectDraftThreadKeyByLogicalProjectKey[logicalKey]).toBe(draftId);
   });
 
+  it("keeps a lead draft apart from the ordinary draft, through a reload and its removal", () => {
+    const store = useComposerDraftStore.getState();
+    const logicalKey = scopedProjectKey(projectRef);
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setPrompt(draftId, "ordinary draft");
+    store.addImage(draftId, makeImage({ id: "img-ordinary", previewUrl: "blob:ordinary" }));
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+      threadId: otherThreadId,
+      teamleadRole: "lead",
+    });
+    store.setPrompt(otherDraftId, "plan two tasks");
+
+    const next = useComposerDraftStore.getState();
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey, undefined, "lead")?.draftId).toBe(
+      otherDraftId,
+    );
+    expect(next.getDraftSession(draftId)?.teamleadRole).toBeUndefined();
+
+    const hydrated = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(JSON.stringify(partializeComposerDraftStoreState(next))),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(hydrated.draftThreadsByThreadKey[otherDraftId]?.teamleadRole).toBe("lead");
+    expect(hydrated.logicalProjectDraftThreadKeyByLogicalProjectKey[logicalKey]).toBe(draftId);
+
+    // Removing the role keeps the lead draft's text, and the populated ordinary draft its place.
+    next.removeDraftTeamleadRole(otherDraftId);
+    const removed = useComposerDraftStore.getState();
+    expect(removed.getDraftSession(otherDraftId)?.teamleadRole).toBeUndefined();
+    expect(removed.getComposerDraft(otherDraftId)?.prompt).toBe("plan two tasks");
+    expect(removed.getDraftSessionByLogicalProjectKey(logicalKey, undefined, "lead")).toBeNull();
+    expect(removed.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(draftId);
+    expect(removed.getComposerDraft(draftId)).toMatchObject({
+      prompt: "ordinary draft",
+      images: [expect.objectContaining({ id: "img-ordinary" })],
+    });
+  });
+
+  it("makes a lead draft the ordinary draft when its role is removed and that slot is empty", () => {
+    const store = useComposerDraftStore.getState();
+    const logicalKey = scopedProjectKey(projectRef);
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, otherDraftId, {
+      threadId: otherThreadId,
+      teamleadRole: "lead",
+    });
+
+    store.removeDraftTeamleadRole(otherDraftId);
+
+    const next = useComposerDraftStore.getState();
+    expect(next.getDraftSessionByLogicalProjectKey(logicalKey)?.draftId).toBe(otherDraftId);
+    expect(next.getDraftSession(draftId)).toBeNull();
+  });
+
   it("rotates a failed bootstrap thread id without losing its draft", () => {
     const store = useComposerDraftStore.getState();
     const retryThreadId = ThreadId.make("thread-retry");
