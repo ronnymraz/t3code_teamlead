@@ -22,6 +22,7 @@ interface CallViewBase {
 }
 
 interface OpenSessionCallView extends CallViewBase {
+  readonly teamleadRole: ProviderAdapter.ProviderAdapterOpenSessionInput["teamleadRole"];
   readonly providerSessionId: ProviderSessionId;
   readonly model: string;
   readonly cwd: string | null;

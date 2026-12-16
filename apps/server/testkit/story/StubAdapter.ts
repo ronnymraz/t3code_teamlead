@@ -101,6 +101,7 @@ export const make = (input: {
         yield* calls.suspend("openSession", {
           ...base,
           threadId: session.threadId,
+          teamleadRole: session.teamleadRole,
           providerSessionId: session.providerSessionId,
           model: session.modelSelection.model,
           cwd: session.runtimePolicy.cwd,
@@ -120,6 +121,7 @@ export const make = (input: {
         threadId: ThreadId,
         at: DateTime.Utc,
         forkedFrom: OrchestrationV2ProviderThread["forkedFrom"],
+        forceNewNativeThread = false,
       ): OrchestrationV2ProviderThread => ({
         id: providerThreadIdOf(threadId),
         driver,
@@ -129,7 +131,7 @@ export const make = (input: {
         ownerNodeId: null,
         nativeThreadRef: {
           driver,
-          nativeId: `native:${forkedFrom === null ? "" : "fork:"}${instanceId}:${threadId}`,
+          nativeId: `native:${forceNewNativeThread ? "fresh:" : forkedFrom === null ? "" : "fork:"}${instanceId}:${threadId}`,
           strength: "strong",
         },
         nativeConversationHeadRef: null,
@@ -190,11 +192,14 @@ export const make = (input: {
           ? { backgroundTasksEndWithProcess: true as const }
           : {}),
         events: Stream.fromQueue(events),
-        ensureThread: Effect.fn("Story.StubAdapter.ensureThread")(function* ({ threadId }) {
+        ensureThread: Effect.fn("Story.StubAdapter.ensureThread")(function* ({
+          threadId,
+          forceNewNativeThread,
+        }) {
           if (input.config.scriptEnsureThread) {
             yield* calls.suspend("ensureThread", { ...base, threadId });
           }
-          return newProviderThread(threadId, now, null);
+          return newProviderThread(threadId, now, null, forceNewNativeThread);
         }),
         resumeThread: Effect.fn("Story.StubAdapter.resumeThread")(function* ({ providerThread }) {
           if (input.config.scriptResumeThread) {

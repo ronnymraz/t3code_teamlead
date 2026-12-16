@@ -211,6 +211,8 @@ export interface StartTurnOptions {
   readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
   readonly inlineContextLength?: number;
   readonly nativeThreadHasTurns?: boolean;
+  readonly teamleadRole?: OrchestrationV2AppThread["teamleadRole"];
+  readonly nativeLeadHistory?: ProviderAdapter.ProviderAdapterTurnInput["nativeLeadHistory"];
   readonly restartContinuationOfRunId?: RunId;
   readonly carriedSteerMessageIds?: ReadonlyArray<MessageId>;
 }
@@ -727,7 +729,13 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
         const turnModel = turnOptions.modelSelection ?? modelSelection;
         const turnPolicy = runtimePolicy({ ...policy, ...turnOptions.runtimePolicy });
         const input: ProviderAdapter.ProviderAdapterTurnInput = {
-          appThread: thread,
+          appThread:
+            turnOptions.teamleadRole === undefined
+              ? thread
+              : { ...thread, teamleadRole: turnOptions.teamleadRole },
+          ...(turnOptions.nativeLeadHistory === undefined
+            ? {}
+            : { nativeLeadHistory: turnOptions.nativeLeadHistory }),
           threadId,
           runId,
           runOrdinal: ordinal,

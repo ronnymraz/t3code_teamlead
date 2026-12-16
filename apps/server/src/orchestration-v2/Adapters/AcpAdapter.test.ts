@@ -1274,6 +1274,21 @@ describe("AcpAdapter", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect.each(["prompt", "commands"] as const)(
+    "restores the lead agreement on cold ACP startup with %s history",
+    (nativeLeadHistory) =>
+      Effect.gen(function* () {
+        const acp = yield* openAcpHarness();
+        yield* acp.thread.turn("Continue", {
+          teamleadRole: "lead",
+          nativeThreadHasTurns: true,
+          nativeLeadHistory,
+        });
+        const sent = promptText(acp.controller().prompts().at(-1));
+        assert.lengthOf(sent.split("## T3 Teamlead"), nativeLeadHistory === "prompt" ? 1 : 2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("sends the lead agreement on the first non-command prompt and after compaction", () =>
     Effect.gen(function* () {
       const acp = yield* openAcpHarness({ flavor: { supportsCompaction: true } });
@@ -1282,14 +1297,11 @@ describe("AcpAdapter", () => {
         ordinal: number,
         nativeLeadHistory: "empty" | "commands" | "prompt",
       ) {
-        const input = yield* acp.turnInputFor(acp.thread.currentProviderThread(), text, ordinal);
-        yield* acp.harness.session.startTurn({
-          ...input,
+        yield* acp.thread.turn(text, {
+          teamleadRole: "lead",
           nativeThreadHasTurns: ordinal > 1,
           nativeLeadHistory,
-          appThread: { ...input.appThread, teamleadRole: "lead" },
         });
-        yield* acp.harness.awaitEventOf("turn.terminal", (event) => event.runOrdinal === ordinal);
         return promptText(acp.controller().prompts().at(-1));
       });
       assert.equal(yield* send("/repro-skill", 1, "empty"), "/repro-skill");

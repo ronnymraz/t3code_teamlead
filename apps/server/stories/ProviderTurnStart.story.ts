@@ -99,6 +99,54 @@ describe("Spec: Provider turn startup", () => {
     );
   });
 
+  it.effect("resets lead history when a lost native session is replaced during turn start", () => {
+    const thread = Thread.ref("lead-recovery");
+    return story(
+      Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+      Story.when(Thread.send(thread, "Plan work")),
+      Story.turnStarts(thread, "Plan work"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.when(Thread.send(thread, "Confirmed")),
+      Story.call(Provider.startTurn, { threadId: thread, nativeLeadHistory: "prompt" }),
+      Story.fail(
+        Provider.startTurn,
+        Provider.startError({ _tag: "AcpInputStreamEndedError" }, { refusedBeforePrompt: true }),
+      ),
+      Story.call(Provider.startTurn, {
+        threadId: thread,
+        text: /Confirmed/,
+        nativeLeadHistory: "empty",
+      }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnCompleted(thread)),
+    );
+  });
+
+  it.effect("opens Pi with the lead role on cold rollback", () => {
+    const thread = Thread.ref("lead-rollback");
+    const pi = Story.make({
+      name: "pi-lead-rollback",
+      providers: { codex: { driver: "pi", scriptOpenSession: true } },
+    });
+    const open = [
+      Story.call(Provider.openSession, { threadId: thread, teamleadRole: "lead" }),
+      Story.succeed(Provider.openSession),
+    ];
+    return pi(
+      Story.when(Thread.create(thread, { teamleadRole: "lead" })),
+      Story.when(Thread.send(thread, "Plan work")),
+      open,
+      Story.turnStarts(thread, "Plan work"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.emit(Provider.streamEnded(thread)),
+      Story.when(Thread.rollback(thread, 0, { restoreFiles: false })),
+      open,
+      Story.call(Provider.rollbackThread, { threadId: thread }),
+      Story.succeed(Provider.rollbackThread),
+    );
+  });
+
   it.effect(
     "forks a lead from visible history so the native session cannot pass on the role",
     () => {
