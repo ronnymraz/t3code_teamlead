@@ -18,6 +18,16 @@ import { trackPendingWorkspaceDefault } from "./draftWorkspaceDefaults";
 import { retargetDraftWorkspace } from "./retargetDraftWorkspace";
 import { seedDraftModelSelection } from "./seedDraftModelSelection";
 
+/** What an empty draft that stays behind passes on to the project draft opened in its place. */
+export function draftKindForProjectDraft(draftId: DraftId | null) {
+  const session =
+    draftId === null ? null : useComposerDraftStore.getState().getDraftSession(draftId);
+  return {
+    ...(session?.group ? { group: session.group } : {}),
+    ...(session?.teamleadRole ? { teamleadRole: session.teamleadRole } : {}),
+  };
+}
+
 /**
  * Moves an unsent draft with content or active dictation to `project`. For an empty draft with
  * no active dictation, the caller should open the project's own draft to avoid replacing it

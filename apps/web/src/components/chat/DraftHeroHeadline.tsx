@@ -20,7 +20,7 @@ import { shortcutLabelForCommand } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
-import { moveDraftToProject } from "~/lib/moveDraftToProject";
+import { draftKindForProjectDraft, moveDraftToProject } from "~/lib/moveDraftToProject";
 import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
 import { useScratchProject } from "~/hooks/useScratchProject";
 import { textDirection } from "~/textDirection";
@@ -165,12 +165,10 @@ export function DraftHeroHeadline({
     }
     pendingScratchRef.current = null;
     if (!moveDraftToProject(draftId, project)) {
-      const projectRef = scopeProjectRef(project.environmentId, project.id);
-      const session = useComposerDraftStore.getState().getDraftSession(draftId);
-      return openProjectDraft(projectRef, {
-        ...(session?.group ? { group: session.group } : {}),
-        ...(session?.teamleadRole ? { teamleadRole: session.teamleadRole } : {}),
-      });
+      return openProjectDraft(
+        scopeProjectRef(project.environmentId, project.id),
+        draftKindForProjectDraft(draftId),
+      );
     }
   };
   const startScratch = async (): Promise<boolean> => {
