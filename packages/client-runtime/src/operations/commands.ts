@@ -49,6 +49,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   currentSession,
+  type EnvironmentRpcInput,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
   isLostTransportCause,
@@ -877,17 +878,23 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
   });
 });
 
-// An older server decodes `teamleadRole` away and would start an ordinary thread.
-const requireTeamleadLeadThreads = Effect.gen(function* () {
-  const config = yield* getInitialServerConfig();
-  if (config.teamleadLeadThreads === true) return;
-  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  return yield* new TeamleadLeadThreadsUnsupportedError({
-    environmentId: supervisor.target.environmentId,
-    ...translatableMessage(
-      msg`T3 Code on ${{ host: supervisor.target.label }} is too old to start a Teamlead lead. Update it, then send again.`,
-    ),
-  });
+// An older server decodes `teamleadRole` away and would start an ordinary thread, so the
+// check and the launch use one session: a reconnect between them could reach another server.
+const launchLeadInOneSession = Effect.fnUntraced(function* (
+  input: EnvironmentRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.launchThread>,
+) {
+  const session = yield* currentSession();
+  const config = yield* session.initialConfig;
+  if (config.teamleadLeadThreads !== true) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    return yield* new TeamleadLeadThreadsUnsupportedError({
+      environmentId: supervisor.target.environmentId,
+      ...translatableMessage(
+        msg`T3 Code on ${{ host: supervisor.target.label }} is too old to start a Teamlead lead. Update it, then send again.`,
+      ),
+    });
+  }
+  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.launchThread, input);
 });
 
 // Servers without native resume dispatch command.text verbatim; newer ones clear
@@ -949,7 +956,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
-    const launchRequest = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+    const launchInput: EnvironmentRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.launchThread> = {
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
@@ -969,12 +976,12 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ...(context ? { context } : {}),
         attachments,
       },
-    });
-    // Checked on every attempt: a resend can reach a different server after a reconnect.
+    };
+    // Each attempt resolves its session again: a resend can reach another server.
     const launch =
       bootstrap?.teamleadRole === undefined
-        ? launchRequest
-        : requireTeamleadLeadThreads.pipe(Effect.andThen(launchRequest));
+        ? request(ORCHESTRATION_V2_WS_METHODS.launchThread, launchInput)
+        : launchLeadInOneSession(launchInput);
     return yield* resend ? resendAfterSocketLoss(launch, maxResends) : launch;
   }
 

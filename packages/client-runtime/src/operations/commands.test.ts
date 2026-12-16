@@ -367,6 +367,59 @@ describe("V2 environment commands", () => {
       expect(error.message).toBe(
         "T3 Code on Test environment is too old to start a Teamlead lead. Update it, then send again.",
       );
+
+      // A reconnect while A's config is read must not send the lead through older B.
+      const launchesOnA: OrchestrationV2ThreadLaunchInput[] = [];
+      const launchesOnB: OrchestrationV2ThreadLaunchInput[] = [];
+      const swapping = yield* makeSupervisor({
+        commands: [],
+        projects: [],
+        launches: launchesOnA,
+        advertiseTeamleadLeadThreads: true,
+      });
+      const older = yield* makeSupervisor({ commands: [], projects: [], launches: launchesOnB });
+      const sessionA = Option.getOrThrow(yield* SubscriptionRef.get(swapping.session));
+      const sessionB = yield* SubscriptionRef.get(older.session);
+      yield* SubscriptionRef.set(
+        swapping.session,
+        Option.some({
+          ...sessionA,
+          initialConfig: SubscriptionRef.set(swapping.session, sessionB).pipe(
+            Effect.andThen(sessionA.initialConfig),
+          ),
+        }),
+      );
+      const swapped = yield* startThreadTurn({
+        commandId: CommandId.make("launch-lead-swap"),
+        threadId: v2ThreadId,
+        message: {
+          messageId: MessageId.make("message-lead-swap"),
+          role: "user",
+          text: "Plan two tasks",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        bootstrap: {
+          createThread: {
+            projectId: ProjectId.make("project-1"),
+            title: "Thread",
+            modelSelection: v2Projection.thread.modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: "2026-06-20T00:00:00.000Z",
+            teamleadRole: "lead",
+          },
+        },
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, swapping),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.isSuccess(swapped));
+      expect(launchesOnB).toEqual([]);
+      expect(launchesOnA.map((launch) => launch.teamleadRole)).toEqual(["lead"]);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
