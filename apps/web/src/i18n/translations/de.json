@@ -23763,5 +23763,6 @@
   "9e6ef2f9e38157a9": "Der Lead plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus. Modell, Basis-Checkout und Berechtigungen unten gelten für den Lead.",
   "2f563f7371656783": "Teamlead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
   "3ae47b7dffcb32b8": "Teamlead-Lead",
-  "39d2c401782cb142": "Teamlead"
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Keine verbundene Maschine mit diesem Projekt kann einen Teamlead-Lead starten. Wähle im Composer eine Maschine oder entferne die Teamlead-Rolle."
 }

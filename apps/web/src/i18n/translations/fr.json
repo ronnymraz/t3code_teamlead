@@ -23800,5 +23800,6 @@
   "9e6ef2f9e38157a9": "Le lead planifie le travail avec vous et exécute les tâches dans des fils de workers. Le modèle, le checkout de base et les autorisations ci-dessous s'appliquent au lead.",
   "2f563f7371656783": "Lead Teamlead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
   "3ae47b7dffcb32b8": "Lead Teamlead",
-  "39d2c401782cb142": "Teamlead"
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Aucune machine connectée avec ce projet ne peut démarrer un lead Teamlead. Choisissez une machine dans le compositeur ou retirez le rôle Teamlead."
 }

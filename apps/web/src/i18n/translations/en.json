@@ -23384,5 +23384,6 @@
   "9e6ef2f9e38157a9": "The lead plans the work with you and runs tasks in worker threads. The model, base checkout and permissions below apply to the lead.",
   "2f563f7371656783": "Teamlead lead: plans the work with you and runs tasks in worker threads.",
   "3ae47b7dffcb32b8": "Teamlead lead",
-  "39d2c401782cb142": "Teamlead"
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role."
 }

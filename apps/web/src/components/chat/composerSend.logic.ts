@@ -67,9 +67,19 @@ export function environmentsReadingEveryThread(input: ThreadReaders): Environmen
 
 /** Why a send waits for the user to pick a machine when no machine was chosen automatically. */
 export function loadBalancingSendWarning(
-  input: ThreadReaders & { readonly pending: boolean },
+  input: ThreadReaders & { readonly pending: boolean; readonly leadHostMissing?: boolean },
   resolve: MessageResolver = mSource,
 ) {
+  if (input.leadHostMissing === true) {
+    return {
+      title: resolve(msg("Choose a machine to continue")),
+      description: resolve(
+        msg(
+          "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role.",
+        ),
+      ),
+    };
+  }
   if (input.pending) {
     return {
       title: resolve(msg("Checking machine resources")),

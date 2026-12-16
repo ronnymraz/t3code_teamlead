@@ -23697,5 +23697,6 @@
   "9e6ef2f9e38157a9": "O lead planeja o trabalho com você e executa tarefas em threads de workers. O modelo, o checkout base e as permissões abaixo valem para o lead.",
   "2f563f7371656783": "Lead do Teamlead: planeja o trabalho com você e executa tarefas em threads de workers.",
   "3ae47b7dffcb32b8": "Lead do Teamlead",
-  "39d2c401782cb142": "Teamlead"
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Nenhuma máquina conectada com este projeto pode iniciar um líder do Teamlead. Escolha uma máquina no compositor ou remova a função de Teamlead."
 }

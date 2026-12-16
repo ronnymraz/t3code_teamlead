@@ -25389,5 +25389,6 @@
   "9e6ef2f9e38157a9": "Lider planuje z tobą pracę i wykonuje zadania w wątkach workerów. Model, bazowy checkout i uprawnienia poniżej dotyczą lidera.",
   "2f563f7371656783": "Lider Teamlead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
   "3ae47b7dffcb32b8": "Lider Teamlead",
-  "39d2c401782cb142": "Teamlead"
+  "39d2c401782cb142": "Teamlead",
+  "3f752012be31cd7d": "Żadna połączona maszyna z tym projektem nie może uruchomić leada Teamlead. Wybierz maszynę w edytorze lub usuń rolę Teamlead."
 }

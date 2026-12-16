@@ -287,6 +287,7 @@ interface ComposerSendInput {
   readonly openUsageLimits: UsageLimitsPanel["open"];
   readonly clearUsageLimitsFor: UsageLimitsPanel["clearFor"];
   readonly needsLoadBalancing: boolean;
+  readonly leadHostMissing: boolean;
   readonly loadBalancing: DraftEnvironmentRouting["loadBalancing"];
   readonly refreshBeforeSend: DraftEnvironmentRouting["refreshBeforeSend"];
   readonly readPendingEnvironmentChange: DraftEnvironmentRouting["readPendingEnvironmentChange"];
@@ -387,6 +388,7 @@ export function useComposerSend(input: ComposerSendInput) {
     openUsageLimits,
     clearUsageLimitsFor,
     needsLoadBalancing,
+    leadHostMissing,
     loadBalancing,
     refreshBeforeSend,
     readPendingEnvironmentChange,
@@ -574,6 +576,7 @@ export function useComposerSend(input: ComposerSendInput) {
             ),
             draftEnvironmentId: environmentId,
             linkedEnvironments,
+            leadHostMissing,
           },
           m,
         ),

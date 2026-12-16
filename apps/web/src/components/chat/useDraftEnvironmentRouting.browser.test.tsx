@@ -29,6 +29,7 @@ import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
+import { toastManager } from "../ui/toast";
 
 const resources = vi.hoisted(() => ({
   projects: [] as EnvironmentProject[],
@@ -403,6 +404,40 @@ it("routes to a machine that reads the other attached threads through a link", a
   expect(resources.refreshSelection).toHaveBeenCalledWith([a]);
   expect(onPrepared).toHaveBeenCalledWith(true);
   expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+});
+
+it("routes a lead draft automatically only to machines that start leads", async () => {
+  const { a, draftId, input, store } = setup();
+  resources.refreshSelection.mockImplementation(async (ids) => ids[0] ?? null);
+  const onPrepared = vi.fn<(ready: boolean | null) => void>();
+  using toast = vi.spyOn(toastManager, "add");
+  const environmentById = new Map(input.environmentById);
+  environmentById.set(a, {
+    ...environmentById.get(a)!,
+    serverConfig: { teamleadLeadThreads: true } as never,
+  });
+  const lead = {
+    ...input,
+    environmentById,
+    draftThread: { ...store.getDraftSession(draftId)!, teamleadRole: "lead" as const },
+  };
+  await using screen = await render(<Harness input={lead} onPrepared={onPrepared} />);
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(onPrepared).toHaveBeenCalledWith(true));
+  expect(resources.refreshSelection).toHaveBeenLastCalledWith([a]);
+
+  // With the only lead host offline, the draft stays and the warning names the reason.
+  await screen.rerender(<Harness input={withOfflineMachine(lead, a)} onPrepared={onPrepared} />);
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(onPrepared).toHaveBeenLastCalledWith(false));
+  expect(resources.refreshSelection).toHaveBeenLastCalledWith([]);
+  expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+  expect(toast).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      description:
+        "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role.",
+    }),
+  );
 });
 
 function fanoutSetup() {
