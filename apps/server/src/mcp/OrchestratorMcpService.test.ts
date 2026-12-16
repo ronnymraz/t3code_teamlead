@@ -1666,6 +1666,49 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     thread: { title: "Child" },
   });
 
+  it.effect("rejects unmanaged Teamlead workers before local or remote dispatch", () =>
+    Effect.gen(function* () {
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const request = {
+        task: "Implement the change.",
+        isolation: "worktree",
+        role: "implementation",
+        mode: "async",
+      } as const;
+      for (const [change, field] of [
+        [{ target: { environmentId: EnvironmentId.make("remote") } }, "target.environmentId"],
+        [{ target: { projectId: ProjectId.make("other") } }, "target.projectId"],
+        [{ isolation: "shared" }, "isolation"],
+        [{ role: "review" }, "role"],
+        [{ mode: "wait" }, "mode"],
+        [{ mode: undefined }, "mode"],
+        [{}, "expectedBaseSha"],
+      ] as const) {
+        const error = yield* service
+          .delegateTask(scope, { ...request, ...change })
+          .pipe(Effect.flip);
+        assert.equal(error.code, "invalid_request");
+        assert.include(error.message, field);
+      }
+    }).pipe(
+      Effect.provide(
+        layerOrchestratorMcp({
+          wrapThreads: (real) => {
+            const parent = parentProjection([]);
+            return ThreadManagementService.ThreadManagementService.of({
+              ...real,
+              getThreadRecords: () =>
+                Effect.succeed({
+                  ...parent,
+                  thread: { ...parent.thread, teamleadRole: "lead" as const },
+                }),
+            });
+          },
+        }),
+      ),
+    ),
+  );
+
   it.effect.each([
     "parent completion",
     "nested child completion",
@@ -2750,7 +2793,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
   // docs/user/multi-repo-projects.md: each repository starts from the thread's base branch
   // where it has one, so the child's launch has to carry the parent's branch, not only its commit.
   it.effect(
-    "names the parent's branch as a worktree child's base so other repositories can match it",
+    "ordinary worktree delegation keeps the original implementation brief and parent branch",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -2782,17 +2825,22 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             const service = yield* OrchestratorMcpService.OrchestratorMcpService;
             yield* service.delegateTask(scope, {
               task: "Change a and b together.",
+              role: "implementation",
               isolation: "worktree",
               mode: "async",
               clientRequestId: "worktree-parent-branch",
             });
-            const workspaceStrategy = (commands[0] as { workspaceStrategy?: unknown })
-              .workspaceStrategy;
-            assert.include(
-              JSON.stringify(workspaceStrategy),
-              "release",
-              "the child's workspace names only the parent's commit, so other repositories fall back to their default branch",
+            const command = commands[0];
+            if (command?.type !== "delegated_task.request") return assert.fail("No delegation");
+            assert.equal(
+              command.task,
+              "Act as the implementation sub-agent for this task.\n\nChange a and b together.",
             );
+            assert.deepEqual(command.workspaceStrategy, {
+              type: "worktree",
+              baseRef: "release",
+              startFromOrigin: false,
+            });
           }).pipe(
             Effect.provide(
               layerOrchestratorMcp({
