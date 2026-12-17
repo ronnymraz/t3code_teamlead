@@ -149,6 +149,7 @@ describe("searchSettings", () => {
       "source-control-writing-style",
       "t3-connect",
       "guest-links",
+      "mobile-app",
       "hold-webhooks-while-offline",
       "tailscale-https",
       "wsl-backend",

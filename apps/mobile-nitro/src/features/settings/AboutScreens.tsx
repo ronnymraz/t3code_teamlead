@@ -353,14 +353,13 @@ export function LicenseDetailScreen() {
   );
 }
 
-const LEGAL_URL = "https://t3.codes/legal";
-
-// apps/mobile's legal-document-url allow list: the legal index and the pages it links to.
+const repository = "https://github.com/ronnymraz/t3code_teamlead/blob/main";
+const LEGAL_URL = `${repository}/LICENSE`;
 const LEGAL_DOCUMENT_URLS = [
   LEGAL_URL,
-  "https://t3.codes/privacy-policy",
-  "https://t3.codes/terms-of-service",
-  "https://t3.codes/security-policy",
+  `${repository}/TRADEMARK.md`,
+  `${repository}/SECURITY.md`,
+  `${repository}/docs/user/telemetry.md`,
 ];
 
 function isLegalDocumentUrl(value: string): boolean {
