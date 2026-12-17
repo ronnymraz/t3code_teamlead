@@ -492,10 +492,27 @@ const make = Effect.gen(function* () {
       plan.baseSha !== session.startApproval.confirmedBaseSha
     )
       return;
+    let failure: TeamleadError | undefined;
+    // A takeover lets the user send follow-ups after the original delegation settled.
+    // Recheck on release too, in case it reached us before the follow-up event.
+    for (const { currentAttempt: attempt, reviewGate } of session.tasks) {
+      if (!attempt?.child || attempt.status !== "completed" || active(attempt)) continue;
+      const id = attempt.child.threadId;
+      if (changedChild && id !== changedChild) continue;
+      // After release a gate owns the implementation check, including when to defer it.
+      if (attempt.control !== "user" && (reviewGate || !owners.has(id))) continue;
+      const spec = plan.tasks.find((task) => task.taskId === attempt.taskId);
+      if (!spec) continue;
+      if (attempt.control === "user") owners.set(id, scope);
+      const checked = yield* boundary(refreshResult(scope, plan, spec, attempt)).pipe(
+        Effect.result,
+      );
+      if (checked._tag === "Failure") failure ??= checked.failure;
+      else if (attempt.control === "lead" && checked.success) owners.delete(id);
+    }
     // A stored acceptance is not proof that Git was readable during this pass.
     const verified = new Map<TeamleadTaskId, TeamleadResultRef>();
     const unavailable = new Set<TeamleadTaskId>();
-    let failure: TeamleadError | undefined;
     const refreshSignoffs = Effect.fn("TeamleadExecution.refreshSignoffs")(function* (
       dependencies?: TeamleadTaskSpec["dependsOn"],
     ) {
@@ -627,7 +644,7 @@ const make = Effect.gen(function* () {
       const next = result.success;
       if (NodeUtil.isDeepStrictEqual(attempt, next)) continue;
       if (!active(next) && changedChild) yield* refreshSignoffs();
-      yield* sql.withTransaction(
+      const keepWatching = yield* sql.withTransaction(
         Effect.gen(function* () {
           // Cancellation and question ownership can change while Git or a provider is running.
           const latest = yield* store.getSession(scope);
@@ -652,10 +669,11 @@ const make = Effect.gen(function* () {
             })),
           });
           if (!active(next)) yield* reserve(scope, plan, verified);
+          return prior.control === "user" && next.status === "completed";
         }),
       );
       if (!active(next) && seen.has(attempt.attemptId)) {
-        owners.delete(childId);
+        if (!keepWatching) owners.delete(childId);
         reviewsChecked = false;
       }
     }
@@ -885,6 +903,17 @@ const make = Effect.gen(function* () {
         action._tag === "retry" ||
         action._tag === "propose";
       const receipt = yield* changesAssignment ? lock.withLock(scope.leadThreadId, commit) : commit;
+      if (action._tag === "takeControl") {
+        const attempt = session?.tasks.find(
+          (t) => t.taskId === action.attempt.taskId,
+        )?.currentAttempt;
+        if (
+          attempt?.child &&
+          attempt.status === "completed" &&
+          attempt.attemptId === action.attempt.attemptId
+        )
+          owners.set(attempt.child.threadId, scope);
+      }
       if (action._tag === "propose" || action._tag === "retry") {
         for (const task of session?.tasks ?? []) {
           if (action._tag === "retry" && task.taskId !== action.attempt.taskId) continue;
@@ -924,6 +953,12 @@ const make = Effect.gen(function* () {
   const recover = Effect.gen(function* () {
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
+    const controlled = yield* sql<{
+      lead_id: ThreadId;
+    }>`SELECT DISTINCT lead_id FROM teamlead_attempts
+      WHERE environment_id=${workers.environmentId} AND is_current=1 AND active=0 AND user_controlled=1`;
+    for (const { lead_id: leadThreadId } of controlled)
+      scopes.set(leadThreadId, { environmentId: workers.environmentId, leadThreadId });
     for (const scope of yield* store.listLaunchable(workers.environmentId))
       scopes.set(scope.leadThreadId, scope);
     yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {

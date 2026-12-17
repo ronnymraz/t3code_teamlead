@@ -362,6 +362,8 @@ export class OrchestratorSubagentThreadReadOnlyError extends Schema.TaggedError<
   { commandId: CommandId, threadId: ThreadId },
 ) {
   override get message(): string {
+    if (isReviewer(this.threadId))
+      return "Reviewers only accept their original assignment. Taking control pauses automatic review. Release control to resume it.";
     return "This subagent is run by its provider and cannot take messages. Message the parent thread instead.";
   }
 }
@@ -8300,10 +8302,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       isReviewer(command.threadId) &&
       command.threadId !== idAllocator.derive.delegatedTaskThread({ commandId: command.commandId })
     ) {
-      return yield* new OrchestratorDispatchError({
+      return yield* new OrchestratorSubagentThreadReadOnlyError({
         commandId: command.commandId,
-        commandType: command.type,
-        cause: "Reviewer threads accept only their original assignment.",
+        threadId: command.threadId,
       });
     }
     yield* ensureWithinTurnInputLimit(command, command.text);

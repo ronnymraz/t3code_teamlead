@@ -102,6 +102,7 @@ it.live.each([
   "worker restart",
   "halt restart",
   "takeover resend",
+  "takeover follow-up",
   "restart disabled",
   "landing",
 ] as const)(
@@ -246,7 +247,10 @@ it.live.each([
           scenario === "implementation"
             ? "Implement the approved change."
             : `Review branch reviewed at ${proposed}.`,
-        role: scenario === "implementation" || gated || restarting ? "implementation" : "review",
+        role:
+          scenario === "implementation" || gated || restarting || scenario === "takeover follow-up"
+            ? "implementation"
+            : "review",
         mode: "async",
         isolation: "worktree",
         clientRequestId: "worker-1",
@@ -873,7 +877,12 @@ it.live.each([
         assert.lengthOf(yield* starts, 1);
         return;
       }
-      if (gated || scenario === "dependencies" || scenario === "landing") {
+      if (
+        gated ||
+        scenario === "dependencies" ||
+        scenario === "landing" ||
+        scenario === "takeover follow-up"
+      ) {
         if (scenario === "review large diff") {
           yield* fs.writeFileString(cwd + "/large.txt", "changed line\n".repeat(10000));
           yield* run("-C", cwd, "add", "large.txt");
@@ -924,6 +933,69 @@ it.live.each([
         const finished = (yield* session).tasks[0]!;
         assert.equal(finished.currentAttempt?.status, "completed");
         assert.isNull(finished.acceptedResult);
+        if (scenario === "takeover follow-up") {
+          yield* rpc("administrative-bootstrap")({
+            scope: owner,
+            commandId: CommandId.make("take-finished"),
+            expectedRevision: (yield* session).revision,
+            action: { _tag: "takeControl", attempt: ref },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("follow-up"),
+            threadId: childThreadId,
+            messageId: MessageId.make("follow-up"),
+            text: "Revise the result",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const followUp = (yield* orchestrator.getThreadProjection(childThreadId)).runs[1]!;
+          assert.equal(followUp.delegatedTaskId, worker.delegationId);
+          yield* execution.observe(childThreadId)!;
+          assert.isUndefined((yield* readAttempt(0)).resultSha);
+          yield* run("-C", cwd, "commit", "--allow-empty", "-m", "revision");
+          yield* events.write({
+            events: [
+              {
+                type: "run.updated",
+                threadId: childThreadId,
+                runId: followUp.id,
+                id: EventId.make("revision"),
+                occurredAt: followUp.requestedAt,
+                payload: { ...followUp, status: "completed", completedAt: followUp.requestedAt },
+              },
+            ],
+          });
+          yield* execution.observe(childThreadId)!;
+          assert.equal((yield* readAttempt(0)).resultSha, yield* head(cwd));
+          assert.isDefined(execution.observe(childThreadId));
+          yield* Effect.gen(function* () {
+            const reopened = yield* TeamleadExecution;
+            yield* reopened.recover;
+            assert.isDefined(reopened.observe(childThreadId));
+          }).pipe(
+            Effect.provide(
+              Layer.fresh(executionLayer).pipe(
+                Layer.provide(
+                  Layer.succeed(WorkerRuntime, {
+                    ...service.workers,
+                    environmentId: owner.environmentId,
+                  }),
+                ),
+              ),
+            ),
+          );
+          yield* rpc("administrative-bootstrap")({
+            scope: owner,
+            commandId: CommandId.make("release-finished"),
+            expectedRevision: (yield* session).revision,
+            action: { _tag: "releaseControl", attempt: ref },
+          });
+          assert.isUndefined(execution.observe(childThreadId));
+          return;
+        }
         if (gated) {
           assert.equal(finished.currentAttempt?.workState, "result_available");
           assert.equal(finished.currentAttempt?.resultSha, yield* head(cwd));
@@ -1061,6 +1133,20 @@ it.live.each([
                 ),
               );
               yield* control({ _tag: "takeControl", attempt: reviewerRef });
+              const rejection = yield* orchestrator
+                .dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make("message-reviewer"),
+                  threadId: reviewId,
+                  messageId: MessageId.make("message-reviewer"),
+                  text: "Change the review",
+                  attachments: [],
+                  createdBy: "user",
+                  creationSource: "web",
+                  dispatchMode: { type: "start_immediately" },
+                })
+                .pipe(Effect.flip);
+              assert.include(rejection.message, "Taking control pauses");
             }
             for (const trigger of ["shutdown", "startup", "startup"] as const) {
               yield* recovery.reconcile(trigger);
