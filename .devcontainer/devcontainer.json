@@ -2,7 +2,7 @@
 // and the canonical setup in docs/operations/00_development.md: global `vp`, `vp i`.
 // Contributor doc: docs/operations/01_devcontainer.md
 {
-  "name": "T3 Code",
+  "name": "TeamLead",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
     // nodeGypDependencies (default true) brings python3/make/g++, which Linux
@@ -21,9 +21,9 @@
     "storage": "32gb"
   },
   "containerEnv": {
-    // Keep all runtime state inside the (gitignored) workspace .t3, matching
+    // Keep all runtime state inside the (gitignored) workspace .teamlead-app, matching
     // the worktree default. An explicit --home-dir still wins.
-    "T3CODE_HOME": "${containerWorkspaceFolder}/.t3"
+    "TEAMLEAD_APP_HOME": "${containerWorkspaceFolder}/.teamlead-app"
   },
   "mounts": [
     // vp keeps the pnpm content-addressable store and metadata cache under
@@ -39,14 +39,14 @@
   ],
   "onCreateCommand": "bash .devcontainer/on-create.sh",
   "updateContentCommand": "bash .devcontainer/update-content.sh",
-  "forwardPorts": [5733, 13773],
+  "forwardPorts": [6733, 14773],
   "portsAttributes": {
-    "5733": {
-      "label": "t3 web (open via the pairing URL, not the bare origin)",
+    "6733": {
+      "label": "TeamLead web (open via the pairing URL, not the bare origin)",
       "onAutoForward": "notify"
     },
-    "13773": {
-      "label": "t3 server",
+    "14773": {
+      "label": "TeamLead server",
       "onAutoForward": "silent"
     }
   },
@@ -61,7 +61,7 @@
         // burns CPU and file handles.
         "files.watcherExclude": {
           "**/.repos/**": true,
-          "**/.t3/**": true
+          "**/.teamlead-app/**": true
         },
         "search.exclude": {
           "**/.repos": true
