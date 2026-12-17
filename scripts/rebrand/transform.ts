@@ -16,10 +16,11 @@ const excluded = [
   /(^|\/)(?:LICENSE(?:[.-].*)?|TRADEMARK\.md|CHANGELOG[^/]*|AGENTS\.md|CLAUDE\.md|SKILL\.md|UPSTREAM\.md)$/i,
   /(^|[./_-])(?:auto-?generated|generated|gen|graphql|lock|snap)\./i,
   /(^|\/)(?:package-lock\.json|pnpm-lock\.yaml|routeTree\.gen\.ts)$/,
-  /^scripts\/rebrand\/|^docs\/operations\/rebrand\.md$/,
+  /^scripts\/rebrand\/|^docs\/operations\/06_rebrand\.md$/,
   /^(?:\.github|evals|skills|infra|packaging|patches|docs\/internals)\//,
   /^(?:CONTRIBUTING|SECURITY)\.md$/,
-  /^apps\/marketing\/src\/(?:lib\/tweets\.ts|pages\/(?:legal|privacy-policy|security-policy|terms-of-service)\.astro|pages\/llms\.txt\.ts)$/,
+  /^apps\/marketing\//,
+  /^scripts\/generate-release-notes\.ts$/,
   // English is generated. The other locales contain hand-written translations.
   /\/i18n\/translations\/en\.json$/,
   // Instructions, tool descriptions, prompts and recorded conversations require evals.
@@ -27,13 +28,20 @@ const excluded = [
   /^apps\/server\/src\/orchestration-v2\/(?:RestartBackgroundNote|pullRequestWatch|Adapters\/claudePreparedCompaction)\./,
   /^packages\/contracts\/src\/orchestrationV2\./,
   /^(?:apps\/server|packages\/provider-[^/]+)\/.*\/(?:\w*Instructions|\w*Prompts?|mcpExtensionSource)\.(?:test\.)?ts$/i,
-  // Legacy profile discovery must still find installations under their original names.
+  // These fixtures exercise external vocabulary, OAuth encoding and MCP titles.
+  /^apps\/server\/src\/speech\/SpeechService\.test\.ts$/,
+  /^packages\/client-runtime\/src\/authorization\/remote\.test\.ts$/,
+  /^packages\/shared\/src\/(?:paletteSearch|speech|t3McpToolPresentation)\.test\.ts$/,
+  // Desktop identity and installation paths must move together with keychain storage.
+  /^apps\/desktop\/resources\/installer\.nsh$/,
+  /^apps\/desktop\/src\/app\/DesktopAppIdentity\.test\.ts$/,
   /^apps\/desktop\/src\/app\/Desktop(?:LegacyLocalStorage|UserData)\./,
 ];
 
-export function inScope(path: string) {
+export function inScope(path: string, reportSvg = false) {
   return (
-    sourcePatterns.some((pattern) => path.endsWith(pattern.slice(1))) &&
+    ((reportSvg && path.endsWith(".svg")) ||
+      sourcePatterns.some((pattern) => path.endsWith(pattern.slice(1)))) &&
     !excluded.some((rule) => rule.test(path))
   );
 }
@@ -41,7 +49,30 @@ export function inScope(path: string) {
 const generatedHeader =
   /@generated\b|auto[- ]?generated\b|(?:^|[\s*/<!-])(?:this file (?:is|was) )?generated(?: by| from| file|[.!])|do not edit\b/im;
 export const protectedLine =
-  /copyright|trademark|T3 Tools, Inc|\bupstream\b|\bfork (?:of|based on)|derived from|based on (?:the )?T3 Code|official version of|T3 Code team\b|It really helps T3 Code grow|T3 Code version before|\bstarsLabel:|legacyPathExists|Written by T3 Code: runs|CODEX_CLIENT_NAME =/i;
+  /(?:fork of|derived from|based on|official version of) (?:the )?T3 Code\b|T3 Code(?:['’]s trademarks| contributors| team\b| version before)|It really helps T3 Code grow|Send feedback about T3 Code to the T3 team|Written by T3 Code: runs|CODEX_CLIENT_NAME =/i;
+
+function isIdentity(path: string, line: string) {
+  if (/\b(?:APP_BASE_NAME|APP_DISPLAY_NAME|APP_BUNDLE_ID|APP_PROTOCOL_SCHEMES)\s*=/.test(line))
+    return true;
+  if (
+    path.endsWith("/McpAppFrame.browser.test.tsx") &&
+    line.includes("needs a newer T3 Code server")
+  )
+    return true;
+  if (path === "scripts/build-desktop-artifact.ts" && /"T3 Code(?: \(Nightly\))?"/.test(line))
+    return true;
+  if (
+    path.startsWith("apps/desktop/") &&
+    /Name=T3 Code|T3 Code \((?:Dev|Alpha|Beta|Nightly)\)/.test(line)
+  )
+    return true;
+  return /\b(?:productName|appId|bundleIdentifier|bundleId|protocolScheme|scheme|uuid|userData|keychainService|safeStorageName)["']?\s*[:=]\s*["']T3 Code/.test(
+    line,
+  );
+}
+
+const contextString =
+  /\bcontext\s*[:=]\s*\{?\s*(?:"(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*|`(?:[^`\\]|\\.)*)$/;
 const linkedProject = /github\.com\/pingdotgg\/t3code\b|\bt3\.codes\b/i;
 
 function isUpstreamLink(before: string, after: string) {
@@ -59,11 +90,16 @@ export function transform(
   text: string,
   reverse = false,
   keys?: ReadonlyMap<string, string | null>,
+  reportSvg = false,
 ) {
   const from = reverse ? fork : upstream;
   const to = reverse ? upstream : fork;
   const hits: number[] = [];
-  if (!inScope(path) || text.includes("\0") || generatedHeader.test(text.slice(0, 1024))) {
+  if (
+    !inScope(path, reportSvg) ||
+    text.includes("\0") ||
+    generatedHeader.test(text.slice(0, 1024))
+  ) {
     return { text, hits };
   }
   const catalog = keys && catalogPath.test(path) ? keys : undefined;
@@ -91,8 +127,9 @@ export function transform(
       !line.includes(from) ||
       trademarks ||
       protectedLine.test(line) ||
-      (linkedProject.test(line) &&
-        (path.startsWith("apps/marketing/") || line.includes("T3 Code page"))) ||
+      isIdentity(path, line) ||
+      (line.includes("T3 Code page") &&
+        (path.endsWith("/AcpAdapter.test.ts") || path.endsWith("/acp-mock-agent.ts"))) ||
       (path.includes(".test.") && promptAssertion.test(line))
     )
       continue;
@@ -100,6 +137,7 @@ export function transform(
     lines[index] = current.replaceAll(from, (match, offset: number) => {
       const before = line.slice(0, offset);
       const after = line.slice(offset + from.length);
+      if (contextString.test(before)) return match;
       if (linkedProject.test(line) && isUpstreamLink(before, after)) return match;
       // Avoid turning identifiers like TeamLeadSettings into invalid source on reverse.
       if (reverse && (/[a-zA-Z_]$/.test(before) || /^(?!s\b)[a-zA-Z0-9_]/.test(after)))

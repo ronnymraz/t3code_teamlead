@@ -38,7 +38,11 @@ const git = Effect.fn("rebrand.git")(function* (args: string[], input?: string) 
     [Stream.mkString(Stream.decodeText(child.stdout)), child.exitCode],
     { concurrency: 2 },
   );
-  if (code !== 0 && !(args[0] === "grep" && code === 1)) {
+  if (
+    code !== 0 &&
+    !(args[0] === "grep" && code === 1) &&
+    !(args[0] === "config" && args.includes("--unset-all") && code === 5)
+  ) {
     return yield* new RebrandError({ message: `git ${args[0]} exited with ${code}` });
   }
   return output;
@@ -103,7 +107,11 @@ export const scan = Effect.fn("rebrand.scan")(function* (
             (target) => target === "." || file === target || file.startsWith(target + "/"),
           )),
     );
-  const files = [...new Set([...matches.split("\0"), ...locales].filter(inScope))].sort();
+  const files = [
+    ...new Set(
+      [...matches.split("\0"), ...locales].filter((file) => inScope(file, mode === "check")),
+    ),
+  ].sort();
   const keys = new Map<string, string | null>();
   for (const dir of new Set(locales.map((file) => path.dirname(file)))) {
     for (const [from, to] of yield* catalogKeys(path.join(dir, "en.json"), reverse))
@@ -115,7 +123,13 @@ export const scan = Effect.fn("rebrand.scan")(function* (
     if (generated.has(file)) continue;
     const text = decodeText(yield* fs.readFile(file));
     if (text === undefined) continue;
-    const result = transform(file, text, reverse, keys);
+    const result = transform(file, text, reverse, keys, mode === "check");
+    if (file.endsWith(".svg") && result.hits.length) {
+      yield* Console.log(
+        result.hits.map((line) => `${file}:${line}: SVG review only: ${upstream}`).join("\n"),
+      );
+      continue;
+    }
     if (result.text === text) continue;
     changed++;
     if (mode === "check") {
@@ -133,30 +147,74 @@ export const scan = Effect.fn("rebrand.scan")(function* (
 });
 
 const driverName = "teamlead-rebrand";
-export const install = Effect.fn("rebrand.install")(function* () {
+const driverKey = `merge.${driverName}.driver`;
+const driverLines = new Set(sourcePatterns.map((pattern) => `${pattern} merge=${driverName}`));
+
+const attributesFile = Effect.fn("rebrand.attributesFile")(function* () {
   yield* requireRoot();
+  const [dir, common] = (yield* git([
+    "rev-parse",
+    "--absolute-git-dir",
+    "--path-format=absolute",
+    "--git-common-dir",
+  ]))
+    .trimEnd()
+    .split("\n");
+  if (dir !== common) {
+    return yield* new RebrandError({
+      message: "Run install or uninstall in the main checkout. Linked worktrees share its driver.",
+    });
+  }
+  return (yield* git(["rev-parse", "--git-path", "info/attributes"])).trimEnd();
+});
+
+export const install = Effect.fn("rebrand.install")(function* () {
+  const attributes = yield* attributesFile();
   const path = yield* Path.Path;
   const fs = yield* FileSystem.FileSystem;
   const script = yield* path.fromFileUrl(new URL(import.meta.url));
   const quoted = "'" + script.replaceAll("'", "'\\''").replaceAll("%", "%%") + "'";
-  // Git shell-quotes %P itself. Pin the script to this checkout even across branch switches.
-  yield* git([
-    "config",
-    "--local",
-    `merge.${driverName}.driver`,
-    `node ${quoted} merge -- %O %A %B %P`,
-  ]);
-  const attributes = (yield* git(["rev-parse", "--git-path", "info/attributes"])).trimEnd();
+  // Git shell-quotes %P. A real conflict and a missing script both exit 1,
+  // so only retry when the driver did not report a completed merge.
+  const driver = [
+    `result=$(node ${quoted} merge -- %O %A %B %P)`,
+    'if [ "$result" = clean ]; then exit 0; fi',
+    'if [ "$result" = conflict ]; then exit 1; fi',
+    'echo "TeamLead driver unavailable, using plain git merge-file" >&2',
+    "git merge-file -L ours -L base -L theirs -- %A %O %B || exit 1",
+  ].join("; ");
+  yield* git(["config", "--local", driverKey, driver]);
   yield* fs.makeDirectory(path.dirname(attributes), { recursive: true });
   const existing = (yield* fs.exists(attributes)) ? yield* fs.readFileString(attributes) : "";
   const lines = new Set(existing.split(/\r?\n/));
-  const additions = sourcePatterns
-    .map((pattern) => `${pattern} merge=${driverName}`)
-    .filter((line) => !lines.has(line));
+  const additions = [...driverLines].filter((line) => !lines.has(line));
   if (additions.length) {
+    const tracked = (yield* fs.exists(".gitattributes"))
+      ? yield* fs.readFileString(".gitattributes")
+      : "";
+    const rules = [...lines, ...tracked.split(/\r?\n/)];
+    if (rules.some((line) => !driverLines.has(line) && /\s[-!]?merge(?:=|$|\s)/.test(line))) {
+      yield* Console.warn(
+        "The TeamLead driver can override existing merge rules. Review git check-attr merge for affected files.",
+      );
+    }
     const prefix = existing && !existing.endsWith("\n") ? "\n" : "";
     yield* fs.writeFileString(attributes, prefix + additions.join("\n") + "\n", { flag: "a" });
   }
+});
+
+export const uninstall = Effect.fn("rebrand.uninstall")(function* () {
+  const attributes = yield* attributesFile();
+  const fs = yield* FileSystem.FileSystem;
+  if (yield* fs.exists(attributes)) {
+    const existing = yield* fs.readFileString(attributes);
+    const kept = existing
+      .split(/(?<=\n)/)
+      .filter((line) => !driverLines.has(line.trimEnd()))
+      .join("");
+    if (kept !== existing) yield* fs.writeFileString(attributes, kept);
+  }
+  yield* git(["config", "--local", "--unset-all", driverKey]);
 });
 
 export const merge = Effect.fn("rebrand.merge")(function* (
@@ -193,6 +251,64 @@ export const merge = Effect.fn("rebrand.merge")(function* (
   );
 }, Effect.scoped);
 
+// Git bypasses content drivers for modify/delete. Only stages 1 (base) and
+// 2 (ours) can be present, and both the staged mode and working copy must agree.
+export const resolveDeletes = Effect.fn("rebrand.resolveDeletes")(function* () {
+  yield* requireRoot();
+  const path = yield* Path.Path;
+  type Stage = { mode: string; hash: string };
+  const entries = new Map<string, Map<string, Stage>>();
+  for (const row of (yield* git(["ls-files", "--unmerged", "-z"])).split("\0")) {
+    const match = /^(\d+) ([a-f0-9]+) ([123])\t(.*)$/s.exec(row);
+    if (!match) continue;
+    const [, mode, hash, stage, file] = match;
+    if (!file || !mode || !hash || !stage || !inScope(file)) continue;
+    const stages = entries.get(file) ?? new Map<string, Stage>();
+    stages.set(stage, { mode, hash });
+    entries.set(file, stages);
+  }
+  if (!entries.size) return;
+  const baseCommit = (yield* git(["merge-base", "HEAD", "MERGE_HEAD"])).trim();
+  const generated = yield* generatedFiles([...entries.keys()]);
+  for (const [file, stages] of entries) {
+    const base = stages.get("1");
+    const ours = stages.get("2");
+    if (
+      !base ||
+      !ours ||
+      stages.has("3") ||
+      generated.has(file) ||
+      base.mode !== ours.mode ||
+      !base.mode.startsWith("100")
+    )
+      continue;
+    const target = `:(literal)${file}`;
+    // A rename/delete can have the same index stages but a different original path.
+    if (
+      !(yield* git(["ls-tree", "-z", baseCommit, "--", target])).startsWith(
+        `${base.mode} blob ${base.hash}\t`,
+      )
+    )
+      continue;
+    const original = yield* git(["cat-file", "blob", base.hash]);
+    // Skip a blob if decoding as UTF-8 changed its bytes.
+    if ((yield* git(["hash-object", "--stdin"], original)).trim() !== base.hash) continue;
+    const keys = catalogPath.test(file)
+      ? yield* catalogKeys(path.join(path.dirname(file), "en.json"), false)
+      : undefined;
+    const result = transform(file, original, false, keys);
+    if (
+      result.text === original ||
+      (yield* git(["hash-object", "--stdin"], result.text)).trim() !== ours.hash
+    )
+      continue;
+    if (yield* git(["diff", "--ours", "--diff-filter=u", "--name-only", "-z", "--", target]))
+      continue;
+    yield* git(["rm", "--", target]);
+    yield* Console.log(`Accepted upstream deletion of ${file}`);
+  }
+});
+
 const scanCommand = <T extends "apply" | "reverse" | "check">(mode: T) =>
   Command.make(
     mode,
@@ -211,7 +327,9 @@ const command = Command.make("rebrand").pipe(
     scanCommand("apply"),
     scanCommand("check"),
     scanCommand("reverse"),
+    Command.make("resolve-deletes", {}, () => resolveDeletes()),
     Command.make("install", {}, () => install()),
+    Command.make("uninstall", {}, () => uninstall()),
     Command.make(
       "merge",
       {
@@ -221,7 +339,9 @@ const command = Command.make("rebrand").pipe(
         file: Argument.String("path"),
       },
       Effect.fn(function* ({ base, ours, theirs, file }) {
-        process.exitCode = yield* merge(base, ours, theirs, file);
+        const code = yield* merge(base, ours, theirs, file);
+        yield* Console.log(code === 0 ? "clean" : "conflict");
+        if (code !== 0) process.exitCode = 1;
       }),
     ),
   ]),
