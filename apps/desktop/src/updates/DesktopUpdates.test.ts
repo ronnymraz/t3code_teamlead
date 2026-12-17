@@ -35,6 +35,26 @@ const nextPublishedState = (emit: () => void) =>
   });
 
 describe("DesktopUpdates", () => {
+  it.effect("requires opt-in and the fork's packaged GitHub feed", () =>
+    Effect.gen(function* () {
+      const check = (repository: string, disable: string | undefined) => {
+        const [owner, repo] = repository.split("/");
+        const harness = makeHarness({
+          updateManifest: `provider: github\nowner: ${owner}\nrepo: ${repo}\n`,
+          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false", T3CODE_DISABLE_AUTO_UPDATE: disable },
+        });
+        return Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          return (yield* updates.check("menu")).checked;
+        }).pipe(Effect.scoped, Effect.provide(harness.layer));
+      };
+      assert.isFalse(yield* check("ronnymraz/t3code_teamlead", undefined));
+      assert.isFalse(yield* check("pingdotgg/t3code", "false"));
+      assert.isTrue(yield* check("ronnymraz/t3code_teamlead", "false"));
+    }),
+  );
+
   it.effect("updates Linux .deb installs and leaves other non-AppImage installs off", () =>
     Effect.gen(function* () {
       const linuxState = (packageType: string | undefined) =>

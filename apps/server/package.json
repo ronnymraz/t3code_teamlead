@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pingdotgg/t3code",
+    "url": "https://github.com/ronnymraz/t3code_teamlead",
     "directory": "apps/server"
   },
   "bin": {
