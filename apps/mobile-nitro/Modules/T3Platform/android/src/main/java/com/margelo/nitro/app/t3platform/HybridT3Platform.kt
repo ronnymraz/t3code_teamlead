@@ -857,8 +857,8 @@ private object AndroidStartupPrefetch {
 
 private object AndroidSecureStore {
   private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-  private const val KEY_ALIAS = "io.arcantus.teamlead.secure-store.v1"
-  private const val PREFS_NAME = "io.arcantus.teamlead.secure-store"
+  private const val KEY_ALIAS = "io.arcantus.teamlead.nitro.secure-store.v1"
+  private const val PREFS_NAME = "io.arcantus.teamlead.nitro.secure-store"
   private const val AES_GCM = "AES/GCM/NoPadding"
   private const val IV_BYTES = 12
   private const val TAG_BITS = 128

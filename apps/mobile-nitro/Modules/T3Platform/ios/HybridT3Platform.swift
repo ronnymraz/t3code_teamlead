@@ -46,7 +46,7 @@ final class HybridT3Platform: HybridT3PlatformSpec {
     DeviceSignals.shared.networkPathListener = listener
   }
 
-  private static let keychainService = "io.arcantus.teamlead.secure-store"
+  private static let keychainService = "io.arcantus.teamlead.nitro.secure-store"
 
   func randomBytes(length: Double) throws -> ArrayBuffer {
     var bytes = Data(count: Int(length))

@@ -14,7 +14,7 @@ android {
   compileSdk = 36
   ndkVersion = "29.0.14206865"
   defaultConfig {
-    applicationId = "io.arcantus.teamlead"
+    applicationId = "io.arcantus.teamlead.nitro"
     minSdk = 26
     targetSdk = 36
     versionCode = providers.gradleProperty("nitroVersionCode").orNull?.toInt() ?: 1

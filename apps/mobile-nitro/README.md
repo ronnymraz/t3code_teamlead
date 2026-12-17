@@ -20,8 +20,8 @@ Native modules in `Modules/`:
   delegate's opened URLs, APNs token and notification taps (`ios/T3AppEvents.swift`, held until
   JavaScript listens so a cold-start link or tap still lands). The relay uses the bundle id this app
   registers as the APNs topic, so pushes need the Push Notifications capability on the
-  `io.arcantus.teamlead` App IDs and a relay APNs key from the same team. Universal links are not
-  set up. Nitro and React Native use the same app IDs, so installing one replaces the other for that variant.
+  `io.arcantus.teamlead.nitro` App IDs and a relay APNs key from the same team. Universal links are not
+  set up. Nitro and React Native use distinct app IDs and can be installed together.
   `src/connection/cache.ts` keeps client-runtime's shell, thread and server-config records as files
   under `Library/Caches` (the RN app keeps them in SQLite), so a thread opened after a relaunch
   paints from its cached snapshot during the push. Android stubs the files as empty.
@@ -82,7 +82,7 @@ whose native inputs match. Install it instead of building:
 vp run mobile:install ios [simulator-udid] --app nitro
 # Or: vp run mobile:install android [emulator-or-phone-serial] --app nitro
 vp run start   # in apps/mobile-nitro
-xcrun simctl launch <udid> io.arcantus.teamlead.dev -NitroUIDevServerURL http://localhost:8081
+xcrun simctl launch <udid> io.arcantus.teamlead.nitro.dev -NitroUIDevServerURL http://localhost:8081
 ```
 
 It works like `apps/mobile`'s `mobile:install` (see that README for the cache, `--session`,
