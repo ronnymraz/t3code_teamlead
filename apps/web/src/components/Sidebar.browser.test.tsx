@@ -1438,22 +1438,22 @@ describe("sidebar thread card layout", () => {
     const namedRow = screen.container.querySelector<HTMLElement>(
       '[data-thread-item$="thread-named-teamlead"]',
     )!;
-    expect(leadRow.querySelector('[role="img"][aria-label="Teamlead lead"]')).not.toBeNull();
+    expect(leadRow.querySelector('[role="img"][aria-label="TeamLead lead"]')).not.toBeNull();
     expect(namedRow.querySelector('[data-testid="teamlead-label"]')).toBeNull();
-    expect(leadRow.querySelector('[aria-label^="Plan the release, Teamlead lead"]')).not.toBeNull();
+    expect(leadRow.querySelector('[aria-label^="Plan the release, TeamLead lead"]')).not.toBeNull();
 
     // Search results keep the role, so two similar titles stay apart.
     await userEvent.type(screen.getByRole("combobox", { name: "Search threads" }), "Plan");
     const results = screen.container.querySelector<HTMLElement>("#sidebar-thread-search-results");
     await vi.waitFor(() =>
       expect(
-        results?.querySelector('[aria-label^="Plan the release, Teamlead lead"]'),
+        results?.querySelector('[aria-label^="Plan the release, TeamLead lead"]'),
       ).not.toBeNull(),
     );
     expect(results?.querySelector('[data-testid="teamlead-label"]')).not.toBeNull();
   });
 
-  it("shows New Teamlead in the header only when the project's server runs leads", async () => {
+  it("shows New TeamLead in the header only when the project's server runs leads", async () => {
     await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
@@ -1497,11 +1497,11 @@ describe("sidebar thread card layout", () => {
     {
       await using older = await renderWith(undefined);
       await expect.element(older.getByRole("button", { name: "New thread" })).toBeVisible();
-      expect(older.container.querySelector('[aria-label="New Teamlead"]')).toBeNull();
+      expect(older.container.querySelector('[aria-label="New TeamLead"]')).toBeNull();
     }
 
     await using screen = await renderWith(true);
-    await screen.getByRole("button", { name: "New Teamlead" }).click();
+    await screen.getByRole("button", { name: "New TeamLead" }).click();
     expect(handleNewThread).toHaveBeenCalledWith(
       { environmentId: proj.environmentId, projectId: proj.id },
       { teamleadRole: "lead" },

@@ -2976,6 +2976,11 @@
   "d3136d981487784d": "Dein DNS oder deine Firewall blockiert möglicherweise T3 Connect. Versuche ein anderes Netzwerk, etwa ein anderes WLAN oder mobile Daten.",
   "6fe2a1d2cdd2b639": "Er ist möglicherweise überlastet, im Ruhezustand oder nicht im Netzwerk.",
   "94bf1f38fc8b649e": [["host"], " hat die Nachricht nicht innerhalb von 60 Sekunden bestätigt."],
+  "7f28fa8299c45464": [
+    "TeamLead auf ",
+    ["host"],
+    " ist zu alt, um einen TeamLead-Lead zu starten. Aktualisiere es und sende dann erneut."
+  ],
   "43f8b64a91308514": "Git-URL",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Gib den vollständigen Namen im Format Besitzer/Repository ein.",
@@ -6759,6 +6764,7 @@
   "a20baba0c6f9c47f": "Umgebung verbinden",
   "5480cdeb9795f7a1": "Keine verbundene Umgebung kann ein Projekt hinzufügen",
   "abd95723403df0ca": ["Neuer Thread in ", ["project"]],
+  "7183112428c33f5f": ["Neuer TeamLead in ", ["project"]],
   "7ad1ff3a368cfe88": "Neuer Thread in...",
   "571ffaa4bc0b1432": "Neuer Thread ohne Projekt",
   "9a9813c9ac981d18": "Ein Issue einordnen",
@@ -6846,6 +6852,18 @@
   "1fe6afb5ec4534b7": "Einrichtung erforderlich",
   "f94fbc833a41a38e": [
     "Neuer Thread in",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Neuer TeamLead in",
     " ",
     {
       "t": "span",
@@ -7940,6 +7958,7 @@
   "b80b9f86f2172c46": "Alle Projekte",
   "7f1ecb85ce32596b": "Branch konnte nicht kopiert werden",
   "373e4ba119612e4e": "Thread-ID konnte nicht kopiert werden",
+  "bc55e31e196f921b": "Neuer TeamLead",
   "98fc8937fe327596": "Der Thread-Titel darf nicht leer sein",
   "44d341907571bd4f": "Thread konnte nicht umbenannt werden",
   "19180f7cff28da58": "Thread konnte nicht erledigt werden",
@@ -8497,9 +8516,19 @@
   "98afc858aabb8604": "Läuft, wenn der Worktree eines Threads entfernt wird",
   "7e8476e7306acabe": "Darf dieses Projekt seine Worktree-Befehle ausführen?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " richtet Worktree-Threads mit eigenen Befehlen aus ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     " ein. Sie laufen auf dem Rechner dieser Umgebung mit deinen Berechtigungen, außerhalb jeder Agenten-Sandbox. Du wirst erneut gefragt, sobald sich ihr Text ändert."
   ],
   "46807acd02a4ff72": "Genehmigen und fortfahren",
@@ -9582,6 +9611,7 @@
   "5ccdfad88d67abce": "Thread-Pfad",
   "e250dd3ecc9f364a": ["Übergeordneten Thread öffnen: ", ["title"]],
   "8db02b98d4297404": ["Thread-Aktionen für ", ["title"]],
+  "6180ca2d4251cb0e": "TeamLead öffnen",
   "6776c8c65bce6d94": [
     "Neuer Thread in ",
     {
@@ -9863,6 +9893,16 @@
     },
     " mit einem Prompt im Eingabefeld, um ihn abzulegen."
   ],
+  "a2345d1aa53ddfff": "Dieser Server kann keinen TeamLead-Lead starten",
+  "fb3e48a5c955756d": [
+    "Aktualisiere TeamLead auf ",
+    ["host"],
+    ", um dies als Lead zu senden, oder entferne die TeamLead-Rolle, um einen normalen Thread zu senden."
+  ],
+  "7d18952e25baf6e7": "Ein TeamLead-Lead verwendet ein Modell",
+  "7751518068956320": "Wähle ein Modell oder entferne die TeamLead-Rolle, um an mehrere Modelle zu senden.",
+  "41854510d2fe5d50": "TeamLead-Rolle entfernen",
+  "b4267f7130196629": "Wird als TeamLead-Lead gesendet",
   "07937f191225f79b": [
     [
       "count",
@@ -10515,6 +10555,9 @@
   "bfec903268f98568": "fehlgeschlagen",
   "f89100d54ae622a7": "abgebrochen",
   "80c1884a08d542b2": "unterbrochen",
+  "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
+  "7bde58ccb12946d1": "TeamLead-Lead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Terminal-Auszug, ", ["label"]],
   "f983c86e40757526": ["Zeile ", ["lineStart"]],
   "5ab46cb99970414f": "Erfasste Terminal-Ausgabe",
@@ -10834,6 +10877,9 @@
   "1cbc8b5db51b4c77": "Mergen",
   "9f6da3c4955bdd3a": "Nicht begonnen",
   "8e87a705b94895b2": "Läuft",
+  "153dca26049e2574": "Fertig",
+  "8bcb2174415df170": "Ergebnis",
+  "e2d822a16278d7de": "Worker öffnen",
   "923f23c203c37117": "Aufgaben",
   "4cfac1a091aae90a": "Alles erledigt",
   "89ff0ce41685e2e8": ["Aufgaben einklappen, ", ["done"], " von ", ["total"], " erledigt"],
@@ -11437,6 +11483,7 @@
   "4de003568e8815a2": "Rechnerressourcen werden geprüft",
   "f78afb774a96163b": "Die Ressourcenprüfung läuft noch. Du kannst im Eingabefeld einen Rechner wählen.",
   "07d96b279f79c972": "Wähle einen Rechner, um fortzufahren",
+  "bae52c520cbaa318": "Keine verbundene Maschine mit diesem Projekt kann einen TeamLead-Lead starten. Wähle im Composer eine Maschine oder entferne die TeamLead-Rolle.",
   "bab76e798ed2c746": "Kein Rechner kann alle angehängten Threads lesen. Wähle im Eingabefeld einen Rechner oder entferne die Threads.",
   "9c1ce0ddc95aba57": "Kein geeigneter Rechner hat freie Ressourcen. Wähle im Eingabefeld einen Rechner, um dies zu übergehen.",
   "82421569f3db4125": "Genehmigung abgelehnt. Deine Nachricht hat sich geändert und wurde daher nicht gesendet.",
@@ -12286,6 +12333,11 @@
   "a7f7db481296601d": "Installiert",
   "010a240f0d18e933": "Die Versionen wurden nicht geprüft.",
   "ba30007427030d21": "Keine",
+  "b18e3e588eda37c4": "Genehmigt",
+  "91fdde424733dafd": "Genehmigen und starten",
+  "fd0a7c2b18ce228b": "Nicht gestartet",
+  "6e7ae38b4db329ff": "Warten auf Subagenten",
+  "5fd3e9d8430ef53c": "In der Warteschlange",
   "4c34950054e6bfaf": "Graustufen",
   "4616108b82f69568": "Rot / Grün (Protanopie)",
   "1d1ad81fc523bcc6": "Grün / Rot (Deuteranopie)",
@@ -12511,6 +12563,14 @@
   "b0e67819483ba238": "Erwähnung konnte nicht kopiert werden",
   "95acc5776c80a51d": "Öffne einen Chat für dieses Projekt und versuche es erneut.",
   "da538f16f19de0d3": "Wird geladen…",
+  "bf1eaad21319e24e": "Team",
+  "297f415036fbc412": "Verlauf",
+  "855b6c45ebf3832f": "Plan konnte nicht geladen werden",
+  "02794d666b643986": "Aktion fehlgeschlagen. Prüfe den aktuellen Teamstatus.",
+  "421f2cb32573dd66": "TeamLead",
+  "b4bcb4293ca19313": "Team konnte nicht synchronisiert werden",
+  "8f761dd2e82d6d3d": "Synchronisierung…",
+  "8ae1de0ed96b6231": "Warten auf einen Plan",
   "4a60f865b23293c1": ["Dateien von ", ["projectName"], " durchsuchen"],
   "2a318dcf1e4415f9": [["error"], " Klicke zum Wiederholen."],
   "2610f6db57c5e312": ["Dateien von ", ["projectName"]],
@@ -13739,7 +13799,17 @@
   "ec4bf0bce12d6b9c": "Wird verknüpft...",
   "3e42814d5a07cf27": "Verknüpfen",
   "2fa87a620c5db1e0": "Pull Request verknüpfen",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " möchte mergen in ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " möchte mergen in ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Maintainer-Zugriff konnte nicht gespeichert werden",
   "0132728080519974": [
     [
@@ -14595,6 +14665,10 @@
   "2d1a5f9429b12bf0": "Entwürfe ausblenden",
   "76182af1ca82e194": "Genehmigt",
   "b2278352631abb42": "Änderungen angefordert",
+  "fa9bd1a16bc85e25": "Im Thread antworten",
+  "57760afbb4e4c303": "Versuch abbrechen",
+  "c473aaf93dfb864c": "Plan prüfen",
+  "cd510d9826cff631": "Frage",
   "b2ba395d5f642f3f": "Review erforderlich",
   "dc7b9a7105f8a050": "Keine Reviews",
   "7b3f43b0c3409434": "Bestanden",
@@ -14702,6 +14776,13 @@
   "f398801cdffd7c63": "Von dir genehmigt",
   "7a05b13179a956f4": "Ohne Schreibzugriff ist deine Genehmigung sichtbar, zählt aber nicht zu den erforderlichen Reviews.",
   "0521b5748d7f17ca": "Änderungen anfordern",
+  "13bda6fbcb955dc3": "Prüfung genehmigen",
+  "87c9edbdb4945831": "Ergebnis annehmen",
+  "606da4937ca8dd58": "Entscheidung festhalten",
+  "e6a26e148e451b3e": "Entscheidung",
+  "e861546c2df47d46": "Grund",
+  "554beb788809780d": "Für dich reserviert",
+  "d810a89e253fce99": "Geprüft",
   "3b15f9504d621ef8": "Das Review konnte nicht abgeschickt werden",
   "796008d45d7ae861": "Der Host hat das Review abgelehnt. Dein Entwurf ist noch da, um es erneut zu versuchen.",
   "58b486c702e22919": "Fasse dein Review zusammen (optional)",
@@ -15311,7 +15392,14 @@
   "90084d8fffa782d8": "Von dir verknüpft",
   "d7ed527e069220cf": "Aus diesem Thread erstellt",
   "8f6d43742110dd63": "Vom Agenten verknüpft",
-  "a3d03da7c8b9912e": ["verknüpft", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "verknüpft",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Im Stack gefunden",
   "edd5611a96a67013": "Verworfen",
   "3d6039f3e56f6448": "Warte auf Status des Hosts",
@@ -15340,10 +15428,24 @@
   "5f029a6440de2840": "Verknüpfte Elemente nicht verfügbar",
   "f4c3f09d10b451b3": "Die Umgebung des Threads ist nicht verfügbar.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " verknüpft"], "other": [["count"], " verknüpft"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " verknüpft"],
+        "other": [["count"], " verknüpft"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " offen"], "other": [["count"], " offen"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " offen"],
+        "other": [["count"], " offen"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Beobachtet: Der Agent wird geweckt, wenn Checks fertig sind, jemand kommentiert oder der Branch Konflikte hat",
   "15a560968264b0ed": "Öffnen",
@@ -15373,6 +15475,8 @@
     ]
   ],
   "c16daa997ef15f38": "Mergen",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-Pick",
   "6cc017d9a8cb9ab3": "Squash und Merge",
   "04d5b11def8ab0fe": "Rebase und Merge",
   "861dd46ff249853c": "Fast-Forward-Merge",
@@ -16040,7 +16144,16 @@
   "e05df18a60c4310e": "Gemeinsame Richtlinie",
   "1a242d5421628927": "Steuert, ob Hintergrundarbeit laufen darf, nachdem ein abonniertes Intervall ausgelöst wurde.",
   "77fdf9a4e5c0285d": "Status der Remote-Branches im Hintergrund aktualisieren.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "Sekunde", "other": "Sekunden" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "Sekunde",
+        "other": "Sekunden"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall für Anbieterzustand",
   "bae66b38e31db722": "Verfügbarkeit, Versionen und Anmeldestatus der Anbieter aktualisieren. Aktualisierungen des Modellkatalogs folgen den Update-Prüfungen der Anbieter.",
   "4105164e21ea3baf": "Energiemonitor des Hosts",
@@ -18111,7 +18224,14 @@
   "6bf1a44aeca7a170": ["Befehl ", ["kind"], " genehmigen"],
   "abd17e2b01d8e8db": [
     "Die ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " dieses Projekts richtet Worktree-Threads mit eigenen Befehlen ein. Sie laufen auf dem Rechner dieser Umgebung mit deinen Berechtigungen und nur so, wie sie hier genehmigt wurden: Ändert sich der Text eines Befehls, muss er erneut genehmigt werden."
   ],
   "8e73b883d41d4102": "Aus",
@@ -18239,6 +18359,11 @@
   "9cd256a649ccf009": "Nutzungszugriff",
   "8b47a54db7cec7b7": ["Nutzungszugriff für ", ["provider"]],
   "35ec87449559ba42": "Einrichtung",
+  "a97a2bca7216d622": "Genehmigungsanfrage öffnen",
+  "5534e6a895e3f8bf": "An Leitung zurückgeben",
+  "6ee5645abf2ec4d0": "Für mich reservieren",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Ziel prüfen",
   "7785b9c923092c58": "Laufzeit",
   "245c4473a9c5c88f": "Modelle",
   "e141c49816ed7a1f": "Für dieses Projekt überschrieben",
@@ -18822,6 +18947,19 @@
   "245d7f75e82193d6": "Jede Ausführung setzt diese Unterhaltung fort, in ihrem Arbeitsbereich und mit ihrem aktuellen Modell.",
   "a75a0689bcb3fae9": "Jede Ausführung startet eine neue Sitzung in diesem Thread, ohne den Kontext früherer Ausführungen.",
   "1a1bbef01a4c2aaf": "Ziel",
+  "9bd73de65d3cd07e": "Diesen Branch nur erstellen, wenn er noch nicht existiert.",
+  "b814695428f5f7f0": "Spitze des Zielbranches",
+  "25d904d0f0f293dd": "Ziel geändert",
+  "e2409a74e480d0c1": "Blockiert",
+  "77b78b43a10e62cd": "Bereit zur Freigabe",
+  "58d7fc72258b9450": "Freigegeben",
+  "9476db5469d9ddd1": "Die Freigabe gilt für einen Versuch, auch wenn er fehlschlägt. Hier wird kein Git-Befehl ausgeführt.",
+  "75d168df24cdd1d6": "Die Freigabe führt den Git-Befehl nicht aus.",
+  "0e7b8376e5541450": "Einmal freigeben",
+  "dd286e70a7d10daf": "Ziel freigeben",
+  "9c7925256c2a1faf": "Freigabe widerrufen",
+  "638f736034fd91fa": "Prüfer",
+  "0e489172c940a272": "Prüfnotizen",
   "5c4e7c23312b0d86": "Ziel-Thread",
   "8b479a8cc85ec5d8": "Threads durchsuchen",
   "93b04434101c9bf1": "Alle Threads durchsuchen...",
@@ -21203,6 +21341,9 @@
   "a1b1741582304d10": "Dieses Projekt hat keinen Checkout in dieser Umgebung.",
   "0ece23c84a555473": "Die Umgebung dieses Checkouts ist nicht mehr verfügbar.",
   "236a3358c0e50ed0": "Allgemein",
+  "a0739059cbd92da8": "Basis-Commit",
+  "93374513eec29740": "Parallele Worker",
+  "931ceeb630e6fe9e": "Abhängig von",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & Pull Requests",
   "6cc80e231e32f6d3": "Tastenkürzel",
@@ -21609,6 +21750,9 @@
   "615d2fdc0a93bb24": "Aufgeweckt",
   "3289313a9cc92802": "Fertig",
   "915c92ecde05b381": "Ausstehend",
+  "8dcb6743dc763353": "Neueste",
+  "49907284853c4fab": "Ältere",
+  "89c7cc265eaaf404": "Verlauf konnte nicht geladen werden",
   "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23722,39 +23866,30 @@
   "a0a40e4f3b7652dd": [["label"], ": Einträge"],
   "6bfbb7478e35f0f6": "Wörterbuch",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" über ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " über ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Die Skill-Anweisungen konnten nicht eingefügt werden. Wähle eine vollständige, lesbare lokale Skill-Datei.",
   "215ec8bfe5df602c": "Die Skill-Anweisungen werden noch in diese Nachricht eingefügt.",
   "3f03e263cdc77407": "Sende erneut, sobald sie im Entwurf erscheinen.",
-  "e7574b194b654c5a": [
-    "T3 Code auf ",
-    ["host"],
-    " ist zu alt, um einen Teamlead-Lead zu starten. Aktualisiere es und sende dann erneut."
-  ],
-  "e91df8be1c0a1995": ["Neuer Teamlead in ", ["project"]],
   "82de812bbe15b076": "Ein Lead, der die Arbeit mit dir plant und Aufgaben in Worker-Threads ausführt",
-  "3d01d3317e1b220e": [
-    "Neuer Teamlead in",
-    " ",
-    { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }
-  ],
-  "5e0af112eed4d37f": "Neuer Teamlead",
-  "0c77bc831cd8666e": "Dieser Server kann keinen Teamlead-Lead starten",
-  "1deae99788d7b85c": [
-    "Aktualisiere T3 Code auf ",
-    ["host"],
-    ", um dies als Lead zu senden, oder entferne die Teamlead-Rolle, um einen normalen Thread zu senden."
-  ],
-  "cb0277214c084e4d": "Ein Teamlead-Lead verwendet ein Modell",
-  "b44b390a8085016f": "Wähle ein Modell oder entferne die Teamlead-Rolle, um an mehrere Modelle zu senden.",
-  "d1230ebd9f8d5b36": "Teamlead-Rolle entfernen",
-  "25ac09f15f100664": "Wird als Teamlead-Lead gesendet",
   "ebeab72a64e8fdf3": "Dieser Ordner ist kein Git-Repository, daher können die Worker des Leads nicht in eigenen Worktrees arbeiten.",
   "9e6ef2f9e38157a9": "Der Lead plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus. Modell, Basis-Checkout und Berechtigungen unten gelten für den Lead.",
-  "2f563f7371656783": "Teamlead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
-  "3ae47b7dffcb32b8": "Teamlead-Lead",
-  "39d2c401782cb142": "Teamlead",
-  "3f752012be31cd7d": "Keine verbundene Maschine mit diesem Projekt kann einen Teamlead-Lead starten. Wähle im Composer eine Maschine oder entferne die Teamlead-Rolle."
+  "4b155ec368397cd9": "Implementierung",
+  "c88e416e195a76ea": "Recherche",
+  "80eea8bf570080ab": "Prüfung",
+  "32f47ed89434ad8f": "Design"
 }

@@ -1,4 +1,9 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.ts";
+import {
+  OrchestratorMcpFailure,
+  type TeamleadCommand,
+  type TeamleadError,
+} from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
@@ -26,12 +31,75 @@ const UNMATCHED_WAIT_CODES = {
   never_listed: "task_not_found_never_listed",
 } as const;
 
+const leadContext = Effect.gen(function* () {
+  const { scope: callerScope, caller } = yield* readCaller();
+  const scope = yield* McpInvocationContext.requireThreadScope(callerScope, "TeamLead");
+  if (
+    caller?.teamleadRole !== "lead" ||
+    scope.client ||
+    scope.thread.subagent ||
+    caller.archivedAt !== null
+  )
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "An active TeamLead lead is required.",
+    });
+  return {
+    execution: yield* TeamleadExecution.TeamleadExecution,
+    scope: { environmentId: scope.environmentId, leadThreadId: scope.thread.threadId },
+    caller,
+  };
+});
+const leadFailure = (error: TeamleadError) =>
+  new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message:
+      error.message +
+      (error.currentRevision === undefined ? "" : " Current revision " + error.currentRevision),
+  });
+const leadCommand = Effect.fn("mcp.leadCommand")(function* (input: Omit<TeamleadCommand, "scope">) {
+  const { execution, scope, caller } = yield* leadContext;
+  if (caller.interactionMode === "plan")
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Plan mode is read-only.",
+    });
+  return yield* execution
+    .command({ ...input, scope }, { kind: "agent", id: scope.leadThreadId })
+    .pipe(Effect.mapError(leadFailure));
+});
+
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.capabilities(scope, input);
+    }),
+  ),
+  teamlead_propose: McpToolAccess.actsAsCaller(({ commandId, expectedRevision, plan }) =>
+    leadCommand({ commandId, expectedRevision, action: { _tag: "propose", plan } }),
+  ),
+  teamlead_check_landing: McpToolAccess.actsAsCaller(({ target }) =>
+    Effect.gen(function* () {
+      const { execution, scope, caller } = yield* leadContext;
+      if (caller.interactionMode === "plan")
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Plan mode is read-only.",
+        });
+      yield* execution.landing.verify(scope, target).pipe(Effect.mapError(leadFailure));
+      return { authorized: true } as const;
+    }),
+  ),
+  teamlead_action: McpToolAccess.actsAsCaller((input) => leadCommand(input)),
+  teamlead_status: McpToolAccess.readsAsCaller(({ taskId }) =>
+    Effect.gen(function* () {
+      const { execution, scope } = yield* leadContext;
+      const session = yield* execution.status(scope).pipe(Effect.mapError(leadFailure));
+      return taskId && session
+        ? { ...session, tasks: session.tasks.filter((t) => t.taskId === taskId) }
+        : session;
     }),
   ),
   delegate_task: McpToolAccess.actsAsCaller((input) =>

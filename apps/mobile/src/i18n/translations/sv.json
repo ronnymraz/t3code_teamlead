@@ -7383,6 +7383,11 @@
   "d3136d981487784d": "Din DNS eller brandvägg kanske blockerar T3 Connect. Prova ett annat nätverk, till exempel ett annat wifi eller mobildata.",
   "6fe2a1d2cdd2b639": "Den kan vara överbelastad, i viloläge eller utanför nätverket.",
   "94bf1f38fc8b649e": [["host"], " bekräftade inte meddelandet inom 60 sekunder."],
+  "7f28fa8299c45464": [
+    "TeamLead på ",
+    ["host"],
+    " är för gammalt för att starta en TeamLead-lead. Uppdatera det och skicka sedan igen."
+  ],
   "43f8b64a91308514": "Git-URL",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Ange hela namnet ägare/repo.",
@@ -14255,10 +14260,5 @@
     "”."
   ],
   "1d39176684bf17b3": "Det gick inte att infoga färdighetens instruktioner. Välj en fullständig, läsbar lokal färdighetsfil.",
-  "184a922d82984a2b": "Färdighetens instruktioner skulle göra meddelandet för långt att skicka. Korta ner utkastet eller välj en kortare färdighet.",
-  "e7574b194b654c5a": [
-    "T3 Code på ",
-    ["host"],
-    " är för gammalt för att starta en Teamlead-lead. Uppdatera det och skicka sedan igen."
-  ]
+  "184a922d82984a2b": "Färdighetens instruktioner skulle göra meddelandet för långt att skicka. Korta ner utkastet eller välj en kortare färdighet."
 }

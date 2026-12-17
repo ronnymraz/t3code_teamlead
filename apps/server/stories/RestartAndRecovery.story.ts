@@ -82,6 +82,8 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
       const asyncTask = Thread.ref("cut-blocking-async");
       return autoContinueStory(
         Story.runningTurn(parent, "coordinate tasks"),
+        // Silence TestClock's false alarm under load. The step watchdog still catches hangs.
+        Story.advance(0),
         Story.when(
           Thread.delegate(parent, "blocking child", {
             as: waited,
@@ -274,6 +276,8 @@ describe("Spec: Provider Runtime Recovery", () => {
       const child = Thread.ref("recovery-deleg-child");
       return story(
         Story.runningTurn(parent, "spawn worker"),
+        // Silence TestClock's false alarm under load. The step watchdog still catches hangs.
+        Story.advance(0),
         Story.when(Thread.delegate(parent, "child job", { as: child, completionWake: "always" })),
         Story.turnStarts(child, /child job/),
         Story.emit(Provider.turnCompleted(parent)),

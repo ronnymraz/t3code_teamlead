@@ -890,7 +890,7 @@ const launchLeadInOneSession = Effect.fnUntraced(function* (
     return yield* new TeamleadLeadThreadsUnsupportedError({
       environmentId: supervisor.target.environmentId,
       ...translatableMessage(
-        msg`T3 Code on ${{ host: supervisor.target.label }} is too old to start a Teamlead lead. Update it, then send again.`,
+        msg`TeamLead on ${{ host: supervisor.target.label }} is too old to start a TeamLead lead. Update it, then send again.`,
       ),
     });
   }

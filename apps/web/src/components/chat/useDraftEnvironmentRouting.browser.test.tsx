@@ -435,7 +435,7 @@ it("routes a lead draft automatically only to machines that start leads", async 
   expect(toast).toHaveBeenLastCalledWith(
     expect.objectContaining({
       description:
-        "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role.",
+        "No connected machine with this project can start a TeamLead lead. Choose a machine in the composer, or remove the TeamLead role.",
     }),
   );
 });

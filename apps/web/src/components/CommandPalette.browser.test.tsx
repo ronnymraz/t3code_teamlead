@@ -168,7 +168,7 @@ describe("CommandPalette open intents", () => {
     );
   });
 
-  it("offers New Teamlead only where the project's server runs leads", async () => {
+  it("offers New TeamLead only where the project's server runs leads", async () => {
     const local = EnvironmentId.make("local");
     setup({ projects: [makeProject("server")] });
     {
@@ -177,7 +177,7 @@ describe("CommandPalette open intents", () => {
       await expect
         .element(page.getByRole("option", { name: /New thread in server/ }))
         .toBeVisible();
-      expect(page.getByRole("option", { name: /New Teamlead/ }).query()).toBeNull();
+      expect(page.getByRole("option", { name: /New TeamLead/ }).query()).toBeNull();
     }
 
     setup({
@@ -188,7 +188,7 @@ describe("CommandPalette open intents", () => {
     });
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
     openCommandPalette({ query: "teamlead" });
-    await page.getByRole("option", { name: /New Teamlead in server/ }).click();
+    await page.getByRole("option", { name: /New TeamLead in server/ }).click();
 
     await vi.waitFor(() =>
       expect(entities.handleNewThread).toHaveBeenCalledWith(
@@ -221,13 +221,13 @@ describe("CommandPalette open intents", () => {
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
     openCommandPalette({ query: "Ship" });
     await expect
-      .element(page.getByRole("option", { name: /Ship the release.*Teamlead lead/ }))
+      .element(page.getByRole("option", { name: /Ship the release.*TeamLead lead/ }))
       .toBeVisible();
     await expect
       .element(page.getByRole("option", { name: /Ship the Teamlead docs/ }))
       .toBeVisible();
     expect(
-      page.getByRole("option", { name: /Ship the Teamlead docs.*Teamlead lead/ }).query(),
+      page.getByRole("option", { name: /Ship the Teamlead docs.*TeamLead lead/ }).query(),
     ).toBeNull();
   });
 

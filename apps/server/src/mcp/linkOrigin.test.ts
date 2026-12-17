@@ -1,3 +1,4 @@
+import { reservedWorker } from "../orchestration-v2/TeamleadExecution.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -875,7 +876,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
           creationSource: "web",
         });
         const run = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
-        yield* orchestrator.dispatch({
+        const delegation = {
           type: "delegated_task.request",
           commandId: CommandId.make("delegate:colour"),
           parentThreadId,
@@ -886,7 +887,14 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
           ...modes,
           createdBy: "agent",
           creationSource: "mcp",
-        });
+        } as const;
+        yield* orchestrator.dispatch(delegation).pipe(Effect.flip);
+        const reserved = {
+          ...delegation,
+          commandId: CommandId.make("reserved:colour"),
+          [reservedWorker]: true,
+        };
+        yield* orchestrator.dispatch(reserved);
         const threadId = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!
           .childThreadId!;
         const { requestId, sessionId } = yield* liveQuestion(threadId);

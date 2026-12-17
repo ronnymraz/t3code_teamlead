@@ -365,7 +365,7 @@ describe("V2 environment commands", () => {
         : undefined;
       assert.instanceOf(error, TeamleadLeadThreadsUnsupportedError);
       expect(error.message).toBe(
-        "T3 Code on Test environment is too old to start a Teamlead lead. Update it, then send again.",
+        "TeamLead on Test environment is too old to start a TeamLead lead. Update it, then send again.",
       );
 
       // A reconnect while A's config is read must not send the lead through older B.

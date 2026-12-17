@@ -40,6 +40,8 @@ describe("Spec: Provider turn startup", () => {
         Story.when(Thread.create(ordinary, { title: "Teamlead" })),
         Story.when(Thread.send(ordinary, request)),
         start(ordinary, request),
+        // Silence TestClock's false alarm under load. The step watchdog still catches hangs.
+        Story.advance(0),
         Story.emit(Provider.turnCompleted(ordinary)),
 
         Story.when(Thread.create(parent, { teamleadRole: "lead" })),
@@ -88,6 +90,8 @@ describe("Spec: Provider turn startup", () => {
     return story(
       Story.when(Thread.create(thread, { teamleadRole: "lead" })),
       send("/skill", "empty"),
+      // Silence TestClock's false alarm under load. The step watchdog still catches hangs.
+      Story.advance(0),
       send("Plan work", "commands"),
       send("Confirmed", "prompt"),
       Story.when(Thread.send(thread, "/compact")),
@@ -324,6 +328,8 @@ describe("Spec: Provider turn startup", () => {
       const child = Thread.ref("fork-child");
       return forkStory(
         Story.runningTurn(parent, "KEPT_PROMPT"),
+        // Silence TestClock's false alarm under load. The step watchdog still catches hangs.
+        Story.advance(0),
         Story.emit(Provider.assistantMessage(parent, "KEPT_HISTORY")),
         Story.emit(Provider.turnCompleted(parent)),
         Story.when(Thread.send(parent, "DISCARDED_PROMPT")),

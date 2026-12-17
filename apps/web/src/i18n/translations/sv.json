@@ -2951,6 +2951,11 @@
   "d3136d981487784d": "Din DNS eller brandvägg kanske blockerar T3 Connect. Prova ett annat nätverk, till exempel ett annat wifi eller mobildata.",
   "6fe2a1d2cdd2b639": "Den kan vara överbelastad, i viloläge eller utanför nätverket.",
   "94bf1f38fc8b649e": [["host"], " bekräftade inte meddelandet inom 60 sekunder."],
+  "7f28fa8299c45464": [
+    "TeamLead på ",
+    ["host"],
+    " är för gammalt för att starta en TeamLead-lead. Uppdatera det och skicka sedan igen."
+  ],
   "43f8b64a91308514": "Git-URL",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Ange hela namnet ägare/repo.",
@@ -6629,6 +6634,7 @@
   "a20baba0c6f9c47f": "Anslut en miljö",
   "5480cdeb9795f7a1": "Ingen ansluten miljö kan lägga till ett projekt",
   "abd95723403df0ca": ["Ny tråd i ", ["project"]],
+  "7183112428c33f5f": ["Ny TeamLead i ", ["project"]],
   "7ad1ff3a368cfe88": "Ny tråd i...",
   "571ffaa4bc0b1432": "Ny tråd utan projekt",
   "9a9813c9ac981d18": "Triagera ett ärende",
@@ -6716,6 +6722,18 @@
   "1fe6afb5ec4534b7": "Konfiguration krävs",
   "f94fbc833a41a38e": [
     "Ny tråd i",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Ny TeamLead i",
     " ",
     {
       "t": "span",
@@ -7816,6 +7834,7 @@
   "b80b9f86f2172c46": "Alla projekt",
   "7f1ecb85ce32596b": "Det gick inte att kopiera grenen",
   "373e4ba119612e4e": "Det gick inte att kopiera tråd-ID",
+  "bc55e31e196f921b": "Ny TeamLead",
   "98fc8937fe327596": "Trådens titel får inte vara tom",
   "44d341907571bd4f": "Det gick inte att byta namn på tråden",
   "19180f7cff28da58": "Det gick inte att markera tråden som klar",
@@ -8321,7 +8340,11 @@
           [
             "term",
             "select",
-            { "cr": "ändringsbegäran", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "ändringsbegäran",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8330,7 +8353,11 @@
           [
             "term",
             "select",
-            { "cr": "ändringsbegäranden", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "ändringsbegäranden",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -8384,9 +8411,19 @@
   "98afc858aabb8604": "Körs när en tråds worktree tas bort",
   "7e8476e7306acabe": "Låta det här projektet köra sina worktree-kommandon?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " förbereder worktree-trådar med egna kommandon från ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". De körs på den här miljöns dator med dina behörigheter, utanför alla agentsandlådor. Du får frågan igen varje gång deras text ändras."
   ],
   "46807acd02a4ff72": "Godkänn och fortsätt",
@@ -9444,6 +9481,7 @@
   "5ccdfad88d67abce": "Trådens sökväg",
   "e250dd3ecc9f364a": ["Öppna överordnad tråd: ", ["title"]],
   "8db02b98d4297404": ["Trådåtgärder för ", ["title"]],
+  "6180ca2d4251cb0e": "Öppna TeamLead",
   "6776c8c65bce6d94": [
     "Ny tråd i ",
     {
@@ -9725,6 +9763,16 @@
     },
     " med en prompt i inmatningsfältet för att lägga undan den."
   ],
+  "a2345d1aa53ddfff": "Den här servern kan inte starta en TeamLead-lead",
+  "fb3e48a5c955756d": [
+    "Uppdatera TeamLead på ",
+    ["host"],
+    " för att skicka detta som lead, eller ta bort TeamLead-rollen för att skicka en vanlig tråd."
+  ],
+  "7d18952e25baf6e7": "En TeamLead-lead använder en modell",
+  "7751518068956320": "Välj en modell, eller ta bort TeamLead-rollen för att skicka till flera modeller.",
+  "41854510d2fe5d50": "Ta bort TeamLead-rollen",
+  "b4267f7130196629": "Skickas som TeamLead-lead",
   "07937f191225f79b": [
     [
       "count",
@@ -10364,6 +10412,9 @@
   "bfec903268f98568": "misslyckad",
   "f89100d54ae622a7": "avbruten",
   "80c1884a08d542b2": "avbruten",
+  "a520d2aeb4737f3f": "TeamLead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
+  "7bde58ccb12946d1": "TeamLead-lead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Terminalutdrag, ", ["label"]],
   "f983c86e40757526": ["Rad ", ["lineStart"]],
   "5ab46cb99970414f": "Inspelad terminalutdata",
@@ -10660,6 +10711,9 @@
   "1cbc8b5db51b4c77": "Merga",
   "9f6da3c4955bdd3a": "Inte påbörjad",
   "8e87a705b94895b2": "Pågår",
+  "153dca26049e2574": "Klar",
+  "8bcb2174415df170": "Resultat",
+  "e2d822a16278d7de": "Öppna arbetare",
   "923f23c203c37117": "Uppgifter",
   "4cfac1a091aae90a": "Allt klart",
   "89ff0ce41685e2e8": ["Fäll ihop uppgifter, ", ["done"], " av ", ["total"], " slutförda"],
@@ -11263,6 +11317,7 @@
   "4de003568e8815a2": "Kontrollerar datorns resurser",
   "f78afb774a96163b": "Resurskontrollerna pågår fortfarande. Du kan välja en dator i inmatningsfältet.",
   "07d96b279f79c972": "Välj en dator för att fortsätta",
+  "bae52c520cbaa318": "Ingen ansluten maskin med det här projektet kan starta en TeamLead-lead. Välj en maskin i redigeraren eller ta bort TeamLead-rollen.",
   "bab76e798ed2c746": "Ingen dator kan läsa alla bifogade trådar. Välj en dator i inmatningsfältet eller ta bort trådarna.",
   "9c1ce0ddc95aba57": "Ingen lämplig dator har lediga resurser. Välj en dator i inmatningsfältet för att åsidosätta.",
   "82421569f3db4125": "Godkännandet avböjdes. Ditt meddelande ändrades, så det skickades inte.",
@@ -12101,6 +12156,11 @@
   "a7f7db481296601d": "Installerade",
   "010a240f0d18e933": "Versionerna har inte kontrollerats.",
   "ba30007427030d21": "Ingen",
+  "b18e3e588eda37c4": "Godkänd",
+  "91fdde424733dafd": "Godkänn och starta",
+  "fd0a7c2b18ce228b": "Inte startad",
+  "6e7ae38b4db329ff": "Väntar på underagenter",
+  "5fd3e9d8430ef53c": "I kö",
   "4c34950054e6bfaf": "Gråskala",
   "4616108b82f69568": "Röd/grön (protanopi)",
   "1d1ad81fc523bcc6": "Grön/röd (deuteranopi)",
@@ -12326,6 +12386,14 @@
   "b0e67819483ba238": "Det gick inte att kopiera omnämnandet",
   "95acc5776c80a51d": "Öppna en chatt för det här projektet och försök igen.",
   "da538f16f19de0d3": "Läser in…",
+  "bf1eaad21319e24e": "Team",
+  "297f415036fbc412": "Historik",
+  "855b6c45ebf3832f": "Kunde inte läsa in planen",
+  "02794d666b643986": "Åtgärden misslyckades. Kontrollera teamets aktuella status.",
+  "421f2cb32573dd66": "TeamLead",
+  "b4bcb4293ca19313": "Kunde inte synkronisera teamet",
+  "8f761dd2e82d6d3d": "Synkroniserar…",
+  "8ae1de0ed96b6231": "Väntar på en plan",
   "4a60f865b23293c1": ["Sök filer i ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Klicka för att försöka igen."],
   "2610f6db57c5e312": ["Filer i ", ["projectName"]],
@@ -13526,7 +13594,17 @@
   "ec4bf0bce12d6b9c": "Länkar...",
   "3e42814d5a07cf27": "Länka",
   "2fa87a620c5db1e0": "Länka pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " vill merga in i ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " vill merga in i ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Kunde inte spara underhållaråtkomst",
   "0132728080519974": [
     "Kunde inte kopiera länken till ",
@@ -14442,6 +14520,10 @@
   "2d1a5f9429b12bf0": "Dölj utkast",
   "76182af1ca82e194": "Godkänd",
   "b2278352631abb42": "Ändringar begärda",
+  "fa9bd1a16bc85e25": "Svara i tråden",
+  "57760afbb4e4c303": "Avbryt försök",
+  "c473aaf93dfb864c": "Granska plan",
+  "cd510d9826cff631": "Fråga",
   "b2ba395d5f642f3f": "Granskning krävs",
   "dc7b9a7105f8a050": "Inga granskningar",
   "7b3f43b0c3409434": "Godkända",
@@ -14548,6 +14630,13 @@
   "f398801cdffd7c63": "Du godkände",
   "7a05b13179a956f4": "Utan skrivbehörighet syns ditt godkännande, men det räknas inte till de obligatoriska granskningarna.",
   "0521b5748d7f17ca": "Begär ändringar",
+  "13bda6fbcb955dc3": "Godkänn granskning",
+  "87c9edbdb4945831": "Acceptera resultat",
+  "606da4937ca8dd58": "Dokumentera beslut",
+  "e6a26e148e451b3e": "Beslut",
+  "e861546c2df47d46": "Orsak",
+  "554beb788809780d": "Reserverad för dig",
+  "d810a89e253fce99": "Granskad",
   "3b15f9504d621ef8": "Granskningen kunde inte skickas",
   "796008d45d7ae861": "Värden nekade granskningen. Ditt utkast finns kvar så att du kan försöka igen.",
   "58b486c702e22919": "Sammanfatta din granskning (valfritt)",
@@ -15177,7 +15266,14 @@
   "90084d8fffa782d8": "Länkad av dig",
   "d7ed527e069220cf": "Skapad från den här tråden",
   "8f6d43742110dd63": "Länkad av agenten",
-  "a3d03da7c8b9912e": ["länkad", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "länkad",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Hittad i stacken",
   "edd5611a96a67013": "Avfärdad",
   "3d6039f3e56f6448": "Väntar på värdens status",
@@ -15209,10 +15305,24 @@
   "5f029a6440de2840": "Länkade objekt är inte tillgängliga",
   "f4c3f09d10b451b3": "Trådens miljö är inte tillgänglig.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " länkad"], "other": [["count"], " länkade"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " länkad"],
+        "other": [["count"], " länkade"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " öppen"], "other": [["count"], " öppna"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " öppen"],
+        "other": [["count"], " öppna"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Bevakar: agenten vaknar när kontrollerna är klara, någon kommenterar eller grenen får konflikter",
   "15a560968264b0ed": "Öppna",
@@ -15244,6 +15354,8 @@
     ", så koden kan skilja sig. Lokala commits eller ocommittat arbete håller kvar en utcheckning där den är."
   ],
   "c16daa997ef15f38": "Merga",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squasha och merga",
   "04d5b11def8ab0fe": "Rebasa och merga",
   "861dd46ff249853c": "Fast-forward-merge",
@@ -15891,7 +16003,16 @@
   "e05df18a60c4310e": "Delad policy",
   "1a242d5421628927": "Styr om bakgrundsarbete får köras efter att ett prenumererat intervall har utlösts.",
   "77fdf9a4e5c0285d": "Uppdatera status för fjärrgrenar i bakgrunden.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "sekund", "other": "sekunder" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "sekund",
+        "other": "sekunder"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall för leverantörshälsa",
   "bae66b38e31db722": "Uppdatera leverantörernas tillgänglighet, versioner och autentiseringsstatus. Uppdateringar av modellkatalogen följer leverantörens uppdateringskontroller.",
   "4105164e21ea3baf": "Strömövervakning av värd",
@@ -17923,7 +18044,14 @@
   "6bf1a44aeca7a170": ["Godkänn kommandot ", ["kind"]],
   "abd17e2b01d8e8db": [
     "Projektets ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " förbereder worktree-trådar med egna kommandon. De körs på den här miljöns dator med dina behörigheter, och bara så som de godkänts här: ett kommando vars text ändras behöver godkännas igen."
   ],
   "8e73b883d41d4102": "Av",
@@ -18051,6 +18179,11 @@
   "9cd256a649ccf009": "Användningsåtkomst",
   "8b47a54db7cec7b7": ["Användningsåtkomst för ", ["provider"]],
   "35ec87449559ba42": "Konfiguration",
+  "a97a2bca7216d622": "Öppna begäran om godkännande",
+  "5534e6a895e3f8bf": "Lämna tillbaka till ledaren",
+  "6ee5645abf2ec4d0": "Reservera åt mig",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Kontrollera mål",
   "7785b9c923092c58": "Körmiljö",
   "245c4473a9c5c88f": "Modeller",
   "e141c49816ed7a1f": "Åsidosatt för det här projektet",
@@ -18646,6 +18779,19 @@
   "245d7f75e82193d6": "Varje körning fortsätter den här konversationen, i dess arbetsyta och med dess aktuella modell.",
   "a75a0689bcb3fae9": "Varje körning startar en ny session i den här tråden, utan kontext från tidigare körningar.",
   "1a1bbef01a4c2aaf": "Mål",
+  "9bd73de65d3cd07e": "Skapa bara grenen om den inte finns.",
+  "b814695428f5f7f0": "Målgrenens senaste commit",
+  "25d904d0f0f293dd": "Målet har ändrats",
+  "e2409a74e480d0c1": "Blockerad",
+  "77b78b43a10e62cd": "Redo för tillstånd",
+  "58d7fc72258b9450": "Tillåtet",
+  "9476db5469d9ddd1": "Tillståndet gäller ett försök även om det misslyckas. Ingen Git-åtgärd körs här.",
+  "75d168df24cdd1d6": "Tillståndet kör inte Git-åtgärden.",
+  "0e7b8376e5541450": "Tillåt en gång",
+  "dd286e70a7d10daf": "Godkänn mål",
+  "9c7925256c2a1faf": "Återkalla tillstånd",
+  "638f736034fd91fa": "Granskare",
+  "0e489172c940a272": "Granskningsanteckningar",
   "5c4e7c23312b0d86": "Måltråd",
   "8b479a8cc85ec5d8": "Sök trådar",
   "93b04434101c9bf1": "Sök bland alla trådar...",
@@ -21015,6 +21161,9 @@
   "a1b1741582304d10": "Projektet har ingen utcheckning i den här miljön.",
   "0ece23c84a555473": "Utcheckningens miljö är inte längre tillgänglig.",
   "236a3358c0e50ed0": "Allmänt",
+  "a0739059cbd92da8": "Bascommit",
+  "93374513eec29740": "Parallella arbetare",
+  "931ceeb630e6fe9e": "Beror på",
   "009cca2f3dd7fb4d": "Chatt",
   "057b5e3a90013be0": "Diffar och pull requests",
   "6cc80e231e32f6d3": "Kortkommandon",
@@ -21412,6 +21561,9 @@
   "615d2fdc0a93bb24": "Väckt",
   "3289313a9cc92802": "Klar",
   "915c92ecde05b381": "Väntar",
+  "8dcb6743dc763353": "Senaste",
+  "49907284853c4fab": "Äldre",
+  "89c7cc265eaaf404": "Kunde inte läsa in historiken",
   "231c9f85d96ddef0": ["Ärende ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23488,35 +23640,30 @@
   "a0a40e4f3b7652dd": ["Poster i ", ["label"]],
   "6bfbb7478e35f0f6": "ordlistan",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Det gick inte att infoga färdighetens instruktioner. Välj en fullständig, läsbar lokal färdighetsfil.",
   "215ec8bfe5df602c": "Infogar fortfarande färdighetens instruktioner i det här meddelandet.",
   "3f03e263cdc77407": "Skicka igen när de visas i utkastet.",
-  "e7574b194b654c5a": [
-    "T3 Code på ",
-    ["host"],
-    " är för gammalt för att starta en Teamlead-lead. Uppdatera det och skicka sedan igen."
-  ],
-  "e91df8be1c0a1995": ["Ny Teamlead i ", ["project"]],
   "82de812bbe15b076": "En lead som planerar arbetet med dig och kör uppgifter i worker-trådar",
-  "3d01d3317e1b220e": ["Ny Teamlead i", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
-  "5e0af112eed4d37f": "Ny Teamlead",
-  "0c77bc831cd8666e": "Den här servern kan inte starta en Teamlead-lead",
-  "1deae99788d7b85c": [
-    "Uppdatera T3 Code på ",
-    ["host"],
-    " för att skicka detta som lead, eller ta bort Teamlead-rollen för att skicka en vanlig tråd."
-  ],
-  "cb0277214c084e4d": "En Teamlead-lead använder en modell",
-  "b44b390a8085016f": "Välj en modell, eller ta bort Teamlead-rollen för att skicka till flera modeller.",
-  "d1230ebd9f8d5b36": "Ta bort Teamlead-rollen",
-  "25ac09f15f100664": "Skickas som Teamlead-lead",
   "ebeab72a64e8fdf3": "Den här mappen är inte ett Git-repository, så leadens workers kan inte arbeta i separata worktrees.",
   "9e6ef2f9e38157a9": "Leaden planerar arbetet med dig och kör uppgifter i worker-trådar. Modellen, bas-checkouten och behörigheterna nedan gäller för leaden.",
-  "2f563f7371656783": "Teamlead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
-  "3ae47b7dffcb32b8": "Teamlead-lead",
-  "39d2c401782cb142": "Teamlead",
-  "3f752012be31cd7d": "Ingen ansluten maskin med det här projektet kan starta en Teamlead-lead. Välj en maskin i redigeraren eller ta bort Teamlead-rollen."
+  "4b155ec368397cd9": "Implementering",
+  "c88e416e195a76ea": "Efterforskning",
+  "80eea8bf570080ab": "Granskning",
+  "32f47ed89434ad8f": "Design"
 }

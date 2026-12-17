@@ -1,3 +1,8 @@
+import * as TeamleadSync from "./orchestration-v2/TeamleadSync.ts";
+import * as TeamleadProjectionStore from "./orchestration-v2/TeamleadProjectionStore.ts";
+import { beforePush, type PushGuard } from "./orchestration-v2/TeamleadLandingHooks.ts";
+import * as TeamleadRpc from "./orchestration-v2/TeamleadRpc.ts";
+import * as TeamleadExecution from "./orchestration-v2/TeamleadExecution.ts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -2208,6 +2213,7 @@ export const refreshGitStatus = (
 export const runGitStackedActionStream = (
   input: GitRunStackedActionInput,
   deps: {
+    readonly pushGuard: PushGuard;
     readonly gitWorkflow: Pick<
       GitWorkflowService.GitWorkflowService["Service"],
       "runStackedAction"
@@ -2228,6 +2234,7 @@ export const runGitStackedActionStream = (
         beforeCheckout: deps.beforeCheckout,
       })
       .pipe(
+        Effect.provideService(beforePush, deps.pushGuard),
         Effect.matchCauseEffect({
           // Earlier steps (branch, commit) may have landed before the failing one.
           onFailure: (cause) =>
@@ -3193,7 +3200,12 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                     ? threadLaunch.retryPreparation(command)
                     : ThreadMessageIntake.dispatchCommand(
                         ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
+                          createdBy:
+                            command.type === "runtime-request.respond" &&
+                            TeamleadExecution.isReservedChild(command.threadId) &&
+                            !EnvironmentAuth.canApproveTeamlead(currentSession)
+                              ? "agent"
+                              : "user",
                           creationSource:
                             ("creationSource" in command ? command.creationSource : undefined) ??
                             "web",
@@ -3433,7 +3445,10 @@ const layerWsRpc = (
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
         const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
         const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+        const execution = yield* TeamleadExecution.TeamleadExecution;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        const supervision = yield* TeamleadProjectionStore.TeamleadProjectionStore;
+        const owner = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
         const taskFolders = yield* TaskFolders.TaskFolders;
@@ -3733,6 +3748,7 @@ const layerWsRpc = (
                   }),
               ),
             ),
+          ...TeamleadSync.handlers(owner, supervision),
           [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
             taskFolders.worktreeThreadIds(input.worktreePath).pipe(
               Effect.map((threadIds) => ({ threadIds })),
@@ -3744,6 +3760,11 @@ const layerWsRpc = (
                   }),
               ),
             ),
+          [ORCHESTRATION_V2_WS_METHODS.teamleadCommand]: TeamleadRpc.handler(
+            currentSession,
+            startup,
+            execution,
+          ),
           [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
             Effect.annotateCurrentSpan({
               "orchestration_v2.command_id": input.commandId,
@@ -4429,7 +4450,10 @@ const layerWsRpc = (
           [WS_METHODS.pullRequestsSetFilesViewed]: (input) =>
             withPullRequestViewer(input, pullRequests.setFilesViewed(input)),
           [WS_METHODS.pullRequestsRunAction]: (input) =>
-            withPullRequestViewer(input, pullRequests.runAction(input)).pipe(
+            withPullRequestViewer(
+              input,
+              TeamleadRpc.pullRequestsRunAction(execution, pullRequests, input),
+            ).pipe(
               Effect.tap(() =>
                 resolvePullRequestSyncKey(input).pipe(
                   Effect.flatMap((key) =>
@@ -4563,6 +4587,7 @@ const layerWsRpc = (
           [WS_METHODS.subscribeProjectClones]: () => projectCloneTracker.stream,
           [WS_METHODS.sourceControlPublishRepository]: (input) =>
             sourceControlRepositories.publishRepository(input).pipe(
+              Effect.provideService(beforePush, execution.landing.push()),
               // A failed push still leaves the new remote added.
               Effect.ensuring(
                 repositoryIdentityResolver
@@ -4802,6 +4827,7 @@ const layerWsRpc = (
               Effect.context<Effect.Services<ReturnType<typeof assertCheckoutIdle>>>().pipe(
                 Effect.map((services) =>
                   runGitStackedActionStream(input, {
+                    pushGuard: execution.landing.push(),
                     gitWorkflow,
                     refreshStatus: refreshStatusForCwd,
                     beforeCheckout: assertCheckoutIdle(
@@ -5151,6 +5177,8 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const execution = yield* TeamleadExecution.TeamleadExecution;
+    const supervision = yield* TeamleadProjectionStore.TeamleadProjectionStore;
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5172,7 +5200,11 @@ export const layer = Layer.unwrap(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
+              Layer.provide(
+                Layer.succeed(TeamleadProjectionStore.TeamleadProjectionStore, supervision),
+              ),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(Layer.succeed(TeamleadExecution.TeamleadExecution, execution)),
               // Installs outlive the connection that started them and lock across clients.
               Layer.provide(
                 Layer.succeed(
@@ -5220,4 +5252,4 @@ export const layer = Layer.unwrap(
       ),
     );
   }),
-).pipe(Layer.provide(NpmRelease.layer));
+).pipe(Layer.provide(NpmRelease.layer), Layer.provide(TeamleadProjectionStore.layer));

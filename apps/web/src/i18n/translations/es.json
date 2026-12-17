@@ -2958,6 +2958,11 @@
   "d3136d981487784d": "Puede que tu DNS o tu firewall estén bloqueando T3 Connect. Prueba con otra red, como otra Wi-Fi o datos móviles.",
   "6fe2a1d2cdd2b639": "Puede que esté sobrecargado, en reposo o fuera de la red.",
   "94bf1f38fc8b649e": [["host"], " no confirmó el mensaje en 60 segundos."],
+  "7f28fa8299c45464": [
+    "TeamLead en ",
+    ["host"],
+    " es demasiado antiguo para iniciar un lead de TeamLead. Actualízalo y vuelve a enviar."
+  ],
   "43f8b64a91308514": "URL de Git",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Introduce el nombre completo propietario/repositorio.",
@@ -6685,6 +6690,7 @@
   "a20baba0c6f9c47f": "Conectar un entorno",
   "5480cdeb9795f7a1": "Ningún entorno conectado puede añadir un proyecto",
   "abd95723403df0ca": ["Nuevo hilo en ", ["project"]],
+  "7183112428c33f5f": ["Nuevo TeamLead en ", ["project"]],
   "7ad1ff3a368cfe88": "Nuevo hilo en...",
   "571ffaa4bc0b1432": "Nuevo hilo sin proyecto",
   "9a9813c9ac981d18": "Analizar un problema",
@@ -6772,6 +6778,18 @@
   "1fe6afb5ec4534b7": "Configuración necesaria",
   "f94fbc833a41a38e": [
     "Nuevo hilo en",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Nuevo TeamLead en",
     " ",
     {
       "t": "span",
@@ -7878,6 +7896,7 @@
   "b80b9f86f2172c46": "Todos los proyectos",
   "7f1ecb85ce32596b": "No se pudo copiar la rama",
   "373e4ba119612e4e": "No se pudo copiar el ID del hilo",
+  "bc55e31e196f921b": "Nuevo TeamLead",
   "98fc8937fe327596": "El título del hilo no puede estar vacío",
   "44d341907571bd4f": "No se pudo cambiar el nombre del hilo",
   "19180f7cff28da58": "No se pudo resolver el hilo",
@@ -8383,7 +8402,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitud de cambios", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "solicitud de cambios",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8392,7 +8415,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitudes de cambios", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "solicitudes de cambios",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -8446,9 +8473,19 @@
   "98afc858aabb8604": "Se ejecuta cuando se elimina el worktree de un hilo",
   "7e8476e7306acabe": "¿Permitir que este proyecto ejecute sus comandos de worktree?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " prepara los hilos en worktrees con sus propios comandos de ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". Se ejecutan en la máquina de este entorno con tus permisos, fuera de cualquier sandbox de agente. Se te volverá a preguntar cada vez que cambie su texto."
   ],
   "46807acd02a4ff72": "Aprobar y continuar",
@@ -9488,6 +9525,7 @@
   "5ccdfad88d67abce": "Ruta de navegación del hilo",
   "e250dd3ecc9f364a": ["Abrir el hilo principal: ", ["title"]],
   "8db02b98d4297404": ["Acciones del hilo ", ["title"]],
+  "6180ca2d4251cb0e": "Abrir TeamLead",
   "6776c8c65bce6d94": [
     "Nuevo hilo en ",
     {
@@ -9769,6 +9807,16 @@
     },
     " con un prompt en el cuadro de mensaje para guardarlo en el stash."
   ],
+  "a2345d1aa53ddfff": "Este servidor no puede iniciar un lead de TeamLead",
+  "fb3e48a5c955756d": [
+    "Actualiza TeamLead en ",
+    ["host"],
+    " para enviarlo como lead, o quita el rol de TeamLead para enviar un hilo normal."
+  ],
+  "7d18952e25baf6e7": "Un lead de TeamLead usa un solo modelo",
+  "7751518068956320": "Elige un modelo, o quita el rol de TeamLead para enviar a varios modelos.",
+  "41854510d2fe5d50": "Quitar el rol de TeamLead",
+  "b4267f7130196629": "Se envía como lead de TeamLead",
   "07937f191225f79b": [
     [
       "count",
@@ -10399,6 +10447,9 @@
   "bfec903268f98568": "fallido",
   "f89100d54ae622a7": "cancelado",
   "80c1884a08d542b2": "interrumpido",
+  "a520d2aeb4737f3f": "Lead de TeamLead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
+  "7bde58ccb12946d1": "Lead de TeamLead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Fragmento de terminal, ", ["label"]],
   "f983c86e40757526": ["Línea ", ["lineStart"]],
   "5ab46cb99970414f": "Salida de terminal capturada",
@@ -10695,6 +10746,9 @@
   "1cbc8b5db51b4c77": "Fusionar",
   "9f6da3c4955bdd3a": "Sin empezar",
   "8e87a705b94895b2": "En curso",
+  "153dca26049e2574": "Finalizado",
+  "8bcb2174415df170": "Resultado",
+  "e2d822a16278d7de": "Abrir agente",
   "923f23c203c37117": "Tareas",
   "4cfac1a091aae90a": "Todo listo",
   "89ff0ce41685e2e8": ["Contraer tareas, ", ["done"], " de ", ["total"], " completadas"],
@@ -11298,6 +11352,7 @@
   "4de003568e8815a2": "Comprobando los recursos de las máquinas",
   "f78afb774a96163b": "Las comprobaciones de recursos siguen en curso. Puedes elegir una máquina en el cuadro de mensaje.",
   "07d96b279f79c972": "Elige una máquina para continuar",
+  "bae52c520cbaa318": "Ninguna máquina conectada con este proyecto puede iniciar un líder de TeamLead. Elige una máquina en el compositor o quita el rol de TeamLead.",
   "bab76e798ed2c746": "Ninguna máquina puede leer todos los hilos adjuntos. Elige una máquina en el cuadro de mensaje o quita los hilos.",
   "9c1ce0ddc95aba57": "Ninguna máquina apta tiene recursos disponibles. Elige una máquina en el cuadro de mensaje para forzarlo.",
   "82421569f3db4125": "Aprobación rechazada. Tu mensaje cambió, así que no se envió.",
@@ -12155,6 +12210,11 @@
   "a7f7db481296601d": "Instaladas",
   "010a240f0d18e933": "No se han comprobado las versiones.",
   "ba30007427030d21": "Ninguno",
+  "b18e3e588eda37c4": "Aprobado",
+  "91fdde424733dafd": "Aprobar e iniciar",
+  "fd0a7c2b18ce228b": "Sin iniciar",
+  "6e7ae38b4db329ff": "Esperando a los subagentes",
+  "5fd3e9d8430ef53c": "En cola",
   "4c34950054e6bfaf": "Escala de grises",
   "4616108b82f69568": "Rojo / verde (protanopía)",
   "1d1ad81fc523bcc6": "Verde / rojo (deuteranopía)",
@@ -12380,6 +12440,14 @@
   "b0e67819483ba238": "No se pudo copiar la mención",
   "95acc5776c80a51d": "Abre un chat para este proyecto y vuelve a intentarlo.",
   "da538f16f19de0d3": "Cargando…",
+  "bf1eaad21319e24e": "Equipo",
+  "297f415036fbc412": "Historial",
+  "855b6c45ebf3832f": "No se pudo cargar el plan",
+  "02794d666b643986": "La acción falló. Comprueba el estado actual del equipo.",
+  "421f2cb32573dd66": "TeamLead",
+  "b4bcb4293ca19313": "No se pudo sincronizar el equipo",
+  "8f761dd2e82d6d3d": "Sincronizando…",
+  "8ae1de0ed96b6231": "Esperando un plan",
   "4a60f865b23293c1": ["Buscar archivos de ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Haz clic para reintentarlo."],
   "2610f6db57c5e312": ["Archivos de ", ["projectName"]],
@@ -13590,7 +13658,17 @@
   "ec4bf0bce12d6b9c": "Vinculando...",
   "3e42814d5a07cf27": "Vincular",
   "2fa87a620c5db1e0": "Vincular pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " quiere fusionar en ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " quiere fusionar en ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "No se pudo guardar el acceso de los mantenedores",
   "0132728080519974": [
     "No se pudo copiar el enlace de la ",
@@ -14505,6 +14583,10 @@
   "2d1a5f9429b12bf0": "Ocultar borradores",
   "76182af1ca82e194": "Aprobada",
   "b2278352631abb42": "Cambios solicitados",
+  "fa9bd1a16bc85e25": "Responder en el hilo",
+  "57760afbb4e4c303": "Cancelar intento",
+  "c473aaf93dfb864c": "Revisar plan",
+  "cd510d9826cff631": "Pregunta",
   "b2ba395d5f642f3f": "Revisión necesaria",
   "dc7b9a7105f8a050": "Sin revisiones",
   "7b3f43b0c3409434": "Superadas",
@@ -14611,6 +14693,13 @@
   "f398801cdffd7c63": "Aprobaste",
   "7a05b13179a956f4": "Sin acceso de escritura, tu aprobación es visible, pero no cuenta para las revisiones requeridas.",
   "0521b5748d7f17ca": "Solicitar cambios",
+  "13bda6fbcb955dc3": "Aprobar revisión",
+  "87c9edbdb4945831": "Aceptar resultado",
+  "606da4937ca8dd58": "Registrar decisión",
+  "e6a26e148e451b3e": "Decisión",
+  "e861546c2df47d46": "Motivo",
+  "554beb788809780d": "Reservada para ti",
+  "d810a89e253fce99": "Revisado",
   "3b15f9504d621ef8": "No se pudo enviar la revisión",
   "796008d45d7ae861": "El host rechazó la revisión. Tu borrador sigue aquí para volver a intentarlo.",
   "58b486c702e22919": "Resume tu revisión (opcional)",
@@ -15240,7 +15329,14 @@
   "90084d8fffa782d8": "Vinculada por ti",
   "d7ed527e069220cf": "Creada desde este hilo",
   "8f6d43742110dd63": "Vinculada por el agente",
-  "a3d03da7c8b9912e": ["vinculada", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "vinculada",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Encontrada en la pila",
   "edd5611a96a67013": "Descartada",
   "3d6039f3e56f6448": "Esperando el estado del host",
@@ -15273,10 +15369,24 @@
   "5f029a6440de2840": "Elementos vinculados no disponibles",
   "f4c3f09d10b451b3": "El entorno del hilo no está disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " vinculada"], "other": [["count"], " vinculadas"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " vinculada"],
+        "other": [["count"], " vinculadas"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " abierta"], "other": [["count"], " abiertas"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " abierta"],
+        "other": [["count"], " abiertas"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Siguiendo: el agente se activa cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos",
   "15a560968264b0ed": "Abrir",
@@ -15308,6 +15418,8 @@
     ", así que su código puede ser distinto. Los commits locales o el trabajo sin commit mantienen el checkout donde está."
   ],
   "c16daa997ef15f38": "Fusionar",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squash y fusionar",
   "04d5b11def8ab0fe": "Rebase y fusionar",
   "861dd46ff249853c": "Fusión fast-forward",
@@ -15966,7 +16078,16 @@
   "e05df18a60c4310e": "Política compartida",
   "1a242d5421628927": "Controla si el trabajo en segundo plano puede ejecutarse cuando vence un intervalo suscrito.",
   "77fdf9a4e5c0285d": "Actualiza en segundo plano el estado de las ramas remotas.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de estado de los proveedores",
   "bae66b38e31db722": "Actualiza la disponibilidad, las versiones y el estado de autenticación de los proveedores. Las actualizaciones del catálogo de modelos siguen a las comprobaciones de actualización de proveedores.",
   "4105164e21ea3baf": "Monitor de energía del host",
@@ -18019,7 +18140,14 @@
   "6bf1a44aeca7a170": ["Aprobar el comando ", ["kind"]],
   "abd17e2b01d8e8db": [
     "El ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " de este proyecto prepara los hilos en worktrees con sus propios comandos. Se ejecutan en la máquina de este entorno con tus permisos y solo tal como se aprobaron aquí: un comando cuyo texto cambia necesita aprobación de nuevo."
   ],
   "8e73b883d41d4102": "Desactivado",
@@ -18147,6 +18275,11 @@
   "9cd256a649ccf009": "Acceso al uso",
   "8b47a54db7cec7b7": ["Acceso al uso de ", ["provider"]],
   "35ec87449559ba42": "Configuración",
+  "a97a2bca7216d622": "Abrir solicitud de aprobación",
+  "5534e6a895e3f8bf": "Devolver al líder",
+  "6ee5645abf2ec4d0": "Reservar para mí",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Comprobar destino",
   "7785b9c923092c58": "Entorno de ejecución",
   "245c4473a9c5c88f": "Modelos",
   "e141c49816ed7a1f": "Anulado para este proyecto",
@@ -18751,6 +18884,19 @@
   "245d7f75e82193d6": "Cada ejecución continúa esta conversación, en su espacio de trabajo y con su modelo actual.",
   "a75a0689bcb3fae9": "Cada ejecución inicia una sesión nueva en este hilo, sin el contexto de las anteriores.",
   "1a1bbef01a4c2aaf": "Destino",
+  "9bd73de65d3cd07e": "Crear esta rama solo si no existe.",
+  "b814695428f5f7f0": "Último commit de destino",
+  "25d904d0f0f293dd": "El destino cambió",
+  "e2409a74e480d0c1": "Bloqueado",
+  "77b78b43a10e62cd": "Listo para autorizar",
+  "58d7fc72258b9450": "Autorizado",
+  "9476db5469d9ddd1": "Se permite un solo intento, aunque falle. Aquí no se ejecuta ninguna operación de Git.",
+  "75d168df24cdd1d6": "La autorización no ejecuta la operación de Git.",
+  "0e7b8376e5541450": "Autorizar una vez",
+  "dd286e70a7d10daf": "Autorizar destino",
+  "9c7925256c2a1faf": "Revocar autorización",
+  "638f736034fd91fa": "Revisor",
+  "0e489172c940a272": "Notas de revisión",
   "5c4e7c23312b0d86": "Hilo de destino",
   "8b479a8cc85ec5d8": "Buscar hilos",
   "93b04434101c9bf1": "Buscar en todos los hilos...",
@@ -21110,6 +21256,9 @@
   "a1b1741582304d10": "Este proyecto no tiene checkout en este entorno.",
   "0ece23c84a555473": "El entorno de este checkout ya no está disponible.",
   "236a3358c0e50ed0": "General",
+  "a0739059cbd92da8": "Commit base",
+  "93374513eec29740": "Agentes en paralelo",
+  "931ceeb630e6fe9e": "Depende de",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs y pull requests",
   "6cc80e231e32f6d3": "Atajos de teclado",
@@ -21516,6 +21665,9 @@
   "615d2fdc0a93bb24": "Reactivado",
   "3289313a9cc92802": "Hecho",
   "915c92ecde05b381": "Pendiente",
+  "8dcb6743dc763353": "Más recientes",
+  "49907284853c4fab": "Anteriores",
+  "89c7cc265eaaf404": "No se pudo cargar el historial",
   "231c9f85d96ddef0": ["Incidencia ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23651,39 +23803,30 @@
   "a0a40e4f3b7652dd": ["Entradas del ", ["label"]],
   "6bfbb7478e35f0f6": "diccionario",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" a través de ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " a través de ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "No se pudieron insertar las instrucciones de la habilidad. Elige un archivo de habilidad local completo y legible.",
   "215ec8bfe5df602c": "Aún se están insertando las instrucciones de la habilidad en este mensaje.",
   "3f03e263cdc77407": "Vuelve a enviar cuando aparezcan en el borrador.",
-  "e7574b194b654c5a": [
-    "T3 Code en ",
-    ["host"],
-    " es demasiado antiguo para iniciar un lead de Teamlead. Actualízalo y vuelve a enviar."
-  ],
-  "e91df8be1c0a1995": ["Nuevo Teamlead en ", ["project"]],
   "82de812bbe15b076": "Un lead que planifica el trabajo contigo y ejecuta tareas en hilos de workers",
-  "3d01d3317e1b220e": [
-    "Nuevo Teamlead en",
-    " ",
-    { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }
-  ],
-  "5e0af112eed4d37f": "Nuevo Teamlead",
-  "0c77bc831cd8666e": "Este servidor no puede iniciar un lead de Teamlead",
-  "1deae99788d7b85c": [
-    "Actualiza T3 Code en ",
-    ["host"],
-    " para enviarlo como lead, o quita el rol de Teamlead para enviar un hilo normal."
-  ],
-  "cb0277214c084e4d": "Un lead de Teamlead usa un solo modelo",
-  "b44b390a8085016f": "Elige un modelo, o quita el rol de Teamlead para enviar a varios modelos.",
-  "d1230ebd9f8d5b36": "Quitar el rol de Teamlead",
-  "25ac09f15f100664": "Se envía como lead de Teamlead",
   "ebeab72a64e8fdf3": "Esta carpeta no es un repositorio Git, así que los workers del lead no pueden trabajar en worktrees separados.",
   "9e6ef2f9e38157a9": "El lead planifica el trabajo contigo y ejecuta tareas en hilos de workers. El modelo, el checkout base y los permisos de abajo se aplican al lead.",
-  "2f563f7371656783": "Lead de Teamlead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
-  "3ae47b7dffcb32b8": "Lead de Teamlead",
-  "39d2c401782cb142": "Teamlead",
-  "3f752012be31cd7d": "Ninguna máquina conectada con este proyecto puede iniciar un líder de Teamlead. Elige una máquina en el compositor o quita el rol de Teamlead."
+  "4b155ec368397cd9": "Implementación",
+  "c88e416e195a76ea": "Investigación",
+  "80eea8bf570080ab": "Revisión",
+  "32f47ed89434ad8f": "Diseño"
 }

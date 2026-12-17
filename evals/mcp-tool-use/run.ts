@@ -1568,9 +1568,19 @@ export const t3Default = (
       };
     case "orchestrator_capabilities":
       return {
+        environmentId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
         inheritedProviderInstanceId: "claudeAgent",
         inheritedModel: sample.base.model,
         providers: PROVIDERS,
+      };
+    case "teamlead_status":
+      return null;
+    case "teamlead_action":
+    case "teamlead_propose":
+      return {
+        revision: Number(input.expectedRevision) + 1,
+        commandId: input.commandId,
+        scope: { environmentId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", leadThreadId: uuid(0) },
       };
     case "delegate_task": {
       const n = sample.nextTask++;
@@ -2754,7 +2764,15 @@ const matches = (expected: unknown, actual: unknown): boolean => {
   const at = (path: string) =>
     path
       .split(".")
-      .reduce<unknown>((value, key) => (isRecord(value) ? value[key] : undefined), actual);
+      .reduce<unknown>(
+        (value, key) =>
+          isRecord(value)
+            ? value[key]
+            : Array.isArray(value) && /^\d+$/.test(key)
+              ? value[Number(key)]
+              : undefined,
+        actual,
+      );
   return Object.entries(expected).every(([path, value]) =>
     // Each expected field needs its own field, so one field cannot hold every value.
     path === "fields" && Array.isArray(value)

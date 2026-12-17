@@ -1115,7 +1115,7 @@ const make = Effect.gen(function* () {
         const { commitSha } = yield* gitDriver
           .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
           .pipe(Effect.mapError(fail));
-        if (commitSha !== input.expectedBaseSha) {
+        if (commitSha.toLowerCase() !== input.expectedBaseSha.toLowerCase()) {
           return yield* fail(
             `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
           );

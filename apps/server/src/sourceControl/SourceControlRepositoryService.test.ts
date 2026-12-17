@@ -1,4 +1,5 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import { TeamleadError, SourceControlProviderKind } from "@t3tools/contracts";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -571,11 +572,12 @@ it.effect("preserves destination probe failures instead of treating them as miss
 });
 
 it.effect("publishes to the remote name returned by ensureRemote", () => {
+  let creates = 0;
   const pushCalls: Array<{ cwd: string; remoteName: string | null | undefined }> = [];
 
   return Effect.gen(function* () {
     const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-    const result = yield* service.publishRepository({
+    const publish = service.publishRepository({
       cwd: "/workspace",
       provider: SourceControlProviderKind.make("github"),
       repository: "octocat/t3code",
@@ -584,11 +586,27 @@ it.effect("publishes to the remote name returned by ensureRemote", () => {
       protocol: "ssh",
     });
 
+    const denied = yield* publish.pipe(
+      Effect.provideService(beforePush, () =>
+        Effect.fail(new TeamleadError({ code: "landing-blocked", message: "Supervised" })),
+      ),
+      Effect.result,
+    );
+    assert.equal(creates, 0);
+    assert.equal(denied._tag, "Failure");
+    const result = yield* publish;
     assert.equal(result.remoteName, "origin-1");
     assert.deepStrictEqual(pushCalls, [{ cwd: "/workspace", remoteName: "origin-1" }]);
   }).pipe(
     Effect.provide(
       layer({
+        provider: makeProvider({
+          createRepository: () =>
+            Effect.sync(() => {
+              creates++;
+              return CLONE_URLS;
+            }),
+        }),
         git: {
           ensureRemote: () => Effect.succeed("origin-1"),
           pushCurrentBranch: (cwd, _fallbackBranch, options) =>

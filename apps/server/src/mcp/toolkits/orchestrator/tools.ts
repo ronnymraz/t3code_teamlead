@@ -1,4 +1,14 @@
+import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.ts";
 import {
+  TeamleadTaskId,
+  TeamleadSession,
+  TeamleadReview,
+  TeamleadDecision,
+  TeamleadResultRef,
+  TeamleadLandingTarget,
+  TeamleadPlan,
+  TeamleadCommand,
+  TeamleadReceipt,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestrationV2StopWorkflowInput,
@@ -91,9 +101,75 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const TeamleadProposeTool = Tool.make("teamlead_propose", {
+  description:
+    "TeamLead only. Submit a local plan for human Approve and start. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
+  parameters: Schema.Struct({
+    commandId: TeamleadCommand.fields.commandId,
+    expectedRevision: TeamleadCommand.fields.expectedRevision,
+    plan: TeamleadPlan,
+  }),
+  success: TeamleadReceipt,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Propose TeamLead plan")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TeamleadStatusTool = Tool.make("teamlead_status", {
+  description:
+    "Lead only. Read your current revision, attempts, questions, review and acceptance. Null before proposal.",
+  parameters: Schema.Struct({ taskId: Schema.optionalKey(TeamleadTaskId) }),
+  success: Schema.NullOr(TeamleadSession),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Read TeamLead status")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
+  description:
+    "Lead only. Required immediately before each direct landing. Supply the exact human-authorized target from teamlead_status. Never proceed on failure. Does not grant authorization or land work.",
+  parameters: Schema.Struct({ target: TeamleadLandingTarget }),
+  success: Schema.Struct({ authorized: Schema.Literal(true) }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Check landing authorization")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TeamleadActionTool = Tool.make("teamlead_action", {
+  description:
+    "Lead only. Record a decision, review an exact completed result or accept it after approved review. Acceptance can start dependencies on the approved base. Read teamlead_status first. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
+  parameters: Schema.Struct({
+    commandId: TeamleadCommand.fields.commandId,
+    expectedRevision: TeamleadCommand.fields.expectedRevision,
+    action: Schema.Union([
+      Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
+      Schema.TaggedStruct("review", { review: TeamleadReview }),
+      Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+      Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
+    ]),
+  }),
+  success: TeamleadReceipt,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Record TeamLead action")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Unavailable to TeamLead leads. Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -398,6 +474,10 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
+  TeamleadProposeTool,
+  TeamleadStatusTool,
+  TeamleadActionTool,
+  TeamleadCheckLandingTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,
