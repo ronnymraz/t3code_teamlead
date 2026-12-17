@@ -1,0 +1,502 @@
+import { describe, expect, it } from "@effect/vitest";
+import {
+  CommandId,
+  EnvironmentId,
+  TEAMLEAD_HISTORY_MAX_ROWS,
+  TeamleadHistoryPage,
+  TeamleadPlan,
+  TeamleadScope,
+  TeamleadTask,
+  ThreadId,
+  type TeamleadCommand,
+  type TeamleadHistoryInput,
+  type TeamleadSnapshot,
+  type TeamleadUpdate,
+} from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import {
+  createTeamleadAtoms,
+  selectTeamlead,
+  type TeamleadReader,
+  type TeamleadRegistration,
+  type TeamleadState,
+} from "./teamlead.ts";
+
+const scope = Schema.decodeSync(TeamleadScope)({
+  environmentId: "owner",
+  leadThreadId: "lead",
+});
+const baseSha = "a".repeat(40);
+const plan = Schema.decodeSync(TeamleadPlan)({
+  version: 1,
+  brief: "Plan",
+  baseSha,
+  maxParallelism: 1,
+  tasks: [
+    {
+      taskId: "task",
+      title: "Task",
+      brief: "Brief",
+      dependsOn: [],
+      worker: {
+        environmentId: "remote",
+        providerInstanceId: "codex",
+        model: "model",
+        role: "implementation",
+      },
+    },
+  ],
+});
+const snapshot = (revision: number, planVersion = 1, owner = scope): TeamleadSnapshot => ({
+  _tag: "snapshot",
+  scope: owner,
+  session:
+    revision === 0 ? null : { scope: owner, revision, planVersion, startApproval: null, tasks: [] },
+});
+const changed = (revision: number): TeamleadUpdate => ({ _tag: "changed", scope, revision });
+const command: TeamleadCommand = {
+  scope,
+  commandId: CommandId.make("start"),
+  expectedRevision: 1,
+  action: { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
+};
+
+const fixture = Effect.fn("fixture")(function* () {
+  const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+    Effect.sync(() => registry.dispose()),
+  );
+  const updates = yield* Queue.unbounded<TeamleadUpdate>();
+  const reads = yield* Queue.unbounded<Deferred.Deferred<TeamleadSnapshot>>();
+  const started = yield* Deferred.make<void>();
+  const finish = yield* Deferred.make<void>();
+  const calls: TeamleadCommand[] = [];
+  const plans: string[] = [];
+  const pages: TeamleadHistoryInput[] = [];
+  const reader: TeamleadReader<never> = {
+    subscribe: () => Stream.fromQueue(updates),
+    snapshot: () =>
+      Effect.gen(function* () {
+        const reply = yield* Deferred.make<TeamleadSnapshot>();
+        yield* Queue.offer(reads, reply);
+        return yield* Deferred.await(reply);
+      }),
+    plan: (input) =>
+      Effect.sync(() => {
+        plans.push(JSON.stringify(input));
+        return { ...plan, version: input.planVersion, brief: input.scope.environmentId };
+      }),
+    history: (input) =>
+      Effect.sync(() => {
+        pages.push(input);
+        return {
+          scope: input.scope,
+          entries: [],
+          nextBeforeRevision: input.beforeRevision ?? null,
+        };
+      }),
+  };
+  const readerAtom = Atom.make<TeamleadReader<never> | null>(reader);
+  const registration = Atom.make<TeamleadRegistration<never> | null>({ readerAtom });
+  const permission = Atom.make(true);
+  const atoms = createTeamleadAtoms({
+    registrationAtom: () => registration,
+    command: {
+      label: "fixture",
+      permissionAtom: () => permission,
+      run: Effect.fn("fixture.command")(function* (_, { input }) {
+        calls.push(input);
+        yield* Deferred.succeed(started, undefined);
+        yield* Deferred.await(finish);
+        return {
+          scope: input.scope,
+          commandId: input.commandId,
+          revision: input.expectedRevision + 1,
+        };
+      }),
+    },
+  });
+  const state = atoms.stateAtom(scope);
+  yield* AtomRegistry.mount(registry, state);
+  const until = (predicate: (s: TeamleadState) => boolean) =>
+    AtomRegistry.toStream(registry, state).pipe(Stream.filter(predicate), Stream.runHead);
+  const live = (revision: number) =>
+    until((s) => s.status === "live" && s.requiredRevision === revision);
+  return {
+    registry,
+    atoms,
+    updates,
+    reads,
+    readerAtom,
+    registration,
+    reader,
+    permission,
+    started,
+    finish,
+    calls,
+    plans,
+    pages,
+    live,
+    until,
+    read: () => registry.get(state),
+  };
+});
+
+describe("Teamlead projection", () => {
+  it.effect("coalesces invalidations without publishing stale or foreign snapshots", () =>
+    Effect.gen(function* () {
+      const { updates, reads, live, read } = yield* fixture();
+      yield* Queue.offer(updates, snapshot(1));
+      yield* live(1);
+      yield* Queue.offerAll(updates, [
+        changed(2),
+        changed(2),
+        changed(1),
+        changed(4),
+        snapshot(3),
+        snapshot(99, 1, { ...scope, leadThreadId: ThreadId.make("other") }),
+        snapshot(99, 1, { ...scope, environmentId: EnvironmentId.make("other") }),
+      ]);
+      yield* Deferred.succeed(yield* Queue.take(reads), snapshot(2));
+      const second = yield* Queue.take(reads);
+      expect(read()).toMatchObject({
+        status: "syncing",
+        requiredRevision: 4,
+        snapshot: snapshot(1),
+      });
+      yield* Queue.offer(updates, snapshot(5, 2));
+      yield* live(5);
+      yield* Deferred.succeed(second, snapshot(4));
+      yield* Queue.offerAll(updates, [snapshot(0), changed(4), changed(6)]);
+      const last = yield* Queue.take(reads);
+      expect(read().snapshot).toEqual(snapshot(5, 2));
+      yield* Deferred.succeed(last, snapshot(6, 2));
+      yield* live(6);
+    }),
+  );
+
+  it.effect(
+    "separates missing, cached offline and live sessions and never replays a mutation",
+    () =>
+      Effect.gen(function* () {
+        const {
+          registry,
+          atoms,
+          readerAtom,
+          reader,
+          updates,
+          live,
+          read,
+          permission,
+          calls,
+          started,
+          finish,
+          registration,
+        } = yield* fixture();
+        const run = () => atoms.command.run(registry, command);
+        yield* Queue.offer(updates, snapshot(0));
+        yield* live(0);
+        expect(read().snapshot?.session).toBeNull();
+        yield* Queue.offer(updates, snapshot(1));
+        yield* live(1);
+        registry.set(permission, false);
+        expect(yield* Effect.flip(run())).toBe("forbidden");
+        registry.set(permission, true);
+        const first = yield* run().pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        expect(yield* Effect.flip(run())).toBe("unavailable");
+        registry.set(readerAtom, null);
+        expect(read()).toMatchObject({ status: "offline", snapshot: snapshot(1) });
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(first);
+        expect(read().requiredRevision).toBe(2);
+        expect(yield* Effect.flip(run())).toBe("unavailable");
+        registry.set(readerAtom, {
+          ...reader,
+          subscribe: () => Stream.concat(Stream.make(snapshot(3)), Stream.never),
+        });
+        yield* live(3);
+        expect(yield* Effect.flip(run())).toBe("unavailable");
+        expect(calls).toEqual([command]);
+        registry.set(registration, null);
+        expect(read().snapshot).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "keeps the queue independent of plan reads and replaces proposal details by version",
+    () =>
+      Effect.gen(function* () {
+        const { registry, atoms, updates, plans, live } = yield* fixture();
+        const queue = atoms.needsYouAtom(scope);
+        yield* AtomRegistry.mount(registry, queue);
+        yield* Queue.offer(updates, snapshot(1));
+        yield* live(1);
+        const before = registry.get(queue);
+        expect(before).toMatchObject([{ kind: "plan", planVersion: 1 }]);
+        expect(plans).toHaveLength(0);
+        const team = atoms.teamAtom(scope);
+        yield* AtomRegistry.mount(registry, team);
+        yield* AtomRegistry.getResult(registry, atoms.planAtom({ scope, planVersion: 1 }));
+        expect(registry.get(team)?.plan?.version).toBe(1);
+        yield* Queue.offer(updates, snapshot(2, 2));
+        yield* live(2);
+        yield* AtomRegistry.getResult(registry, atoms.planAtom({ scope, planVersion: 2 }));
+        expect(registry.get(team)?.plan?.version).toBe(2);
+        expect(registry.get(queue)[0]?.key).not.toBe(before[0]?.key);
+        expect(plans).toHaveLength(2);
+      }),
+  );
+
+  it.effect(
+    "rejects an obsolete refresh after session replacement and reports a stale read without replaying it",
+    () =>
+      Effect.gen(function* () {
+        const { registry, readerAtom, reader, updates, reads, live, read, until } =
+          yield* fixture();
+        yield* Queue.offer(updates, snapshot(1));
+        yield* live(1);
+        yield* Queue.offer(updates, changed(3));
+        const old = yield* Queue.take(reads);
+        registry.set(readerAtom, {
+          ...reader,
+          subscribe: () => Stream.concat(Stream.make(snapshot(2)), Stream.never),
+        });
+        const fresh = yield* Queue.take(reads);
+        yield* Deferred.succeed(old, snapshot(9));
+        yield* Deferred.succeed(fresh, snapshot(2));
+        yield* until((s) => s.status === "failed");
+        expect(read()).toMatchObject({
+          snapshot: snapshot(1),
+          requiredRevision: 3,
+          error: "stale-snapshot",
+        });
+        registry.set(readerAtom, {
+          ...reader,
+          subscribe: () => Stream.concat(Stream.make(snapshot(4)), Stream.never),
+        });
+        yield* live(4);
+        expect(read().snapshot).toEqual(snapshot(4));
+      }),
+  );
+
+  it.effect("pages decisions and prior attempts independently of the live team", () =>
+    Effect.gen(function* () {
+      const { registry, atoms, readerAtom, reader, updates, live, read } = yield* fixture();
+      const at = "2026-12-16T00:00:00Z";
+      const head = decodePage({
+        scope,
+        entries: [
+          {
+            revision: 4,
+            at,
+            change: {
+              _tag: "command",
+              actor: { kind: "user", id: "actor" },
+              commandId: "decision",
+              action: { _tag: "decide", decision: { summary: "Summary", rationale: "Reason" } },
+            },
+          },
+        ],
+        nextBeforeRevision: 4,
+      });
+      const previous = decodePage({
+        scope,
+        entries: [{ revision: 3, at, change: { _tag: "attempt", attempt } }],
+        nextBeforeRevision: null,
+      });
+      registry.set(readerAtom, {
+        ...reader,
+        history: (input) => Effect.succeed(input.beforeRevision === 4 ? previous : head),
+      });
+      yield* Queue.offer(updates, snapshot(4));
+      yield* live(4);
+      const page = yield* AtomRegistry.getResult(registry, atoms.historyAtom(scope));
+      expect(page).toEqual(head);
+      expect(
+        yield* AtomRegistry.getResult(
+          registry,
+          atoms.historyAtom(scope, page.nextBeforeRevision ?? undefined),
+        ),
+      ).toEqual(previous);
+      expect(read().snapshot).toEqual(snapshot(4));
+    }),
+  );
+
+  it.effect("isolates immutable plans by owner and version and rejects non-advancing history", () =>
+    Effect.gen(function* () {
+      const { registry, atoms, plans, pages } = yield* fixture();
+      const getPlan = (owner: TeamleadScope, planVersion: number) =>
+        AtomRegistry.getResult(registry, atoms.planAtom({ scope: owner, planVersion }));
+      const first = yield* getPlan(scope, 1);
+      expect((yield* getPlan(scope, 2)).version).toBe(2);
+      expect(yield* getPlan(scope, 1)).toBe(first);
+      expect(
+        (yield* getPlan({ ...scope, environmentId: EnvironmentId.make("second") }, 1)).brief,
+      ).toBe("second");
+      yield* getPlan({ ...scope, leadThreadId: ThreadId.make("other") }, 1);
+      expect(plans).toHaveLength(4);
+      expect(
+        yield* Effect.flip(AtomRegistry.getResult(registry, atoms.historyAtom(scope, 5))),
+      ).toBe("wrong-page");
+      expect(pages).toEqual([{ scope, beforeRevision: 5, limit: TEAMLEAD_HISTORY_MAX_ROWS }]);
+    }),
+  );
+});
+
+const result = { planVersion: 1, taskId: "task", attemptId: "try", resultSha: "b".repeat(40) };
+const target = {
+  result,
+  operation: "merge",
+  repositoryId: "repo",
+  destinationRef: "refs/heads/main",
+  destinationTipSha: baseSha,
+};
+const check = { target, status: "ready", checkedAt: "2026-12-16T00:00:00Z" };
+const child = { environmentId: "remote", threadId: "child" };
+const question = {
+  child,
+  requestId: "ask",
+  runId: "run",
+  ownership: "lead-answerable",
+  blocking: true,
+  status: "pending",
+};
+const attempt = {
+  ...result,
+  delegationId: "node",
+  child,
+  childRunId: "run",
+  providerInstanceId: "codex",
+  model: null,
+  status: "completed",
+  workState: "result_available",
+  hasPendingChildRuns: false,
+  pendingApproval: null,
+  questions: [],
+};
+const decodePage = Schema.decodeUnknownSync(TeamleadHistoryPage);
+const decodeTask = Schema.decodeUnknownSync(TeamleadTask);
+function view(changes: Partial<Record<keyof TeamleadTask, unknown>>, revision = 2) {
+  const task = decodeTask({
+    taskId: "task",
+    currentAttempt: attempt,
+    review: null,
+    acceptedResult: null,
+    landingCheck: null,
+    landingAuthorization: null,
+    ...changes,
+  });
+  return selectTeamlead(
+    {
+      scope,
+      revision,
+      planVersion: 1,
+      startApproval: { planVersion: 1, confirmedBaseSha: baseSha },
+      tasks: [task],
+    },
+    plan,
+  );
+}
+describe("Teamlead attention", () => {
+  it("keeps native permission and question ownership separate, deduplicates requests and clears resolved items", () => {
+    const currentAttempt = {
+      ...attempt,
+      status: "waiting",
+      workState: "working",
+      branchProvenance: "base",
+      setup: { status: "not-configured", actionName: "setup", next: "configure" },
+      pendingApproval: { requestId: "ask", runId: "run", kind: "permission" },
+      questions: [
+        question,
+        question,
+        { ...question, requestId: "other", blocking: false, ownership: "human-reserved" },
+      ],
+    };
+    const first = view({ currentAttempt });
+    expect(first.needsYou.map((item) => item.kind)).toEqual([
+      "permission",
+      "question",
+      "question",
+      "setup",
+    ]);
+    expect(first.tasks[0]?.attempt?.branchProvenance).toBe("base");
+    const reserved = view(
+      {
+        currentAttempt: {
+          ...currentAttempt,
+          questions: [
+            { ...question, ownership: "human-reserved" },
+            { ...question, blocking: false },
+          ],
+        },
+      },
+      3,
+    );
+    expect(first.needsYou.find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+      "reserveQuestion",
+    );
+    expect(reserved.needsYou.find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+      "releaseQuestion",
+    );
+    expect(reserved.needsYou.find((item) => item.kind === "question")?.key).toBe(
+      first.needsYou.find((item) => item.kind === "question")?.key,
+    );
+    expect(
+      view({
+        currentAttempt: {
+          ...attempt,
+          status: "failed",
+          questions: [{ ...question, status: "resolved" }],
+        },
+      }).needsYou.map((item) => item.kind),
+    ).toEqual(["failure"]);
+  });
+  it("requires settled descendants, review and acceptance of this attempt and a fresh exact landing target", () => {
+    const kinds = (changes: Parameters<typeof view>[0]) =>
+      view(changes).needsYou.map((item) => item.kind);
+    expect(kinds({ currentAttempt: { ...attempt, hasPendingChildRuns: true } })).toEqual([]);
+    expect(kinds({ currentAttempt: { ...attempt, workState: "waiting_for_children" } })).toEqual(
+      [],
+    );
+    const review = { result, verdict: "approved" };
+    expect(kinds({ review: { ...review, result: { ...result, attemptId: "old" } } })).toEqual([
+      "review",
+    ]);
+    expect(kinds({ review: { ...review, verdict: "changes-requested" } })).toEqual([
+      "changes-requested",
+    ]);
+    expect(kinds({ review })).toEqual(["accept"]);
+    const ready = { review, acceptedResult: result, landingCheck: check };
+    expect(kinds(ready)).toEqual(["requested"]);
+    expect(view(ready).tasks[0]?.authorize).toEqual({ _tag: "authorizeLanding", target });
+    expect(view({ ...ready, landingAuthorization: target }).tasks[0]?.revoke).toEqual({
+      _tag: "revokeLanding",
+      target,
+    });
+    expect(view({ ...ready, landingAuthorization: target }).tasks[0]?.signoff).toBe("authorized");
+    expect(
+      kinds({
+        ...ready,
+        landingAuthorization: target,
+        landingCheck: { ...check, status: "stale" },
+      }),
+    ).toEqual(["stale"]);
+    for (const change of [
+      { operation: "push" },
+      { repositoryId: "other" },
+      { destinationRef: "refs/heads/other" },
+      { destinationTipSha: result.resultSha },
+      { result: { ...result, resultSha: baseSha } },
+    ]) {
+      expect(kinds({ ...ready, landingAuthorization: { ...target, ...change } })).toEqual([
+        "stale",
+      ]);
+    }
+  });
+});
