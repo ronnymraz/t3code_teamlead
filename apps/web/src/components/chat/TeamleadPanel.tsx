@@ -8,7 +8,10 @@ import {
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   CommandId,
-  ProviderInstanceId,
+  isProviderAvailable,
+  resolveProjectProviderInstanceEnabled,
+  type ProviderInstanceId,
+  type TeamleadReviewGate,
   teamleadReviewerFor,
   type TeamleadReviewerPolicy,
   OrchestratorMcpTerminalDelegatedTaskStatus,
@@ -28,6 +31,7 @@ import { ArrowUpRightIcon } from "lucide-react";
 import { createContext, use, useId, useState, type ReactNode } from "react";
 import { randomUUID } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
+import { environmentThreadShells } from "~/state/threads";
 import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import type { teamleadEnvironment } from "~/state/teamlead";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -35,6 +39,7 @@ import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 
 type Task = ReturnType<typeof selectTeamlead>["tasks"][number];
@@ -334,7 +339,54 @@ function Landing({ row }: { row: Task }) {
   );
 }
 
-const isInstance = Schema.is(ProviderInstanceId);
+function ReviewReason({ gate }: { gate: TeamleadReviewGate }) {
+  const gt = useGT();
+  const reasons = {
+    "result-changed": gt`The implementation changed. Confirm a new review.`,
+    "unverified-result": gt`The implementation checkout is missing or not clean.`,
+    provider: gt`The required reviewer provider or model is unavailable.`,
+    "lead-unavailable": gt`The lead thread is unavailable for review.`,
+    verification: gt`Git could not verify the review checkouts.`,
+    dispatch: gt`The reviewer could not start.`,
+    identity: gt`The review run does not match its assignment.`,
+    "review-failed": gt`The reviewer stopped before completing the review.`,
+    "review-input": gt`The reviewer requested input or started other work.`,
+    "review-checkout": gt`The reviewer checkout is dirty or on the wrong commit.`,
+    "missing-verdict": gt`The reviewer did not submit a valid verdict for this commit.`,
+  };
+  const legacy = {
+    "The implementation changed. Confirm a new review.": reasons["result-changed"],
+    "Reviewer unavailable or dispatch could not be verified.": reasons.dispatch,
+    "Cannot verify a clean, settled result and the required opposite provider.": gt`The result or reviewer could not be verified.`,
+    "Reviewer unavailable, unsafe checkout or missing verified verdict.": gt`The result or reviewer could not be verified.`,
+  };
+  const reason = gate.reasonCode
+    ? reasons[gate.reasonCode]
+    : gate.reason
+      ? (legacy[gate.reason as keyof typeof legacy] ?? gate.reason)
+      : null;
+  return (
+    <>
+      {reason && <p className="text-warning-foreground">{reason}</p>}
+      {gate.stopFailed && (
+        <p className="text-warning-foreground">{gt`Could not confirm the reviewer stopped. Its verdict will be ignored.`}</p>
+      )}
+    </>
+  );
+}
+
+function reviewActive(gate: TeamleadReviewGate | undefined) {
+  const reviewer = gate?.reviewer;
+  return (
+    reviewer &&
+    !gate?.stopFailed &&
+    (!terminal(reviewer.status) ||
+      reviewer.workState !== "result_available" ||
+      reviewer.hasPendingChildRuns ||
+      !!reviewer.pendingApproval ||
+      reviewer.questions.some((q) => q.status === "pending"))
+  );
+}
 
 function Reviewer({ row }: { row: Task }) {
   const gt = useGT();
@@ -342,15 +394,39 @@ function Reviewer({ row }: { row: Task }) {
   const gate = task.reviewGate;
   const { scope } = use(Panel)!;
   const providers = useAtomValue(serverEnvironment.providersValueAtom(scope.environmentId));
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(scope.environmentId));
+  const projectId = useAtomValue(
+    environmentThreadShells.quietThreadShellAtom(
+      scopeThreadRef(scope.environmentId, scope.leadThreadId),
+    ),
+    (thread) => thread?.projectId ?? null,
+  );
   const implementation = providers?.find(
     (provider) => provider.instanceId === attempt?.providerInstanceId,
   );
   const required = teamleadReviewerFor(
-    attempt?.resultIdentity?.driver ?? implementation?.driver ?? attempt?.providerInstanceId ?? "",
+    attempt?.resultIdentity?.driver ?? implementation?.driver ?? "",
   );
-  const [instance, setInstance] = useState<string>(
-    gate?.policy.providerInstanceId ?? required?.driver ?? "",
-  );
+  const eligible =
+    providers?.filter(
+      (provider) =>
+        required &&
+        provider.driver === required.driver &&
+        provider.instanceId !== attempt?.providerInstanceId &&
+        isProviderAvailable(provider) &&
+        (settings
+          ? resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId)
+          : provider.enabled) &&
+        provider.installed &&
+        provider.status !== "disabled" &&
+        provider.status !== "error" &&
+        provider.auth.status !== "unauthenticated" &&
+        provider.models.some((model) => model.slug === required.model && !model.isCustom),
+    ) ?? [];
+  const [choice, setChoice] = useState<ProviderInstanceId | null>(null);
+  const instance =
+    eligible.find((p) => p.instanceId === (choice ?? gate?.policy.providerInstanceId))
+      ?.instanceId ?? eligible[0]?.instanceId;
   const [autoAccept, setAutoAccept] = useState(false);
   if (!attempt || (!gate && (spec?.worker.role !== "implementation" || accepted || !result)))
     return null;
@@ -360,55 +436,68 @@ function Reviewer({ row }: { row: Task }) {
     row.settled &&
     !accepted &&
     (!gate || gate.status === "blocked" || gate.status === "revoked") &&
-    (!gate?.reviewer || terminal(gate.reviewer.status));
+    !reviewActive(gate);
   return (
     <div className="space-y-1.5">
       {gate && (
         <>
-          <ReviewerPolicy policy={gate.policy} />
+          {gate.status === "waived" ? (
+            <p>{gt`Accepted by the user without independent review`}</p>
+          ) : (
+            <ReviewerPolicy policy={gate.policy} />
+          )}
           {gate.reviewer?.child && (
             <ChildLink child={gate.reviewer.child} label={gt`Open reviewer`} />
           )}
-          {gate.status === "blocked" && (
-            <p className="text-warning-foreground">{gate.reason ?? gt`Review blocked`}</p>
-          )}
+          <ReviewReason gate={gate} />
           {gate.status === "revoked" ? (
             <p>{gt`Review revoked`}</p>
           ) : (
-            <Command
-              action={{ _tag: "revokeReviewer", attempt: { taskId, attemptId, planVersion } }}
-            >{gt`Revoke review`}</Command>
+            !accepted && (
+              <Command
+                action={{ _tag: "revokeReviewer", attempt: { taskId, attemptId, planVersion } }}
+              >{gt`Revoke review`}</Command>
+            )
           )}
         </>
       )}
       {!!task.rejectionCount && <Field label={gt`Changes requested`}>{task.rejectionCount}</Field>}
-      {canAssign && required && (
+      {canAssign && gate && (
+        <Command
+          action={{ _tag: "acceptWithoutReview", result }}
+        >{gt`Accept without independent review`}</Command>
+      )}
+      {canAssign && required && !instance && gate?.reasonCode !== "provider" && (
+        <p>{gt`The required reviewer provider or model is unavailable.`}</p>
+      )}
+      {canAssign && required && instance && (
         <details>
           <summary className={summaryClass}>{gt`Assign reviewer`}</summary>
           <div className="space-y-2 pb-1">
             <Field label={gt`Read only`}>{required.model}</Field>
-            <label>
-              {gt`Provider instance`}
-              <Input
-                size="compact"
-                maxLength={64}
-                value={instance}
-                onChange={(e) => setInstance(e.target.value)}
-              />
-            </label>
+            <Select value={instance} onValueChange={setChoice}>
+              <SelectTrigger size="compact" aria-label={gt`Provider instance`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup>
+                {eligible.map((provider) => (
+                  <SelectItem key={provider.instanceId} value={provider.instanceId}>
+                    {provider.instanceId}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
             <label className={controls}>
               <Checkbox checked={autoAccept} onCheckedChange={setAutoAccept} />
               {gt`Accept automatically after approval`}
             </label>
-            {isInstance(instance) && (
-              <Command
-                action={{
-                  _tag: "attachReviewer",
-                  result,
-                  policy: { providerInstanceId: instance, model: required.model, autoAccept },
-                }}
-              >{gt`Approve and assign`}</Command>
-            )}
+            <Command
+              action={{
+                _tag: "attachReviewer",
+                result,
+                policy: { providerInstanceId: instance, model: required.model, autoAccept },
+              }}
+            >{gt`Approve and assign`}</Command>
           </div>
         </details>
       )}
@@ -543,7 +632,9 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
       attempt.pendingApproval ||
       attempt.questions.some((q) => q.status === "pending"));
   const verdict = accepted
-    ? gt`Accepted`
+    ? task.reviewGate?.status === "waived"
+      ? gt`Accepted without review`
+      : gt`Accepted`
     : task.reviewGate?.status === "running"
       ? gt`Reviewing`
       : task.reviewGate?.status === "blocked"
@@ -600,20 +691,22 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
                   </div>
                 ))}
               <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
-              {!accepted && task.reviewGate?.status !== "running" && (
-                <Command
-                  action={{
-                    _tag: active ? "cancel" : "retry",
-                    attempt: {
-                      taskId: attempt.taskId,
-                      attemptId: attempt.attemptId,
-                      planVersion: attempt.planVersion,
-                    },
-                  }}
-                >
-                  {active ? gt`Cancel attempt` : gt`Retry`}
-                </Command>
-              )}
+              {!accepted &&
+                task.reviewGate?.status !== "running" &&
+                !reviewActive(task.reviewGate) && (
+                  <Command
+                    action={{
+                      _tag: active ? "cancel" : "retry",
+                      attempt: {
+                        taskId: attempt.taskId,
+                        attemptId: attempt.attemptId,
+                        planVersion: attempt.planVersion,
+                      },
+                    }}
+                  >
+                    {active ? gt`Cancel attempt` : gt`Retry`}
+                  </Command>
+                )}
               {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
             </>
           )}
@@ -707,6 +800,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
               blocked: gt`Review blocked`,
               revoked: gt`Review revoked`,
               settled: gt`Reviewed`,
+              waived: gt`Accepted by the user without independent review`,
             }[gate.status]
           }
         </strong>
@@ -723,7 +817,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
             {gate.reviewer.verdict.summary}
           </p>
         )}
-        {gate.reason}
+        <ReviewReason gate={gate} />
       </>
     );
   }
@@ -747,6 +841,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
     approveAndStart: gt`Approve and start`,
     attachReviewer: gt`Assign reviewer`,
     revokeReviewer: gt`Revoke review`,
+    acceptWithoutReview: gt`Accepted by the user without independent review`,
     review: gt`Review`,
     accept: gt`Accept result`,
     retry: gt`Retry`,
