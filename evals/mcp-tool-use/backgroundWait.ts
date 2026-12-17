@@ -100,7 +100,17 @@ export const makeBackgroundWait = Effect.fn("evaluateMcpToolUse.makeBackgroundWa
   const context = yield* Layer.build(
     McpHttpServer.toolkitRegistration(OrchestratorToolkit, OrchestratorHandlers.layer).pipe(
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-      Layer.provide(Layer.mock(TeamleadExecution)({ observe: () => undefined })),
+      Layer.provide(
+        Layer.mock(TeamleadExecution)({
+          observe: () => undefined,
+          landing: {
+            request: () => Effect.die("Unexpected landing request"),
+            verify: () => Effect.die("Unexpected landing check"),
+            push: () => () => Effect.die("Unexpected push"),
+            merge: () => () => Effect.die("Unexpected merge"),
+          },
+        }),
+      ),
       Layer.provide(
         Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
           workers: {
