@@ -493,10 +493,11 @@ const make = Effect.gen(function* () {
     const previous = yield* current(scope, expectedRevision);
     if (!previous)
       return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
-    const session = projectGate(previous, taskId, gate);
+    const plan = yield* requirePlan(previous);
+    const session = projectGate(previous, plan, taskId, gate);
     if (isTeamleadError(session)) return yield* session;
     if (session === previous) return previous.revision;
-    return yield* save(session, yield* requirePlan(previous), { _tag: "reviewGate", taskId, gate });
+    return yield* save(session, plan, { _tag: "reviewGate", taskId, gate });
   }, sql.withTransaction);
 
   const recordLandingCheck = Effect.fn("TeamleadProjectionStore.recordLandingCheck")(function* (

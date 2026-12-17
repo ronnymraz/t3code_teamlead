@@ -98,7 +98,7 @@ const reviewer = {
   model: "claude-opus-5-5",
 };
 const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
-const unsupported = {
+const alternate = {
   instanceId: ProviderInstanceId.make("other"),
   driver: ProviderDriverKind.make("other"),
   model,
@@ -126,9 +126,16 @@ const teamleadLayer = (continueThreadsAfterServerUpdate = true) => {
     Layer.provideMerge(
       McpToolkitSupport.makeMcpTestBaseLayer({
         name: "teamlead-delegation",
-        settings: { continueThreadsAfterServerUpdate },
+        settings: {
+          continueThreadsAfterServerUpdate,
+          providerInstances: {
+            [same.instanceId]: { driver, enabled: true },
+            [alias.instanceId]: { driver: alias.driver, enabled: true },
+            [alternate.instanceId]: { driver: alternate.driver, enabled: true },
+          },
+        },
         adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
-          [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
+          [{ instanceId, driver }, reviewer, { ...alias, driver }, alternate, same].map(
             ({ instanceId, driver }) => ({
               instanceId,
               driver,
@@ -139,7 +146,7 @@ const teamleadLayer = (continueThreadsAfterServerUpdate = true) => {
           ),
         ),
         providerRegistry: ProviderRegistryMock.layer(
-          [{ instanceId, driver, model }, reviewer, alias, unsupported, same].map(
+          [{ instanceId, driver, model }, reviewer, alias, alternate, same].map(
             ({ instanceId, driver, model }) => ({
               instanceId,
               driver,
@@ -170,6 +177,9 @@ it.live.each([
   "review moved HEAD",
   "review large diff",
   "review admission",
+  "review same-provider",
+  "review same-model",
+  "review execution drift",
   "review restart",
   "review control",
   "worker restart",
@@ -187,6 +197,23 @@ it.live.each([
       scenario === "takeover resend" ||
       scenario === "restart disabled";
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
+    const selected =
+      scenario === "review same-model"
+        ? { instanceId, driver, model }
+        : scenario === "review same-provider" || scenario === "review execution drift"
+          ? same
+          : reviewer;
+    const minimum =
+      selected === reviewer ? "cross-provider" : selected === same ? "same-provider" : "same-model";
+    const limits = {
+      workers: [{ providerInstanceId: instanceId, model }],
+      reviewers: [{ providerInstanceId: selected.instanceId, model: selected.model }],
+      maxTasks: 3,
+      correctionCycles: 1,
+      requireReview: false,
+      autoAccept: true,
+      reviewIndependence: minimum,
+    } as const;
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
     const { layer, branchCount } = teamleadLayer(scenario !== "restart disabled");
     return Effect.gen(function* () {
@@ -426,8 +453,8 @@ it.live.each([
         });
       }
       if (scenario === "review admission") {
-        for (const [worker, providerInstanceId, model] of [
-          [unsupported.instanceId, reviewer.instanceId, reviewer.model],
+        for (const [worker, providerInstanceId, reviewModel] of [
+          [instanceId, instanceId, model],
           [instanceId, same.instanceId, reviewer.model],
           [instanceId, alias.instanceId, reviewer.model],
           [instanceId, reviewer.instanceId, "gpt-6.3-astra"],
@@ -441,8 +468,16 @@ it.live.each([
                 expectedRevision: 0,
                 plan: {
                   ...plan,
+                  limits: {
+                    ...limits,
+                    reviewers: [{ providerInstanceId, model: reviewModel }],
+                    requireReview: true,
+                  },
                   tasks: [
-                    { ...candidate, reviewer: { providerInstanceId, model, autoAccept: true } },
+                    {
+                      ...candidate,
+                      reviewer: { providerInstanceId, model: reviewModel, autoAccept: true },
+                    },
                   ],
                 },
               },
@@ -452,11 +487,32 @@ it.live.each([
               Effect.provideService(McpSchema.McpServerClient, mcpClient),
               Effect.result,
             );
+          assert.equal(proposal._tag, "Success");
           if (proposal._tag === "Success")
             assert.isTrue(proposal.success.isError, JSON.stringify(proposal.success));
-          else assert.include(proposal.failure.message, "opposite provider");
           assert.isNull(yield* store.getSession(owner));
         }
+        const candidate = planAt(expectedBaseSha, alternate.instanceId);
+        const pair = { providerInstanceId: alternate.instanceId, model };
+        const allowed = decodePlan({
+          ...candidate,
+          limits: { ...limits, workers: [pair], requireReview: true },
+          tasks: [
+            { ...candidate.tasks[0]!, reviewer: { ...limits.reviewers[0], autoAccept: true } },
+          ],
+        });
+        yield* service.workers.validate(owner, allowed, "admit");
+        for (const change of [
+          { workers: [pair, limits.reviewers[0]] },
+          { reviewers: [...limits.reviewers, { ...pair, model: "unavailable" }] },
+        ])
+          yield* service.workers
+            .validate(
+              owner,
+              decodePlan({ ...allowed, limits: { ...allowed.limits, ...change } }),
+              "admit",
+            )
+            .pipe(Effect.flip);
         return;
       }
       const proposal = yield* server
@@ -465,14 +521,14 @@ it.live.each([
           arguments: {
             commandId: "propose",
             expectedRevision: 0,
-            plan: { ...plan, tasks, maxParallelism: 4 },
+            plan: { ...plan, tasks, maxParallelism: 4, ...(selected !== reviewer && { limits }) },
           },
         })
         .pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
           Effect.provideService(McpSchema.McpServerClient, mcpClient),
         );
-      assert.isNotTrue(proposal.isError);
+      assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
       if (scenario === "review") {
         assert.deepEqual(yield* Queue.take(updates), {
           _tag: "changed",
@@ -1058,7 +1114,7 @@ it.live.each([
                 result,
                 policy: {
                   providerInstanceId,
-                  model: "claude-opus-5-5",
+                  model: selected.model,
                   autoAccept: true,
                 },
               },
@@ -1077,7 +1133,7 @@ it.live.each([
             yield* startTurn((yield* orchestrator.getThreadProjection(threadId)).runs[0]!);
             yield* control({ _tag: "halt", planVersion: 1 });
           }
-          yield* attach(reviewer.instanceId);
+          yield* attach(selected.instanceId);
           if (scenario === "review control") {
             yield* recovery.reconcile("startup");
             yield* execution.recover;
@@ -1111,13 +1167,31 @@ it.live.each([
           assert.equal(yield* head(reviewChild.thread.worktreePath!), result.resultSha);
           assert.notEqual(reviewChild.thread.worktreePath, cwd);
           assert.isDefined(reviewRun.outputSchema);
+          if (scenario === "review same-provider") {
+            const next = decodePlan({ ...plan, version: 2, limits: { ...limits, maxTasks: 5 } });
+            yield* execution.command(
+              {
+                ...approval,
+                commandId: CommandId.make("propose-with-review"),
+                expectedRevision: (yield* session).revision,
+                action: { _tag: "propose", plan: next },
+              },
+              actor,
+            );
+            yield* control({ ...approval.action, planVersion: 2 });
+            const resumed = (yield* session).tasks[0]?.reviewGate;
+            assert.equal(resumed?.status, "running");
+            assert.equal(resumed?.reviewer?.attemptId, gate?.reviewer?.attemptId);
+            assert.deepEqual(resumed?.target, gate?.target);
+          }
           const projection = yield* ProjectionStore.ProjectionStoreV2;
           assert.isTrue(
-            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
           );
-          assert.isFalse(
-            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
-          );
+          if (minimum === "cross-provider")
+            assert.isFalse(
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
+            );
           assert.equal(branchCount(), 1);
           if (scenario === "review large diff") {
             const prompt = reviewChild.messages.find((m) => m.id === reviewRun.userMessageId)!.text;
@@ -1137,7 +1211,7 @@ it.live.each([
                 yield* projection.reviewerAuthorized(
                   reviewChild.thread,
                   reviewRun,
-                  reviewer.driver,
+                  selected.driver,
                 ),
               );
               yield* control({ _tag: "takeControl", attempt: reviewerRef });
@@ -1193,7 +1267,7 @@ it.live.each([
             assert.equal(task.reviewGate?.reviewer?.control, "user");
             assert.deepEqual(task.currentAttempt, finished.currentAttempt);
             assert.isFalse(
-              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
             );
             assert.equal(
               (yield* orchestrator.getThreadProjection(reviewId)).runs[0]?.status,
@@ -1206,7 +1280,7 @@ it.live.each([
               [[reviewRun.id, "starting"]],
             );
             assert.isTrue(
-              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
             );
             assert.lengthOf(
               yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
@@ -1222,7 +1296,7 @@ it.live.each([
                 thread: {
                   threadId: reviewId,
                   providerSessionId: "review",
-                  providerInstanceId: reviewer.instanceId,
+                  providerInstanceId: selected.instanceId,
                   subagent: true,
                 },
               }),
@@ -1275,7 +1349,7 @@ it.live.each([
                   status: "completed",
                   startedAt: submitted.requestedAt,
                   completedAt: submitted.requestedAt,
-                  model: reviewer.model,
+                  model: scenario === "review execution drift" ? model : selected.model,
                 },
               },
               {
@@ -1290,10 +1364,32 @@ it.live.each([
           });
           yield* execution.observe(reviewId)!;
           const settled = (yield* session).tasks[0]!;
+          if (scenario === "review execution drift") {
+            assert.equal(settled.reviewGate?.status, "blocked");
+            assert.equal(settled.reviewGate?.reasonCode, "provider");
+            assert.equal(settled.reviewGate?.independence, "same-model");
+            assert.isNull(settled.acceptedResult);
+            return;
+          }
           assert.deepEqual(settled.acceptedResult, result, JSON.stringify(settled));
+          assert.equal(settled.reviewGate?.independence, minimum);
+          if (scenario === "review same-provider") {
+            const next = decodePlan({ ...plan, version: 3, limits });
+            yield* execution.command(
+              {
+                ...approval,
+                commandId: CommandId.make("propose-after-review"),
+                expectedRevision: (yield* session).revision,
+                action: { _tag: "propose", plan: next },
+              },
+              actor,
+            );
+            yield* control({ ...approval.action, planVersion: 3 });
+            assert.deepEqual((yield* session).tasks[0], settled);
+          }
           assert.equal(settled.review?.reviewerDelegationId, gate!.reviewer!.delegationId);
           assert.isFalse(
-            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
           );
           yield* execution.recover;
           assert.deepEqual((yield* session).tasks[0], settled);
@@ -1392,6 +1488,24 @@ it.live.each([
           assert.equal((yield* execution.command(sign, actor).pipe(Effect.flip)).code, "forbidden");
           assert.equal((yield* rpc("mcp-client")(sign).pipe(Effect.flip)).code, "forbidden");
           yield* human(sign);
+          const authorized = (yield* session).tasks[0]!;
+          assert.deepEqual(authorized.landingAuthorization, target);
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("propose-after-authorization"),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "propose", plan: { ...plan, version: 3 } },
+            },
+            actor,
+          );
+          yield* human({
+            ...approval,
+            commandId: CommandId.make("approve-v3"),
+            expectedRevision: (yield* session).revision,
+            action: { ...approval.action, planVersion: 3 },
+          });
+          assert.deepEqual((yield* session).tasks[0], authorized);
           yield* execution.command(yield* command("checkLanding"), actor);
           const signed = yield* session;
           assert.isNotTrue((yield* call("teamlead_check_landing", { target })).isError);

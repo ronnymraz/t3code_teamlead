@@ -1,7 +1,9 @@
 import {
   OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
-  teamleadReviewerFor,
+  teamleadIndependence,
+  independenceAllows,
+  reviewMinimum,
   type RunId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -664,28 +666,50 @@ export function projectAttempt(
   );
 }
 
-export function reviewBlockReason(target: TeamleadReviewTarget, reviewer: TeamleadAttempt) {
-  if (active(reviewer)) return "review-input";
-  if (reviewer.status !== "completed") return "review-failed";
+export function reviewAssessment(
+  plan: TeamleadPlan,
+  attempt: TeamleadAttempt,
+  target: TeamleadReviewTarget,
+  reviewer: TeamleadAttempt,
+) {
+  const blocked = (reasonCode: NonNullable<TeamleadReviewGate["reasonCode"]>) =>
+    ({ status: "blocked", reasonCode }) as const;
+  if (active(reviewer)) return blocked("review-input");
+  if (reviewer.status !== "completed") return blocked("review-failed");
   if (
     !reviewer.resultIdentity ||
     reviewer.resultSha !== target.resultSha ||
     reviewer.actualBaseSha !== target.resultSha
   )
-    return "review-checkout";
-  const required = teamleadReviewerFor(target.driver);
-  if (
-    !required ||
-    reviewer.resultIdentity.driver !== required.driver ||
-    reviewer.executedModel !== required.model ||
-    reviewer.resultIdentity.runId !== reviewer.childRunId
-  )
-    return "identity";
-  if (reviewer.verdict?.resultSha !== target.resultSha) return "missing-verdict";
+    return blocked("review-checkout");
+  if (!attempt.model || !reviewer.model || reviewer.resultIdentity.runId !== reviewer.childRunId)
+    return blocked("identity");
+  const independence = teamleadIndependence(
+    {
+      driver: target.driver,
+      model: attempt.model,
+      executedModel: target.model ?? attempt.executedModel,
+    },
+    {
+      driver: reviewer.resultIdentity.driver,
+      model: reviewer.model,
+      executedModel: reviewer.executedModel,
+    },
+  );
+  if (!independenceAllows(reviewMinimum(plan), independence))
+    return {
+      ...blocked("provider"),
+      independence,
+      reason: `A ${independence} review does not meet the approved minimum.`,
+    };
+  if (reviewer.executedModel !== reviewer.model) return blocked("identity");
+  if (reviewer.verdict?.resultSha !== target.resultSha) return blocked("missing-verdict");
+  return { status: "settled", independence } as const;
 }
 
 export function projectGate(
   session: TeamleadSession,
+  plan: TeamleadPlan,
   taskId: TeamleadTaskId,
   gate: TeamleadReviewGate,
 ) {
@@ -736,6 +760,7 @@ export function projectGate(
   )
     return invalid("Reviewer does not match the reserved result.");
   if (gate.status === "running") return replace(next, { ...task, reviewGate: gate });
+  const assessment = reviewAssessment(plan, attempt, target, reviewer);
   const verdict = reviewer.verdict;
   if (
     gate.status !== "settled" ||
@@ -745,8 +770,8 @@ export function projectGate(
     reviewer.child.environmentId !== session.scope.environmentId ||
     reviewer.child.threadId === session.scope.leadThreadId ||
     reviewer.child.threadId === attempt.child?.threadId ||
-    reviewer.executedModel !== gate.policy.model ||
-    reviewBlockReason(target, reviewer)
+    assessment.status !== "settled" ||
+    gate.independence !== assessment.independence
   )
     return invalid("Only a settled, verified reviewer may sign off.");
   const { planVersion, attemptId, resultSha } = target;

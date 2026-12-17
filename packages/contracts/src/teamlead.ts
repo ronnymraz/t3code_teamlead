@@ -70,7 +70,7 @@ const levels = ["cross-provider", "same-provider", "same-model"] as const;
 export const TeamleadIndependence = Schema.Literals(levels);
 export type TeamleadIndependence = typeof TeamleadIndependence.Type;
 
-type ModelEvidence = { driver: string; model: string; executedModel?: string | null };
+type ModelEvidence = { driver: string; model: string; executedModel?: string | null | undefined };
 export function teamleadIndependence(
   work: ModelEvidence,
   review: ModelEvidence,

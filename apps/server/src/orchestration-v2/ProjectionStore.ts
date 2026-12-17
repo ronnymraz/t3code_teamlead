@@ -1,5 +1,8 @@
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import {
+  independenceAllows,
+  teamleadIndependence,
+  type TeamleadIndependence,
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
   findProviderHandoffAtRewindBoundary,
@@ -7911,8 +7914,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         !thread.branch
       )
         return false;
-      const rows =
-        yield* sql`SELECT 1 FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+      const rows = yield* sql<{
+        driver: string;
+        model: string;
+        executedModel: string | null;
+        minimum: TeamleadIndependence | null;
+      }>`
+        SELECT json_extract(t.value, '$.reviewGate.target.driver') AS driver,
+          json_extract(a.attempt_json,'$.model') AS model,
+          coalesce(json_extract(t.value,'$.reviewGate.target.model'),json_extract(a.attempt_json,'$.executedModel')) AS executedModel,
+          json_extract(p.plan_json,'$.limits.reviewIndependence') AS minimum
+        FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+        JOIN teamlead_plans p ON p.environment_id=s.environment_id AND p.lead_id=s.lead_id AND p.version=s.plan_version
         JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
           AND a.is_current=1 AND a.active=0
@@ -7926,11 +7939,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND json_extract(a.attempt_json,'$.resultIdentity.runId')=json_extract(t.value,'$.reviewGate.target.runId')
           AND json_extract(t.value, '$.reviewGate.policy.providerInstanceId')=${run.providerInstanceId}
           AND json_extract(t.value, '$.reviewGate.policy.model')=${run.modelSelection.model}
-          AND json_extract(t.value, '$.reviewGate.target.driver')!=${driver}
         LIMIT 1`.pipe(
-          Effect.mapError((cause) => new ProjectionStoreReadError({ threadId: thread.id, cause })),
-        );
-      return rows.length === 1;
+        Effect.mapError((cause) => new ProjectionStoreReadError({ threadId: thread.id, cause })),
+      );
+      const work = rows[0];
+      return (
+        !!work?.driver &&
+        !!work.model &&
+        independenceAllows(
+          work.minimum ?? "cross-provider",
+          teamleadIndependence(work, { driver, model: run.modelSelection.model }),
+        )
+      );
     });
 
     const getThread: ProjectionStoreV2Shape["getThread"] = Effect.fn("ProjectionStore.getThread")(

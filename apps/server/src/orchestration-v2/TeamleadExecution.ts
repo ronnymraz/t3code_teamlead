@@ -17,7 +17,7 @@ import {
   type TeamleadResultRef,
   type TeamleadReviewGate,
   type TeamleadReviewTarget,
-  teamleadReviewerFor,
+  teamleadModelAllowed,
   type TeamleadTaskId,
   type TeamleadScope,
   type TeamleadSession,
@@ -40,7 +40,7 @@ import {
   occupied,
   permits,
   reviewing,
-  reviewBlockReason,
+  reviewAssessment,
   reviewTarget,
   userControlled,
 } from "./TeamleadProjection.ts";
@@ -73,7 +73,7 @@ export interface Workers {
       | {
           task: TeamleadTaskSpec;
           policy: TeamleadReviewGate["policy"];
-          driver: string | undefined;
+          attempt: TeamleadAttempt;
         },
   ) => Operation<void>;
   readonly reconcile: (
@@ -83,7 +83,7 @@ export interface Workers {
     attempt: TeamleadAttempt,
     canLaunch: Operation<boolean>,
     cancelRequested?: boolean,
-    review?: TeamleadReviewTarget,
+    review?: TeamleadReviewTarget & { requestedModel?: string | null },
   ) => Operation<TeamleadAttempt>;
 }
 
@@ -238,8 +238,8 @@ const make = Effect.gen(function* () {
       next.resultIdentity &&
       NodeUtil.isDeepStrictEqual({ ...attempt, resultIdentity: next.resultIdentity }, next)
     )
-      return next.resultSha;
-    if (NodeUtil.isDeepStrictEqual(next, attempt)) return next.resultSha;
+      return next;
+    if (NodeUtil.isDeepStrictEqual(next, attempt)) return next;
     const latest = yield* store.getSession(scope);
     const prior = latest?.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt;
     if (
@@ -251,7 +251,7 @@ const make = Effect.gen(function* () {
       return;
     yield* store.recordAttempt(scope, latest.revision, next);
     if (active(next) && next.child) owners.set(next.child.threadId, scope);
-    return next.resultSha;
+    return next;
   });
 
   const reconcileReviews = Effect.fn("TeamleadExecution.reconcileReviews")(function* (
@@ -322,7 +322,11 @@ const make = Effect.gen(function* () {
         continue;
       }
       const target = stopping ? gate.target : reviewTarget(attempt);
-      const expected = target && teamleadReviewerFor(target.driver);
+      const allowed =
+        stopping ||
+        !plan.limits ||
+        (teamleadModelAllowed(plan.limits.reviewers, gate.policy) &&
+          gate.policy.autoAccept === plan.limits.autoAccept);
       if (checked?._tag === "Failure") {
         if (!retry(checked.failure))
           yield* save({ ...gate, status: "blocked", reasonCode: "verification" });
@@ -330,9 +334,8 @@ const make = Effect.gen(function* () {
       }
       if (
         !target ||
-        (checked && checked.success !== target.resultSha) ||
-        !expected ||
-        expected.model !== gate.policy.model ||
+        (checked && checked.success?.resultSha !== target.resultSha) ||
+        !allowed ||
         (!stopping && gate.target && !NodeUtil.isDeepStrictEqual(target, gate.target))
       ) {
         if (stopping) yield* save({ ...gate, stopFailed: true });
@@ -341,9 +344,9 @@ const make = Effect.gen(function* () {
             ...gate,
             status: "blocked",
             reasonCode:
-              !target || checked?.success !== target.resultSha
+              !target || checked?.success?.resultSha !== target.resultSha
                 ? "unverified-result"
-                : !expected || expected.model !== gate.policy.model
+                : !allowed
                   ? "provider"
                   : "result-changed",
           });
@@ -403,7 +406,10 @@ const make = Effect.gen(function* () {
         },
       };
       const observed = yield* workers
-        .reconcile(scope, plan, reviewSpec, reviewer, canLaunch, stopping, target)
+        .reconcile(scope, plan, reviewSpec, reviewer, canLaunch, stopping, {
+          ...target,
+          requestedModel: attempt.model,
+        })
         .pipe(Effect.result);
       if (observed._tag === "Failure") {
         if (retry(observed.failure)) continue;
@@ -440,7 +446,7 @@ const make = Effect.gen(function* () {
           Effect.result,
         );
         if (verified._tag === "Failure" && retry(verified.failure)) continue;
-        if (verified._tag === "Success" && verified.success !== target.resultSha) {
+        if (verified._tag === "Success" && verified.success?.resultSha !== target.resultSha) {
           const latest = (yield* store.getSession(scope))?.tasks.find(
             (task) => task.taskId === row.taskId,
           );
@@ -454,26 +460,28 @@ const make = Effect.gen(function* () {
           advanced = true;
           continue;
         }
-        const reasonCode =
-          verified._tag === "Failure" ? "verification" : reviewBlockReason(target, next);
-        if (reasonCode) {
-          yield* save({ ...running, reviewer: next, status: "blocked", reasonCode });
-        } else {
-          if (gate.policy.autoAccept && next.verdict?.verdict === "approved") {
-            const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
-            if (valid._tag === "Failure") {
-              if (!retry(valid.failure))
-                yield* save({
-                  ...running,
-                  reviewer: next,
-                  status: "blocked",
-                  reasonCode: "lead-unavailable",
-                });
-              continue;
-            }
+        const assessment =
+          verified._tag === "Failure"
+            ? ({ status: "blocked", reasonCode: "verification" } as const)
+            : reviewAssessment(plan, attempt, target, next);
+        if (
+          assessment.status === "settled" &&
+          gate.policy.autoAccept &&
+          next.verdict?.verdict === "approved"
+        ) {
+          const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
+          if (valid._tag === "Failure") {
+            if (!retry(valid.failure))
+              yield* save({
+                ...running,
+                reviewer: next,
+                status: "blocked",
+                reasonCode: "lead-unavailable",
+              });
+            continue;
           }
-          yield* save({ ...running, reviewer: next, status: "settled" });
         }
+        yield* save({ ...running, reviewer: next, ...assessment });
       }
       if (!active(next)) owners.delete(child);
     }
@@ -543,7 +551,7 @@ const make = Effect.gen(function* () {
         } else if (
           task.acceptedResult &&
           accepted(task) &&
-          checked.success === task.acceptedResult.resultSha
+          checked.success?.resultSha === task.acceptedResult.resultSha
         ) {
           verified.set(task.taskId, task.acceptedResult);
         } else verified.delete(task.taskId);
@@ -811,7 +819,7 @@ const make = Effect.gen(function* () {
             (t) => t.taskId === ref.taskId,
           )?.currentAttempt;
           if (
-            verified !== ref.resultSha ||
+            verified?.resultSha !== ref.resultSha ||
             !latest ||
             active(latest) ||
             latest.resultSha !== ref.resultSha
@@ -824,7 +832,7 @@ const make = Effect.gen(function* () {
             yield* workers.validate(scope, plan, {
               task: spec,
               policy: action.policy,
-              driver: latest.resultIdentity?.driver,
+              attempt: verified,
             });
         }
       }
