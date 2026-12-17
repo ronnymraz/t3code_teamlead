@@ -3379,6 +3379,10 @@ const make = Effect.gen(function* () {
         threadManagement
           .resumeTeamleadQueue(threadId)
           .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
+      resumeQueues: threadManagement.resumeTeamleadQueues.pipe(
+        Effect.mapError(threadManagementFailure),
+        Effect.mapError(workerFailure),
+      ),
     },
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);

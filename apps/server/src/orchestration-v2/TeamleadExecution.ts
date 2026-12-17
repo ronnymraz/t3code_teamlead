@@ -66,6 +66,8 @@ const boundary = <A>(
 export interface Workers {
   readonly environmentId: EnvironmentId;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
+  /** Moves every TeamLead queue its control state allows, as a Release would. */
+  readonly resumeQueues: Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadPlan,
@@ -741,6 +743,32 @@ const make = Effect.gen(function* () {
     return scope && reconcile(scope, childThreadId);
   };
 
+  // Each released queue decides its held work under the control state it has now.
+  const promote = Effect.fn("TeamleadExecution.promote")(function* (
+    scope: TeamleadScope,
+    action: TeamleadCommand["action"],
+  ) {
+    const latest = yield* store.getSession(scope);
+    if (!latest || latest.halted) return;
+    for (const task of latest.tasks) {
+      if (
+        action._tag === "releaseQuestion" ||
+        (action._tag === "releaseControl" && action.attempt.taskId !== task.taskId)
+      )
+        continue;
+      const reviewer = task.reviewGate?.status === "running" ? task.reviewGate.reviewer : undefined;
+      for (const attempt of [task.currentAttempt, reviewer]) {
+        if (attempt?.child && attempt.control !== "user")
+          yield* workers
+            .resumeQueue(attempt.child.threadId)
+            .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+      }
+    }
+    yield* workers
+      .resumeQueue(scope.leadThreadId)
+      .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+  });
+
   const command = Effect.fn("TeamleadExecution.command")(
     function* (input: TeamleadCommand, actor: TeamleadActor) {
       const { scope, action } = input;
@@ -785,9 +813,12 @@ const make = Effect.gen(function* () {
         action._tag === "cancel" ||
         action._tag === "attachReviewer" ||
         action._tag === "revokeReviewer";
+      const settles = schedules || action._tag === "resume" || action._tag === "releaseControl";
       const previous = yield* store.getReceipt(input, actor);
+      // A retried command finishes what a restart cut short after its commit.
       if (previous) {
-        if (schedules) yield* reconcile(scope).pipe(Effect.ignore);
+        if (settles) yield* reconcile(scope).pipe(Effect.ignore);
+        if (releases) yield* promote(scope, action);
         return previous;
       }
       const session = yield* store.getSession(scope);
@@ -946,31 +977,8 @@ const make = Effect.gen(function* () {
           if (task.currentAttempt?.child) owners.delete(task.currentAttempt.child.threadId);
         }
       }
-      if (schedules || action._tag === "resume" || action._tag === "releaseControl")
-        yield* reconcile(scope).pipe(Effect.ignore);
-      if (releases) {
-        const latest = yield* store.getSession(scope);
-        if (latest && !latest.halted) {
-          for (const task of latest.tasks) {
-            if (
-              action._tag === "releaseQuestion" ||
-              (action._tag === "releaseControl" && action.attempt.taskId !== task.taskId)
-            )
-              continue;
-            const reviewer =
-              task.reviewGate?.status === "running" ? task.reviewGate.reviewer : undefined;
-            for (const attempt of [task.currentAttempt, reviewer]) {
-              if (attempt?.child && attempt.control !== "user")
-                yield* workers
-                  .resumeQueue(attempt.child.threadId)
-                  .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
-            }
-          }
-          yield* workers
-            .resumeQueue(scope.leadThreadId)
-            .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
-        }
-      }
+      if (settles) yield* reconcile(scope).pipe(Effect.ignore);
+      if (releases) yield* promote(scope, action);
       return receipt;
     },
     (effect) => boundary(effect),
@@ -990,6 +998,8 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {
       discard: true,
     });
+    // Completes a Resume or Release whose commit a restart cut off from its queue promotion.
+    yield* workers.resumeQueues.pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
   });
   const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");

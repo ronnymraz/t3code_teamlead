@@ -79,6 +79,7 @@ it.effect(
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
         Effect.suspend(() => {
@@ -264,6 +265,7 @@ it.effect(
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
         Effect.gen(function* () {
@@ -388,6 +390,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt, _canLaunch, cancel) =>
         Effect.gen(function* () {
@@ -584,6 +587,7 @@ it.effect.each([
   const workers = Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
     resumeQueue: () => Effect.void,
+    resumeQueues: Effect.void,
     validate: () => Effect.void,
     reconcile: Effect.fn("fixture.reconcile")(
       function* (
@@ -964,6 +968,7 @@ it.effect(
           Effect.sync(() => {
             resumed.push(id);
           }),
+        resumeQueues: Effect.void,
         validate: () => Effect.void,
         reconcile: (owner, _, task, attempt, canLaunch) =>
           Effect.gen(function* () {

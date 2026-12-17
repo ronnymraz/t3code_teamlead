@@ -508,6 +508,7 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeTeamleadQueue: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly resumeTeamleadQueues: Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
@@ -4300,6 +4301,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
   });
+
+  const resumeTeamleadQueues = Effect.gen(function* () {
+    for (const threadId of yield* projectionStore.getRecoveryThreadIds("queued-runs")) {
+      const thread = yield* projectionStore.getThreadShell(threadId);
+      if (thread === null || teamleadControlTarget(thread) === undefined) continue;
+      yield* resumeTeamleadQueue(threadId).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to resume a TeamLead queue after recovery", {
+            threadId,
+            cause,
+          }),
+        ),
+      );
+    }
+  }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new OrchestratorDispatchError({
+          commandId: CommandId.make("command:system:resume-teamlead-queues"),
+          commandType: "message.dispatch",
+          cause,
+        }),
+    ),
+  );
 
   const resumeQueuedRuns = Effect.gen(function* () {
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
@@ -20204,6 +20229,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeTeamleadQueue,
+    resumeTeamleadQueues,
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,
