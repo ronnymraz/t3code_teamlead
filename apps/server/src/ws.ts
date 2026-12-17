@@ -3195,7 +3195,12 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                     ? threadLaunch.retryPreparation(command)
                     : ThreadMessageIntake.dispatchCommand(
                         ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
+                          createdBy:
+                            command.type === "runtime-request.respond" &&
+                            TeamleadExecution.isReservedChild(command.threadId) &&
+                            !EnvironmentAuth.canApproveTeamlead(currentSession)
+                              ? "agent"
+                              : "user",
                           creationSource:
                             ("creationSource" in command ? command.creationSource : undefined) ??
                             "web",

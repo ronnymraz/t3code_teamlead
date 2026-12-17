@@ -610,10 +610,12 @@ it.effect(
         delegationId: retry.delegationId,
       });
       assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      const retried = { ...result, attemptId: retry.attemptId };
       yield* store.commitCommand(
-        command(7, { _tag: "accept", result: { ...result, attemptId: retry.attemptId } }),
+        command(7, { _tag: "review", review: { result: retried, verdict: "approved" } }),
         actor,
       );
+      yield* store.commitCommand(command(8, { _tag: "accept", result: retried }), actor);
       assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
     }).pipe(Effect.provide(memory)),
 );

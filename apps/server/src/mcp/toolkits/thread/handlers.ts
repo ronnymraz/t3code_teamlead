@@ -1,3 +1,4 @@
+import { answeringLead } from "../../../orchestration-v2/TeamleadExecution.ts";
 import { graphemeSegmenter } from "../../../utils/graphemePrefix.ts";
 
 import {
@@ -371,7 +372,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       Effect.gen(function* () {
         const requestId = yield* required(input.requestId, "requestId");
         const answers = yield* required(input.answers, "answers");
-        const { threads, projection, item } = yield* readQuestion({
+        const { threads, projection, item, caller, scope } = yield* readQuestion({
           threadId: input.threadId,
           requestId,
         });
@@ -386,7 +387,18 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             createdBy: "agent",
             creationSource: "mcp",
           })
-          .pipe(Effect.mapError(dispatchFailure));
+          .pipe(
+            Effect.provideService(
+              answeringLead,
+              caller?.teamleadRole === "lead" &&
+                caller.interactionMode !== "plan" &&
+                !scope.client &&
+                !scope.thread?.subagent
+                ? { leadThreadId: caller.id, environmentId: scope.environmentId }
+                : undefined,
+            ),
+            Effect.mapError(dispatchFailure),
+          );
         return { sequence: result.sequence };
       }),
     ),

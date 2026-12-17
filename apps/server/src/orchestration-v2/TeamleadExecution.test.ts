@@ -138,26 +138,46 @@ it.effect(
       assert.deepEqual([...new Set(calls.map((a) => a.taskId))], ["first", "other"]);
       session = yield* read;
       const first = session.tasks[0]!.currentAttempt!;
-      yield* store.commitCommand(
-        {
-          scope,
-          commandId: CommandId.make("accept"),
-          expectedRevision: session.revision,
-          action: {
-            _tag: "accept",
-            result: {
-              planVersion: 1,
-              taskId: first.taskId,
-              attemptId: first.attemptId,
-              resultSha: baseSha,
-            },
-          },
-        },
-        human,
+      const result = {
+        planVersion: 1,
+        taskId: first.taskId,
+        attemptId: first.attemptId,
+        resultSha: baseSha,
+      };
+      const accept = {
+        scope,
+        commandId: CommandId.make("accept"),
+        expectedRevision: session.revision,
+        action: { _tag: "accept", result },
+      } as const;
+      assert.equal(
+        (yield* execution.command(accept, lead).pipe(Effect.flip)).code,
+        "invalid-transition",
       );
-      assert.deepEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
-      yield* execution.recover;
+      for (const verdict of ["changes-requested", "approved"] as const) {
+        yield* execution.command(
+          {
+            ...accept,
+            expectedRevision: (yield* read).revision,
+            commandId: CommandId.make(verdict),
+            action: { _tag: "review", review: { result, verdict } },
+          },
+          lead,
+        );
+        if (verdict === "changes-requested")
+          yield* execution
+            .command({ ...accept, expectedRevision: (yield* read).revision }, lead)
+            .pipe(Effect.flip);
+      }
+      const approved = { ...accept, expectedRevision: (yield* read).revision };
+      yield* execution.command(approved, lead);
       assert.equal(calls.at(-1)?.taskId, "dependent");
+      yield* execution.command(approved, lead);
+      yield* execution.recover;
+      assert.lengthOf(
+        calls.filter((a) => a.taskId === "dependent"),
+        1,
+      );
       assert.equal(new Set(calls.map((a) => a.delegationId)).size, 3);
       session = yield* read;
       const failed = session.tasks[1]!.currentAttempt!;

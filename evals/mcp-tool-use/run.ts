@@ -1566,6 +1566,9 @@ export const t3Default = (
         inheritedModel: sample.base.model,
         providers: PROVIDERS,
       };
+    case "teamlead_status":
+      return null;
+    case "teamlead_action":
     case "teamlead_propose":
       return {
         revision: Number(input.expectedRevision) + 1,

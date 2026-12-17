@@ -1,5 +1,10 @@
 import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.ts";
 import {
+  TeamleadTaskId,
+  TeamleadSession,
+  TeamleadReview,
+  TeamleadDecision,
+  TeamleadResultRef,
   TeamleadPlan,
   TeamleadCommand,
   TeamleadReceipt,
@@ -109,6 +114,41 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
   dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
 })
   .annotate(Tool.Title, "Propose Teamlead plan")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TeamleadStatusTool = Tool.make("teamlead_status", {
+  description:
+    "Lead only. Read your current revision, attempts, questions, review and acceptance. Null before proposal.",
+  parameters: Schema.Struct({ taskId: Schema.optionalKey(TeamleadTaskId) }),
+  success: Schema.NullOr(TeamleadSession),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Read Teamlead status")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TeamleadActionTool = Tool.make("teamlead_action", {
+  description:
+    "Lead only. Record a decision, review an exact completed result or accept it after approved review. Acceptance can start dependencies on the approved base. Read teamlead_status first.",
+  parameters: Schema.Struct({
+    commandId: TeamleadCommand.fields.commandId,
+    expectedRevision: TeamleadCommand.fields.expectedRevision,
+    action: Schema.Union([
+      Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
+      Schema.TaggedStruct("review", { review: TeamleadReview }),
+      Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+    ]),
+  }),
+  success: TeamleadReceipt,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Record Teamlead action")
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -420,6 +460,8 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
   TeamleadProposeTool,
+  TeamleadStatusTool,
+  TeamleadActionTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,

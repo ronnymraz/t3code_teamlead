@@ -115,6 +115,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
+  subagentHoldsCompletion,
   subagentStopNotice,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
@@ -2183,13 +2184,8 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const readLocalTask = Effect.fn("OrchestratorMcpService.readLocalTask")(function* (
-    scope: TeamleadScope,
-    task: OrchestrationV2Subagent,
-    childThreadId: ThreadId,
-    waitTimedOut: boolean,
-  ) {
-    const childControls = yield* threadManagement.getThreadRecords(
+  const taskControls = (childThreadId: ThreadId) =>
+    threadManagement.getThreadRecords(
       childThreadId,
       [
         "runs",
@@ -2204,6 +2200,14 @@ const make = Effect.gen(function* () {
       // Progress reads only active or undelivered tasks under the child.
       { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
     );
+  const readLocalTask = Effect.fn("OrchestratorMcpService.readLocalTask")(function* (
+    scope: TeamleadScope,
+    task: OrchestrationV2Subagent,
+    childThreadId: ThreadId,
+    waitTimedOut: boolean,
+    controls?: Effect.Success<ReturnType<typeof taskControls>>,
+  ) {
+    const childControls = controls ?? (yield* taskControls(childThreadId));
     const childRun = delegatedTaskRun(childControls, task);
     const progress = delegatedTaskProgress(childControls, {
       unsettled: task.result === null && task.cancelledRunId === undefined,
@@ -2868,6 +2872,7 @@ const make = Effect.gen(function* () {
     task: TeamleadTaskSpec,
     attempt: TeamleadAttempt,
     canLaunch: Effect.Effect<boolean, TeamleadError>,
+    cancelRequested = false,
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
     const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
@@ -2885,6 +2890,8 @@ const make = Effect.gen(function* () {
     let delegated = yield* lookup;
     let setup = attempt.setup;
     if (!delegated) {
+      if (cancelRequested && !attempt.child)
+        return { ...attempt, status: "cancelled", workState: "result_available" };
       if (attempt.child) {
         return yield* new TeamleadError({
           code: "not-found",
@@ -2958,35 +2965,130 @@ const make = Effect.gen(function* () {
         "Worker identity or pinned worktree does not match its reservation.",
       );
     }
-    if (run.status === "preparing" && (yield* canLaunch))
+    if (cancelRequested) {
+      const stopId = CommandId.make(`teamlead-cancel:${attempt.attemptId}`);
+      yield* threadManagement
+        .cancelDelegatedTask({
+          parentThreadId: scope.leadThreadId,
+          taskId: attempt.delegationId,
+          command: {
+            type: "thread.stop",
+            commandId: stopId,
+            threadId: childThreadId,
+            stopDelegatedTasks: false,
+          },
+          stopDescendants: (remoteDispatch) =>
+            threadManagement.stopDelegatedTasks({
+              threadId: childThreadId,
+              commandId: stopId,
+              remoteDispatch,
+            }),
+        })
+        .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
+      const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]).pipe(
+        Effect.mapError(workerFailure),
+      );
+      for (const queued of stopped.runs) {
+        if (queued.status !== "queued" || queued.delegatedTaskId !== attempt.delegationId) continue;
+        yield* threadManagement
+          .dispatch({
+            type: "queued-run.cancel",
+            threadId: childThreadId,
+            runId: queued.id,
+            commandId: CommandId.make(`${stopId}:queued:${queued.id}`),
+          })
+          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
+      }
+      for (const request of stopped.runtimeRequests) {
+        if (
+          request.kind !== "user_input" ||
+          request.status !== "pending" ||
+          request.responseCapability.type !== "message"
+        )
+          continue;
+        yield* threadManagement
+          .dispatch({
+            type: "thread.user-input.dismiss",
+            threadId: childThreadId,
+            requestId: request.id,
+            commandId: CommandId.make(`${stopId}:dismiss:${request.id}`),
+          })
+          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
+      }
+      delegated = (yield* lookup) ?? delegated;
+    } else if (run.status === "preparing" && (yield* canLaunch))
       yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
-    const result = yield* readLocalTask(scope, delegated, childThreadId, false).pipe(
+    const controls = yield* taskControls(childThreadId).pipe(
+      Effect.mapError(threadManagementFailure),
       Effect.mapError(workerFailure),
     );
+    const result = yield* readLocalTask(scope, delegated, childThreadId, false, controls).pipe(
+      Effect.mapError(workerFailure),
+    );
+    const childRef = { environmentId: scope.environmentId, threadId: childThreadId };
+    const ownedRuns = controls.runs.filter(
+      (r) => r.id === run.id || r.delegatedTaskId === attempt.delegationId,
+    );
+    const observed = controls.runtimeRequests.flatMap((request) => {
+      if (request.kind !== "user_input") return [];
+      const runId = controls.nodes.find((n) => n.id === request.nodeId)?.runId;
+      if (!runId || !ownedRuns.some((r) => r.id === runId)) return [];
+      const prior = attempt.questions.find((q) => q.requestId === request.id);
+      return [
+        {
+          child: childRef,
+          runId,
+          requestId: request.id,
+          ownership: prior?.ownership ?? ("lead-answerable" as const),
+          blocking: request.responseCapability.type !== "message",
+          status: request.status === "pending" ? ("pending" as const) : ("resolved" as const),
+        },
+      ];
+    });
+    const pending = observed.filter((q) => q.status === "pending");
+    const observedIds = new Set(observed.map((q) => q.requestId));
+    const resolved = [
+      ...observed.filter((q) => q.status === "resolved").reverse(),
+      ...attempt.questions
+        .filter((q) => !observedIds.has(q.requestId))
+        .map((q) => ({ ...q, status: "resolved" as const })),
+    ];
+    const questions = [...pending, ...resolved.slice(0, Math.max(0, 100 - pending.length))];
+    const hasPendingChildRuns =
+      result.hasPendingChildRuns ||
+      controls.subagents.some(subagentHoldsCompletion) ||
+      controls.providerThreads.some((thread) =>
+        backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+      );
+    const lastRun = delegatedTaskResultRun(ownedRuns);
+    const status = result.status === "completed" ? taskStatusForRun(lastRun) : result.status;
+    const { resultSha: _previous, ...identity } = attempt;
     const resultSha =
+      !cancelRequested &&
       cwd &&
-      result.status === "completed" &&
+      status === "completed" &&
       result.workState === "result_available" &&
-      !result.hasPendingChildRuns
+      !hasPendingChildRuns &&
+      pending.length === 0
         ? yield* gitDriver.resolveCommit({ cwd, revision: "HEAD" }).pipe(
             Effect.map((r) => r.commitSha.toLowerCase()),
             Effect.tapError(Effect.logWarning),
-            Effect.mapError(
-              () =>
-                new TeamleadError({
-                  code: "stale-result",
-                  message: "Unable to verify worker HEAD.",
-                }),
-            ),
+            Effect.orElseSucceed(() => undefined),
           )
         : undefined;
     return {
-      ...attempt,
-      child: { environmentId: scope.environmentId, threadId: childThreadId },
+      ...identity,
+      questions,
+      child: childRef,
       childRunId: run.id,
-      status: run.status === "preparing" || result.status === "queued" ? "starting" : result.status,
+      status:
+        cancelRequested && isTerminalTaskStatus(status)
+          ? "cancelled"
+          : status === "queued" || (run.status === "preparing" && !cancelRequested)
+            ? "starting"
+            : status,
       workState: result.workState,
-      hasPendingChildRuns: result.hasPendingChildRuns,
+      hasPendingChildRuns,
       pendingApproval: result.pendingApproval,
       ...(result.executedModel ? { executedModel: result.executedModel } : {}),
       ...(result.branchProvenance ? { branchProvenance: result.branchProvenance } : {}),

@@ -1,4 +1,4 @@
-import { isReservedChild, reservedWorker } from "./TeamleadExecution.ts";
+import { answeringLead, isReservedChild, reservedWorker } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -8247,6 +8247,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    answeringWorkerQuestion = false,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -8494,11 +8495,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const taskSourceRunId =
       command.restartContinuationOfRunId ??
       (command.delegatedCompletion === undefined ? command.steerFollowUpOfRunId : undefined);
-    const continuedTaskId = projection.runs.find((run) =>
-      taskSourceRunId === undefined
-        ? command.senderThreadId === command.threadId && isActiveRun(run)
-        : run.id === taskSourceRunId,
-    )?.delegatedTaskId;
+    const continuedTaskId =
+      projection.runs.find((run) =>
+        taskSourceRunId === undefined
+          ? command.senderThreadId === command.threadId && isActiveRun(run)
+          : run.id === taskSourceRunId,
+      )?.delegatedTaskId ??
+      ((answeringWorkerQuestion || command.restartContinuationOfRunId !== undefined) &&
+      isReservedChild(command.threadId) &&
+      projection.thread.forkedFrom?.type === "node"
+        ? projection.thread.forkedFrom.nodeId
+        : undefined);
 
     if (projection.thread.settledOverride !== null) {
       const now = yield* DateTime.now;
@@ -13489,6 +13496,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             dispatchMode = { type: "steer_active", targetRunId: activeRun.id };
           }
         }
+        const fromLead = isReservedChild(command.threadId) && command.createdBy === "agent";
         const answer = {
           type: "message.dispatch" as const,
           commandId: command.commandId,
@@ -13496,12 +13504,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId: MessageId.make(`async-answer:${command.requestId}`),
           text: replies.join("\n\n"),
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
-          createdBy: "user" as const,
-          creationSource: "server" as const,
+          createdBy: fromLead ? ("agent" as const) : ("user" as const),
+          creationSource: fromLead ? ("mcp" as const) : ("server" as const),
           ...(answerModel === undefined ? {} : { modelSelection: answerModel }),
           dispatchMode,
         };
-        yield* dispatchMessage(answer, events, effects);
+        yield* dispatchMessage(answer, events, effects, true);
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;
@@ -19076,6 +19084,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         threadId: commandThreadId(command),
         commandType: command.type,
+        ...(command.type === "runtime-request.respond" &&
+        isReservedChild(command.threadId) &&
+        command.createdBy !== "user"
+          ? {
+              teamleadAnswer: {
+                requestId: command.requestId,
+                scope: command.createdBy === "agent" ? yield* answeringLead : undefined,
+              },
+            }
+          : {}),
         acceptedAt,
         events:
           cancelledTask === undefined

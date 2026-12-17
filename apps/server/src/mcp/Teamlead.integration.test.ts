@@ -10,6 +10,7 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { McpSchema, McpServer } from "effect/ai";
 import * as Store from "../orchestration-v2/TeamleadProjectionStore.ts";
 import {
+  answeringLead,
   layer as executionLayer,
   WorkerRuntime,
   TeamleadExecution,
@@ -20,15 +21,19 @@ import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  TurnItemId,
+  RuntimeRequestId,
   TeamleadAttemptId,
   TeamleadPlan,
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   OrchestratorMcpDelegateTaskInput,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -53,7 +58,7 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
-it.live.each(["implementation", "review", "ordinary review"] as const)(
+it.live.each(["implementation", "review", "ordinary review", "dependencies"] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
     const instanceId = ProviderInstanceId.make("codex");
@@ -65,7 +70,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       OrchestratorMcpService.layer,
       OrchestratorMcpService.layerTeamlead,
       Store.layer,
-      McpHttpServer.layerOrchestratorToolkit.pipe(
+      Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       ),
     ).pipe(
@@ -298,8 +303,11 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
               ...plan.tasks,
               { ...plan.tasks[0]!, taskId: "sibling" },
               { ...plan.tasks[0]!, taskId: "cancelled" },
+              { ...plan.tasks[0]!, taskId: "preparing" },
             ]
-          : plan.tasks;
+          : scenario === "dependencies"
+            ? [...plan.tasks, { ...plan.tasks[0]!, taskId: "next", dependsOn: ["task"] }]
+            : plan.tasks;
       const mcpClient = McpSchema.McpServerClient.of({
         clientId: 1,
         protocolVersion: "2025-06-18",
@@ -320,7 +328,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
           arguments: {
             commandId: "propose",
             expectedRevision: 0,
-            plan: { ...plan, tasks, maxParallelism: 3 },
+            plan: { ...plan, tasks, maxParallelism: 4 },
           },
         })
         .pipe(
@@ -368,7 +376,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       }
       assert.isNull((yield* store.getSession(owner))?.startApproval);
       if (scenario === "implementation") {
-        // Stop the first runtime after dispatch, before scheduling the sibling's preparation.
+        // Stop the first runtime after dispatch, before scheduling the last worker's preparation.
         const interrupted = WorkerRuntime.of({
           ...service.workers,
           environmentId: owner.environmentId,
@@ -381,7 +389,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
                 task,
                 attempt,
                 canLaunch.pipe(
-                  Effect.map((ok) => ok && (task.taskId !== "sibling" || ++checks === 1)),
+                  Effect.map((ok) => ok && (task.taskId !== "preparing" || ++checks === 1)),
                 ),
               );
               if (task.taskId === "task") {
@@ -398,7 +406,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
                     { kind: "user", id: "human" },
                   )
                   .pipe(Effect.orDie);
-              } else if (task.taskId === "sibling") {
+              } else if (task.taskId === "preparing") {
                 return yield* Effect.interrupt;
               }
               return next;
@@ -416,12 +424,35 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.isTrue(Exit.hasInterrupts(error));
         const active = yield* store.listActive(owner.environmentId);
         assert.lengthOf(active, 3);
+        const pending = active.find((row) => row.attempt.taskId === "preparing")!.attempt;
+        assert.isNull(pending.child);
+        const preparingId = IdAllocator.derive.delegatedTaskThread({
+          commandId: workerCommandId(pending.attemptId),
+        });
         assert.equal(
-          active.find((row) => row.attempt.taskId === "cancelled")?.cancelRequested,
-          true,
+          (yield* orchestrator.getThreadProjection(preparingId)).runs[0]?.status,
+          "preparing",
         );
-        assert.isNotNull(active.find((row) => row.attempt.taskId === "task")?.attempt.child);
-        assert.isNull(active.find((row) => row.attempt.taskId === "sibling")?.attempt.child);
+        const cancel = {
+          ...approval,
+          commandId: CommandId.make("cancel-preparing"),
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: {
+            _tag: "cancel",
+            attempt: { taskId: pending.taskId, planVersion: 1, attemptId: pending.attemptId },
+          },
+        } as const;
+        const human = { kind: "user", id: "human" } as const;
+        yield* execution.command(cancel, human);
+        yield* execution.command(cancel, human);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(preparingId)).runs[0]?.status,
+          "interrupted",
+        );
+        assert.equal(
+          (yield* store.getSession(owner))!.tasks[3]!.currentAttempt!.status,
+          "cancelled",
+        );
         yield* execution.recover;
         assert.equal(
           (yield* store.getSession(owner))!.tasks[2]!.currentAttempt!.status,
@@ -438,7 +469,8 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
-      yield* run("commit", "--allow-empty", "-m", "after acceptance");
+      if (scenario !== "dependencies")
+        yield* run("commit", "--allow-empty", "-m", "after acceptance");
       assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
       const retry = yield* readAttempt(0);
       assert.equal(retry.delegationId, worker.delegationId);
@@ -446,7 +478,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       assert.equal(retry.childRunId, worker.childRunId);
       assert.lengthOf(
         (yield* orchestrator.getThreadProjection(threadId)).subagents,
-        sibling ? 2 : 1,
+        sibling ? 3 : 1,
       );
       const child = yield* preparedChild(childThreadId);
       const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
@@ -481,6 +513,75 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         child.thread.branch,
       );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
+      if (scenario === "dependencies") {
+        const first = child.runs[0]!;
+        yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
+        const events = yield* EventSinkV2;
+        yield* events.write({
+          events: [
+            {
+              type: "run.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("completed"),
+              occurredAt: first.requestedAt,
+              payload: { ...first, status: "completed", completedAt: first.requestedAt },
+            },
+          ],
+        });
+        yield* execution.recover;
+        const session = store.getSession(owner).pipe(Effect.map((s) => s!));
+        assert.isNull((yield* session).tasks[1]!.currentAttempt);
+        const actor = { kind: "agent", id: threadId } as const;
+        const ref = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
+        const review = Effect.fn("Story.review")(function* () {
+          const result = { ...ref, resultSha: yield* head(cwd) };
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("review-" + result.resultSha),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "review", review: { result, verdict: "approved" } },
+            },
+            actor,
+          );
+          return {
+            ...approval,
+            commandId: CommandId.make("accept-" + result.resultSha),
+            expectedRevision: (yield* session).revision,
+            action: { _tag: "accept", result },
+          } as const;
+        });
+        // Simulate shutdown after the acceptance commit and before scheduling the dependent.
+        yield* store.commitCommand(yield* review(), actor);
+        yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
+        yield* TeamleadExecution.pipe(
+          Effect.flatMap((runtime) => runtime.recover),
+          Effect.provide(
+            Layer.fresh(executionLayer).pipe(
+              Layer.provide(
+                Layer.succeed(WorkerRuntime, {
+                  ...service.workers,
+                  environmentId: owner.environmentId,
+                }),
+              ),
+            ),
+          ),
+        );
+        const after = yield* session;
+        assert.isNull(after.tasks[0]!.acceptedResult);
+        assert.isNull(after.tasks[0]!.review);
+        assert.isNull(after.tasks[1]!.currentAttempt);
+        const accept = yield* review();
+        const accepted = yield* execution.command(accept, actor);
+        assert.deepEqual(yield* execution.command(accept, actor), accepted);
+        yield* execution.recover;
+        const next = yield* readAttempt(1);
+        const dependent = yield* preparedChild(next.child!.threadId);
+        assert.equal(yield* head(dependent.thread.worktreePath!), expectedBaseSha);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+        return;
+      }
       if (sibling) {
         if (sibling.childThreadId === null) return assert.fail("Missing sibling worker");
         const other = yield* preparedChild(sibling.childThreadId);
@@ -495,27 +596,60 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         const events = yield* EventSinkV2;
         const ready = yield* Deferred.make<void>();
         const observedEvent = yield* Deferred.make<void>();
+        const waiting = yield* Deferred.make<void>();
         yield* Layer.build(TeamleadExecutionWorker.layer).pipe(
           Effect.provideService(ServerRuntimeStartup, startup),
           Effect.provideService(TeamleadExecution, {
             ...execution,
             recover: execution.recover.pipe(Effect.tap(() => Deferred.succeed(ready, undefined))),
             observe: (id) =>
-              execution
-                .observe(id)
-                ?.pipe(
-                  Effect.tap(() =>
-                    id === other.thread.id
-                      ? Deferred.succeed(observedEvent, undefined)
-                      : Effect.void,
-                  ),
+              execution.observe(id)?.pipe(
+                Effect.tap(() =>
+                  id === other.thread.id
+                    ? readAttempt(1).pipe(
+                        Effect.orDie,
+                        Effect.flatMap((a) =>
+                          Deferred.succeed(a.resultSha ? observedEvent : waiting, undefined),
+                        ),
+                      )
+                    : Effect.void,
                 ),
+              ),
           }),
         );
         yield* Deferred.await(ready);
         const completed = other.runs[0]!;
+        const native = {
+          type: "subagent.updated",
+          threadId: other.thread.id,
+          runId: completed.id,
+          id: EventId.make("native-start"),
+          occurredAt: completed.requestedAt,
+          payload: {
+            id: NodeId.make("native"),
+            threadId: other.thread.id,
+            runId: completed.id,
+            parentNodeId: completed.rootNodeId!,
+            origin: "provider_native",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: instanceId,
+            providerThreadId: completed.providerThreadId,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Check",
+            title: null,
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: completed.requestedAt,
+            completedAt: null,
+            updatedAt: completed.requestedAt,
+          },
+        } as const;
         yield* events.write({
           events: [
+            native,
             {
               type: "run.updated",
               threadId: other.thread.id,
@@ -526,11 +660,94 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
             },
           ],
         });
+        yield* Deferred.await(waiting);
+        assert.isTrue((yield* readAttempt(1)).hasPendingChildRuns);
+        assert.isUndefined((yield* readAttempt(1)).resultSha);
+        yield* events.write({
+          events: [
+            {
+              ...native,
+              id: EventId.make("native-done"),
+              payload: {
+                ...native.payload,
+                status: "completed",
+                completedAt: completed.requestedAt,
+              },
+            },
+          ],
+        });
         yield* Deferred.await(observedEvent);
         const observed = yield* readAttempt(1);
         assert.equal(observed.actualBaseSha, expectedBaseSha);
         assert.equal(observed.resultSha, resultSha);
         assert.notEqual(observed.resultSha, expectedBaseSha);
+        const result = {
+          planVersion: 1,
+          taskId: observed.taskId,
+          attemptId: observed.attemptId,
+          resultSha,
+        };
+        const lead = { kind: "agent", id: threadId } as const;
+        const call = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+        const state = yield* call("teamlead_status", { taskId: observed.taskId });
+        assert.include(JSON.stringify(state), resultSha);
+        const args = {
+          commandId: "decision",
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: {
+            _tag: "decide",
+            decision: {
+              taskId: observed.taskId,
+              summary: "Review independently",
+              rationale: "Check evidence",
+            },
+          },
+        };
+        yield* call("teamlead_action", { ...args, actor: { kind: "user", id: "spoof" } }).pipe(
+          Effect.flip,
+        );
+        const decision = yield* call("teamlead_action", args);
+        assert.isNotTrue(decision.isError, JSON.stringify(decision));
+        const change = (yield* store.history({ scope: owner, limit: 1 })).entries[0]!.change;
+        assert.deepEqual(change._tag === "command" && change.actor, lead);
+        const review = yield* call("teamlead_action", {
+          commandId: "review",
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: { _tag: "review", review: { result, verdict: "approved" } },
+        });
+        assert.isNotTrue(review.isError, JSON.stringify(review));
+        const movedBase = yield* execution
+          .command(
+            {
+              ...approval,
+              commandId: CommandId.make("moved-base"),
+              expectedRevision: (yield* store.getSession(owner))!.revision,
+              action: { _tag: "accept", result },
+            },
+            lead,
+          )
+          .pipe(Effect.flip);
+        assert.equal(movedBase.code, "base-mismatch");
+        yield* run("-C", otherCwd, "commit", "--allow-empty", "-m", "changed result");
+        const stale = yield* execution
+          .command(
+            {
+              ...approval,
+              commandId: CommandId.make("accept"),
+              expectedRevision: (yield* store.getSession(owner))!.revision,
+              action: { _tag: "accept", result },
+            },
+            lead,
+          )
+          .pipe(Effect.flip);
+        assert.equal(stale.code, "stale-result");
+        assert.isNull((yield* store.getSession(owner))!.tasks[1]!.review);
         assert.isFalse(yield* fs.exists(`${otherCwd}/uncommitted`));
         assert.equal((yield* run("status", "--porcelain", "--branch")).stdout, parentStatus);
         assert.equal(yield* fs.readFileString(`${workspaceRoot}/uncommitted`), "local edits");
@@ -541,6 +758,256 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       assert.include(brief, request.task);
       assert.include(brief, "structured question tool");
       if (scenario === "review") {
+        const events = yield* EventSinkV2;
+        const first = child.runs[0]!;
+        const requestId = RuntimeRequestId.make("question");
+        const now = first.requestedAt;
+        yield* events.write({
+          events: [
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("ask"),
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId: first.rootNodeId!,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+            {
+              type: "turn-item.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("ask-item"),
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make("ask-item"),
+                threadId: childThreadId,
+                runId: first.id,
+                nodeId: first.rootNodeId!,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 10,
+                status: "waiting",
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                type: "user_input_request",
+                requestId,
+                questions: [
+                  {
+                    id: "choice",
+                    header: "Choice",
+                    question: "Proceed?",
+                    options: [],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        yield* execution.recover;
+        const question = { child: worker.child!, requestId, runId: first.id };
+        assert.deepEqual((yield* readAttempt(0)).questions, [
+          { ...question, blocking: false, status: "pending", ownership: "lead-answerable" },
+        ]);
+        const attempt = { planVersion: 1, taskId: worker.taskId, attemptId: worker.attemptId };
+        const human = { kind: "user", id: "human" } as const;
+        const reserve = {
+          ...approval,
+          commandId: CommandId.make("reserve"),
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: { _tag: "reserveQuestion", attempt, question },
+        } as const;
+        const reservations = yield* Effect.all(
+          [
+            execution.command(reserve, human).pipe(Effect.result),
+            execution
+              .command(
+                { ...reserve, commandId: CommandId.make("reserve-other") },
+                { kind: "user", id: "other" },
+              )
+              .pipe(Effect.result),
+          ],
+          { concurrency: 2 },
+        );
+        assert.lengthOf(
+          reservations.filter((r) => r._tag === "Success"),
+          1,
+        );
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).questions[0]?.ownership, "human-reserved");
+        const answer = server
+          .callTool({
+            name: "t3_pending_request",
+            arguments: {
+              action: "respond",
+              threadId: childThreadId,
+              requestId,
+              answers: { choice: "yes" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          );
+        assert.isTrue((yield* answer).isError);
+        yield* execution.command(
+          {
+            ...reserve,
+            commandId: CommandId.make("release"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: { ...reserve.action, _tag: "releaseQuestion" },
+          },
+          human,
+        );
+        const revision = (yield* store.getSession(owner))!.revision;
+        const answered = yield* answer;
+        assert.isNotTrue(answered.isError, JSON.stringify(answered));
+        yield* execution
+          .command(
+            { ...reserve, commandId: CommandId.make("late"), expectedRevision: revision },
+            human,
+          )
+          .pipe(Effect.flip);
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).questions[0]?.status, "resolved");
+        const resumed = yield* orchestrator.getThreadProjection(childThreadId);
+        const continuation = resumed.runs.at(-1)!;
+        assert.notEqual(continuation.id, first.id);
+        assert.equal(continuation.delegatedTaskId, worker.delegationId);
+        assert.equal(
+          resumed.messages.find((m) => m.id === continuation.userMessageId)?.createdBy,
+          "agent",
+        );
+        const sessionId = ProviderSessionId.make("question-session");
+        const liveId = RuntimeRequestId.make("live");
+        const nativeId = RuntimeRequestId.make("permission");
+        const live = {
+          id: liveId,
+          nodeId: continuation.rootNodeId!,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "live", providerSessionId: sessionId },
+          createdAt: now,
+          resolvedAt: null,
+        } as const;
+        yield* events.write({
+          events: [
+            {
+              type: "provider-session.attached",
+              threadId: childThreadId,
+              id: EventId.make("session"),
+              occurredAt: now,
+              payload: {
+                id: sessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "ready",
+                cwd,
+                model,
+                capabilities: CodexProviderCapabilities,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: continuation.id,
+              id: EventId.make("live"),
+              occurredAt: now,
+              payload: live,
+            },
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: continuation.id,
+              id: EventId.make("permission"),
+              occurredAt: now,
+              payload: { ...live, id: nativeId, kind: "command" },
+            },
+          ],
+        });
+        yield* execution.recover;
+        const current = yield* readAttempt(0);
+        assert.equal(current.childRunId, first.id);
+        const target = { child: worker.child!, runId: continuation.id, requestId: liveId };
+        assert.deepEqual(
+          current.questions.find((q) => q.status === "pending"),
+          { ...target, status: "pending", ownership: "lead-answerable", blocking: true },
+        );
+        assert.equal(current.pendingApproval?.requestId, nativeId);
+        const agent = {
+          type: "runtime-request.respond",
+          threadId: childThreadId,
+          requestId: nativeId,
+          commandId: CommandId.make("native"),
+          createdBy: "agent",
+          creationSource: "mcp",
+          decision: "accept",
+        } as const;
+        yield* orchestrator
+          .dispatch(agent)
+          .pipe(Effect.provideService(answeringLead, owner), Effect.flip);
+        const race = yield* Effect.all(
+          [
+            execution
+              .command(
+                {
+                  ...reserve,
+                  commandId: CommandId.make("reserve-live"),
+                  expectedRevision: (yield* store.getSession(owner))!.revision,
+                  action: { ...reserve.action, question: target },
+                },
+                human,
+              )
+              .pipe(Effect.result),
+            orchestrator
+              .dispatch({
+                ...agent,
+                commandId: CommandId.make("lead-live"),
+                requestId: liveId,
+                decision: undefined,
+                answers: { choice: "yes" },
+              })
+              .pipe(Effect.provideService(answeringLead, owner), Effect.result),
+          ],
+          { concurrency: 2 },
+        );
+        assert.lengthOf(
+          race.filter((r) => r._tag === "Success"),
+          1,
+        );
+        if (race[0]._tag === "Success") {
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            threadId: childThreadId,
+            requestId: liveId,
+            commandId: CommandId.make("human-live"),
+            createdBy: "user",
+            creationSource: "web",
+            answers: { choice: "no" },
+          });
+        }
+        yield* execution.recover;
+        assert.isTrue((yield* readAttempt(0)).questions.every((q) => q.status === "resolved"));
+        assert.equal((yield* readAttempt(0)).pendingApproval?.requestId, nativeId);
         assert.equal(worker.setup?.status, "not-configured");
         assert.equal(worker.setup?.actionName, "Setup Worktree");
         assert.include(worker.setup?.next, "Settings > Projects > Actions");
@@ -574,12 +1041,22 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.include(brief, "Do not delegate, push, merge");
         assert.notInclude(brief, "CHANGES REQUESTED");
 
-        yield* orchestrator.dispatch({
-          type: "run.interrupt",
-          commandId: CommandId.make("interrupt-worker"),
-          threadId: childThreadId,
-          runId: child.runs[0]!.id,
-        });
+        yield* execution.command(
+          {
+            ...approval,
+            commandId: CommandId.make("cancel-running"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: {
+              _tag: "cancel",
+              attempt: { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId },
+            },
+          },
+          { kind: "user", id: "human" },
+        );
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).status, "cancelled");
+        assert.equal((yield* readAttempt(1)).status, "completed");
+        assert.isEmpty(yield* store.listActive(owner.environmentId));
         const resume = yield* service
           .sendToThread(scope, {
             threadId: childThreadId,

@@ -23,8 +23,12 @@ export const layer = Layer.effectDiscard(
         Stream.runForEach(({ event }) => {
           const child =
             event.type === "subagent.updated"
-              ? event.payload.childThreadId
-              : event.type === "run.updated" || event.type === "runtime-request.updated"
+              ? event.payload.origin === "provider_native"
+                ? event.threadId
+                : event.payload.childThreadId
+              : event.type === "run.updated" ||
+                  event.type === "runtime-request.updated" ||
+                  event.type === "provider-thread.updated"
                 ? event.threadId
                 : null;
           if (!child || pending.has(child)) return Effect.void;

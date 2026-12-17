@@ -24,6 +24,8 @@ export function active(attempt: TeamleadAttempt) {
   return (
     !terminal(attempt.status) ||
     attempt.hasPendingChildRuns ||
+    attempt.questions.some((q) => q.status === "pending") ||
+    attempt.pendingApproval !== null ||
     attempt.workState !== "result_available"
   );
 }
@@ -158,11 +160,31 @@ export function projectCommand(
       const task = resultTask(session, action.review.result);
       if (isTeamleadError(task)) return task;
       if (task.acceptedResult) return invalid("Result already accepted.");
+      const reviewer = action.review.reviewerDelegationId;
+      if (reviewer !== undefined) {
+        const source = session.tasks.find(
+          (t) => t.currentAttempt?.delegationId === reviewer,
+        )?.currentAttempt;
+        if (
+          !source ||
+          source.taskId === task.taskId ||
+          source.status !== "completed" ||
+          active(source) ||
+          !plan.tasks.some((t) => t.taskId === source.taskId && t.worker.role === "review")
+        )
+          return invalid("Reviewer must identify a completed review worker in this plan.");
+      }
       return replace(session, { ...task, review: action.review });
     }
     case "accept": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (
+        task.acceptedResult ||
+        task.review?.verdict !== "approved" ||
+        !Equal.equals(task.review.result, action.result)
+      )
+        return invalid("Approve a review of this exact result before accepting it once.");
       return replace(session, { ...task, acceptedResult: action.result });
     }
     case "checkLanding":
@@ -201,11 +223,26 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
   );
 }
 
+export function accepted(task: TeamleadTask | undefined) {
+  const result = task?.acceptedResult;
+  const attempt = task?.currentAttempt;
+  return !!(
+    result &&
+    attempt &&
+    matches(attempt, result) &&
+    attempt.status === "completed" &&
+    !active(attempt) &&
+    attempt.resultSha === result.resultSha &&
+    task.review?.verdict === "approved" &&
+    Equal.equals(task.review.result, result)
+  );
+}
+
 function eligibleTask(session: TeamleadSession) {
   const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
   return (spec: TeamleadPlan["tasks"][number]) =>
     tasks.get(spec.taskId)?.currentAttempt === null &&
-    spec.dependsOn.every((id) => tasks.get(id)?.acceptedResult);
+    spec.dependsOn.every((id) => accepted(tasks.get(id)));
 }
 
 export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
@@ -252,6 +289,8 @@ export function projectAttempt(
       attempt.resultSha ||
       attempt.actualBaseSha ||
       attempt.hasPendingChildRuns ||
+      attempt.questions.some((q) => q.status === "pending") ||
+      attempt.pendingApproval !== null ||
       attempt.workState !== "working"
     )
       return invalid("Expected a fresh queued reservation.");
@@ -267,8 +306,9 @@ export function projectAttempt(
     (old.child && !Equal.equals(old.child, attempt.child)) ||
     (old.childRunId && old.childRunId !== attempt.childRunId) ||
     (old.actualBaseSha && old.actualBaseSha !== attempt.actualBaseSha) ||
-    (old.resultSha && old.resultSha !== attempt.resultSha) ||
-    (!active(old) && (old.status !== attempt.status || active(attempt))) ||
+    (!active(old) &&
+      old.status !== "completed" &&
+      (old.status !== attempt.status || active(attempt))) ||
     (old.status !== "queued" && attempt.status === "queued")
   ) {
     return invalid("Attempt identity or terminal state changed.");
@@ -319,6 +359,11 @@ export function projectAttempt(
   if (Equal.equals(old, observation)) return session;
   return replace(
     { ...session, revision: session.revision + 1 },
-    { ...task, currentAttempt: attempt },
+    {
+      ...(old?.resultSha !== attempt.resultSha || active(attempt) || attempt.status !== "completed"
+        ? emptyTask(task.taskId)
+        : task),
+      currentAttempt: attempt,
+    },
   );
 }
