@@ -30,7 +30,7 @@ import {
 import * as Stall from "./TeamleadStall.ts";
 
 const minute = 60_000;
-const policy: Stall.StallPolicy = { progressMs: 10 * minute, toolMs: 60 * minute };
+const policy: Stall.StallPolicy = Stall.defaultStallPolicy;
 const t0 = Date.parse("2026-12-01T09:00:00.000Z");
 const at = (offsetMs: number) => DateTime.makeUnsafe(t0 + offsetMs);
 
