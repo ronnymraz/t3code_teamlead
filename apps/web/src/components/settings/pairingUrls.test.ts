@@ -23,6 +23,10 @@ describe("settings pairing URL helpers", () => {
     expect(
       resolveHostedPairingUrl("https://host.tailnet.example.ts.net:3773", "PAIRCODE"),
     ).toBeNull();
+    vi.stubEnv("VITE_HOSTED_APP_URL", "http://preview.example.test");
+    expect(
+      resolveHostedPairingUrl("https://host.tailnet.example.ts.net:3773", "PAIRCODE"),
+    ).toBeNull();
     vi.stubEnv("VITE_HOSTED_APP_URL", "https://preview.example.test");
 
     expect(resolveHostedPairingUrl("https://host.tailnet.example.ts.net:3773", "PAIRCODE")).toBe(

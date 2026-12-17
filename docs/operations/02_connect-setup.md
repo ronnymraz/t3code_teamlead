@@ -11,7 +11,10 @@ T3CODE_CLERK_PUBLISHABLE_KEY=<publishable key>
 T3CODE_CLERK_JWT_TEMPLATE=<JWT template name>
 T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=<public OAuth application client ID>
 T3CODE_RELAY_URL=https://relay.example.com
+T3CODE_HOSTED_APP_URL=https://app.example.com
 ```
+
+Use the origin of your hosted web app for `T3CODE_HOSTED_APP_URL`. The bundled server uses it for CLI sign-in and MCP approvals. A runtime value overrides the build setting. For release builds, set the `HOSTED_APP_URL` variable alongside the relay configuration.
 
 `CLERK_SECRET_KEY` belongs only in relay secrets, never in client config. Client and bundled-server builds embed these values at build time; EAS preview/production environments need the publishable key, JWT template, and relay URL.
 
