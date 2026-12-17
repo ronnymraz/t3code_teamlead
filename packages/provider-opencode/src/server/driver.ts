@@ -631,7 +631,7 @@ export const OpenCodeDriver: ProviderDriver<
       return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
     }).pipe(
       // Each inner stage (version probe, server startup/verify, usage HTTP reads) bounds itself,
-      // so cold starts and T3CODE_OPENCODE_PROBE_TIMEOUT_MS overrides are not cut off at 10s.
+      // so cold starts and TEAMLEAD_APP_OPENCODE_PROBE_TIMEOUT_MS overrides are not cut off at 10s.
       Effect.catch(() =>
         Effect.map(DateTime.now, (now) => ({
           checkedAt: DateTime.formatIso(now),

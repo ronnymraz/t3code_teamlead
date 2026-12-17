@@ -491,7 +491,7 @@ const CLAUDE_STDERR_DRAIN_TIMEOUT = Duration.seconds(1);
 // How often a working CLI's process tree is recorded when no agent scope will stop what it leaves.
 const CLAUDE_DESCENDANT_POLL = "1 second";
 // Names one CLI in the environment of every process it starts, so a detached job is found by it.
-const CLAUDE_CLI_MARKER_ENV = "T3CODE_CLAUDE_CLI";
+const CLAUDE_CLI_MARKER_ENV = "TEAMLEAD_APP_CLAUDE_CLI";
 const CLAUDE_FORKED_SKILL_TRANSCRIPT_POLL = "1 second";
 // Claude Code's refusal of bypassPermissions as root, which it explains only on stderr.
 const CLAUDE_ROOT_REFUSAL =

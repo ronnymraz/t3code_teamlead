@@ -19,8 +19,8 @@ const status = {
   supported: true,
   installed: true,
   current: true,
-  unitPath: "/home/me/.config/systemd/user/t3code.service",
-  logPath: "/home/me/.t3/userdata/logs/boot-service.log",
+  unitPath: "/home/me/.config/systemd/user/teamlead-app.service",
+  logPath: "/home/me/.teamlead-app/userdata/logs/boot-service.log",
 } as const;
 
 const newerServiceStatus = { ...status, current: false, installedVersion: "999.0.0" };
@@ -43,8 +43,8 @@ function makeTestService(
       Effect.sync(() => {
         installOptions.push(options);
         return {
-          program: ["/test/t3/runtime/versions/1.0.0/t3", "__service-launcher"],
-          baseDir: "/test/t3",
+          program: ["/test/teamlead-app/runtime/versions/1.0.0/teamlead-app", "__service-launcher"],
+          baseDir: "/test/teamlead-app",
           unitPath: serviceStatus.unitPath,
           logPath: serviceStatus.logPath,
         };
@@ -76,8 +76,8 @@ it.layer(layerTest)("service commands", (it) => {
       {
         command,
         label: "another home's service",
-        status: { ...newerServiceStatus, otherBaseDir: "/srv/t3" },
-        error: { _tag: "BootServiceOtherBaseDirError", installedBaseDir: "/srv/t3" },
+        status: { ...newerServiceStatus, otherBaseDir: "/srv/teamlead-app" },
+        error: { _tag: "BootServiceOtherBaseDirError", installedBaseDir: "/srv/teamlead-app" },
       },
     ]),
   )(
@@ -105,14 +105,14 @@ it.layer(layerTest)("service commands", (it) => {
   );
 
   it.effect.each([
-    { label: "a new service", installed: false, env: "", expected: "T3CODE_LAN=false\n" },
-    // Services installed before T3CODE_LAN existed keep listening on the local network.
+    { label: "a new service", installed: false, env: "", expected: "TEAMLEAD_APP_LAN=false\n" },
+    // Services installed before TEAMLEAD_APP_LAN existed keep listening on the local network.
     { label: "an older service", installed: true, env: "", expected: "" },
     {
       label: "a set host",
       installed: false,
-      env: "T3CODE_HOST=::\n",
-      expected: "T3CODE_HOST=::\n",
+      env: "TEAMLEAD_APP_HOST=::\n",
+      expected: "TEAMLEAD_APP_HOST=::\n",
     },
   ])("install keeps $label off the local network only when it is new", (input) =>
     Effect.gen(function* () {
@@ -158,8 +158,8 @@ it.layer(layerTest)("service commands", (it) => {
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-cli-test-" });
       const { service, uninstalls } = makeTestService({
         ...status,
-        installedBaseDir: input.otherHome ? "/home/me/.t3" : baseDir,
-        ...(input.otherHome ? { otherBaseDir: "/home/me/.t3" } : {}),
+        installedBaseDir: input.otherHome ? "/home/me/.teamlead-app" : baseDir,
+        ...(input.otherHome ? { otherBaseDir: "/home/me/.teamlead-app" } : {}),
       });
       const bootService = input.unreadable
         ? {
@@ -185,7 +185,7 @@ it.layer(layerTest)("service commands", (it) => {
         ),
       );
       expect(uninstalls).toEqual(input.removed);
-      expect(output).toContain(input.otherHome ? "--base-dir '/home/me/.t3'" : "Removed");
+      expect(output).toContain(input.otherHome ? "--base-dir '/home/me/.teamlead-app'" : "Removed");
     }),
   );
 });

@@ -1,3 +1,3 @@
 # Server
 
-Node.js WebSocket server for the T3 Code app.
+Run `teamlead-app serve` to start the TeamLead server. Run `teamlead-app pair` to connect a device.

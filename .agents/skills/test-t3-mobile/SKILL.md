@@ -19,8 +19,9 @@ and stop verification. Do not install or switch to another automation system.
 
 Reuse this task's healthy backend. Otherwise run `vp run dev` from the
 repository root, retain its terminal session, and read the actual backend port
-from the dev-runner output. Use the worktree's ignored `.t3` state. Never run
-against `~/.t3/userdata`. The Browser panel is not required for this workflow.
+from the dev-runner output. Use the worktree's ignored `.teamlead-app` state. Never run
+against live TeamLead data in `~/.teamlead-app/userdata` or stock T3 data in
+`~/.t3/userdata`. The Browser panel is optional for this workflow.
 
 Test with meaningful project and thread data. Read the shared
 [SQLite fixture reference](../test-t3-app/references/sqlite-fixtures.md) only

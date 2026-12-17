@@ -20,8 +20,8 @@ it.live.skipIf(!nativeHost)("reads process environments through FFI without Powe
           stdio: "ignore",
           env: {
             ...process.env,
-            T3CODE_AGENT_THREAD_ID: "thread-native-ffi-1",
-            T3CODE_EMPTY_TEST_VAR: "",
+            TEAMLEAD_APP_AGENT_THREAD_ID: "thread-native-ffi-1",
+            TEAMLEAD_APP_EMPTY_TEST_VAR: "",
           },
         }),
       ),
@@ -36,7 +36,7 @@ it.live.skipIf(!nativeHost)("reads process environments through FFI without Powe
       runner,
       process.env,
       [pid, process.pid, 999_999_999],
-      "t3code_agent_thread_id",
+      "teamlead_app_agent_thread_id",
     );
     const childRow = found?.get(pid);
     assert.strictEqual(childRow?.parentPid, process.pid);
@@ -48,7 +48,7 @@ it.live.skipIf(!nativeHost)("reads process environments through FFI without Powe
       runner,
       process.env,
       [pid],
-      "T3CODE_EMPTY_TEST_VAR",
+      "TEAMLEAD_APP_EMPTY_TEST_VAR",
     );
     assert.strictEqual(empty?.get(pid)?.value, "");
   }).pipe(Effect.scoped),
