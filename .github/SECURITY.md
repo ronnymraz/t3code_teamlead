@@ -1,8 +1,7 @@
 # Security policy
 
-Report security vulnerabilities affecting T3 Code or T3 Tools-operated infrastructure to
-[security@t3.codes](mailto:security@t3.codes). Please do not disclose them publicly until we have had
-a reasonable opportunity to investigate and remediate them.
+[Report a TeamLead vulnerability privately on GitHub](https://github.com/ronnymraz/t3code_teamlead/security/advisories/new).
+Include the affected version, steps to reproduce the problem, and its impact.
+Please keep the details out of public issues and discussions while maintainers investigate and prepare a fix.
 
-See the [full security policy](https://t3.codes/security-policy) for reporting details, scope,
-and safe harbor terms for good-faith research.
+See the [TeamLead security model](../SECURITY.md) for scope and trust boundaries.
