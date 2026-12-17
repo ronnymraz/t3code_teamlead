@@ -256,6 +256,13 @@ export const merge = Effect.fn("rebrand.merge")(function* (
 export const resolveDeletes = Effect.fn("rebrand.resolveDeletes")(function* () {
   yield* requireRoot();
   const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const mergeHead = (yield* git(["rev-parse", "--git-path", "MERGE_HEAD"])).trimEnd();
+  if (!(yield* fs.exists(mergeHead))) {
+    return yield* new RebrandError({
+      message: "resolve-deletes requires a merge in progress (no MERGE_HEAD).",
+    });
+  }
   type Stage = { mode: string; hash: string };
   const entries = new Map<string, Map<string, Stage>>();
   for (const row of (yield* git(["ls-files", "--unmerged", "-z"])).split("\0")) {
@@ -340,6 +347,7 @@ const command = Command.make("rebrand").pipe(
       },
       Effect.fn(function* ({ base, ours, theirs, file }) {
         const code = yield* merge(base, ours, theirs, file);
+        // The installed driver expects exactly clean or conflict on stdout. Anything else triggers its fallback.
         yield* Console.log(code === 0 ? "clean" : "conflict");
         if (code !== 0) process.exitCode = 1;
       }),

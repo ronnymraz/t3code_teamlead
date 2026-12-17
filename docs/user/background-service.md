@@ -22,7 +22,7 @@ Install the [`teamlead-app` CLI](./install.md#command-line) on the host machine 
 
 ## Local network access
 
-New services bind to localhost only. Run `teamlead-app up --lan` (sets `TEAMLEAD_APP_LAN=true` in `service.env`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `teamlead-app up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `TEAMLEAD_APP_HOST` overrides `TEAMLEAD_APP_LAN`. Hosted `app.t3.codes` always uses T3 Connect.
+New services bind to localhost only. Run `teamlead-app up --lan` (sets `TEAMLEAD_APP_LAN=true` in `service.env`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `teamlead-app up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `TEAMLEAD_APP_HOST` overrides `TEAMLEAD_APP_LAN`.
 
 ## Configure the service environment
 

@@ -1,3 +1,4 @@
+import { cloudConfigured } from "../../cloud/config.ts";
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -352,14 +353,14 @@ export function LicenseDetailScreen() {
   );
 }
 
-const LEGAL_URL = "https://t3.codes/legal";
-
-// apps/mobile's legal-document-url allow list: the legal index and the pages it links to.
+const repository = "https://github.com/ronnymraz/t3code_teamlead/blob/main";
+const LEGAL_URL = `${repository}/LEGAL.md`;
 const LEGAL_DOCUMENT_URLS = [
   LEGAL_URL,
-  "https://t3.codes/privacy-policy",
-  "https://t3.codes/terms-of-service",
-  "https://t3.codes/security-policy",
+  `${repository}/LICENSE`,
+  `${repository}/TRADEMARK.md`,
+  `${repository}/SECURITY.md`,
+  `${repository}/docs/user/telemetry.md`,
 ];
 
 function isLegalDocumentUrl(value: string): boolean {
@@ -539,21 +540,23 @@ export function DiagnosticsScreen() {
 
   return (
     <SettingsPage>
-      <GroupedSection
-        key="connection-traces"
-        title={m(msg("Connection diagnostics"))}
-        footer={m(
-          msg`When the app connects to a computer through ${{ product: "T3 Connect" }}, it records how long each step took, any error type, an ID for this app session, and the app version. Traces never include your threads, prompts, or code.`,
-        )}
-      >
-        <ToggleRow
-          title={m(msg("Send connection traces"))}
-          value={preferences.connectionTracesEnabled}
-          onChange={(connectionTracesEnabled) => {
-            void savePreferences({ connectionTracesEnabled });
-          }}
-        />
-      </GroupedSection>
+      {cloudConfigured ? (
+        <GroupedSection
+          key="connection-traces"
+          title={m(msg("Connection diagnostics"))}
+          footer={m(
+            msg`When the app connects to a computer through ${{ product: "T3 Connect" }}, it records how long each step took, any error type, an ID for this app session, and the app version. Traces never include your threads, prompts, or code.`,
+          )}
+        >
+          <ToggleRow
+            title={m(msg("Send connection traces"))}
+            value={preferences.connectionTracesEnabled}
+            onChange={(connectionTracesEnabled) => {
+              void savePreferences({ connectionTracesEnabled });
+            }}
+          />
+        </GroupedSection>
+      ) : null}
 
       <GroupedSection key="startup-crashes" title={m(msg("Startup crashes"))}>
         {crashState.status === "loading" ? (

@@ -4,14 +4,17 @@ Deployment and client configuration for T3 Connect. See [T3 Connect](../internal
 
 ## Public application configuration
 
-T3 Connect is disabled in a fresh clone. Copy `.env.example` to `.env` for production, or set these public identifiers in `.env` / `.env.local` (process env > `.env.local` > `.env`):
+TeamLead disables Connect by default. To use a self-hosted relay, set these public identifiers in `.env` / `.env.local` (process env > `.env.local` > `.env`):
 
 ```dotenv
 TEAMLEAD_APP_CLERK_PUBLISHABLE_KEY=<publishable key>
 TEAMLEAD_APP_CLERK_JWT_TEMPLATE=<JWT template name>
 TEAMLEAD_APP_CLERK_CLI_OAUTH_CLIENT_ID=<public OAuth application client ID>
 TEAMLEAD_APP_RELAY_URL=https://relay.example.com
+TEAMLEAD_APP_HOSTED_APP_URL=https://app.example.com
 ```
+
+Use the origin of your hosted web app for `TEAMLEAD_APP_HOSTED_APP_URL`. The bundled server uses it for CLI sign-in and MCP approvals. A runtime value overrides the build setting. For release builds, set the `HOSTED_APP_URL` variable alongside the relay configuration.
 
 `CLERK_SECRET_KEY` belongs only in relay secrets, never in client config. Client and bundled-server builds embed these values at build time; EAS preview/production environments need the publishable key, JWT template, and relay URL.
 
@@ -43,6 +46,8 @@ In Clerk **Native applications > Allowlist for mobile SSO redirect**, allow each
 | Development | `clerk://io.arcantus.teamlead.dev.callback`     |
 | Preview     | `clerk://io.arcantus.teamlead.preview.callback` |
 | Production  | `clerk://io.arcantus.teamlead.callback`         |
+
+For Nitro, use `io.arcantus.teamlead.nitro` for production and `io.arcantus.teamlead.nitro.dev` for development.
 
 ### Restricting sign-ups
 

@@ -432,9 +432,7 @@ jobs:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 5
     # Previews build any branch, but production admits only main and v* tags.
-    # The empty name runs previews with no environment, so their Clerk and relay
-    # ids come from .env.example. Everything else matches nightly: the tracing
-    # read below needs only repository-level Cloudflare credentials.
+    # Without a configured relay, package direct connections only.
     environment:
       name: ${{ inputs.channel != 'preview' && 'production' || '' }}
     outputs:
@@ -442,10 +440,12 @@ jobs:
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ steps.public_config.outputs.relay_url }}
+      hosted_app_url: ${{ steps.public_config.outputs.hosted_app_url }}
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       RELAY_DOMAIN: ${{ vars.RELAY_DOMAIN }}
+      HOSTED_APP_URL: ${{ vars.HOSTED_APP_URL }}
       RELAY_API_ZONE_NAME: ${{ vars.RELAY_API_ZONE_NAME }}
       CLERK_PUBLISHABLE_KEY: ${{ vars.CLERK_PUBLISHABLE_KEY }}
       CLERK_JWT_TEMPLATE: ${{ vars.CLERK_JWT_TEMPLATE }}
@@ -461,6 +461,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Setup dependencies
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3code-relay...
@@ -472,6 +473,7 @@ jobs:
       # Redacted values are persisted as
       # {"__redacted__": "<value>"}; the token is masked before it is written.
       - name: Read production relay tracing config
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         shell: bash
         working-directory: infra/relay
         run: |
@@ -492,6 +494,7 @@ jobs:
           } > "$RUNNER_TEMP/relay-client-tracing.env"
 
       - name: Upload relay client tracing config
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relay-client-tracing-config
@@ -512,6 +515,7 @@ jobs:
             CLERK_PUBLISHABLE_KEY="$(env_example CLERK_PUBLISHABLE_KEY)"
             CLERK_JWT_TEMPLATE="$(env_example CLERK_JWT_TEMPLATE)"
             CLERK_CLI_OAUTH_CLIENT_ID="$(env_example CLERK_CLI_OAUTH_CLIENT_ID)"
+            HOSTED_APP_URL="$(env_example HOSTED_APP_URL)"
             RELAY_DOMAIN="$(sed -n 's|^TEAMLEAD_APP_RELAY_URL=https://||p' .env.example)"
           fi
 
@@ -519,9 +523,11 @@ jobs:
           if [[ -z "$relay_domain" && -n "${RELAY_API_ZONE_NAME:-}" ]]; then
             relay_domain="relay.$RELAY_API_ZONE_NAME"
           fi
+          if [[ -z "$relay_domain" ]]; then exit 0; fi
           required=(
             relay_domain
             CLERK_PUBLISHABLE_KEY
+            HOSTED_APP_URL
             CLERK_JWT_TEMPLATE
             CLERK_CLI_OAUTH_CLIENT_ID
           )
@@ -540,6 +546,7 @@ jobs:
           echo "clerk_jwt_template=$CLERK_JWT_TEMPLATE" >> "$GITHUB_OUTPUT"
           echo "clerk_cli_oauth_client_id=$CLERK_CLI_OAUTH_CLIENT_ID" >> "$GITHUB_OUTPUT"
           echo "relay_url=https://$relay_domain" >> "$GITHUB_OUTPUT"
+          echo "hosted_app_url=$HOSTED_APP_URL" >> "$GITHUB_OUTPUT"
 
   # The platform-independent JS (server bundle, web client, Electron main) is
   # built exactly once here and handed to every platform job as `js-bundle`.
@@ -560,6 +567,7 @@ jobs:
       TEAMLEAD_APP_CLERK_JWT_TEMPLATE: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       TEAMLEAD_APP_CLERK_CLI_OAUTH_CLIENT_ID: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       TEAMLEAD_APP_RELAY_URL: ${{ needs.relay_public_config.outputs.relay_url }}
+      TEAMLEAD_APP_HOSTED_APP_URL: ${{ needs.relay_public_config.outputs.hosted_app_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -587,12 +595,14 @@ jobs:
           pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
 
       - name: Download relay client tracing config
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relay-client-tracing-config
           path: ${{ runner.temp }}/relay-client-tracing
 
       - name: Load relay client tracing config
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         shell: bash
         run: |
           config_path="$RUNNER_TEMP/relay-client-tracing/relay-client-tracing.env"
@@ -689,6 +699,8 @@ jobs:
       clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
+      hosted_app_url: ${{ needs.relay_public_config.outputs.hosted_app_url }}
+      relay_client_tracing: ${{ vars.RELAY_CLIENT_TRACING == 'true' }}
       label: macOS arm64
       runner: blacksmith-12vcpu-macos-26
       platform: mac
@@ -715,6 +727,8 @@ jobs:
       clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
+      hosted_app_url: ${{ needs.relay_public_config.outputs.hosted_app_url }}
+      relay_client_tracing: ${{ vars.RELAY_CLIENT_TRACING == 'true' }}
       label: macOS x64
       runner: blacksmith-12vcpu-macos-26
       platform: mac
@@ -741,6 +755,8 @@ jobs:
       clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
+      hosted_app_url: ${{ needs.relay_public_config.outputs.hosted_app_url }}
+      relay_client_tracing: ${{ vars.RELAY_CLIENT_TRACING == 'true' }}
       label: Linux x64
       runner: blacksmith-32vcpu-ubuntu-2404
       platform: linux
@@ -767,6 +783,8 @@ jobs:
       clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
+      hosted_app_url: ${{ needs.relay_public_config.outputs.hosted_app_url }}
+      relay_client_tracing: ${{ vars.RELAY_CLIENT_TRACING == 'true' }}
       label: Linux arm64
       runner: blacksmith-16vcpu-ubuntu-2404-arm
       platform: linux
@@ -795,6 +813,8 @@ jobs:
       clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
+      hosted_app_url: ${{ needs.relay_public_config.outputs.hosted_app_url }}
+      relay_client_tracing: ${{ vars.RELAY_CLIENT_TRACING == 'true' }}
       label: Windows x64
       runner: blacksmith-16vcpu-ubuntu-2404
       verify_runner: windows-2025
@@ -819,6 +839,8 @@ jobs:
       clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
+      hosted_app_url: ${{ needs.relay_public_config.outputs.hosted_app_url }}
+      relay_client_tracing: ${{ vars.RELAY_CLIENT_TRACING == 'true' }}
       label: Windows arm64
       runner: blacksmith-16vcpu-ubuntu-2404
       verify_runner: windows-11-arm
@@ -1329,7 +1351,7 @@ jobs:
   build_web:
     name: Build hosted web app
     needs: [preflight, relay_public_config]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.preflight.outputs.release_channel != 'preview' }}
+    if: ${{ vars.TEAMLEAD_APP_WEB_ROUTER_URL != '' && vars.TEAMLEAD_APP_WEB_LATEST_DOMAIN != '' && vars.TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN != '' && !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.preflight.outputs.release_channel != 'preview' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 10
     outputs:
@@ -1339,7 +1361,9 @@ jobs:
       TEAMLEAD_APP_CLERK_JWT_TEMPLATE: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
       TEAMLEAD_APP_CLERK_CLI_OAUTH_CLIENT_ID: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
       TEAMLEAD_APP_RELAY_URL: ${{ needs.relay_public_config.outputs.relay_url }}
-      T3CODE_WEB_ROUTER_URL: ${{ vars.T3CODE_WEB_ROUTER_URL }}
+      TEAMLEAD_APP_WEB_ROUTER_URL: ${{ vars.TEAMLEAD_APP_WEB_ROUTER_URL }}
+      TEAMLEAD_APP_WEB_LATEST_DOMAIN: ${{ vars.TEAMLEAD_APP_WEB_LATEST_DOMAIN }}
+      TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN: ${{ vars.TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN }}
       VERCEL_TEAM_SLUG: ${{ vars.VERCEL_TEAM_SLUG }}
     steps:
       - name: Checkout
@@ -1357,12 +1381,14 @@ jobs:
           install-args: --filter=@t3tools/scripts... --filter=@t3tools/web...
 
       - name: Download relay client tracing config
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relay-client-tracing-config
           path: ${{ runner.temp }}/relay-client-tracing
 
       - name: Load relay client tracing config
+        if: vars.RELAY_CLIENT_TRACING == 'true'
         shell: bash
         run: |
           config_path="$RUNNER_TEMP/relay-client-tracing/relay-client-tracing.env"
@@ -1392,7 +1418,7 @@ jobs:
             exit 1
           fi
 
-          router_url="${T3CODE_WEB_ROUTER_URL:-https://app.t3.codes}"
+          router_url="${TEAMLEAD_APP_WEB_ROUTER_URL}"
           if [[ "${{ needs.preflight.outputs.release_channel }}" == "stable" ]]; then
             channel_name="latest"
           else
@@ -1416,6 +1442,9 @@ jobs:
               --build-env "TEAMLEAD_APP_RELAY_CLIENT_OTLP_TRACES_URL=${TEAMLEAD_APP_RELAY_CLIENT_OTLP_TRACES_URL:-}" \
               --build-env "TEAMLEAD_APP_RELAY_CLIENT_OTLP_TRACES_DATASET=${TEAMLEAD_APP_RELAY_CLIENT_OTLP_TRACES_DATASET:-}" \
               --build-env "TEAMLEAD_APP_RELAY_CLIENT_OTLP_TRACES_TOKEN=${TEAMLEAD_APP_RELAY_CLIENT_OTLP_TRACES_TOKEN:-}" \
+              --build-env "TEAMLEAD_APP_WEB_ROUTER_URL=$router_url" \
+              --build-env "TEAMLEAD_APP_WEB_LATEST_DOMAIN=$TEAMLEAD_APP_WEB_LATEST_DOMAIN" \
+              --build-env "TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN=$TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN" \
               --build-env "VITE_HOSTED_APP_URL=$router_url" \
               --build-env "VITE_HOSTED_APP_CHANNEL=$channel_name"
           )"
@@ -1440,9 +1469,9 @@ jobs:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-      T3CODE_WEB_ROUTER_URL: ${{ vars.T3CODE_WEB_ROUTER_URL }}
-      T3CODE_WEB_LATEST_DOMAIN: ${{ vars.T3CODE_WEB_LATEST_DOMAIN }}
-      T3CODE_WEB_NIGHTLY_DOMAIN: ${{ vars.T3CODE_WEB_NIGHTLY_DOMAIN }}
+      TEAMLEAD_APP_WEB_ROUTER_URL: ${{ vars.TEAMLEAD_APP_WEB_ROUTER_URL }}
+      TEAMLEAD_APP_WEB_LATEST_DOMAIN: ${{ vars.TEAMLEAD_APP_WEB_LATEST_DOMAIN }}
+      TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN: ${{ vars.TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN }}
       VERCEL_TEAM_SLUG: ${{ vars.VERCEL_TEAM_SLUG }}
     steps:
       # Only the nightly check and what setup-ci-deps reads to install vp and Node.
@@ -1483,9 +1512,9 @@ jobs:
             exit 1
           fi
 
-          router_url="${T3CODE_WEB_ROUTER_URL:-https://app.t3.codes}"
-          latest_domain="${T3CODE_WEB_LATEST_DOMAIN:-latest.app.t3.codes}"
-          nightly_domain="${T3CODE_WEB_NIGHTLY_DOMAIN:-nightly.app.t3.codes}"
+          router_url="${TEAMLEAD_APP_WEB_ROUTER_URL}"
+          latest_domain="${TEAMLEAD_APP_WEB_LATEST_DOMAIN}"
+          nightly_domain="${TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN}"
           router_domain="${router_url#http://}"
           router_domain="${router_domain#https://}"
           router_domain="${router_domain%%/*}"
@@ -1518,7 +1547,7 @@ jobs:
   build_marketing:
     name: Build marketing site
     needs: [preflight]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
+    if: ${{ github.repository == 'pingdotgg/t3code' && !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 10
     outputs:

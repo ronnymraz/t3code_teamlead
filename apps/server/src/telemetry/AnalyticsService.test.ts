@@ -102,7 +102,10 @@ const recordTwentyEvents = Effect.gen(function* () {
 const analyticsLayerWith = (
   client: HttpClient.HttpClient,
   policy?: ManagedPolicyDocument,
-  telemetryEnv: { readonly TEAMLEAD_APP_TELEMETRY_ENABLED?: boolean } = {
+  telemetryEnv: {
+    readonly TEAMLEAD_APP_TELEMETRY_ENABLED?: boolean;
+    readonly TEAMLEAD_APP_TELEMETRY_HOST?: string;
+  } = {
     TEAMLEAD_APP_TELEMETRY_ENABLED: true,
   },
 ) =>
@@ -113,9 +116,9 @@ const analyticsLayerWith = (
     Layer.provide(
       ConfigProvider.layer(
         ConfigProvider.fromUnknown({
-          ...telemetryEnv,
           TEAMLEAD_APP_TELEMETRY_KEY: "phc_test_key",
           TEAMLEAD_APP_TELEMETRY_HOST: "http://localhost",
+          ...telemetryEnv,
         }),
       ),
     ),
@@ -193,6 +196,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         batches.flat().map((event) => event.event),
         ["test.allowed"],
       );
+    }),
+  );
+
+  it.effect("does not send to a configured collector without explicit consent", () =>
+    Effect.gen(function* () {
+      const batches = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, {});
+      assert.deepEqual(batches, []);
+    }),
+  );
+
+  it.effect("ignores an upstream collector inherited from an older configuration", () =>
+    Effect.gen(function* () {
+      const batches = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, {
+        TEAMLEAD_APP_TELEMETRY_ENABLED: true,
+        TEAMLEAD_APP_TELEMETRY_HOST: "https://ingest.t3.codes",
+      });
+      assert.deepEqual(batches, []);
     }),
   );
 

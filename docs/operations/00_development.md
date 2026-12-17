@@ -9,15 +9,22 @@ curl -fsSL https://vite.plus | bash
 # Windows PowerShell: irm https://vite.plus/ps1 | iex
 ```
 
-On Windows, clone with long paths enabled so `.repos/` checks out cleanly:
-
-```powershell
-git clone -c core.longpaths=true https://github.com/pingdotgg/t3code.git
-```
-
-From the repository root:
+On macOS or Linux, clone TeamLead with Git.
 
 ```sh
+git clone https://github.com/ronnymraz/t3code_teamlead.git
+```
+
+On Windows, enable long paths so `.repos/` checks out cleanly.
+
+```powershell
+git clone -c core.longpaths=true https://github.com/ronnymraz/t3code_teamlead.git
+```
+
+Start the app from the new checkout.
+
+```sh
+cd t3code_teamlead
 vp i
 vp run dev
 ```
@@ -26,15 +33,7 @@ Open the pairing URL printed by the dev runner (the bare origin does not authent
 
 ## Forge mirror (optional)
 
-GitHub is the source of truth; [source.tanstack.com/@pingdotgg/t3code](https://source.tanstack.com/@pingdotgg/t3code) is a two-way mirror for parallel agent work:
-
-```sh
-git remote set-url origin https://source.tanstack.com/@pingdotgg/t3code.git
-git remote add github https://github.com/pingdotgg/t3code.git
-src auth login --web && src auth setup-git
-```
-
-With `origin` on the mirror, use `src` instead of `gh`. PRs into `main` still merge on GitHub, and numbers can differ between forges—use the GitHub number in text that reaches GitHub.
+TeamLead uses [its GitHub repository](https://github.com/ronnymraz/t3code_teamlead) as the source of truth. The upstream T3 Code mirror does not host TeamLead. Keep `origin` pointed at the fork.
 
 ## Running dev servers
 

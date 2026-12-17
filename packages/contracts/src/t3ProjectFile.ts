@@ -156,7 +156,7 @@ export const T3ProjectFile = Schema.Struct({
 }).annotate({
   title: "TeamLead project file",
   description:
-    "Checked-in project configuration for TeamLead (teamlead.json at the repository root).",
+    "Checked-in project configuration for TeamLead (teamlead.json at the repository root). See https://github.com/ronnymraz/t3code_teamlead/blob/main/docs/user/teamlead-json.md for documentation.",
 });
 export type T3ProjectFile = typeof T3ProjectFile.Type;
 

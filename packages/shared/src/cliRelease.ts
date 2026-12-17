@@ -1,12 +1,27 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { isUpstreamServiceHost } from "./relayUrl.ts";
 import { compareSemverVersions } from "./semver.ts";
 
-const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
-export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
+export const RELEASE_REPOSITORY = "ronnymraz/t3code_teamlead";
+export const DESKTOP_UPDATES_ENABLED_BY_DEFAULT = false;
+export const CLI_RELEASES_PAGE_URL = `https://github.com/${RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "TEAMLEAD_APP_RELEASE_BASE_URL";
+
+// Administrators may supply a private mirror, but a GitHub release must belong to the fork.
+export function isAllowedReleaseSource(value: string | undefined): boolean {
+  if (!value?.trim()) return true;
+  const url = URL.parse(value);
+  if (!url || isUpstreamServiceHost(url.hostname)) return false;
+  const host = url.hostname.replace(/\.$/, "");
+  if (host === "github.com" || host === "www.github.com" || host === "api.github.com") {
+    const prefix = host === "api.github.com" ? "/repos/" : "/";
+    return url.pathname.toLowerCase().startsWith(prefix + RELEASE_REPOSITORY + "/");
+  }
+  return true;
+}
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.
@@ -42,7 +57,7 @@ export function cliArchiveFileName(version: string, platformKey: CliArchivePlatf
   return `teamlead-app-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
 }
 
-const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
+const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${RELEASE_REPOSITORY}/releases/download`;
 
 export function cliReleaseDownloadBaseUrl(
   version: string,
@@ -103,12 +118,6 @@ export function desktopUpdateChannelOf(version: string): "latest" | "nightly" {
   return cliReleaseChannelOf(version) === "nightly" ? "nightly" : "latest";
 }
 
-export function desktopDownloadPage(channel: "latest" | "nightly"): string {
-  return channel === "nightly"
-    ? "https://t3.codes/download?channel=nightly"
-    : "https://t3.codes/download";
-}
-
 /**
  * The update feed file a desktop app on this platform reads, which an update mirror publishes at
  * its root beside the release's CLI archives.
@@ -139,7 +148,7 @@ export function acceptsTrackSwitchRelease(
 
 /** Page until the channel matches; nightlies can push preview/stable releases past the first page. */
 export function cliReleaseIndexPageUrl(page: number, pageSize = 100): string {
-  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=${pageSize}&page=${page}`;
+  return `https://api.github.com/repos/${RELEASE_REPOSITORY}/releases?per_page=${pageSize}&page=${page}`;
 }
 
 /** Draft assets are not publicly downloadable; include them only when authenticated. */
