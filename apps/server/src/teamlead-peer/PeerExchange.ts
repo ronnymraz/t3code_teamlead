@@ -2,21 +2,22 @@
 import {
   canonicalJsonDigest,
   type TeamleadAttemptRef,
-  type TeamleadScope,
+  TeamleadScope,
   type TeamleadSession,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { active } from "../orchestration-v2/TeamleadProjection.ts";
 import {
   PEER_EXCHANGE_MAX_OPEN_PER_SENDER,
+  PeerActor,
+  PeerDelivery,
+  PeerExchange,
   PeerExchangeCommand,
   PeerExchangeError,
   PeerExchangeId,
-  type PeerActor,
-  type PeerDelivery,
   type PeerEscalationTarget,
-  type PeerExchange,
   type PeerExchangeState,
 } from "../../../../packages/contracts/src/teamleadPeer.ts";
 
@@ -25,15 +26,25 @@ import {
  * session and return new state or an error; none reads a clock. The session is never changed.
  */
 
-export interface PeerOutcome {
+interface PeerOutcome {
   readonly state: PeerExchangeState;
   readonly exchange: PeerExchange;
   /** True when the command had already been applied and nothing changed. */
   readonly replayed: boolean;
 }
 
+const decodeScope = Schema.decodeSync(TeamleadScope);
+const decodeExchange = Schema.decodeSync(PeerExchange);
+const decodeDelivery = Schema.decodeSync(PeerDelivery);
+const isPeerError = Schema.is(PeerExchangeError);
+
+// Internal callers can pass full attempt records. Decode to the same addresses and text as the wire.
+const decodeAction = Schema.decodeUnknownOption(
+  Schema.Struct({ actor: PeerActor, command: PeerExchangeCommand }),
+);
+
 export const emptyPeerExchangeState = (scope: TeamleadScope): PeerExchangeState => ({
-  scope,
+  scope: decodeScope(scope),
   nextSeq: 1,
   exchanges: [],
 });
@@ -46,32 +57,26 @@ export const decodePeerCommand = (input: unknown) =>
 const fail = (code: PeerExchangeError["code"], message: string) =>
   new PeerExchangeError({ code, message });
 
-/**
- * A full attempt record also satisfies `TeamleadAttemptRef`. Keep only its identity, so status or
- * approval changes never alter an exchange's id or stored addresses.
- */
-const attemptRef = ({
-  planVersion,
-  taskId,
-  attemptId,
-}: TeamleadAttemptRef): TeamleadAttemptRef => ({
-  planVersion,
-  taskId,
-  attemptId,
-});
+function exchangeScope(state: PeerExchangeState, session: TeamleadSession) {
+  const scope = decodeScope(state.scope);
+  const owner = decodeScope(session.scope);
+  if (owner.environmentId !== scope.environmentId || owner.leadThreadId !== scope.leadThreadId) {
+    return fail("forbidden", "The exchange belongs to a different lead.");
+  }
+  return scope;
+}
 
 const sameAttempt = (a: TeamleadAttemptRef, b: TeamleadAttemptRef) =>
   a.planVersion === b.planVersion && a.taskId === b.taskId && a.attemptId === b.attemptId;
 
 /** An attempt may take part only while it is the current, unfinished attempt of its task. */
-export function isLiveAttempt(session: TeamleadSession, ref: TeamleadAttemptRef) {
+function isLiveAttempt(session: TeamleadSession, ref: TeamleadAttemptRef) {
   const attempt = session.tasks.find((task) => task.taskId === ref.taskId)?.currentAttempt;
   return (
     session.planVersion === ref.planVersion &&
     attempt !== null &&
     attempt !== undefined &&
-    attempt.planVersion === ref.planVersion &&
-    attempt.attemptId === ref.attemptId &&
+    sameAttempt(attempt, ref) &&
     active(attempt)
   );
 }
@@ -82,6 +87,11 @@ const deriveExchangeId = (
   to: TeamleadAttemptRef,
   key: string,
 ) => PeerExchangeId.make(`px:${canonicalJsonDigest({ scope, from, to, key })}`);
+
+function findExchange(state: PeerExchangeState, exchangeId: PeerExchangeId) {
+  const match = state.exchanges.find((e) => e.exchangeId === exchangeId);
+  return match ? decodeExchange(match) : null;
+}
 
 const replace = (state: PeerExchangeState, next: PeerExchange): PeerExchangeState => ({
   ...state,
@@ -103,40 +113,37 @@ const update = (
   return outcome(replace(state, exchange), exchange);
 };
 
-function livePeer(session: TeamleadSession, actor: PeerActor) {
-  return actor._tag === "peer" && !isLiveAttempt(session, actor.attempt)
-    ? fail("stale-attempt", "The acting attempt is no longer current.")
-    : null;
-}
-
 export function applyPeerCommand(
-  state: PeerExchangeState,
+  saved: PeerExchangeState,
   session: TeamleadSession,
-  actor: PeerActor,
-  command: PeerExchangeCommand,
+  acting: PeerActor,
+  input: PeerExchangeCommand,
 ): PeerOutcome | PeerExchangeError {
-  if (
-    session.scope.environmentId !== state.scope.environmentId ||
-    session.scope.leadThreadId !== state.scope.leadThreadId
-  ) {
-    return fail("forbidden", "The exchange belongs to a different lead.");
+  const scope = exchangeScope(saved, session);
+  if (isPeerError(scope)) return scope;
+  const action = decodeAction({ actor: acting, command: input });
+  if (Option.isNone(action)) return fail("invalid-transition", "Invalid peer actor or command.");
+  const { actor, command } = action.value;
+  if (actor._tag === "peer" && !isLiveAttempt(session, actor.attempt)) {
+    return fail("stale-attempt", "The acting attempt is no longer current.");
   }
-  const stale = livePeer(session, actor);
-  if (stale) return stale;
 
+  const state = { ...saved, scope };
   if (command._tag === "request") {
     if (actor._tag !== "peer") return fail("forbidden", "Only a worker attempt sends requests.");
-    const from = attemptRef(actor.attempt);
-    const to = attemptRef(command.to);
-    const exchangeId = deriveExchangeId(state.scope, from, to, command.key);
-    const existing = state.exchanges.find((e) => e.exchangeId === exchangeId);
-    if (existing) {
-      return sameAttempt(existing.from, from) &&
-        sameAttempt(existing.to, to) &&
-        existing.key === command.key &&
+    const from = actor.attempt;
+    const to = command.to;
+    const exchangeId = deriveExchangeId(scope, from, to, command.key);
+    // A saved receipt may predate canonical hashing. Keep its ID and both delivery flags.
+    const sameRequest = (e: PeerExchange) =>
+      e.key === command.key && sameAttempt(e.from, from) && sameAttempt(e.to, to);
+    const match = state.exchanges.find((e) => e.exchangeId === exchangeId || sameRequest(e));
+    if (match) {
+      const existing = decodeExchange(match);
+      return sameRequest(existing) &&
         existing.text === command.text &&
         existing.supersedes === (command.supersedes ?? null)
-        ? outcome(state, existing, true)
+        ? outcome(saved, existing, true)
         : fail("key-conflict", "This key was already used for a different request.");
     }
     if (!isLiveAttempt(session, to)) {
@@ -145,10 +152,7 @@ export function applyPeerCommand(
     if (from.taskId === to.taskId) {
       return fail("invalid-transition", "A task cannot send a request to itself.");
     }
-    const prior =
-      command.supersedes === undefined
-        ? null
-        : (state.exchanges.find((e) => e.exchangeId === command.supersedes) ?? null);
+    const prior = command.supersedes === undefined ? null : findExchange(state, command.supersedes);
     if (command.supersedes !== undefined) {
       if (!prior) return fail("not-found", "The superseded request does not exist.");
       if (!sameAttempt(prior.from, from) || !sameAttempt(prior.to, to)) {
@@ -162,7 +166,8 @@ export function applyPeerCommand(
       }
     }
     const open = state.exchanges.filter(
-      (e) => e.status === "open" && sameAttempt(e.from, from) && e !== prior,
+      (e) =>
+        e.status === "open" && sameAttempt(e.from, from) && e.exchangeId !== command.supersedes,
     ).length;
     if (open >= PEER_EXCHANGE_MAX_OPEN_PER_SENDER) {
       return fail("limit", "This attempt has too many open requests.");
@@ -192,7 +197,7 @@ export function applyPeerCommand(
     );
   }
 
-  const exchange = state.exchanges.find((e) => e.exchangeId === command.exchangeId);
+  const exchange = findExchange(state, command.exchangeId);
   if (!exchange) return fail("not-found", "The exchange does not exist.");
   const isSender = actor._tag === "peer" && sameAttempt(actor.attempt, exchange.from);
   const isRecipient = actor._tag === "peer" && sameAttempt(actor.attempt, exchange.to);
@@ -208,7 +213,7 @@ export function applyPeerCommand(
       const by = actor._tag === "peer" ? "peer" : actor._tag;
       if (exchange.status === "answered") {
         return exchange.answer?.by === by && exchange.answer.text === command.text
-          ? outcome(state, exchange, true)
+          ? outcome(saved, exchange, true)
           : fail("invalid-transition", "The exchange was already answered.");
       }
       if (exchange.status !== "open") {
@@ -234,7 +239,7 @@ export function applyPeerCommand(
         return fail("invalid-transition", `The exchange is ${exchange.status}.`);
       }
       const current = exchange.escalation?.to;
-      if (current === command.to) return outcome(state, exchange, true);
+      if (current === command.to) return outcome(saved, exchange, true);
       if (current === "human") {
         return fail("invalid-transition", "A request for a human cannot return to the lead.");
       }
@@ -245,7 +250,7 @@ export function applyPeerCommand(
     }
     case "withdraw": {
       if (!isSender) return fail("forbidden", "Only the sender withdraws a request.");
-      if (exchange.status === "withdrawn") return outcome(state, exchange, true);
+      if (exchange.status === "withdrawn") return outcome(saved, exchange, true);
       if (exchange.status !== "open") {
         return fail("invalid-transition", `The exchange is ${exchange.status}.`);
       }
@@ -255,7 +260,7 @@ export function applyPeerCommand(
       const receiving = command.leg === "request" ? isRecipient : isSender;
       if (!receiving) return fail("forbidden", "Only the receiving attempt acknowledges delivery.");
       const field = command.leg === "request" ? "requestDelivered" : "answerDelivered";
-      if (exchange[field]) return outcome(state, exchange, true);
+      if (exchange[field]) return outcome(saved, exchange, true);
       const receivable =
         command.leg === "request" ? exchange.status === "open" : exchange.status === "answered";
       if (!receivable) return fail("invalid-transition", `The exchange is ${exchange.status}.`);
@@ -270,6 +275,8 @@ export function applyPeerCommand(
  * other attempts keep their identity and are returned unchanged.
  */
 export function reconcilePeerExchanges(state: PeerExchangeState, session: TeamleadSession) {
+  const scope = exchangeScope(state, session);
+  if (isPeerError(scope)) return scope;
   const voided: PeerExchange[] = [];
   const exchanges = state.exchanges.map((exchange) => {
     const dead =
@@ -280,16 +287,22 @@ export function reconcilePeerExchanges(state: PeerExchangeState, session: Teamle
           !exchange.answerDelivered &&
           !isLiveAttempt(session, exchange.from);
     if (!dead) return exchange;
-    const next: PeerExchange = { ...exchange, status: "void", voidReason: "stale-attempt" };
+    const next: PeerExchange = {
+      ...decodeExchange(exchange),
+      status: "void",
+      voidReason: "stale-attempt",
+    };
     voided.push(next);
     return next;
   });
-  return voided.length === 0 ? { state, voided } : { state: { ...state, exchanges }, voided };
+  return voided.length === 0
+    ? { state, voided }
+    : { state: { ...state, scope, exchanges }, voided };
 }
 
 /**
  * Deliveries still owed, derived from saved state alone, so recovery needs no separate queue.
- * Delivery is at least once; `acknowledge` makes a repeat harmless.
+ * Until acknowledgment, the receiver must deduplicate by exchange ID and leg.
  */
 export function pendingDeliveries(state: PeerExchangeState): ReadonlyArray<PeerDelivery> {
   return state.exchanges
@@ -320,15 +333,20 @@ export function pendingDeliveries(state: PeerExchangeState): ReadonlyArray<PeerD
         ];
       }
       return [];
-    });
+    })
+    .map((delivery) => decodeDelivery(delivery));
 }
 
 /** Open exchanges raised above the peers. `human` ones belong in Needs you. */
 export function openEscalations(state: PeerExchangeState, target: PeerEscalationTarget) {
-  return state.exchanges.filter((e) => e.status === "open" && e.escalation?.to === target);
+  return state.exchanges
+    .filter((e) => e.status === "open" && e.escalation?.to === target)
+    .map((e) => decodeExchange(e));
 }
 
 /** What one attempt is waiting on. Other attempts never appear in it. */
 export function waitingOn(state: PeerExchangeState, attempt: TeamleadAttemptRef) {
-  return state.exchanges.filter((e) => e.status === "open" && sameAttempt(e.from, attempt));
+  return state.exchanges
+    .filter((e) => e.status === "open" && sameAttempt(e.from, attempt))
+    .map((e) => decodeExchange(e));
 }

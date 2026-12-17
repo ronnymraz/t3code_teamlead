@@ -1,5 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
-import { TeamleadAttempt, TeamleadAttemptRef, TeamleadSession, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  TeamleadAttempt,
+  TeamleadAttemptRef,
+  TeamleadSession,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
@@ -8,6 +14,7 @@ import {
   PeerActor,
   PeerExchangeCommand,
   PeerExchangeError,
+  PeerExchangeId,
   PeerExchangeKey,
   PeerExchangeState,
 } from "../../../../packages/contracts/src/teamleadPeer.ts";
@@ -19,7 +26,6 @@ import {
   pendingDeliveries,
   reconcilePeerExchanges,
   waitingOn,
-  type PeerOutcome,
 } from "./PeerExchange.ts";
 
 const scope = { environmentId: "owner", leadThreadId: "lead" };
@@ -84,11 +90,11 @@ const request = (to: string, key: string, text = "Which schema?", supersedes?: s
 const live = session({ a: "a1", b: "a1", c: "a1" });
 const empty = emptyPeerExchangeState(live.scope);
 
-function ok(result: PeerOutcome | PeerExchangeError) {
+function ok<T>(result: T | PeerExchangeError): T {
   if (isPeerError(result)) assert.fail(`${result.code}: ${result.message}`);
   return result;
 }
-function code(result: PeerOutcome | PeerExchangeError) {
+function code(result: unknown) {
   if (!isPeerError(result)) assert.fail("expected a rejection");
   return result.code;
 }
@@ -165,6 +171,71 @@ describe("peer exchange identity and deduplication", () => {
     }
   });
 
+  it("keeps one request across restarts before and after both receipts with a wider scope", () => {
+    const wider = { ...live.scope, planVersion: live.planVersion };
+    const sender = peer("a", "a1");
+    const recipient = peer("b", "a1");
+    const command = request("b", "k1");
+    const first = ok(run(emptyPeerExchangeState(wider), sender, command));
+    const exchangeId = first.exchange.exchangeId;
+    const received = ok(run(first.state, recipient, ack(exchangeId, "request")));
+    const answered = ok(run(received.state, recipient, answer(exchangeId)));
+    const settled = ok(run(answered.state, sender, ack(exchangeId, "answer")));
+    for (const state of [settled.state, answered.state, received.state, first.state]) {
+      const restored = ok(reconcilePeerExchanges(save(state), live)).state;
+      const retry = ok(run(restored, sender, command));
+      assert.deepStrictEqual(pendingDeliveries(retry.state), pendingDeliveries(state));
+      assert.isTrue(retry.replayed);
+      assert.strictEqual(retry.state, restored);
+    }
+    assert.deepStrictEqual(first.state.scope, live.scope);
+    assert.strictEqual(exchangeId, id);
+  });
+
+  it("honors a receipt saved when a wider scope contributed to the ID", () => {
+    // Previous digest for this request with planVersion: 1 on the scope.
+    const exchangeId = PeerExchangeId.make("px:8eef0cdda87eaba8");
+    const restored = save({
+      ...asked.state,
+      exchanges: [{ ...asked.exchange, exchangeId, requestDelivered: true }],
+    });
+    const retry = ok(run(restored, peer("a", "a1"), request("b", "k1")));
+    assert.deepStrictEqual(pendingDeliveries(retry.state), []);
+    assert.strictEqual(retry.exchange.exchangeId, exchangeId);
+    assert.strictEqual(
+      code(run(restored, peer("a", "a1"), request("b", "k1", "Other"))),
+      "key-conflict",
+    );
+  });
+
+  it("uses canonical scope IDs even on direct state and session inputs", () => {
+    const padded = {
+      environmentId: EnvironmentId.make(" owner "),
+      leadThreadId: ThreadId.make("lead\n"),
+      revision: live.revision,
+    };
+    const first = ok(run({ ...empty, scope: padded }, peer("a", "a1"), request("b", "k1")));
+    assert.strictEqual(first.exchange.exchangeId, id);
+    assert.deepStrictEqual(first.state.scope, live.scope);
+    const current = { ...live, scope: padded };
+    const restored = ok(reconcilePeerExchanges(save(first.state), current)).state;
+    assert.isTrue(ok(run(restored, peer("a", "a1"), request("b", "k1"), current)).replayed);
+  });
+
+  it("refuses commands and reconciliation from another lead or environment", () => {
+    for (const other of [
+      { ...live.scope, leadThreadId: ThreadId.make("other") },
+      { ...live.scope, environmentId: EnvironmentId.make("other") },
+    ]) {
+      const current = { ...session({ c: "a1" }), scope: other };
+      const before = save(asked.state);
+      assert.strictEqual(code(run(asked.state, human, answer(id), current)), "forbidden");
+      assert.strictEqual(code(reconcilePeerExchanges(asked.state, current)), "forbidden");
+      assert.deepStrictEqual(asked.state, before);
+      assert.lengthOf(pendingDeliveries(asked.state), 1);
+    }
+  });
+
   it("scopes identity to the sending and receiving attempt", () => {
     const retried = session({ a: "a2", b: "a1", c: "a1" });
     const next = ok(applyPeerCommand(empty, retried, peer("a", "a2"), request("b", "k1")));
@@ -182,6 +253,68 @@ describe("peer exchange identity and deduplication", () => {
 });
 
 describe("peer exchange delivery and recovery from saved state", () => {
+  it("projects full attempts and text in directly supplied state just as a restore does", () => {
+    const state = {
+      ...asked.state,
+      exchanges: [
+        {
+          ...asked.exchange,
+          from: attempt("a", "a1"),
+          to: attempt("b", "a1"),
+          text: "Which schema?\n",
+        },
+      ],
+    };
+    assert.deepStrictEqual(pendingDeliveries(state), pendingDeliveries(save(state)));
+    const raised = {
+      ...state,
+      exchanges: state.exchanges.map((e) => ({
+        ...e,
+        escalation: { to: "lead" as const, reason: "Blocked.\n" },
+      })),
+    };
+    assert.deepStrictEqual(
+      [waitingOn(state, ref("a", "a1")), openEscalations(raised, "lead")],
+      [waitingOn(save(state), ref("a", "a1")), openEscalations(save(raised), "lead")],
+    );
+    assert.isTrue(ok(run(state, peer("a", "a1"), request("b", "k1"))).replayed);
+    const answered = ok(run(state, peer("b", "a1"), answer(id)));
+    assert.deepStrictEqual(answered.state, save(answered.state));
+  });
+
+  it("replays a typed request with edge whitespace after saving", () => {
+    const sender = peer("a", "a1");
+    const command = {
+      _tag: "request",
+      to: ref("b", "a1"),
+      key: decodeKey("k1"),
+      text: " Which schema?\n",
+    } as const;
+    const first = ok(run(empty, sender, command));
+    const restored = save(first.state);
+    assert.isTrue(ok(run(restored, sender, command)).replayed);
+    assert.deepStrictEqual(first.state, asked.state);
+  });
+
+  it("replays a typed answer with edge whitespace after receipt and restart", () => {
+    const recipient = peer("b", "a1");
+    const command = { _tag: "answer", exchangeId: id, text: " Use v2.\n" } as const;
+    const answered = ok(run(asked.state, recipient, command));
+    const received = ok(run(answered.state, peer("a", "a1"), ack(id, "answer")));
+    const restored = save(received.state);
+    const retry = ok(run(restored, recipient, command));
+    assert.isTrue(retry.replayed);
+    assert.deepStrictEqual(pendingDeliveries(retry.state), []);
+    assert.strictEqual(answered.exchange.answer?.text, "Use v2.");
+  });
+
+  it("rejects invalid typed text before it can make state unsavable", () => {
+    assert.strictEqual(
+      code(run(asked.state, human, { _tag: "answer", exchangeId: id, text: "  " })),
+      "invalid-transition",
+    );
+  });
+
   it("rebuilds the same owed deliveries after a restart and settles them once", () => {
     const second = ok(run(asked.state, peer("c", "a1"), request("b", "k2", "Which port?")));
     const answered = ok(run(second.state, peer("b", "a1"), answer(id)));
@@ -227,6 +360,23 @@ describe("peer exchange delivery and recovery from saved state", () => {
 
 describe("stale attempts", () => {
   const retried = session({ a: "a1", b: "a2", c: "a1" });
+
+  it("requires the current attempt itself to belong to the addressed task", () => {
+    const mismatched = decodeSession({
+      ...live,
+      tasks: live.tasks.map((t) =>
+        t.taskId === "b" ? { ...t, currentAttempt: attempt("c", "a1") } : t,
+      ),
+    });
+    assert.strictEqual(
+      code(run(asked.state, peer("b", "a1"), answer(id), mismatched)),
+      "stale-attempt",
+    );
+    assert.deepStrictEqual(
+      pendingDeliveries(ok(reconcilePeerExchanges(asked.state, mismatched)).state),
+      [],
+    );
+  });
 
   it("rejects commands from or to an attempt the session has moved past", () => {
     assert.strictEqual(
@@ -277,7 +427,7 @@ describe("stale attempts", () => {
 
   it("voids only the exchanges of a retired attempt and keeps their delivery out of recovery", () => {
     const unrelated = ok(run(asked.state, peer("c", "a1"), request("a", "k3", "Need the API.")));
-    const reconciled = reconcilePeerExchanges(unrelated.state, retried);
+    const reconciled = ok(reconcilePeerExchanges(unrelated.state, retried));
     assert.deepStrictEqual(
       reconciled.voided.map((e) => [e.exchangeId, e.status, e.voidReason]),
       [[id, "void", "stale-attempt"]],
@@ -287,7 +437,10 @@ describe("stale attempts", () => {
       pendingDeliveries(reconciled.state).map((d) => d.exchangeId),
       [unrelated.exchange.exchangeId],
     );
-    assert.strictEqual(reconcilePeerExchanges(reconciled.state, retried).state, reconciled.state);
+    assert.strictEqual(
+      ok(reconcilePeerExchanges(reconciled.state, retried)).state,
+      reconciled.state,
+    );
     assert.strictEqual(
       code(
         applyPeerCommand(
@@ -305,11 +458,11 @@ describe("stale attempts", () => {
     const answered = ok(run(asked.state, peer("b", "a1"), answer(id)));
     const gone = session({ a: "a2", b: "a1", c: "a1" });
     assert.strictEqual(
-      reconcilePeerExchanges(answered.state, gone).state.exchanges[0]?.status,
+      ok(reconcilePeerExchanges(answered.state, gone)).state.exchanges[0]?.status,
       "void",
     );
     const settled = ok(run(answered.state, peer("a", "a1"), ack(id, "answer")));
-    assert.strictEqual(reconcilePeerExchanges(settled.state, gone).state, settled.state);
+    assert.strictEqual(ok(reconcilePeerExchanges(settled.state, gone)).state, settled.state);
   });
 });
 
@@ -382,6 +535,20 @@ describe("escalation", () => {
   const escalate = (to: "lead" | "human", exchangeId = id) =>
     decodeCommand({ _tag: "escalate", exchangeId, to, reason: "Peer cannot decide." });
 
+  it("stores the same escalation reason before and after restart", () => {
+    const sender = peer("a", "a1");
+    const command = {
+      _tag: "escalate",
+      exchangeId: id,
+      to: "lead",
+      reason: " Peer cannot decide.\n",
+    } as const;
+    const raised = ok(run(asked.state, sender, command));
+    const restored = save(raised.state);
+    assert.deepStrictEqual(raised.state, restored);
+    assert.isTrue(ok(run(restored, sender, escalate("lead"))).replayed);
+  });
+
   it("moves a request up from the peers to the lead to a human, and only up", () => {
     const toLead = ok(run(asked.state, peer("b", "a1"), escalate("lead")));
     assert.deepStrictEqual(pendingDeliveries(toLead.state), []);
@@ -420,7 +587,7 @@ describe("escalation", () => {
       "stale-attempt",
     );
     assert.deepStrictEqual(
-      openEscalations(reconcilePeerExchanges(toLead.state, gone).state, "lead"),
+      openEscalations(ok(reconcilePeerExchanges(toLead.state, gone)).state, "lead"),
       [],
     );
     assert.strictEqual(ok(run(toLead.state, lead, answer(id))).exchange.answer?.by, "lead");
@@ -429,7 +596,7 @@ describe("escalation", () => {
   it("keeps a raised request alive when only the addressed attempt is gone", () => {
     const toLead = ok(run(asked.state, peer("a", "a1"), escalate("lead")));
     const recipientGone = session({ a: "a1", b: "a2", c: "a1" });
-    assert.strictEqual(reconcilePeerExchanges(toLead.state, recipientGone).state, toLead.state);
+    assert.strictEqual(ok(reconcilePeerExchanges(toLead.state, recipientGone)).state, toLead.state);
   });
 });
 
@@ -521,9 +688,8 @@ describe("unrelated progress", () => {
       ),
     );
     assert.strictEqual(escalated.state.exchanges[1], withC.state.exchanges[1]);
-    const reconciled = reconcilePeerExchanges(
-      escalated.state,
-      session({ a: "a1", b: "a2", c: "a1" }),
+    const reconciled = ok(
+      reconcilePeerExchanges(escalated.state, session({ a: "a1", b: "a2", c: "a1" })),
     );
     assert.strictEqual(reconciled.state.exchanges[0], escalated.state.exchanges[0]);
     assert.strictEqual(reconciled.state.exchanges[1], withC.state.exchanges[1]);
