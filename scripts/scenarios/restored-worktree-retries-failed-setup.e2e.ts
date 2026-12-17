@@ -69,7 +69,8 @@ test(
                   {
                     id: "prepare",
                     name: "Prepare",
-                    command: 'test -f "$T3CODE_PROJECT_ROOT/allow-setup" && touch setup-ready',
+                    command:
+                      'test -f "$TEAMLEAD_APP_PROJECT_ROOT/allow-setup" && touch setup-ready',
                     icon: "play",
                     runOnWorktreeCreate: true,
                     async: false,
