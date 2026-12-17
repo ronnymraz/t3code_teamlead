@@ -41,7 +41,7 @@ const boundary = <A>(
       (e) => e._tag !== "TeamleadError",
       (e) =>
         Effect.logError(e).pipe(
-          Effect.andThen(Effect.fail(invalid("Teamlead storage unavailable."))),
+          Effect.andThen(Effect.fail(invalid("TeamLead storage unavailable."))),
         ),
     ),
   );
@@ -389,7 +389,7 @@ const make = Effect.gen(function* () {
                 "revokeLanding",
               ].includes(action._tag);
       if (scope.environmentId !== workers.environmentId || !allowed)
-        return yield* denied("This actor cannot perform that Teamlead action.");
+        return yield* denied("This actor cannot perform that TeamLead action.");
       const schedules =
         action._tag === "approveAndStart" ||
         action._tag === "retry" ||
@@ -404,7 +404,7 @@ const make = Effect.gen(function* () {
       if ((session?.revision ?? 0) !== input.expectedRevision) {
         return yield* new TeamleadError({
           code: "stale-revision",
-          message: "Refresh the Teamlead plan.",
+          message: "Refresh the TeamLead plan.",
           currentRevision: session?.revision ?? 0,
         });
       }

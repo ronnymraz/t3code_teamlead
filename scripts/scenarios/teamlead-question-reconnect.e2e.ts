@@ -87,7 +87,7 @@ test(
     await browser.setCookies(await runPromise(signIn(origin, credential)));
     await app.open(`/${scope.environmentId}/${scope.leadThreadId}`);
     const button = (name: string) => screen.getByRole("button", name, { exact: true });
-    const open = button("Open Teamlead");
+    const open = button("Open TeamLead");
     await open.tap();
     await button("Approve and start").waitFor();
     await app.screenshot("proposal");

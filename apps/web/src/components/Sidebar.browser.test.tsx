@@ -1438,16 +1438,16 @@ describe("sidebar thread card layout", () => {
     const namedRow = screen.container.querySelector<HTMLElement>(
       '[data-thread-item$="thread-named-teamlead"]',
     )!;
-    expect(leadRow.querySelector('[role="img"][aria-label="Teamlead lead"]')).not.toBeNull();
+    expect(leadRow.querySelector('[role="img"][aria-label="TeamLead lead"]')).not.toBeNull();
     expect(namedRow.querySelector('[data-testid="teamlead-label"]')).toBeNull();
-    expect(leadRow.querySelector('[aria-label^="Plan the release, Teamlead lead"]')).not.toBeNull();
+    expect(leadRow.querySelector('[aria-label^="Plan the release, TeamLead lead"]')).not.toBeNull();
 
     // Search results keep the role, so two similar titles stay apart.
     await userEvent.type(screen.getByRole("combobox", { name: "Search threads" }), "Plan");
     const results = screen.container.querySelector<HTMLElement>("#sidebar-thread-search-results");
     await vi.waitFor(() =>
       expect(
-        results?.querySelector('[aria-label^="Plan the release, Teamlead lead"]'),
+        results?.querySelector('[aria-label^="Plan the release, TeamLead lead"]'),
       ).not.toBeNull(),
     );
     expect(results?.querySelector('[data-testid="teamlead-label"]')).not.toBeNull();

@@ -11,7 +11,7 @@ import * as Stream from "effect/Stream";
 import type { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 
 const unavailable = () =>
-  new TeamleadError({ code: "invalid-transition", message: "Teamlead storage unavailable." });
+  new TeamleadError({ code: "invalid-transition", message: "TeamLead storage unavailable." });
 const denied = () => new TeamleadError({ code: "forbidden", message: "Wrong environment." });
 
 export function handlers(owner: EnvironmentId, store: TeamleadProjectionStore["Service"]) {

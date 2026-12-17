@@ -8497,9 +8497,19 @@
   "98afc858aabb8604": "Läuft, wenn der Worktree eines Threads entfernt wird",
   "7e8476e7306acabe": "Darf dieses Projekt seine Worktree-Befehle ausführen?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " richtet Worktree-Threads mit eigenen Befehlen aus ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     " ein. Sie laufen auf dem Rechner dieser Umgebung mit deinen Berechtigungen, außerhalb jeder Agenten-Sandbox. Du wirst erneut gefragt, sobald sich ihr Text ändert."
   ],
   "46807acd02a4ff72": "Genehmigen und fortfahren",
@@ -9582,7 +9592,7 @@
   "5ccdfad88d67abce": "Thread-Pfad",
   "e250dd3ecc9f364a": ["Übergeordneten Thread öffnen: ", ["title"]],
   "8db02b98d4297404": ["Thread-Aktionen für ", ["title"]],
-  "29e4bbcd76aa6384": "Teamlead öffnen",
+  "6180ca2d4251cb0e": "TeamLead öffnen",
   "6776c8c65bce6d94": [
     "Neuer Thread in ",
     {
@@ -10516,6 +10526,9 @@
   "bfec903268f98568": "fehlgeschlagen",
   "f89100d54ae622a7": "abgebrochen",
   "80c1884a08d542b2": "unterbrochen",
+  "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
+  "7bde58ccb12946d1": "TeamLead-Lead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Terminal-Auszug, ", ["label"]],
   "f983c86e40757526": ["Zeile ", ["lineStart"]],
   "5ab46cb99970414f": "Erfasste Terminal-Ausgabe",
@@ -12524,7 +12537,7 @@
   "297f415036fbc412": "Verlauf",
   "855b6c45ebf3832f": "Plan konnte nicht geladen werden",
   "02794d666b643986": "Aktion fehlgeschlagen. Prüfe den aktuellen Teamstatus.",
-  "ec4e1ef67b0afd6c": "Teamlead",
+  "421f2cb32573dd66": "TeamLead",
   "b4bcb4293ca19313": "Team konnte nicht synchronisiert werden",
   "8f761dd2e82d6d3d": "Synchronisierung…",
   "8ae1de0ed96b6231": "Warten auf einen Plan",
@@ -18180,7 +18193,14 @@
   "6bf1a44aeca7a170": ["Befehl ", ["kind"], " genehmigen"],
   "abd17e2b01d8e8db": [
     "Die ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " dieses Projekts richtet Worktree-Threads mit eigenen Befehlen ein. Sie laufen auf dem Rechner dieser Umgebung mit deinen Berechtigungen und nur so, wie sie hier genehmigt wurden: Ändert sich der Text eines Befehls, muss er erneut genehmigt werden."
   ],
   "8e73b883d41d4102": "Aus",
@@ -23867,9 +23887,6 @@
   "25ac09f15f100664": "Wird als Teamlead-Lead gesendet",
   "ebeab72a64e8fdf3": "Dieser Ordner ist kein Git-Repository, daher können die Worker des Leads nicht in eigenen Worktrees arbeiten.",
   "9e6ef2f9e38157a9": "Der Lead plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus. Modell, Basis-Checkout und Berechtigungen unten gelten für den Lead.",
-  "2f563f7371656783": "Teamlead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
-  "3ae47b7dffcb32b8": "Teamlead-Lead",
-  "39d2c401782cb142": "Teamlead",
   "4b155ec368397cd9": "Implementierung",
   "c88e416e195a76ea": "Recherche",
   "80eea8bf570080ab": "Prüfung",

@@ -57,7 +57,7 @@ export class TeamleadLanding extends Context.Service<
   }
 >()("t3/orchestration-v2/TeamleadLanding") {}
 
-const blocked = (message = "Cannot verify Teamlead landing. Stop and refresh.") =>
+const blocked = (message = "Cannot verify TeamLead landing. Stop and refresh.") =>
   new TeamleadError({ code: "landing-blocked", message });
 const isSha = Schema.is(TeamleadSha);
 const isTeamleadError = Schema.is(TeamleadError);
@@ -135,7 +135,7 @@ const make = Effect.gen(function* () {
       return { id, url, readUrl };
     },
     Effect.mapError(() =>
-      blocked("Teamlead needs a single verifiable origin URL. Check the worker remote and retry."),
+      blocked("TeamLead needs a single verifiable origin URL. Check the worker remote and retry."),
     ),
   );
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
@@ -175,7 +175,7 @@ const make = Effect.gen(function* () {
     } else {
       const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
       if (id !== target.repositoryId)
-        return "Destination repository changed. Teamlead requires the worker origin.";
+        return "Destination repository changed. TeamLead requires the worker origin.";
       const advertised = yield* git.execute({
         operation: "TeamleadLanding.destination",
         cwd,
@@ -185,7 +185,7 @@ const make = Effect.gen(function* () {
       if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
         return yield* blocked("Cannot read the destination. Check access to origin and retry.");
       if ((yield* readUrl) !== url)
-        return "Destination repository changed. Teamlead requires the worker origin.";
+        return "Destination repository changed. TeamLead requires the worker origin.";
       if (target.operation === "push") pushUrl = url;
       if (advertised.exitCode === 2 && advertised.stdout === "") tip = null;
       else {
@@ -305,7 +305,7 @@ const make = Effect.gen(function* () {
     const inspection = yield* inspect(scope, target);
     if (typeof inspection === "string") return yield* invalidate(session, target, inspection);
     if ((yield* current(scope, target)).session.revision !== session.revision)
-      return yield* blocked("Teamlead changed during verification. Check again.");
+      return yield* blocked("TeamLead changed during verification. Check again.");
     return inspection.pushUrl;
   }, boundary);
   const authorized = Effect.fn("TeamleadLanding.authorized")(function* (row: AttemptRow) {
@@ -439,18 +439,18 @@ const make = Effect.gen(function* () {
         if (id !== key(source) || id !== base) {
           if (bound || (yield* supervisedSource(source, pr.headSha)))
             return yield* blocked(
-              "Teamlead cannot merge a fork PR or use split remotes. Use one worker origin for source and destination.",
+              "TeamLead cannot merge a fork PR or use split remotes. Use one worker origin for source and destination.",
             );
           continue;
         }
         if (match && match.child !== row.child)
-          return yield* blocked("Ambiguous Teamlead attempts.");
+          return yield* blocked("Ambiguous TeamLead attempts.");
         match = row;
       }
       if (!match) return;
       if (input.unattended || !pr.headSha)
         return yield* blocked(
-          "Teamlead requires an immediate single-PR merge with a verifiable head.",
+          "TeamLead requires an immediate single-PR merge with a verifiable head.",
         );
       const { session, target } = yield* authorized(match);
       if (target.operation !== "merge") return yield* blocked();

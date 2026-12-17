@@ -553,7 +553,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
       const cwd = child.thread.worktreePath;
       assert.equal(
         worker.branchProvenance,
-        "T3 creates the worker's initial branch and may rename it during setup. The worker does not create it.",
+        "TeamLead creates the worker's initial branch and may rename it during setup. The worker does not create it.",
       );
       const detail = yield* service.readThread(scope, { threadId: childThreadId });
       assert.equal(detail.thread.branch, child.thread.branch);
@@ -1768,7 +1768,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             message: "Resume the work.",
           })
           .pipe(Effect.flip);
-        assert.include(resume.message, "Teamlead retry");
+        assert.include(resume.message, "TeamLead retry");
         const outside = yield* service.readThread(
           {
             ...scope,

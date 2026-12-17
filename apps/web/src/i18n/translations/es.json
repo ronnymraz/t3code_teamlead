@@ -8454,9 +8454,19 @@
   "98afc858aabb8604": "Se ejecuta cuando se elimina el worktree de un hilo",
   "7e8476e7306acabe": "¿Permitir que este proyecto ejecute sus comandos de worktree?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " prepara los hilos en worktrees con sus propios comandos de ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". Se ejecutan en la máquina de este entorno con tus permisos, fuera de cualquier sandbox de agente. Se te volverá a preguntar cada vez que cambie su texto."
   ],
   "46807acd02a4ff72": "Aprobar y continuar",
@@ -9496,7 +9506,7 @@
   "5ccdfad88d67abce": "Ruta de navegación del hilo",
   "e250dd3ecc9f364a": ["Abrir el hilo principal: ", ["title"]],
   "8db02b98d4297404": ["Acciones del hilo ", ["title"]],
-  "29e4bbcd76aa6384": "Abrir Teamlead",
+  "6180ca2d4251cb0e": "Abrir TeamLead",
   "6776c8c65bce6d94": [
     "Nuevo hilo en ",
     {
@@ -10408,6 +10418,9 @@
   "bfec903268f98568": "fallido",
   "f89100d54ae622a7": "cancelado",
   "80c1884a08d542b2": "interrumpido",
+  "a520d2aeb4737f3f": "Lead de TeamLead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
+  "7bde58ccb12946d1": "Lead de TeamLead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Fragmento de terminal, ", ["label"]],
   "f983c86e40757526": ["Línea ", ["lineStart"]],
   "5ab46cb99970414f": "Salida de terminal capturada",
@@ -12401,7 +12414,7 @@
   "297f415036fbc412": "Historial",
   "855b6c45ebf3832f": "No se pudo cargar el plan",
   "02794d666b643986": "La acción falló. Comprueba el estado actual del equipo.",
-  "ec4e1ef67b0afd6c": "Teamlead",
+  "421f2cb32573dd66": "TeamLead",
   "b4bcb4293ca19313": "No se pudo sincronizar el equipo",
   "8f761dd2e82d6d3d": "Sincronizando…",
   "8ae1de0ed96b6231": "Esperando un plan",
@@ -18096,7 +18109,14 @@
   "6bf1a44aeca7a170": ["Aprobar el comando ", ["kind"]],
   "abd17e2b01d8e8db": [
     "El ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " de este proyecto prepara los hilos en worktrees con sus propios comandos. Se ejecutan en la máquina de este entorno con tus permisos y solo tal como se aprobaron aquí: un comando cuyo texto cambia necesita aprobación de nuevo."
   ],
   "8e73b883d41d4102": "Desactivado",
@@ -23804,9 +23824,6 @@
   "25ac09f15f100664": "Se envía como lead de Teamlead",
   "ebeab72a64e8fdf3": "Esta carpeta no es un repositorio Git, así que los workers del lead no pueden trabajar en worktrees separados.",
   "9e6ef2f9e38157a9": "El lead planifica el trabajo contigo y ejecuta tareas en hilos de workers. El modelo, el checkout base y los permisos de abajo se aplican al lead.",
-  "2f563f7371656783": "Lead de Teamlead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
-  "3ae47b7dffcb32b8": "Lead de Teamlead",
-  "39d2c401782cb142": "Teamlead",
   "4b155ec368397cd9": "Implementación",
   "c88e416e195a76ea": "Investigación",
   "80eea8bf570080ab": "Revisión",

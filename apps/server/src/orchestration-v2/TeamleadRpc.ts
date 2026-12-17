@@ -17,7 +17,7 @@ export const handler = (
 ) =>
   Effect.fn("TeamleadExecution.approve")(function* (input: TeamleadCommand) {
     if (!EnvironmentAuth.canApproveTeamlead(currentSession)) {
-      return yield* TeamleadExecution.denied("Approve from an authenticated T3 client.");
+      return yield* TeamleadExecution.denied("Approve from an authenticated TeamLead client.");
     }
     return yield* startup
       .enqueueCommand(execution.command(input, { kind: "user", id: currentSession.sessionId }))

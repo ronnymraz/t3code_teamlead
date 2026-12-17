@@ -185,7 +185,7 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
           )}`;
   const accessibility = resolveSidebarRowAccessibility({
     title: preview,
-    roleLabel: props.isTeamleadLead ? gt`Teamlead lead` : null,
+    roleLabel: props.isTeamleadLead ? gt`TeamLead lead` : null,
     statusLabel: gt`Unsent draft`,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,

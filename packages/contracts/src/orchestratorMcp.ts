@@ -201,7 +201,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   expectedBaseSha: Schema.optional(
     Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/)),
   ).annotate({
-    description: "Legacy Teamlead replay only. New workers require Approve and start.",
+    description: "Legacy TeamLead replay only. New workers require Approve and start.",
   }),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({

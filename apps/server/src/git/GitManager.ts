@@ -3402,7 +3402,7 @@ export const make = Effect.gen(function* () {
               cwd,
               reason: "private-unsupported",
               detail:
-                "Teamlead cannot push private PRs to a companion repository. Stop and keep the changes private.",
+                "TeamLead cannot push private PRs to a companion repository. Stop and keep the changes private.",
               cause,
             }),
         ),

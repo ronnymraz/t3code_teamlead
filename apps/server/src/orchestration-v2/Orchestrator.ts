@@ -11204,7 +11204,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: "Teamlead requires a reserved worker.",
+          cause: "TeamLead requires a reserved worker.",
         });
       }
       if (
@@ -14710,7 +14710,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: "Retry the Teamlead attempt from its approved plan.",
+        cause: "Retry the TeamLead attempt from its approved plan.",
       });
     }
     const retryStopped = yield* WorktreeSetupTracker.WorkspaceRetryStopped;

@@ -457,7 +457,7 @@ export const ChatHeader = memo(function ChatHeader({
             onOpenTeam ? (
               <button
                 type="button"
-                aria-label={gt`Open Teamlead`}
+                aria-label={gt`Open TeamLead`}
                 className="inline-flex shrink-0 cursor-pointer rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onClick={onOpenTeam}
               >

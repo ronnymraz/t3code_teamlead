@@ -8501,9 +8501,19 @@
   "98afc858aabb8604": "S’exécute à la suppression du worktree d’un fil",
   "7e8476e7306acabe": "Autoriser ce projet à exécuter ses commandes de worktree ?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " prépare les fils en worktree avec ses propres commandes issues de ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". Elles s’exécutent sur la machine de cet environnement avec vos autorisations, hors de tout bac à sable d’agent. La question vous sera reposée chaque fois que leur texte changera."
   ],
   "46807acd02a4ff72": "Approuver et continuer",
@@ -9558,7 +9568,7 @@
   "5ccdfad88d67abce": "Fil d’Ariane du fil",
   "e250dd3ecc9f364a": ["Ouvrir le fil parent : ", ["title"]],
   "8db02b98d4297404": ["Actions du fil ", ["title"]],
-  "29e4bbcd76aa6384": "Ouvrir Teamlead",
+  "6180ca2d4251cb0e": "Ouvrir TeamLead",
   "6776c8c65bce6d94": [
     "Nouveau fil dans ",
     {
@@ -10485,6 +10495,9 @@
   "bfec903268f98568": "en échec",
   "f89100d54ae622a7": "annulé",
   "80c1884a08d542b2": "interrompu",
+  "a520d2aeb4737f3f": "Lead TeamLead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
+  "7bde58ccb12946d1": "Lead TeamLead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Extrait du terminal, ", ["label"]],
   "f983c86e40757526": ["Ligne ", ["lineStart"]],
   "5ab46cb99970414f": "Sortie du terminal capturée",
@@ -12481,7 +12494,7 @@
   "297f415036fbc412": "Historique",
   "855b6c45ebf3832f": "Impossible de charger le plan",
   "02794d666b643986": "Échec de l’action. Vérifiez l’état actuel de l’équipe.",
-  "ec4e1ef67b0afd6c": "Teamlead",
+  "421f2cb32573dd66": "TeamLead",
   "b4bcb4293ca19313": "Impossible de synchroniser l’équipe",
   "8f761dd2e82d6d3d": "Synchronisation…",
   "8ae1de0ed96b6231": "En attente d’un plan",
@@ -18187,7 +18200,14 @@
   "6bf1a44aeca7a170": ["Approuver la commande ", ["kind"]],
   "abd17e2b01d8e8db": [
     "Le ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " de ce projet prépare les fils en worktree avec ses propres commandes. Elles s’exécutent sur la machine de cet environnement avec vos autorisations, et uniquement telles qu’approuvées ici : une commande dont le texte change doit être approuvée de nouveau."
   ],
   "8e73b883d41d4102": "Désactivé",
@@ -23912,9 +23932,6 @@
   "25ac09f15f100664": "Envoyé en tant que lead Teamlead",
   "ebeab72a64e8fdf3": "Ce dossier n'est pas un dépôt Git, les workers du lead ne peuvent donc pas travailler dans des worktrees séparés.",
   "9e6ef2f9e38157a9": "Le lead planifie le travail avec vous et exécute les tâches dans des fils de workers. Le modèle, le checkout de base et les autorisations ci-dessous s'appliquent au lead.",
-  "2f563f7371656783": "Lead Teamlead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
-  "3ae47b7dffcb32b8": "Lead Teamlead",
-  "39d2c401782cb142": "Teamlead",
   "4b155ec368397cd9": "Implémentation",
   "c88e416e195a76ea": "Recherche",
   "80eea8bf570080ab": "Revue",

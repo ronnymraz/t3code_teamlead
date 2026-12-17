@@ -97,8 +97,8 @@ it("shows the Teamlead label only on a lead thread", async () => {
 
   const openTeam = vi.fn();
   await screen.rerender(header("Plan the release", true, openTeam));
-  screen.getByRole("button", { name: "Open Teamlead" }).element().focus();
+  screen.getByRole("button", { name: "Open TeamLead" }).element().focus();
   await userEvent.keyboard("{Enter}");
   expect(openTeam).toHaveBeenCalledOnce();
-  await expect.element(screen.getByTestId("teamlead-label")).toHaveTextContent("Teamlead");
+  await expect.element(screen.getByTestId("teamlead-label")).toHaveTextContent("TeamLead");
 });

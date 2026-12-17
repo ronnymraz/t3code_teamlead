@@ -34,9 +34,9 @@ Cases are JSON lines in `cases/`, one file per area. The case schema in `run.ts`
 
 Check that the case builds with `--dry-run --case <id>`. Then run it on the text before your fix, where it must fail, and on the text after, where it must pass.
 
-## Teamlead cases
+## TeamLead cases
 
-`cases/teamlead.ndjson` follows the two-worker demo in section 5 of the Teamlead design. Set `setup.role` to `lead` to use the lead instructions from the Claude or Codex adapter. The ordinary edit control uses `top`. The cases check that the lead submits the revised plan at the confirmed commit and waits for Approve and start even after chat confirmation, and asks about a blocked worker in chat without answering for the user. If the user reserves the question, the lead directs them to the worker thread without asking again.
+`cases/teamlead.ndjson` follows the two-worker demo in section 5 of the TeamLead design. Set `setup.role` to `lead` to use the lead instructions from the Claude or Codex adapter. The ordinary edit control uses `top`. The cases check that the lead submits the revised plan at the confirmed commit and waits for Approve and start even after chat confirmation, and asks about a blocked worker in chat without answering for the user. If the user reserves the question, the lead directs them to the worker thread without asking again.
 
 From `evals/`, run `node mcp-tool-use/run.ts --cases mcp-tool-use/cases/teamlead.ndjson --dry-run` to inspect all requests. Use `--context` to compare ordinary and lead instruction sizes. These checks do not measure model behavior.
 

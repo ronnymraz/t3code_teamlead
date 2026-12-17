@@ -8315,10 +8315,20 @@
   "98afc858aabb8604": "Runs when a thread's worktree is removed",
   "7e8476e7306acabe": "Let this project run its worktree commands?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " sets up worktree threads with its own commands from",
     " ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". They run on this environment's machine with your permissions, outside any agent sandbox. You are asked again whenever their text changes."
   ],
   "46807acd02a4ff72": "Approve and continue",
@@ -9354,7 +9364,7 @@
   "5ccdfad88d67abce": "Thread breadcrumb",
   "e250dd3ecc9f364a": ["Open parent thread: ", ["title"]],
   "8db02b98d4297404": ["Thread actions for ", ["title"]],
-  "29e4bbcd76aa6384": "Open Teamlead",
+  "6180ca2d4251cb0e": "Open TeamLead",
   "6776c8c65bce6d94": [
     "New thread in ",
     {
@@ -10252,6 +10262,9 @@
   "bfec903268f98568": "failed",
   "f89100d54ae622a7": "cancelled",
   "80c1884a08d542b2": "interrupted",
+  "a520d2aeb4737f3f": "TeamLead lead: plans the work with you and runs tasks in worker threads.",
+  "7bde58ccb12946d1": "TeamLead lead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Terminal excerpt, ", ["label"]],
   "f983c86e40757526": ["Line ", ["lineStart"]],
   "5ab46cb99970414f": "Captured terminal output",
@@ -12209,7 +12222,7 @@
   "297f415036fbc412": "History",
   "855b6c45ebf3832f": "Could not load plan",
   "02794d666b643986": "Action failed. Check the current team state.",
-  "ec4e1ef67b0afd6c": "Teamlead",
+  "421f2cb32573dd66": "TeamLead",
   "b4bcb4293ca19313": "Could not sync team",
   "8f761dd2e82d6d3d": "Syncing…",
   "8ae1de0ed96b6231": "Waiting for a plan",
@@ -17886,7 +17899,14 @@
   "abd17e2b01d8e8db": [
     "This project's",
     " ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " ",
     "sets up worktree threads with its own commands. They run on this environment's machine with your permissions, and only as approved here: a command whose text changes needs approval again."
   ],
@@ -23505,9 +23525,6 @@
   "25ac09f15f100664": "Sends as a Teamlead lead",
   "ebeab72a64e8fdf3": "This folder is not a Git repository, so the lead's workers cannot run in separate worktrees.",
   "9e6ef2f9e38157a9": "The lead plans the work with you and runs tasks in worker threads. The model, base checkout and permissions below apply to the lead.",
-  "2f563f7371656783": "Teamlead lead: plans the work with you and runs tasks in worker threads.",
-  "3ae47b7dffcb32b8": "Teamlead lead",
-  "39d2c401782cb142": "Teamlead",
   "4b155ec368397cd9": "Implementation",
   "c88e416e195a76ea": "Research",
   "80eea8bf570080ab": "Review",

@@ -221,13 +221,13 @@ describe("CommandPalette open intents", () => {
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
     openCommandPalette({ query: "Ship" });
     await expect
-      .element(page.getByRole("option", { name: /Ship the release.*Teamlead lead/ }))
+      .element(page.getByRole("option", { name: /Ship the release.*TeamLead lead/ }))
       .toBeVisible();
     await expect
       .element(page.getByRole("option", { name: /Ship the Teamlead docs/ }))
       .toBeVisible();
     expect(
-      page.getByRole("option", { name: /Ship the Teamlead docs.*Teamlead lead/ }).query(),
+      page.getByRole("option", { name: /Ship the Teamlead docs.*TeamLead lead/ }).query(),
     ).toBeNull();
   });
 

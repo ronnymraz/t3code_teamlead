@@ -1197,7 +1197,7 @@ function workerBranchProvenance(runs: ReadonlyArray<OrchestrationV2Run>) {
     preparation.branch === undefined
     ? {
         branchProvenance:
-          "T3 creates the worker's initial branch and may rename it during setup. The worker does not create it.",
+          "TeamLead creates the worker's initial branch and may rename it during setup. The worker does not create it.",
       }
     : {};
 }
@@ -2803,7 +2803,7 @@ const make = Effect.gen(function* () {
       !["running", "waiting", "completed", "starting"].includes(run.status)
     ) {
       return yield* TeamleadExecution.denied(
-        "An available Teamlead thread in default mode is required.",
+        "An available TeamLead thread in default mode is required.",
       );
     }
     const project = yield* requireProject(parent.thread.projectId).pipe(
@@ -3784,7 +3784,7 @@ const make = Effect.gen(function* () {
         }
         return yield* failure(
           "invalid_request",
-          "Teamlead workers require Approve and start. Use teamlead_propose.",
+          "TeamLead workers require Approve and start. Use teamlead_propose.",
         );
       }
       const target = yield* resolveTargetRechecking({
@@ -4637,7 +4637,7 @@ const make = Effect.gen(function* () {
       ) {
         return yield* failure(
           "invalid_request",
-          "Use the typed Teamlead retry action for a supervised worker.",
+          "Use the typed TeamLead retry action for a supervised worker.",
         );
       }
 

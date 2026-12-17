@@ -9376,9 +9376,19 @@
   "98afc858aabb8604": "Uruchamia się podczas usuwania worktree wątku",
   "7e8476e7306acabe": "Pozwolić temu projektowi uruchamiać jego własne polecenia worktree?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " konfiguruje wątki worktree własnymi poleceniami z ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". Działają one na maszynie tego środowiska z Twoimi uprawnieniami, poza piaskownicą agenta. O każdej zmianie ich tekstu zostaniesz zapytany ponownie."
   ],
   "46807acd02a4ff72": "Zatwierdź i kontynuuj",
@@ -10484,7 +10494,7 @@
   "5ccdfad88d67abce": "Ścieżka nawigacyjna wątku",
   "e250dd3ecc9f364a": ["Otwórz nadrzędny wątek: ", ["title"]],
   "8db02b98d4297404": ["Działania wątku dla ", ["title"]],
-  "29e4bbcd76aa6384": "Otwórz Teamlead",
+  "6180ca2d4251cb0e": "Otwórz TeamLead",
   "6776c8c65bce6d94": [
     "Nowy wątek w ",
     {
@@ -11428,6 +11438,9 @@
   "bfec903268f98568": "zakończone niepowodzeniem",
   "f89100d54ae622a7": "anulowane",
   "80c1884a08d542b2": "przerwane",
+  "a520d2aeb4737f3f": "Lider TeamLead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
+  "7bde58ccb12946d1": "Lider TeamLead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Fragment terminala, ", ["label"]],
   "f983c86e40757526": ["Wiersz ", ["lineStart"]],
   "5ab46cb99970414f": "Przechwycone wyjście terminala",
@@ -13484,7 +13497,7 @@
   "297f415036fbc412": "Historia",
   "855b6c45ebf3832f": "Nie udało się wczytać planu",
   "02794d666b643986": "Działanie nie powiodło się. Sprawdź bieżący stan zespołu.",
-  "ec4e1ef67b0afd6c": "Teamlead",
+  "421f2cb32573dd66": "TeamLead",
   "b4bcb4293ca19313": "Nie udało się zsynchronizować zespołu",
   "8f761dd2e82d6d3d": "Synchronizacja…",
   "8ae1de0ed96b6231": "Oczekiwanie na plan",
@@ -19555,7 +19568,14 @@
   "6bf1a44aeca7a170": ["Zatwierdź polecenie ", ["kind"]],
   "abd17e2b01d8e8db": [
     "Projekt konfiguruje wątki worktree w pliku ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " własnymi poleceniami. Działają one na maszynie tego środowiska z Twoimi uprawnieniami i wyłącznie po zatwierdzeniu tutaj: polecenie, którego tekst się zmieni, wymaga ponownego zatwierdzenia."
   ],
   "8e73b883d41d4102": "Wył.",
@@ -25495,9 +25515,6 @@
   "25ac09f15f100664": "Wysyłane jako lider Teamlead",
   "ebeab72a64e8fdf3": "Ten folder nie jest repozytorium Git, więc workery lidera nie mogą pracować w osobnych worktree.",
   "9e6ef2f9e38157a9": "Lider planuje z tobą pracę i wykonuje zadania w wątkach workerów. Model, bazowy checkout i uprawnienia poniżej dotyczą lidera.",
-  "2f563f7371656783": "Lider Teamlead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
-  "3ae47b7dffcb32b8": "Lider Teamlead",
-  "39d2c401782cb142": "Teamlead",
   "4b155ec368397cd9": "Implementacja",
   "c88e416e195a76ea": "Badania",
   "80eea8bf570080ab": "Przegląd",

@@ -605,7 +605,7 @@ export const make = Effect.gen(function* () {
                 operation: "publishRepository",
                 provider: input.provider,
                 detail:
-                  "Teamlead cannot publish a new repository. Use an authorized push to an existing origin ref.",
+                  "TeamLead cannot publish a new repository. Use an authorized push to an existing origin ref.",
                 cause,
               }),
           ),

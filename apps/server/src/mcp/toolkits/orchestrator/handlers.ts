@@ -33,7 +33,7 @@ const UNMATCHED_WAIT_CODES = {
 
 const leadContext = Effect.gen(function* () {
   const { scope: callerScope, caller } = yield* readCaller();
-  const scope = yield* McpInvocationContext.requireThreadScope(callerScope, "Teamlead");
+  const scope = yield* McpInvocationContext.requireThreadScope(callerScope, "TeamLead");
   if (
     caller?.teamleadRole !== "lead" ||
     scope.client ||
@@ -42,7 +42,7 @@ const leadContext = Effect.gen(function* () {
   )
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: "An active Teamlead lead is required.",
+      message: "An active TeamLead lead is required.",
     });
   return {
     execution: yield* TeamleadExecution.TeamleadExecution,

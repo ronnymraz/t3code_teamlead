@@ -8392,9 +8392,19 @@
   "98afc858aabb8604": "Körs när en tråds worktree tas bort",
   "7e8476e7306acabe": "Låta det här projektet köra sina worktree-kommandon?",
   "fb0d5b59b6ff8d23": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " förbereder worktree-trådar med egna kommandon från ",
-    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
     ". De körs på den här miljöns dator med dina behörigheter, utanför alla agentsandlådor. Du får frågan igen varje gång deras text ändras."
   ],
   "46807acd02a4ff72": "Godkänn och fortsätt",
@@ -9452,7 +9462,7 @@
   "5ccdfad88d67abce": "Trådens sökväg",
   "e250dd3ecc9f364a": ["Öppna överordnad tråd: ", ["title"]],
   "8db02b98d4297404": ["Trådåtgärder för ", ["title"]],
-  "29e4bbcd76aa6384": "Öppna Teamlead",
+  "6180ca2d4251cb0e": "Öppna TeamLead",
   "6776c8c65bce6d94": [
     "Ny tråd i ",
     {
@@ -10373,6 +10383,9 @@
   "bfec903268f98568": "misslyckad",
   "f89100d54ae622a7": "avbruten",
   "80c1884a08d542b2": "avbruten",
+  "a520d2aeb4737f3f": "TeamLead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
+  "7bde58ccb12946d1": "TeamLead-lead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Terminalutdrag, ", ["label"]],
   "f983c86e40757526": ["Rad ", ["lineStart"]],
   "5ab46cb99970414f": "Inspelad terminalutdata",
@@ -12347,7 +12360,7 @@
   "297f415036fbc412": "Historik",
   "855b6c45ebf3832f": "Kunde inte läsa in planen",
   "02794d666b643986": "Åtgärden misslyckades. Kontrollera teamets aktuella status.",
-  "ec4e1ef67b0afd6c": "Teamlead",
+  "421f2cb32573dd66": "TeamLead",
   "b4bcb4293ca19313": "Kunde inte synkronisera teamet",
   "8f761dd2e82d6d3d": "Synkroniserar…",
   "8ae1de0ed96b6231": "Väntar på en plan",
@@ -18000,7 +18013,14 @@
   "6bf1a44aeca7a170": ["Godkänn kommandot ", ["kind"]],
   "abd17e2b01d8e8db": [
     "Projektets ",
-    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
     " förbereder worktree-trådar med egna kommandon. De körs på den här miljöns dator med dina behörigheter, och bara så som de godkänts här: ett kommando vars text ändras behöver godkännas igen."
   ],
   "8e73b883d41d4102": "Av",
@@ -23641,9 +23661,6 @@
   "25ac09f15f100664": "Skickas som Teamlead-lead",
   "ebeab72a64e8fdf3": "Den här mappen är inte ett Git-repository, så leadens workers kan inte arbeta i separata worktrees.",
   "9e6ef2f9e38157a9": "Leaden planerar arbetet med dig och kör uppgifter i worker-trådar. Modellen, bas-checkouten och behörigheterna nedan gäller för leaden.",
-  "2f563f7371656783": "Teamlead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
-  "3ae47b7dffcb32b8": "Teamlead-lead",
-  "39d2c401782cb142": "Teamlead",
   "4b155ec368397cd9": "Implementering",
   "c88e416e195a76ea": "Efterforskning",
   "80eea8bf570080ab": "Granskning",

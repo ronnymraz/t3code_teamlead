@@ -103,7 +103,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const TeamleadProposeTool = Tool.make("teamlead_propose", {
   description:
-    "Teamlead only. Submit a local plan for human Approve and start. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
+    "TeamLead only. Submit a local plan for human Approve and start. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -114,7 +114,7 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
   failureMode: "return",
   dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
 })
-  .annotate(Tool.Title, "Propose Teamlead plan")
+  .annotate(Tool.Title, "Propose TeamLead plan")
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -127,7 +127,7 @@ const TeamleadStatusTool = Tool.make("teamlead_status", {
   failureMode: "return",
   dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
 })
-  .annotate(Tool.Title, "Read Teamlead status")
+  .annotate(Tool.Title, "Read TeamLead status")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
@@ -163,13 +163,13 @@ const TeamleadActionTool = Tool.make("teamlead_action", {
   failureMode: "return",
   dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
 })
-  .annotate(Tool.Title, "Record Teamlead action")
+  .annotate(Tool.Title, "Record TeamLead action")
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Unavailable to Teamlead leads. Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Unavailable to TeamLead leads. Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,

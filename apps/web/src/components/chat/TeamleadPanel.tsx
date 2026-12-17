@@ -794,7 +794,7 @@ export function TeamleadPanel({
   return (
     <Panel value={{ leads, scope, openChild, revision: state.requiredRevision, disabled, submit }}>
       <section
-        aria-label={gt`Teamlead`}
+        aria-label={gt`TeamLead`}
         className="min-w-0 space-y-2 border-b border-border/60 p-2 text-xs leading-relaxed wrap-anywhere"
       >
         {disabled && (
