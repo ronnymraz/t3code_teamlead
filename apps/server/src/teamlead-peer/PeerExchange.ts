@@ -46,6 +46,20 @@ export const decodePeerCommand = (input: unknown) =>
 const fail = (code: PeerExchangeError["code"], message: string) =>
   new PeerExchangeError({ code, message });
 
+/**
+ * A full attempt record also satisfies `TeamleadAttemptRef`. Keep only its identity, so status or
+ * approval changes never alter an exchange's id or stored addresses.
+ */
+const attemptRef = ({
+  planVersion,
+  taskId,
+  attemptId,
+}: TeamleadAttemptRef): TeamleadAttemptRef => ({
+  planVersion,
+  taskId,
+  attemptId,
+});
+
 const sameAttempt = (a: TeamleadAttemptRef, b: TeamleadAttemptRef) =>
   a.planVersion === b.planVersion && a.taskId === b.taskId && a.attemptId === b.attemptId;
 
@@ -62,7 +76,7 @@ export function isLiveAttempt(session: TeamleadSession, ref: TeamleadAttemptRef)
   );
 }
 
-export const deriveExchangeId = (
+const deriveExchangeId = (
   scope: TeamleadScope,
   from: TeamleadAttemptRef,
   to: TeamleadAttemptRef,
@@ -112,22 +126,23 @@ export function applyPeerCommand(
 
   if (command._tag === "request") {
     if (actor._tag !== "peer") return fail("forbidden", "Only a worker attempt sends requests.");
-    const from = actor.attempt;
-    const exchangeId = deriveExchangeId(state.scope, from, command.to, command.key);
+    const from = attemptRef(actor.attempt);
+    const to = attemptRef(command.to);
+    const exchangeId = deriveExchangeId(state.scope, from, to, command.key);
     const existing = state.exchanges.find((e) => e.exchangeId === exchangeId);
     if (existing) {
       return sameAttempt(existing.from, from) &&
-        sameAttempt(existing.to, command.to) &&
+        sameAttempt(existing.to, to) &&
         existing.key === command.key &&
         existing.text === command.text &&
         existing.supersedes === (command.supersedes ?? null)
         ? outcome(state, existing, true)
         : fail("key-conflict", "This key was already used for a different request.");
     }
-    if (!isLiveAttempt(session, command.to)) {
+    if (!isLiveAttempt(session, to)) {
       return fail("stale-attempt", "The addressed attempt is no longer current.");
     }
-    if (from.taskId === command.to.taskId) {
+    if (from.taskId === to.taskId) {
       return fail("invalid-transition", "A task cannot send a request to itself.");
     }
     const prior =
@@ -136,7 +151,7 @@ export function applyPeerCommand(
         : (state.exchanges.find((e) => e.exchangeId === command.supersedes) ?? null);
     if (command.supersedes !== undefined) {
       if (!prior) return fail("not-found", "The superseded request does not exist.");
-      if (!sameAttempt(prior.from, from) || !sameAttempt(prior.to, command.to)) {
+      if (!sameAttempt(prior.from, from) || !sameAttempt(prior.to, to)) {
         return fail(
           "forbidden",
           "A request supersedes only the sender's own request to the same attempt.",
@@ -156,7 +171,7 @@ export function applyPeerCommand(
       exchangeId,
       seq: state.nextSeq,
       from,
-      to: command.to,
+      to,
       key: command.key,
       text: command.text,
       supersedes: prior?.exchangeId ?? null,

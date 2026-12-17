@@ -8,6 +8,7 @@ import {
   PeerActor,
   PeerExchangeCommand,
   PeerExchangeError,
+  PeerExchangeKey,
   PeerExchangeState,
 } from "../../../../packages/contracts/src/teamleadPeer.ts";
 import {
@@ -27,6 +28,7 @@ const decodeSession = Schema.decodeSync(TeamleadSession);
 const decodeRef = Schema.decodeSync(TeamleadAttemptRef);
 const decodeCommand = Schema.decodeSync(PeerExchangeCommand);
 const decodeActor = Schema.decodeSync(PeerActor);
+const decodeKey = Schema.decodeSync(PeerExchangeKey);
 const isPeerError = Schema.is(PeerExchangeError);
 const StateJson = Schema.fromJsonString(PeerExchangeState);
 
@@ -117,6 +119,50 @@ describe("peer exchange identity and deduplication", () => {
       "key-conflict",
     );
     assert.lengthOf(asked.state.exchanges, 1);
+  });
+
+  it("keys a request on attempt identity, so a replay after an approval change or restart is not delivered again", () => {
+    const current = (s: TeamleadSession, taskId: string) => {
+      const record = s.tasks.find((t) => t.taskId === taskId)?.currentAttempt;
+      if (!record) return assert.fail(`no current attempt for ${taskId}`);
+      return record;
+    };
+    const awaiting = decodeSession({
+      ...live,
+      tasks: live.tasks.map((t) =>
+        t.taskId === "a"
+          ? {
+              ...t,
+              currentAttempt: attempt("a", "a1", {
+                pendingApproval: { requestId: "req", kind: "command", runId: "run" },
+              }),
+            }
+          : t,
+      ),
+    });
+    const send = (s: TeamleadSession, state: PeerExchangeState) =>
+      applyPeerCommand(
+        state,
+        s,
+        { _tag: "peer", attempt: current(s, "a") },
+        {
+          _tag: "request",
+          to: current(s, "b"),
+          key: decodeKey("k1"),
+          text: "Which schema?",
+        },
+      );
+    const first = ok(send(live, empty));
+    assert.deepStrictEqual(first.exchange.from, ref("a", "a1"));
+    assert.deepStrictEqual(first.exchange.to, ref("b", "a1"));
+    for (const replayed of [
+      send(awaiting, first.state),
+      send(live, save(first.state)),
+      run(save(first.state), peer("a", "a1"), request("b", "k1")),
+    ]) {
+      assert.isTrue(ok(replayed).replayed);
+      assert.lengthOf(pendingDeliveries(ok(replayed).state), 1);
+    }
   });
 
   it("scopes identity to the sending and receiving attempt", () => {
