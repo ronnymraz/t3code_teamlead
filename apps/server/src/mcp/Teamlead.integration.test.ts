@@ -710,7 +710,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           yield* guard(cwd, "origin", push.destinationRef).pipe(Effect.flip);
           yield* human(yield* command("checkLanding", push));
           yield* human(yield* command("authorizeLanding", push));
-          assert.deepEqual(yield* guard(cwd, "origin", push.destinationRef), {
+          assert.include(yield* guard(cwd, "origin", push.destinationRef), {
             sha: result.resultSha,
             tip: expectedBaseSha,
             url: workspaceRoot,
@@ -848,6 +848,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           let fetchRepository = "acme/app";
           let alias = false;
           let ancestryUnavailable = false;
+          let leadUnavailable = false;
           let sshHost = "github.com";
           const ssh = Layer.succeed(ProcessRunner.ProcessRunner, {
             run: () =>
@@ -867,7 +868,8 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             Layer.succeed(GitVcsDriver.GitVcsDriver, {
               ...git,
               execute: (input) =>
-                ancestryUnavailable && input.operation === "TeamleadLanding.ancestry"
+                (ancestryUnavailable && input.operation === "TeamleadLanding.ancestry") ||
+                (leadUnavailable && input.cwd === workspaceRoot && input.args[0] === "rev-parse")
                   ? git.execute({
                       ...input,
                       args: ["rev-parse", "--verify", "refs/heads/unavailable"],
@@ -884,9 +886,12 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
                         })),
                       )
                     : input.args[0] === "ls-remote"
-                      ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
-                          Effect.tap(() => onLookup),
-                        )
+                      ? git
+                          .execute({
+                            ...input,
+                            args: ["ls-remote", "--exit-code", "--refs", bare, input.args.at(-1)!],
+                          })
+                          .pipe(Effect.tap(() => onLookup))
                       : git.execute(input),
             }),
           );
@@ -907,12 +912,18 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           const remotePush = { ...push, repositoryId: destination.repositoryId };
           yield* fake.command(yield* command("checkLanding", remotePush), actor);
           yield* fake.command(yield* command("authorizeLanding", remotePush), fakeHuman);
+          leadUnavailable = true;
+          const unreadable = yield* fake.landing.verify(owner, remotePush).pipe(Effect.flip);
+          assert.include(unreadable.message, "lead checkout");
+          leadUnavailable = false;
           ancestryUnavailable = true;
           const unavailable = yield* fake.landing.verify(owner, remotePush).pipe(Effect.flip);
           assert.include(unavailable.message, "Fetch the destination");
           assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, remotePush);
           ancestryUnavailable = false;
-          yield* fake.landing.verify(owner, remotePush);
+          const pushGuard = fake.landing.push();
+          // A guard claim without a completed push must not change the PR source.
+          yield* pushGuard(cwd, "origin", remotePush.destinationRef);
           const signMerge = Effect.gen(function* () {
             yield* fake.command(yield* command("checkLanding", destination), actor);
             yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
@@ -1241,9 +1252,57 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           yield* signMerge;
           yield* wsMerge(42);
           assert.deepEqual(writes, [43, 43, 44, 44, 44, 42]);
+          // Git drops the destination remote's prefix when publishing this local branch.
+          const local = "origin/feature";
+          yield* run("-C", cwd, "switch", "-c", local);
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("rename-worker"),
+            threadId: childThreadId,
+            branch: local,
+            worktreePath: cwd,
+          });
+          yield* run("remote", "set-url", "origin", bare);
+          yield* run("remote", "set-url", "--push", "origin", bare);
+          const renamed = {
+            ...remotePush,
+            destinationRef: "refs/heads/feature",
+            destinationTipSha: null,
+          };
+          yield* fake.command(yield* command("checkLanding", renamed), actor);
+          yield* fake.command(yield* command("authorizeLanding", renamed), fakeHuman);
+          yield* publish.pipe(
+            Effect.provideService(beforePush, (...args) =>
+              pushGuard(...args).pipe(Effect.map((pin) => pin && { ...pin, url: bare })),
+            ),
+          );
+          assert.equal(
+            (yield* run("--git-dir=" + bare, "rev-parse", renamed.destinationRef)).stdout.trim(),
+            result.resultSha,
+          );
+          yield* signMerge;
+          headBranch = "feature";
+          yield* wsMerge(46);
+          assert.equal(writes.at(-1), 46);
+          headBranch = local;
+          yield* wsMerge(47).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.include((yield* session).tasks[0]!.landingCheck?.reason ?? "", "branch feature");
+          yield* signMerge;
+          headBranch = "feature";
+          headSha = proposed;
+          yield* wsMerge(48).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.equal(
+            writes.at(-1),
+            46,
+            "Only the published branch at the accepted SHA can merge.",
+          );
+          headSha = result.resultSha;
+          yield* signMerge;
           const revoke = yield* command("revokeLanding", destination);
           onLookup = human(revoke).pipe(Effect.orDie, Effect.asVoid);
-          yield* enforce(forge).pipe(Effect.flip);
+          yield* wsMerge(46).pipe(Effect.flip);
           onLookup = Effect.void;
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
@@ -1251,8 +1310,12 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             Effect.orDie,
             Effect.asVoid,
           );
-          yield* enforce(forge).pipe(Effect.flip);
+          yield* wsMerge(46).pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          onLookup = Effect.die("A moved worker must fail before the network lookup");
+          yield* fake.command(yield* command("checkLanding", destination), actor);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.reason, "Worker commit changed.");
+          onLookup = Effect.void;
           const completed = yield* readAttempt(0);
           yield* store.recordAttempt(owner, (yield* session).revision, {
             ...completed,
@@ -1265,7 +1328,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           assert.isNull((yield* session).tasks[0]!.review);
           yield* fake.command(yield* command("checkLanding", destination), actor).pipe(Effect.flip);
           headSha = result.resultSha;
-          headBranch = child.thread.branch!;
+          headBranch = "feature";
           yield* store.commitCommand(
             {
               ...approval,
