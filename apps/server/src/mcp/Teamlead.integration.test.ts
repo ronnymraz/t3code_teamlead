@@ -357,6 +357,7 @@ it.live.each([
           {
             taskId: task.taskId,
             planVersion: 1,
+            baseSha: base,
             attemptId,
             delegationId,
             child: null,
@@ -1339,6 +1340,25 @@ it.live.each([
             };
           });
           const human = rpc("administrative-bootstrap");
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("propose-v2"),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "propose", plan: { ...plan, version: 2 } },
+            },
+            actor,
+          );
+          yield* human({
+            ...approval,
+            commandId: CommandId.make("approve-v2"),
+            expectedRevision: (yield* session).revision,
+            action: { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: expectedBaseSha },
+          });
+          assert.equal((yield* session).planVersion, 2);
+          assert.deepEqual((yield* session).tasks[0]?.acceptedResult, result);
+          yield* human(yield* command("checkLanding"));
+          assert.equal((yield* session).tasks[0]?.landingCheck?.status, "ready");
           const check = execution.landing.verify(owner, target);
           yield* run("-C", cwd, "config", "status.showUntrackedFiles", "no");
           yield* fs.writeFileString(`${cwd}/unreviewed`, "local work");
@@ -2024,17 +2044,12 @@ it.live.each([
           yield* fake.command(yield* command("checkLanding", destination), actor).pipe(Effect.flip);
           headSha = result.resultSha;
           headBranch = "feature";
-          yield* store.commitCommand(
-            {
-              ...approval,
-              commandId: CommandId.make("new-plan"),
-              expectedRevision: (yield* session).revision,
-              action: { _tag: "propose", plan: { ...plan, version: 2 } },
-            },
-            actor,
+          yield* wsMerge(45).pipe(Effect.flip);
+          assert.notEqual(
+            writes.at(-1),
+            45,
+            "The earlier plan's current attempt still protects its branch.",
           );
-          yield* wsMerge(45);
-          assert.equal(writes.at(-1), 45, "A previous plan does not reserve the branch name.");
           return;
         }
         // Simulate shutdown after the acceptance commit and before scheduling the dependent.

@@ -123,7 +123,7 @@ const make = Effect.gen(function* () {
     if (!row) return null;
     const state = yield* decodeSession(row.state_json);
     const rows = yield* sql<{ attempt_json: string }>`SELECT attempt_json FROM teamlead_attempts
-      WHERE ${owned(scope)} AND plan_version = ${state.planVersion} AND is_current = 1`;
+      WHERE ${owned(scope)} AND is_current = 1`;
     const attempts = new Map<string, TeamleadAttempt>();
     for (const row of rows) {
       const attempt = yield* decodeAttempt(row.attempt_json);
@@ -235,7 +235,7 @@ const make = Effect.gen(function* () {
       attempt_json: string;
       cancel_requested: number;
     }>`
-      SELECT lead_id,attempt_json,cancel_requested FROM teamlead_attempts WHERE environment_id = ${environmentId} AND active = 1`;
+      SELECT lead_id,attempt_json,cancel_requested FROM teamlead_attempts WHERE environment_id = ${environmentId} AND active = 1 AND is_current = 1`;
     return yield* Effect.forEach(
       rows,
       Effect.fnUntraced(function* (row) {
@@ -305,7 +305,7 @@ const make = Effect.gen(function* () {
     return session;
   });
   const requirePlan = Effect.fn("TeamleadProjectionStore.requirePlan")(function* (
-    session: TeamleadSession | null,
+    session: TeamleadPlanInput | null,
   ) {
     const plan = session && (yield* getPlan(session));
     if (!plan)
@@ -369,8 +369,26 @@ const make = Effect.gen(function* () {
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
-    const plan = action._tag === "propose" ? action.plan : yield* requirePlan(previous);
-    const session = projectCommand(previous, command, plan, actor);
+    if (action._tag === "propose") {
+      const [row] = yield* sql<{ latest: number }>`SELECT coalesce(max(version),0) AS latest
+        FROM teamlead_plans WHERE ${owned(scope)}`;
+      if (action.plan.version <= row!.latest)
+        return yield* new TeamleadError({
+          code: "invalid-transition",
+          message: "Propose a version newer than all previous proposals.",
+        });
+    }
+    const currentPlan =
+      action._tag === "propose" && !previous?.startApproval
+        ? action.plan
+        : yield* requirePlan(previous);
+    const plan =
+      action._tag === "propose"
+        ? action.plan
+        : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
+          ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
+          : currentPlan;
+    const session = projectCommand(previous, command, plan, actor, currentPlan);
     if (isTeamleadError(session)) return yield* session;
     switch (action._tag) {
       case "propose": {
@@ -402,7 +420,7 @@ const make = Effect.gen(function* () {
     }
     const revision = yield* save(
       session,
-      plan,
+      session.planVersion === plan.version ? plan : currentPlan,
       {
         _tag: "command",
         commandId,
@@ -493,7 +511,7 @@ const make = Effect.gen(function* () {
       WHERE ${owned(scope)} AND revision = ${requestRevision} AND revision = (
         SELECT landing_request_revision FROM teamlead_attempts
         WHERE ${owned(scope)} AND attempt_id = ${check.target.result.attemptId}
-          AND plan_version = ${previous.planVersion} AND is_current = 1
+          AND plan_version = ${check.target.result.planVersion} AND is_current = 1
       )`;
     const change = request && (yield* decodeEntry(request.entry_json)).change;
     if (

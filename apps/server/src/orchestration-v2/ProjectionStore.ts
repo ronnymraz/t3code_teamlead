@@ -7915,7 +7915,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         yield* sql`SELECT 1 FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
         JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
-          AND a.plan_version=s.plan_version AND a.is_current=1 AND a.active=0
+          AND a.is_current=1 AND a.active=0
         WHERE s.lead_id=${parent}
           AND s.halted=0 AND a.user_controlled=0
           AND json_extract(t.value, '$.reviewGate.reviewer.control') IS NOT 'user'
@@ -8804,7 +8804,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         SELECT s.halted, a.user_controlled, a.delegation_id, json_extract(q.value,'$.requestId') AS reserved
         FROM teamlead_sessions s
         LEFT JOIN teamlead_attempts a ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
-          AND s.plan_version=a.plan_version AND a.is_current=1
+          AND a.is_current=1
         LEFT JOIN json_each(a.attempt_json,'$.questions') q ON json_extract(q.value,'$.ownership')='human-reserved'
           AND json_extract(q.value,'$.status')='pending'
         WHERE s.lead_id=${leadId}
@@ -8812,7 +8812,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         SELECT s.halted, 1, json_extract(t.value, '$.reviewGate.reviewer.delegationId'), NULL
         FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
         JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
-          AND a.plan_version=s.plan_version AND a.is_current=1
+          AND a.is_current=1
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
         WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL
           AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`.pipe(

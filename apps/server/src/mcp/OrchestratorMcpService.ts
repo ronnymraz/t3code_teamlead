@@ -1,6 +1,7 @@
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { startSha } from "../orchestration-v2/TeamleadProjection.ts";
 import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
@@ -3013,7 +3014,8 @@ const make = Effect.gen(function* () {
         return { ...attempt, status: "failed", workState: "result_available" };
       }
       const prepared = yield* Effect.gen(function* () {
-        const { parent, cwd, project, base, run, parentNodeId } = checkout.success;
+        const { parent, cwd, project, run, parentNodeId } = checkout.success;
+        const base = startSha(attempt) ?? checkout.success.base;
         const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
         const target = yield* workerTarget(parent, cwd, providers, task, review?.driver).pipe(
           Effect.mapError(
@@ -3136,7 +3138,8 @@ const make = Effect.gen(function* () {
     if (
       preparation?.type !== "worktree" ||
       !preparation.verifyBaseCommit ||
-      preparation.baseRef?.toLowerCase() !== (review?.resultSha ?? plan.baseSha) ||
+      preparation.baseRef?.toLowerCase() !==
+        (review?.resultSha ?? startSha(attempt) ?? plan.baseSha) ||
       (review &&
         (child.thread.runtimeMode !== "approval-required" ||
           delegated.driver !== teamleadReviewerFor(review.driver)?.driver ||

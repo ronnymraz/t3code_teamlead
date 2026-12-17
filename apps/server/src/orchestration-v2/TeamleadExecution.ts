@@ -38,6 +38,7 @@ import {
   accepted,
   controlError,
   occupied,
+  permits,
   reviewing,
   reviewBlockReason,
   reviewTarget,
@@ -188,6 +189,7 @@ const make = Effect.gen(function* () {
       revision = yield* store.reserveLaunch(scope, revision, {
         taskId: task.taskId,
         planVersion: plan.version,
+        baseSha: plan.baseSha,
         attemptId,
         delegationId: IdAllocator.derive.delegatedTaskNode({
           commandId: workerCommandId(attemptId),
@@ -355,6 +357,7 @@ const make = Effect.gen(function* () {
       const reviewer: TeamleadAttempt = gate.reviewer ?? {
         taskId: row.taskId,
         planVersion: plan.version,
+        baseSha: attempt.baseSha ?? plan.baseSha,
         attemptId: id,
         delegationId: IdAllocator.derive.delegatedTaskNode({ commandId }),
         child: null,
@@ -596,7 +599,7 @@ const make = Effect.gen(function* () {
         SELECT a.cancel_requested, s.halted OR a.user_controlled AS held
         FROM teamlead_attempts a JOIN teamlead_sessions s USING(environment_id, lead_id)
         WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId}
-          AND a.attempt_id=${attempt.attemptId} AND s.plan_version=a.plan_version
+          AND a.attempt_id=${attempt.attemptId}
           AND a.active=1 AND a.is_current=1`.pipe(Effect.map((rows) => rows[0]));
       const canLaunch = boundary(
         permission.pipe(Effect.map((row) => !!row && !row.cancel_requested && !row.held)),
@@ -719,33 +722,7 @@ const make = Effect.gen(function* () {
     function* (input: TeamleadCommand, actor: TeamleadActor) {
       const { scope, action } = input;
       const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
-      const human = actor.kind === "user";
-      const allowed =
-        action._tag === "propose"
-          ? lead
-          : action._tag === "review"
-            ? human ||
-              (lead && action.review.verdict !== "approved" && !action.review.reviewerDelegationId)
-            : ["accept", "decide", "checkLanding"].includes(action._tag)
-              ? human || lead
-              : human &&
-                [
-                  "takeControl",
-                  "releaseControl",
-                  "halt",
-                  "resume",
-                  "approveAndStart",
-                  "acceptWithoutReview",
-                  "attachReviewer",
-                  "revokeReviewer",
-                  "retry",
-                  "cancel",
-                  "reserveQuestion",
-                  "releaseQuestion",
-                  "authorizeLanding",
-                  "revokeLanding",
-                ].includes(action._tag);
-      if (scope.environmentId !== workers.environmentId || !allowed)
+      if (scope.environmentId !== workers.environmentId || !permits(action, actor, scope))
         return yield* denied("This actor cannot perform that TeamLead action.");
       const releases =
         action._tag === "resume" ||
@@ -783,21 +760,22 @@ const make = Effect.gen(function* () {
       const plan =
         action._tag === "propose"
           ? action.plan
-          : session && (yield* store.getPlan({ scope, planVersion: session.planVersion }));
+          : session &&
+            (yield* store.getPlan({
+              scope,
+              planVersion:
+                action._tag === "approveAndStart"
+                  ? (session.proposedPlanVersion ?? session.planVersion)
+                  : session.planVersion,
+            }));
       if (!plan) return yield* invalid("No proposed plan.");
       if (
         action._tag === "approveAndStart" &&
-        (session?.startApproval ||
+        ((session?.startApproval && plan.version <= session.planVersion) ||
           action.planVersion !== plan.version ||
           action.confirmedBaseSha !== plan.baseSha)
       ) {
         return yield* invalid("Approve the current proposal and its exact base once.");
-      }
-      if (
-        action._tag === "propose" &&
-        (plan.version <= (session?.planVersion ?? 0) || session?.tasks.some(occupied))
-      ) {
-        return yield* invalid("Propose a newer plan after active workers settle.");
       }
       if (action._tag === "retry" && !session?.startApproval)
         return yield* invalid("No approved plan.");

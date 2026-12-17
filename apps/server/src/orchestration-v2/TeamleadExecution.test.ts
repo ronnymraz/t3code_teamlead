@@ -1140,8 +1140,7 @@ const ref = ({ planVersion, taskId, attemptId }: TeamleadAttempt) => ({
   attemptId,
 });
 
-// Defect: a plan revision is the lead's only route to an independent reviewer, and it drops every settled attempt, review and acceptance.
-it.effect.fails("keeps settled results when the lead revises the plan to add a reviewer", () =>
+it.effect("keeps settled results when the lead revises the plan to add a reviewer", () =>
   withExecution(
     settle(() => "completed"),
     Effect.gen(function* () {
@@ -1213,7 +1212,16 @@ it.effect.fails("keeps settled results when the lead revises the plan to add a r
           ],
         }),
       });
-      const revised = (yield* read).tasks;
+      const pending = yield* read;
+      assert.equal(pending.proposedPlanVersion, 2);
+      assert.equal(pending.startApproval?.planVersion, 1);
+      assert.deepEqual(pending.tasks, settled);
+      yield* send({ ...start.action, planVersion: 2 }, human);
+      const current = yield* read;
+      assert.equal(current.startApproval?.planVersion, 2);
+      assert.isUndefined(current.proposedPlanVersion);
+      const revised = current.tasks;
+      assert.equal(revised[2]?.currentAttempt?.planVersion, 2);
       for (const task of settled) {
         assert.deepEqual(
           revised.find((t) => t.taskId === task.taskId),

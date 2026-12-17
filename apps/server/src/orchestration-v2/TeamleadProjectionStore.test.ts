@@ -69,6 +69,7 @@ const proposal = command(0, { _tag: "propose", plan });
 const approval = command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha });
 const queued = Schema.decodeSync(TeamleadAttempt)({
   planVersion: 1,
+  baseSha,
   taskId: "first",
   attemptId: "one",
   delegationId: "delegate",
@@ -511,7 +512,8 @@ it.effect(
         command(15, { _tag: "propose", plan: { ...plan, version: 2 } }),
         actor,
       );
-      assert.isNull((yield* store.getSession(scope))?.startApproval);
+      assert.equal((yield* store.getSession(scope))?.startApproval?.planVersion, 1);
+      assert.equal((yield* store.getSession(scope))?.proposedPlanVersion, 2);
       assert.deepStrictEqual(yield* store.getPlan({ scope, planVersion: 1 }), plan);
       assert.strictEqual((yield* store.getAttempt(scope, ref))?.resultSha, result.resultSha);
     }).pipe(Effect.provide(memory)),
@@ -580,6 +582,128 @@ it.effect("does not write an unchanged observation or allow it to bypass the rev
   }).pipe(Effect.provide(memory)),
 );
 
+it.effect("keeps v1 workers running while v2 waits and after approval changes the base", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    yield* store.reserveLaunch(scope, 2, queued);
+    const next = { ...plan, version: 2, baseSha: "d".repeat(40), tasks: plan.tasks.toReversed() };
+    yield* store.commitCommand(command(3, { _tag: "propose", plan: next }), actor);
+    yield* store.recordAttempt(scope, 4, running);
+    const pending = (yield* store.getSession(scope))!;
+    assert.equal(pending.planVersion, 1);
+    assert.deepEqual(pending.tasks[0]?.currentAttempt, running);
+    yield* store.commitCommand(
+      command(5, { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: next.baseSha }),
+      actor,
+    );
+    yield* Effect.flip(
+      store.recordAttempt(scope, 6, {
+        ...done,
+        baseSha: next.baseSha,
+        actualBaseSha: next.baseSha,
+      }),
+    );
+    yield* store.recordAttempt(scope, 6, done);
+    const revised = (yield* store.getSession(scope))!;
+    assert.equal(revised.planVersion, 2);
+    assert.deepEqual(revised.tasks.at(-1)?.currentAttempt, done);
+  }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "refuses dropped or frozen tasks and revalidates changed, stale and declined proposals",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      yield* store.reserveLaunch(scope, 2, queued);
+      const [first, second, third] = plan.tasks;
+      const propose = (revision: number, version: number, tasks = plan.tasks) =>
+        store.commitCommand(
+          command(revision, { _tag: "propose", plan: { ...plan, version, tasks } }),
+          actor,
+        );
+      const approve = (revision: number, planVersion: number) =>
+        store.commitCommand(
+          command(revision, { _tag: "approveAndStart", planVersion, confirmedBaseSha: baseSha }),
+          actor,
+        );
+      yield* Effect.flip(propose(3, 2, [third!]));
+      yield* Effect.flip(propose(3, 2, [{ ...first!, brief: "Edited" }, second!, third!]));
+      yield* propose(3, 2, [first!, second!, { ...third!, title: "Different" }]);
+      yield* store.recordAttempt(scope, 4, done);
+      yield* store.reserveLaunch(scope, 5, {
+        ...queued,
+        taskId: third!.taskId,
+        attemptId: TeamleadAttemptId.make("third"),
+        delegationId: NodeId.make("third"),
+      });
+      yield* Effect.flip(approve(6, 2));
+      yield* propose(6, 3);
+      yield* Effect.flip(approve(7, 2));
+      const decline = command(7, { _tag: "declineProposal", planVersion: 3 });
+      yield* Effect.flip(store.commitCommand(decline, { kind: "agent", id: scope.leadThreadId }));
+      yield* store.commitCommand(decline, actor);
+      yield* Effect.flip(approve(8, 3));
+      yield* Effect.flip(propose(8, 3));
+      assert.isUndefined((yield* store.getSession(scope))?.proposedPlanVersion);
+      yield* propose(8, 4);
+      yield* approve(9, 4);
+      assert.deepEqual((yield* store.getSession(scope))?.tasks[0]?.currentAttempt, done);
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "counts rejection once per attempt across review changes, revisions and retries at the same SHA",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      yield* store.reserveLaunch(scope, 2, queued);
+      yield* store.recordAttempt(scope, 3, done);
+      for (const [i, verdict] of (
+        ["changes-requested", "pending", "changes-requested"] as const
+      ).entries())
+        yield* store.commitCommand(
+          command(4 + i, { _tag: "review", review: { result, verdict } }),
+          actor,
+        );
+      yield* store.commitCommand(
+        command(7, {
+          _tag: "propose",
+          plan: { ...plan, version: 2, tasks: plan.tasks.map((t) => ({ ...t, brief: "Updated" })) },
+        }),
+        actor,
+      );
+      yield* store.commitCommand(
+        command(8, { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: baseSha }),
+        actor,
+      );
+      assert.equal((yield* store.getSession(scope))?.tasks[0]?.rejectionCount, 1);
+      yield* store.commitCommand(command(9, { _tag: "retry", attempt: ref }), actor);
+      const next = {
+        planVersion: 2,
+        attemptId: TeamleadAttemptId.make("again"),
+        delegationId: NodeId.make("again"),
+      };
+      yield* store.reserveLaunch(scope, 10, { ...queued, ...next });
+      yield* store.recordAttempt(scope, 11, {
+        ...done,
+        ...next,
+        child: { ...child, threadId: ThreadId.make("next") },
+      });
+      yield* store.commitCommand(
+        command(12, {
+          _tag: "review",
+          review: {
+            result: { ...result, planVersion: 2, attemptId: next.attemptId },
+            verdict: "changes-requested",
+          },
+        }),
+        actor,
+      );
+      assert.equal((yield* store.getSession(scope))?.tasks[0]?.rejectionCount, 2);
+    }).pipe(Effect.provide(memory)),
+);
+
 it.effect("consumes only the latest landing request for its task across unrelated commits", () =>
   Effect.gen(function* () {
     const store = yield* ready;
@@ -643,8 +767,14 @@ it.effect("consumes only the latest landing request for its task across unrelate
       command(17, { _tag: "propose", plan: { ...plan, version: 2 } }),
       actor,
     );
-    yield* Effect.flip(store.recordLandingCheck(scope, 17, { ...check, target: thirdTarget }));
-    assert.strictEqual((yield* store.getSession(scope))?.revision, 18);
+    yield* store.commitCommand(
+      command(18, { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: baseSha }),
+      actor,
+    );
+    assert.strictEqual(
+      yield* store.recordLandingCheck(scope, 17, { ...check, target: thirdTarget }),
+      20,
+    );
   }).pipe(Effect.provide(memory)),
 );
 
@@ -739,7 +869,13 @@ it.effect(
       yield* store.reserveLaunch(scope, 2, queued);
       assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
       yield* Effect.flip(
-        store.commitCommand(command(3, { _tag: "propose", plan: { ...plan, version: 2 } }), actor),
+        store.commitCommand(
+          command(3, {
+            _tag: "propose",
+            plan: { ...plan, version: 2, tasks: [{ ...tasks[0]!, title: "Changed" }, tasks[1]!] },
+          }),
+          actor,
+        ),
       );
       yield* store.recordAttempt(scope, 3, {
         ...queued,
