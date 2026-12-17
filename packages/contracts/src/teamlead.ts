@@ -27,9 +27,7 @@ export const TeamleadScope = Schema.Struct({
 });
 export type TeamleadScope = typeof TeamleadScope.Type;
 
-export const TeamleadSha = Schema.String.check(
-  Schema.isPattern(/^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/),
-);
+export const TeamleadSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/));
 export type TeamleadSha = typeof TeamleadSha.Type;
 
 const Identifier = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/));
@@ -40,11 +38,16 @@ export type TeamleadAttemptId = typeof TeamleadAttemptId.Type;
 
 const Text = TrimmedNonEmptyString.check(Schema.isMaxLength(16_384));
 const maxTasks = 100;
+export const TEAMLEAD_PLAN_MAX_BYTES = 128 * 1024;
+export const TEAMLEAD_HISTORY_MAX_ROWS = 50;
+export const TEAMLEAD_HISTORY_MAX_BYTES = 256 * 1024;
+const encoder = new TextEncoder();
+const jsonBytes = (value: unknown) => encoder.encode(JSON.stringify(value)).byteLength;
 
 export const TeamleadWorker = Schema.Struct({
   environmentId: EnvironmentId,
   providerInstanceId: ProviderInstanceId,
-  model: TrimmedNonEmptyString,
+  model: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   role: OrchestratorMcpTaskRole,
 });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
@@ -90,8 +93,15 @@ export const TeamleadPlan = Schema.Struct({
     Schema.isMaxLength(maxTasks),
     validDependencies,
   ),
-});
+}).check(
+  Schema.makeFilter((plan) => jsonBytes(plan) <= TEAMLEAD_PLAN_MAX_BYTES, {
+    expected: "a plan within the UTF-8 JSON byte budget",
+  }),
+);
 export type TeamleadPlan = typeof TeamleadPlan.Type;
+
+export const TeamleadPlanInput = Schema.Struct({ scope: TeamleadScope, planVersion: PositiveInt });
+export type TeamleadPlanInput = typeof TeamleadPlanInput.Type;
 
 export const TeamleadAttemptRef = Schema.Struct({
   planVersion: PositiveInt,
@@ -154,7 +164,7 @@ export type TeamleadReview = typeof TeamleadReview.Type;
 export const TeamleadLandingTarget = Schema.Struct({
   result: TeamleadResultRef,
   operation: Schema.Literals(["merge", "cherry-pick", "push"]),
-  repositoryId: TrimmedNonEmptyString,
+  repositoryId: TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),
   destinationRef: GitRefName.check(
     Schema.isPattern(/^refs\/heads\/[^\p{Cc} ~^:?*[\\]+$/u),
     Schema.makeFilter(
@@ -205,32 +215,33 @@ export type TeamleadStartApproval = typeof TeamleadStartApproval.Type;
 export const TeamleadSession = Schema.Struct({
   scope: TeamleadScope,
   revision: PositiveInt,
-  plan: TeamleadPlan,
+  planVersion: PositiveInt,
   startApproval: Schema.NullOr(TeamleadStartApproval),
   tasks: Schema.Array(TeamleadTask).check(Schema.isMaxLength(maxTasks)),
 });
 export type TeamleadSession = typeof TeamleadSession.Type;
+
+const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
+const sharedActions = [
+  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("reserveQuestion", questionTarget),
+  Schema.TaggedStruct("releaseQuestion", questionTarget),
+  Schema.TaggedStruct("review", { review: TeamleadReview }),
+  Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+  Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
+  Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
+  Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
+  Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
+] as const;
 
 // Authentication and eligibility checks belong to the owner. No command supplies its actor.
 export const TeamleadCommand = Schema.Struct({
   scope: TeamleadScope,
   commandId: CommandId,
   expectedRevision: NonNegativeInt,
-  action: Schema.Union([
-    Schema.TaggedStruct("propose", { plan: TeamleadPlan }),
-    Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
-    Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
-    Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
-    Schema.TaggedStruct("reserveQuestion", {
-      attempt: TeamleadAttemptRef,
-      question: TeamleadQuestionRef,
-    }),
-    Schema.TaggedStruct("review", { review: TeamleadReview }),
-    Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
-    Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
-    Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
-    Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
-  ]),
+  action: Schema.Union([Schema.TaggedStruct("propose", { plan: TeamleadPlan }), ...sharedActions]),
 });
 export type TeamleadCommand = typeof TeamleadCommand.Type;
 
@@ -244,13 +255,13 @@ export type TeamleadReceipt = typeof TeamleadReceipt.Type;
 export const TeamleadHistoryInput = Schema.Struct({
   scope: TeamleadScope,
   beforeRevision: Schema.optionalKey(PositiveInt),
-  limit: PositiveInt.check(Schema.isLessThanOrEqualTo(50)),
+  limit: PositiveInt.check(Schema.isLessThanOrEqualTo(TEAMLEAD_HISTORY_MAX_ROWS)),
 });
 export type TeamleadHistoryInput = typeof TeamleadHistoryInput.Type;
 
 export const TeamleadActor = Schema.Struct({
   kind: OrchestrationV2Actor,
-  id: TrimmedNonEmptyString,
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
 });
 export type TeamleadActor = typeof TeamleadActor.Type;
 
@@ -261,7 +272,10 @@ export const TeamleadHistoryEntry = Schema.Struct({
     Schema.TaggedStruct("command", {
       commandId: CommandId,
       actor: TeamleadActor,
-      action: TeamleadCommand.fields.action,
+      action: Schema.Union([
+        Schema.TaggedStruct("propose", { planVersion: PositiveInt }),
+        ...sharedActions,
+      ]),
     }),
     Schema.TaggedStruct("attempt", { attempt: TeamleadAttempt }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
@@ -271,7 +285,14 @@ export type TeamleadHistoryEntry = typeof TeamleadHistoryEntry.Type;
 
 export const TeamleadHistoryPage = Schema.Struct({
   scope: TeamleadScope,
-  entries: Schema.Array(TeamleadHistoryEntry).check(Schema.isMaxLength(50)),
+  entries: Schema.Array(TeamleadHistoryEntry).check(
+    Schema.isMaxLength(TEAMLEAD_HISTORY_MAX_ROWS),
+    // Page by stored JSON byte lengths before loading rows. A large delegate record must still be reachable alone.
+    Schema.makeFilter(
+      (entries) => entries.length <= 1 || jsonBytes(entries) <= TEAMLEAD_HISTORY_MAX_BYTES,
+      { expected: "history within the UTF-8 JSON byte budget or one oversized entry" },
+    ),
+  ),
   nextBeforeRevision: Schema.NullOr(PositiveInt),
 });
 export type TeamleadHistoryPage = typeof TeamleadHistoryPage.Type;

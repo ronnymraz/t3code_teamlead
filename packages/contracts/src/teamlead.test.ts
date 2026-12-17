@@ -1,7 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import { TeamleadCommand, TeamleadHistoryPage, TeamleadPlan, TeamleadUpdate } from "./index.ts";
+import {
+  TEAMLEAD_HISTORY_MAX_BYTES,
+  TeamleadPlanInput,
+  TeamleadCommand,
+  TeamleadHistoryPage,
+  TeamleadPlan,
+  TeamleadUpdate,
+} from "./index.ts";
 
+const decodePlanInput = Schema.decodeUnknownSync(TeamleadPlanInput);
 const decodeCommand = Schema.decodeUnknownSync(TeamleadCommand);
 const encodeCommand = Schema.encodeSync(TeamleadCommand);
 const encodeHistoryPage = Schema.encodeSync(TeamleadHistoryPage);
@@ -59,12 +67,17 @@ describe("Teamlead supervision", () => {
     ).toThrow();
     const landing = { ...command, action: { _tag: "authorizeLanding", target } };
     expect(encodeCommand(decodeCommand(landing))).toEqual(landing);
+    const revoke = { ...command, action: { _tag: "revokeLanding", target } };
+    expect(encodeCommand(decodeCommand(revoke))).toEqual(revoke);
     for (const invalid of [
+      { ...command, action: { _tag: "revokeLanding", result } },
+      { ...start, action: { ...start.action, confirmedBaseSha: baseSha.toUpperCase() } },
       { ...start, expectedRevision: -1 },
       { ...start, commandId: " " },
       { ...start, action: { ...start.action, confirmedBaseSha: "abcdef1" } },
       { ...start, action: { ...start.action, _tag: "authorizeLanding" } },
       ...[
+        { ...target, result: { ...result, resultSha: result.resultSha.toUpperCase() } },
         { ...target, destinationTipSha: undefined },
         { ...target, destinationRef: "HEAD" },
         { ...target, destinationRef: "refs/heads/../main" },
@@ -94,18 +107,53 @@ describe("Teamlead supervision", () => {
     }
   });
 
+  it("budgets aggregate UTF-8 plan bytes and keeps only the scoped version in proposal history", () => {
+    const proposal = (brief: string) => ({
+      ...command,
+      action: {
+        _tag: "propose",
+        plan: {
+          ...plan,
+          tasks: Array.from({ length: 4 }, (_, i) => ({ ...task, taskId: String(i), brief })),
+        },
+      },
+    });
+    const small = proposal("x".repeat(12_000));
+    expect(encodeCommand(decodeCommand(small))).toEqual(small);
+    expect(() => decodeCommand(proposal("界".repeat(12_000)))).toThrow();
+    const lookup = { scope, planVersion: plan.version };
+    expect(decodePlanInput(lookup)).toEqual(lookup);
+    const page = (action: unknown) => ({
+      scope,
+      nextBeforeRevision: null,
+      entries: [
+        {
+          revision: 1,
+          at: "2026-12-16T00:00:00Z",
+          change: {
+            _tag: "command",
+            actor: { kind: "agent", id: "lead" },
+            commandId: command.commandId,
+            action,
+          },
+        },
+      ],
+    });
+    expect(() => decodeHistoryPage(page(small.action))).toThrow();
+    const compact = { _tag: "propose", planVersion: plan.version };
+    expect(encodeHistoryPage(decodeHistoryPage(page({ ...compact, plan })))).toEqual(page(compact));
+  });
+
   it("retains prior attempts, child ownership and delegate metadata across history and reconnect", () => {
     const child = { environmentId: "remote", threadId: "worker" };
     const question = { child, requestId: "request", runId: "run" };
     const attemptRef = { planVersion: 1, taskId: task.taskId, attemptId: result.attemptId };
-    const reservation = {
-      ...command,
-      action: { _tag: "reserveQuestion", attempt: attemptRef, question },
-    };
-    expect(encodeCommand(decodeCommand(reservation))).toEqual(reservation);
-    expect(() =>
-      decodeCommand({ ...command, action: { _tag: "reserveQuestion", question } }),
-    ).toThrow();
+    for (const _tag of ["reserveQuestion", "releaseQuestion"]) {
+      const reservation = { ...command, action: { _tag, attempt: attemptRef, question } };
+      expect(encodeCommand(decodeCommand(reservation))).toEqual(reservation);
+      expect(() => decodeCommand({ ...command, action: { _tag, question } })).toThrow();
+      expect(() => decodeCommand({ ...command, action: { _tag, attempt: attemptRef } })).toThrow();
+    }
     const attempt = {
       ...result,
       delegationId: "delegate-2",
@@ -164,13 +212,24 @@ describe("Teamlead supervision", () => {
       nextBeforeRevision: 3,
     };
     expect(encodeHistoryPage(decodeHistoryPage(page))).toEqual(page);
+    const oversized = {
+      revision: 5,
+      at: "2026-12-16T00:00:00Z",
+      change: {
+        _tag: "attempt",
+        attempt: { ...attempt, branchProvenance: "x".repeat(TEAMLEAD_HISTORY_MAX_BYTES) },
+      },
+    };
+    const single = { ...page, entries: [oversized], nextBeforeRevision: 5 };
+    expect(encodeHistoryPage(decodeHistoryPage(single))).toEqual(single);
+    expect(() => decodeHistoryPage({ ...page, entries: [oversized, ...page.entries] })).toThrow();
     const snapshot = {
       _tag: "snapshot",
       scope,
       session: {
         scope,
         revision: 4,
-        plan,
+        planVersion: plan.version,
         startApproval: { planVersion: 1, confirmedBaseSha: baseSha },
         tasks: [
           {
@@ -197,6 +256,7 @@ describe("Teamlead supervision", () => {
           ...snapshot,
           session: {
             ...snapshot.session,
+            plan,
             tasks: [{ ...snapshot.session.tasks[0], currentAttempt: withPayload }],
           },
         }),
