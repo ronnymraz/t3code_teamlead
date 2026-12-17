@@ -117,7 +117,8 @@ function applyItem(
     // Output streaming from a tool that is already running is not progress: the tool's own deadline covers it.
     if (open || cleanup) return activity;
     const startedAt = item.startedAt === null ? at : ms(item.startedAt);
-    return progressed(activity, at, new Map(activity.openTools).set(item.id, startedAt));
+    // Anchored at the persisted start, not when the tool was first seen, so a restart cannot extend it.
+    return progressed(activity, startedAt, new Map(activity.openTools).set(item.id, startedAt));
   }
   const openTools = new Map(activity.openTools);
   openTools.delete(item.id);
@@ -152,18 +153,33 @@ export function applyEvent(
   }
 }
 
-/** Rebuilds activity from a child's persisted turn items, for restart reconciliation. */
+// A running tool's item only keeps its latest output time; live, it was folded when it started.
+const persistedAt = (item: OrchestrationV2TurnItem) =>
+  toolTypes.has(item.type) && unfinished.has(item.status) && item.startedAt !== null
+    ? ms(item.startedAt)
+    : ms(item.updatedAt);
+
+/**
+ * Rebuilds activity from a child's persisted turn items, for restart reconciliation.
+ * `since` must be persisted too: when the attempt was last tracked or left a wait, never the restart time.
+ */
 export function restoreActivity(
   items: Iterable<OrchestrationV2TurnItem>,
   since: number,
 ): ChildActivity {
   return [...items]
-    .toSorted((a, b) => ms(a.updatedAt) - ms(b.updatedAt))
+    .toSorted((a, b) => persistedAt(a) - persistedAt(b))
     .reduce<ChildActivity>(
-      (activity, item) => applyItem(activity, item, ms(item.updatedAt), false),
+      (activity, item) => applyItem(activity, item, persistedAt(item), false),
       emptyActivity(since),
     );
 }
+
+const waiting = (attempt: TeamleadAttempt) =>
+  attempt.pendingApproval !== null ||
+  attempt.questions.some((q) => q.status === "pending") ||
+  attempt.hasPendingChildRuns ||
+  attempt.workState === "waiting_for_children";
 
 /** Classifies an attempt from its projected facts and the child's activity at `now`. */
 export function classifyAttempt(
@@ -177,13 +193,15 @@ export function classifyAttempt(
     return { kind: "provider-interruption", cause: "terminal", since: null, deadline: null };
   if (attempt.status === "cancelled") return { kind: "idle" };
   if (!active(attempt)) return { kind: "review", verdict: "none" };
-  const pending = attempt.questions.filter((q) => q.status === "pending");
-  if (attempt.pendingApproval !== null) return { kind: "human-input", reason: "approval" };
-  if (pending.some((q) => q.ownership === "human-reserved"))
-    return { kind: "human-input", reason: "question" };
-  if (pending.length > 0) return { kind: "peer-wait", on: "lead" };
-  if (attempt.hasPendingChildRuns || attempt.workState === "waiting_for_children")
-    return { kind: "peer-wait", on: "children" };
+  if (waiting(attempt)) {
+    const pending = attempt.questions.filter((q) => q.status === "pending");
+    if (attempt.pendingApproval !== null) return { kind: "human-input", reason: "approval" };
+    if (pending.some((q) => q.ownership === "human-reserved"))
+      return { kind: "human-input", reason: "question" };
+    return pending.length > 0
+      ? { kind: "peer-wait", on: "lead" }
+      : { kind: "peer-wait", on: "children" };
+  }
 
   const due = (
     live: Extract<TaskCondition, { kind: "working" | "long-tool" | "provider-interruption" }> & {
@@ -286,8 +304,15 @@ export class TeamleadStallMonitor extends Context.Service<
   {
     /** Replaces every watched attempt, as after a restart. Deadlines keep their persisted anchors. */
     readonly reconcile: (attempts: ReadonlyArray<WatchedAttempt>) => Effect.Effect<void>;
-    /** Applies a projected attempt change. Inactive attempts stop being watched. */
-    readonly track: (scope: TeamleadScope, attempt: TeamleadAttempt) => Effect.Effect<void>;
+    /**
+     * Applies a projected attempt change persisted at `at` (epoch ms). A new attempt and one leaving
+     * a wait start their progress clock there. Inactive attempts stop being watched.
+     */
+    readonly track: (
+      scope: TeamleadScope,
+      attempt: TeamleadAttempt,
+      at: number,
+    ) => Effect.Effect<void>;
     readonly observe: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
     readonly conditions: Effect.Effect<
       ReadonlyArray<{ readonly attempt: TeamleadAttemptRef; readonly condition: TaskCondition }>
@@ -329,7 +354,14 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
     entries.delete(key);
   };
   const nudgeIfEarlier = (entry: Entry, now: number) => {
-    const deadline = deadlineOf(classifyAttempt(entry.attempt, entry.activity, now, policy));
+    const condition = classifyAttempt(entry.attempt, entry.activity, now, policy);
+    // A change can leave an attempt already overdue; that stall is due now unless already raised.
+    const deadline =
+      condition.kind === "stalled"
+        ? stallKey(ref(entry.attempt), condition.previous, condition.since) === entry.raisedKey
+          ? null
+          : condition.deadline
+        : deadlineOf(condition);
     if (deadline !== null && (armedDeadline === null || deadline < armedDeadline))
       return Queue.offer(wake, undefined).pipe(Effect.asVoid);
     return Effect.void;
@@ -390,19 +422,31 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
   const track = Effect.fn("TeamleadStallMonitor.track")(function* (
     scope: TeamleadScope,
     attempt: TeamleadAttempt,
+    at: number,
   ) {
     const key = attempt.attemptId;
     if (!active(attempt)) return remove(key);
-    const now = yield* Clock.currentTimeMillis;
     const previous = entries.get(key);
     if (previous?.attempt.child && previous.attempt.child.threadId !== attempt.child?.threadId)
       byChild.delete(previous.attempt.child.threadId);
+    // Silence before or during a wait does not count toward a stall once the wait ends.
+    const resumed = previous && waiting(previous.attempt) && !waiting(attempt);
     const entry: Entry = previous
-      ? { ...previous, scope, attempt }
-      : { scope, attempt, activity: emptyActivity(now), raisedKey: null };
+      ? {
+          ...previous,
+          scope,
+          attempt,
+          activity: resumed
+            ? {
+                ...previous.activity,
+                lastMeaningfulAt: Math.max(previous.activity.lastMeaningfulAt, at),
+              }
+            : previous.activity,
+        }
+      : { scope, attempt, activity: emptyActivity(at), raisedKey: null };
     entries.set(key, entry);
     index(key, attempt);
-    yield* nudgeIfEarlier(entry, now);
+    yield* nudgeIfEarlier(entry, yield* Clock.currentTimeMillis);
   });
 
   const observe = Effect.fn("TeamleadStallMonitor.observe")(function* (

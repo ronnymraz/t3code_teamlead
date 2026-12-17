@@ -322,6 +322,30 @@ describe("activity", () => {
     );
     assert.deepStrictEqual(Stall.restoreActivity(items.toReversed(), t0), live);
   });
+
+  it("anchors a running tool at its persisted start, however late its output was persisted", () => {
+    const error = providerError(4 * minute, minute).payload as OrchestrationV2TurnItem;
+    const live = [
+      toolEvent("build", "running", 3 * minute, 3 * minute),
+      turnItemUpdatedEvent("error", error),
+      toolEvent("build", "running", 3 * minute, 6 * minute),
+    ].reduce(Stall.applyEvent, Stall.emptyActivity(t0));
+    assert.strictEqual(live.lastMeaningfulAt, t0 + 3 * minute);
+    // First seen late, as after a restart, the tool still counts from its start.
+    assert.strictEqual(
+      Stall.applyEvent(
+        Stall.emptyActivity(t0),
+        toolEvent("build", "running", 3 * minute, 6 * minute),
+      ).lastMeaningfulAt,
+      t0 + 3 * minute,
+    );
+    // Persisted, the running tool only carries its last output time.
+    const restored = Stall.restoreActivity(
+      [tool("build", "running", 3 * minute, 6 * minute), error],
+      t0,
+    );
+    assert.deepStrictEqual(restored, live);
+  });
 });
 
 describe("TeamleadStallMonitor", () => {
@@ -340,7 +364,7 @@ describe("TeamleadStallMonitor", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(t0);
       const { service, raised } = yield* monitor();
-      yield* service.track(scope, running);
+      yield* service.track(scope, running, t0);
       yield* TestClock.adjust(10 * minute - 1);
       assert.strictEqual(raised.length, 0);
       assert.strictEqual((yield* service.diagnostics).armedDeadline, t0 + 10 * minute);
@@ -359,7 +383,7 @@ describe("TeamleadStallMonitor", () => {
       // Deduplicated: nothing is armed and nothing evaluates while the stall stands.
       const { evaluations } = yield* service.diagnostics;
       assert.strictEqual((yield* service.diagnostics).armedDeadline, null);
-      yield* service.track(scope, running);
+      yield* service.track(scope, running, t0 + 10 * minute);
       yield* TestClock.adjust(24 * 60 * minute);
       assert.strictEqual(raised.length, 1);
       assert.strictEqual((yield* service.diagnostics).evaluations, evaluations);
@@ -378,13 +402,17 @@ describe("TeamleadStallMonitor", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(t0);
       const { service, raised } = yield* monitor();
-      yield* service.track(scope, { ...running, questions: [question("human-reserved")] });
-      yield* service.track(scope, {
-        ...running,
-        attemptId: TeamleadAttemptId.make("attempt-2"),
-        child: { ...child, threadId: ThreadId.make("child-2") },
-        hasPendingChildRuns: true,
-      });
+      yield* service.track(scope, { ...running, questions: [question("human-reserved")] }, t0);
+      yield* service.track(
+        scope,
+        {
+          ...running,
+          attemptId: TeamleadAttemptId.make("attempt-2"),
+          child: { ...child, threadId: ThreadId.make("child-2") },
+          hasPendingChildRuns: true,
+        },
+        t0,
+      );
       yield* settle;
       const before = yield* service.diagnostics;
       assert.strictEqual(before.armedDeadline, null);
@@ -405,7 +433,7 @@ describe("TeamleadStallMonitor", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(t0);
       const { service, raised } = yield* monitor();
-      yield* service.track(scope, running);
+      yield* service.track(scope, running, t0);
       yield* service.observe(toolEvent("build", "running", 0, 0));
       yield* settle;
       const { evaluations } = yield* service.diagnostics;
@@ -427,7 +455,7 @@ describe("TeamleadStallMonitor", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(t0);
       const before = yield* monitor();
-      yield* before.service.track(scope, running);
+      yield* before.service.track(scope, running, t0);
       yield* before.service.observe(progressEvent(minute));
       yield* TestClock.adjust(11 * minute);
       assert.strictEqual(before.raised.length, 1);
@@ -457,8 +485,84 @@ describe("TeamleadStallMonitor", () => {
       assert.deepStrictEqual(remembered.raised, []);
 
       // A finished attempt stops being watched.
-      yield* fresh.service.track(scope, completed);
+      yield* fresh.service.track(scope, completed, t0 + 72 * minute);
       assert.deepStrictEqual(yield* fresh.service.conditions, []);
+    }),
+  );
+
+  it.effect("times a stall from the end of a long wait and raises it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0);
+      yield* TestClock.adjust(minute);
+      yield* service.track(scope, { ...running, hasPendingChildRuns: true }, t0 + minute);
+      yield* TestClock.adjust(2 * 60 * minute);
+      assert.deepStrictEqual(raised, []);
+
+      // The wait ends and the child goes silent.
+      const resumedAt = t0 + 121 * minute;
+      yield* service.track(scope, running, resumedAt);
+      yield* settle;
+      assert.strictEqual((yield* service.diagnostics).armedDeadline, resumedAt + 10 * minute);
+      yield* TestClock.adjust(10 * minute - 1);
+      assert.deepStrictEqual(raised, []);
+      yield* TestClock.adjust(1);
+      assert.strictEqual(raised.length, 1);
+      assert.deepStrictEqual(
+        { previous: raised[0]!.previous, since: raised[0]!.since, deadline: raised[0]!.deadline },
+        { previous: "working", since: resumedAt, deadline: resumedAt + 10 * minute },
+      );
+    }),
+  );
+
+  it.effect("raises at once when a change leaves an attempt already overdue", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0);
+      yield* service.observe(toolEvent("build", "running", 0, 0));
+      yield* TestClock.adjust(30 * minute);
+      // Recovery closes the tool without progress; nothing has happened since t0.
+      yield* service.observe(toolEvent("build", "interrupted", 0, 30 * minute, true));
+      yield* settle;
+      assert.strictEqual(raised.length, 1);
+      assert.deepStrictEqual(
+        { previous: raised[0]!.previous, since: raised[0]!.since },
+        { previous: "working", since: t0 },
+      );
+    }),
+  );
+
+  it.effect("keeps a running tool's deadline at its persisted start across a restart", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const before = yield* monitor();
+      yield* before.service.track(scope, running, t0);
+      yield* before.service.observe(toolEvent("build", "running", 0, 0));
+      yield* TestClock.adjust(55 * minute);
+      yield* before.service.observe(toolEvent("build", "running", 0, 55 * minute));
+
+      // The server restarts at t0 + 55m; the tool keeps streaming output.
+      const restored = yield* monitor();
+      const activity = Stall.restoreActivity([tool("build", "running", 0, 55 * minute)], t0);
+      yield* restored.service.reconcile([{ scope, attempt: running, activity }]);
+      // An attempt change persisted before the restart keeps its own time, not the restart's.
+      const tracked = yield* monitor();
+      yield* tracked.service.track(scope, running, t0 + 50 * minute);
+      yield* settle;
+      for (const { service } of [before, restored, tracked])
+        assert.strictEqual((yield* service.diagnostics).armedDeadline, t0 + 60 * minute);
+
+      yield* TestClock.adjust(5 * minute);
+      assert.strictEqual(tracked.raised[0]?.since, t0 + 50 * minute);
+      for (const { raised } of [before, restored]) {
+        assert.strictEqual(raised.length, 1);
+        assert.deepStrictEqual(
+          { previous: raised[0]!.previous, since: raised[0]!.since },
+          { previous: "long-tool", since: t0 },
+        );
+      }
     }),
   );
 });
