@@ -39,6 +39,7 @@ import {
   type ReviewDiffPreviewInput,
   type ReviewDiffFileStat,
   type ReviewDiffPreviewSource,
+  type TeamleadError,
   trimAsciiWhitespace,
   type VcsCreateWorktreeInput,
   type VcsRef,
@@ -5843,21 +5844,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     ) {
       const ref = name && "refs/heads/" + name;
       const guard = yield* beforePush;
-      const pin =
-        guard &&
-        (yield* guard(cwd, remote, ref).pipe(
-          Effect.mapError(
-            (error) =>
-              new GitCommandError({
-                ...gitCommandContext({
-                  operation: "GitVcsDriver.pushCurrentBranch",
-                  cwd,
-                  args: ["push"],
-                }),
-                detail: error.message,
-              }),
-          ),
-        ));
+      const guardError = Effect.mapError(
+        (error: TeamleadError) =>
+          new GitCommandError({
+            ...gitCommandContext({
+              operation: "GitVcsDriver.pushCurrentBranch",
+              cwd,
+              args: ["push"],
+            }),
+            detail: error.message,
+            cause: error,
+          }),
+      );
+      const pin = guard && (yield* guard(cwd, remote, ref).pipe(guardError));
       const options = { timeoutMs: null, pushes: true };
       if (!pin || !ref) {
         const args = remote && ref ? ["push", "--", remote, source + ":" + ref] : ["push"];
@@ -5889,6 +5888,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...gitCommandContext({ operation, cwd, args: ["push"] }),
           detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
         });
+      if (pin.onPushed) yield* pin.onPushed.pipe(guardError);
       // Pushing a pinned URL bypasses Git's automatic remote-tracking update. Refresh it
       // before the PR step checks for unpublished commits.
       if (remote && name && (yield* pushesOnlyToFetchUrl(cwd, remote))) {

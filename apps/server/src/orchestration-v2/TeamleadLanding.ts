@@ -82,6 +82,9 @@ const make = Effect.gen(function* () {
   const columns = sql`a.lead_id AS lead, t.thread_id AS child, a.attempt_id AS attempt,
     json_extract(t.payload_json,'$.worktreePath') AS cwd`;
   const rows = sql`SELECT ${columns} ${attempts} WHERE ${owned}`;
+  const publication = (repositoryId: string) => sql`LEFT JOIN teamlead_publications pub
+    ON pub.environment_id=a.environment_id AND pub.lead_id=a.lead_id AND pub.attempt_id=a.attempt_id
+    AND pub.result_sha=json_extract(a.attempt_json,'$.resultSha') AND pub.repository_id=${repositoryId}`;
   const run = (cwd: string, ...args: string[]) =>
     git
       .execute({ operation: "TeamleadLanding", cwd, args })
@@ -138,6 +141,27 @@ const make = Effect.gen(function* () {
       blocked("TeamLead needs a single verifiable origin URL. Check the worker remote and retry."),
     ),
   );
+  const workerStatus = Effect.fn("TeamleadLanding.workerStatus")(function* (
+    cwd: string,
+    branch: string,
+    sha: string,
+  ) {
+    const status = (yield* run(
+      cwd,
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--no-ahead-behind",
+      "--untracked-files=normal",
+      "--ignore-submodules=none",
+    )).split("\n");
+    if (!status.includes("# branch.oid " + sha)) return "Worker commit changed.";
+    if (branch === "(detached)" || !status.includes("# branch.head " + branch))
+      return "Worker branch changed.";
+    if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
+    return null;
+  });
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
     scope: TeamleadScope,
     target: Target,
@@ -146,13 +170,16 @@ const make = Effect.gen(function* () {
     const checkout = sql<{
       cwd: string | null;
       branch: string | null;
+      published: string | null;
       parent: string;
       lastRun: string;
     }>`SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,
         json_extract(t.payload_json,'$.branch') AS branch,
+        pub.published_branch AS published,
         last.run_id AS lastRun,
         coalesce(json_extract(lead.payload_json,'$.worktreePath'), p.workspace_root) AS parent
       FROM teamlead_attempts a
+      ${publication(target.repositoryId)}
       JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
       JOIN orchestration_v2_projection_threads lead ON lead.thread_id=a.lead_id AND lead.project_id=t.project_id
       JOIN projection_projects p ON p.project_id=lead.project_id
@@ -189,8 +216,14 @@ const make = Effect.gen(function* () {
       "rev-parse",
       "--path-format=absolute",
       "--git-common-dir",
+    ).pipe(
+      Effect.flatMap((dir) => fs.realPath(dir)),
+      Effect.mapError(() =>
+        blocked("Cannot read the lead checkout. Check its Git repository and retry."),
+      ),
     );
-    if (common !== (yield* fs.realPath(parentDir))) return "Worker repository changed.";
+    if (common !== parentDir) return "Worker repository changed.";
+    const status = workerStatus(cwd, row.branch, target.result.resultSha);
     let tip: string | null;
     let pushUrl: string | undefined;
     if (target.operation !== "push" && target.repositoryId.startsWith("local:")) {
@@ -210,6 +243,8 @@ const make = Effect.gen(function* () {
         ),
       );
     } else {
+      const localIssue = yield* status;
+      if (localIssue) return localIssue;
       const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
       if (id !== target.repositoryId)
         return "Destination repository changed. TeamLead requires the worker origin.";
@@ -267,24 +302,12 @@ const make = Effect.gen(function* () {
       if (ancestry.exitCode !== 0)
         return yield* blocked("Cannot verify push ancestry. Fetch the destination and retry.");
     }
-    const status = (yield* run(
-      cwd,
-      "--no-optional-locks",
-      "status",
-      "--porcelain=v2",
-      "--branch",
-      "--no-ahead-behind",
-      "--untracked-files=normal",
-      "--ignore-submodules=none",
-    )).split("\n");
-    if (!status.includes("# branch.oid " + target.result.resultSha))
-      return "Worker commit changed.";
-    if (row.branch === "(detached)" || !status.includes("# branch.head " + row.branch))
-      return "Worker branch changed.";
-    if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
+    // The worker can move while the remote is responding.
+    const changed = yield* status;
+    if (changed) return changed;
     const [latest] = yield* checkout;
     if (!Equal.equals(row, latest)) return "Worker changed during verification. Check again.";
-    return { pushUrl, branch: row.branch };
+    return { pushUrl, sourceBranch: row.published ?? row.branch };
   });
 
   const record = Effect.fn("TeamleadLanding.record")(function* (
@@ -417,22 +440,47 @@ const make = Effect.gen(function* () {
           target,
           "First-push approval used. Check the branch before requesting another push.",
         );
-      return { url, sha: target.result.resultSha, tip: target.destinationTipSha };
+      // A check or a consumed first-push approval alone does not prove that Git succeeded.
+      const sha = target.result.resultSha;
+      const onPushed = sql`INSERT INTO teamlead_publications
+        (environment_id,lead_id,attempt_id,result_sha,repository_id,published_branch)
+        VALUES (${environmentId},${row.lead},${row.attempt},${sha},${target.repositoryId},${ref.slice("refs/heads/".length)})
+        ON CONFLICT DO UPDATE SET published_branch=excluded.published_branch`.pipe(
+        Effect.asVoid,
+        Effect.mapError(() =>
+          blocked(
+            "Push succeeded but TeamLead could not record the published branch. Check the remote ref before retrying.",
+          ),
+        ),
+      );
+      return { url, sha, tip: target.destinationTipSha, onPushed };
     }, boundary);
 
   const merge = (caller?: ThreadId): MergeGuard =>
     Effect.fn("TeamleadLanding.merge")(function* (input) {
+      const key = (repository: string) =>
+        sourceControlDefinitions.canonicalRepositoryKey(
+          (input.host + "/" + repository).toLowerCase(),
+        );
+      const base = key(input.repository);
       const live = sql`a.is_current=1 AND a.plan_version=s.plan_version AND t.deleted_at IS NULL`;
       const candidates = yield* sql<
-        AttemptRow & { branch: string | null; created: number | null; result: string | null }
+        AttemptRow & {
+          branch: string | null;
+          published: string | null;
+          created: number | null;
+          result: string | null;
+        }
       >`
       SELECT ${columns},
+        CASE WHEN ${live} THEN pub.published_branch END AS published,
         CASE WHEN ${live}
           THEN json_extract(t.payload_json,'$.branch') END AS branch,
         CASE WHEN ${live} AND json_extract(a.attempt_json,'$.resultSha') <> json_extract(a.attempt_json,'$.actualBaseSha')
           THEN json_extract(a.attempt_json,'$.resultSha') END AS result,
         json_extract(link.value,'$.number') AS created
       ${attempts}
+      ${publication(base)}
       JOIN teamlead_sessions s ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
       LEFT JOIN json_each(t.payload_json,'$.pullRequests') link
         ON lower(json_extract(link.value,'$.host'))=lower(${input.host})
@@ -440,7 +488,7 @@ const make = Effect.gen(function* () {
         AND json_extract(link.value,'$.source')='created'
         AND (${Number(input.unattended)} OR json_extract(link.value,'$.number')=${input.number})
       WHERE ${owned}
-        AND (branch IS NOT NULL OR result IS NOT NULL OR created IS NOT NULL OR t.thread_id=${caller ?? null})
+        AND (branch IS NOT NULL OR published IS NOT NULL OR result IS NOT NULL OR created IS NOT NULL OR t.thread_id=${caller ?? null})
         AND (t.thread_id=${caller ?? null} OR json_extract(t.payload_json,'$.projectId')=${input.projectId} OR created IS NOT NULL
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads owner, json_each(owner.payload_json,'$.pullRequests') pr
             WHERE owner.thread_id IN (a.lead_id,t.thread_id)
@@ -449,11 +497,6 @@ const make = Effect.gen(function* () {
             AND json_extract(pr.value,'$.number')=${input.number} AND json_extract(pr.value,'$.source')!='stack-dismissed'))`;
       if (!candidates.length) return;
       const pr = yield* input.read;
-      const key = (repository: string) =>
-        sourceControlDefinitions.canonicalRepositoryKey(
-          (input.host + "/" + repository).toLowerCase(),
-        );
-      const base = key(input.repository);
       let match: AttemptRow | undefined;
       for (const row of candidates) {
         const bound = row.child === caller || row.created === input.number;
@@ -462,11 +505,13 @@ const make = Effect.gen(function* () {
         // A lead can link several tasks' PRs. Identify each current source independently of its changing head.
         const carriesResult = (sha: string | null | undefined) =>
           row.result !== null && row.result === sha?.toLowerCase();
-        const candidate = bound || row.branch === pr.headBranch || carriesResult(pr.headSha);
+        const supervisedBranch = (branch: string) =>
+          branch === row.branch || branch === row.published;
+        const candidate = bound || supervisedBranch(pr.headBranch) || carriesResult(pr.headSha);
         const layers =
           pr.layers?.filter(
             (layer) =>
-              (layer.headBranch === row.branch || carriesResult(layer.headSha)) &&
+              (supervisedBranch(layer.headBranch) || carriesResult(layer.headSha)) &&
               layer.number !== input.number,
           ) ?? [];
         if (!candidate && !layers.length) continue;
@@ -503,16 +548,21 @@ const make = Effect.gen(function* () {
           "TeamLead requires an immediate single-PR merge with a verifiable head.",
         );
       const { session, target } = yield* authorized(match);
-      if (target.operation !== "merge") return yield* blocked();
+      if (target.operation !== "merge")
+        return yield* blocked("A separate merge authorization is required.");
       if (
         target.repositoryId !== base ||
         target.destinationRef !== "refs/heads/" + pr.baseBranch ||
         target.result.resultSha !== pr.headSha
       )
         return yield* invalidate(session, target, "Pull request target or head changed.");
-      const { branch } = yield* verify(session.scope, target);
-      if (branch !== pr.headBranch)
-        return yield* invalidate(session, target, "Pull request source branch changed.");
+      const { sourceBranch } = yield* verify(session.scope, target);
+      if (sourceBranch !== pr.headBranch)
+        return yield* invalidate(
+          session,
+          target,
+          "Merge a pull request from branch " + sourceBranch + ".",
+        );
       return target.result.resultSha;
     }, boundary);
   return TeamleadLanding.of({
