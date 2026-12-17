@@ -1,3 +1,4 @@
+import { isReviewer } from "../orchestration-v2/TeamleadReviewer.ts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -1920,9 +1921,11 @@ const layerDeferredListing = McpServer.visibility(
     const exposure = yield* McpToolExposure.McpToolExposure;
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
-      if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const thread = Option.getOrUndefined(scope)?.thread;
+      if (thread && isReviewer(thread.threadId)) return target === "t3_submit_output";
+      if (method !== "tools/list") return true;
+      const providerSessionId = thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&

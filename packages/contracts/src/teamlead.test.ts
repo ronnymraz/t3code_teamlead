@@ -6,9 +6,12 @@ import {
   TeamleadCommand,
   TeamleadHistoryPage,
   TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadUpdate,
 } from "./index.ts";
 
+const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
+const decodeStoredPlan = Schema.decodeUnknownSync(TeamleadStoredPlan);
 const decodePlanInput = Schema.decodeUnknownSync(TeamleadPlanInput);
 const decodeCommand = Schema.decodeUnknownSync(TeamleadCommand);
 const encodeCommand = Schema.encodeSync(TeamleadCommand);
@@ -105,17 +108,30 @@ describe("Teamlead supervision", () => {
   });
 
   it("rejects plans that could strand tasks, including cycles across forward references", () => {
-    const decode = Schema.decodeUnknownSync(TeamleadPlan);
     const next = { ...task, taskId: "next", dependsOn: [task.taskId] };
-    expect(decode({ ...plan, tasks: [next, task] }).tasks).toEqual([next, task]);
+    expect(decodePlan({ ...plan, tasks: [next, task] }).tasks).toEqual([next, task]);
+    const reviewer = { providerInstanceId: "codex-2", model: "gpt-6.3-astra", autoAccept: false };
+    expect(() =>
+      decodeCommand({
+        ...command,
+        action: { _tag: "propose", plan: { ...plan, tasks: [{ ...task, reviewer }] } },
+      }),
+    ).toThrow();
     for (const tasks of [
+      [{ ...task, reviewer }],
       [task, task],
       [next],
       [next, { ...task, dependsOn: ["next"] }],
       [{ ...task, taskId: "bad id" }],
     ]) {
-      expect(() => decode({ ...plan, tasks })).toThrow();
+      expect(() => decodePlan({ ...plan, tasks })).toThrow();
     }
+  });
+
+  it("keeps stored reviewer models readable independently of the current pairing", () => {
+    const reviewer = { providerInstanceId: "alternate", model: "retired-model", autoAccept: false };
+    const stored = { ...plan, tasks: [{ ...task, reviewer }] };
+    expect(decodeStoredPlan(stored)).toEqual(stored);
   });
 
   it("budgets aggregate UTF-8 plan bytes and keeps only the scoped version in proposal history", () => {

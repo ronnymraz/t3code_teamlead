@@ -50,7 +50,9 @@ function taskView(task: TeamleadTask, version: number) {
   const settled =
     attempt?.status === "completed" &&
     attempt.workState === "result_available" &&
-    !attempt.hasPendingChildRuns;
+    !attempt.hasPendingChildRuns &&
+    !attempt.pendingApproval &&
+    !attempt.questions.some((q) => q.status === "pending");
   const review =
     result && task.review && sameResult(result, task.review.result) ? task.review : null;
   const accepted = !!(result && task.acceptedResult && sameResult(result, task.acceptedResult));
@@ -94,7 +96,7 @@ type Attention =
       question: TeamleadQuestion;
       ownershipAction: ReturnType<typeof ownershipAction>;
     }
-  | { kind: "failure" | "setup"; attempt: TeamleadAttempt }
+  | { kind: "failure" | "setup" | "review-blocked"; attempt: TeamleadAttempt }
   | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
   | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget };
 
@@ -150,7 +152,10 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadPlan) {
           );
         }
       }
-      if (settled && result && !accepted) {
+      const status = task.reviewGate?.status;
+      if (status === "blocked" || (status === "revoked" && settled)) {
+        add({ kind: "review-blocked", attempt }, ...id, result?.resultSha);
+      } else if (settled && result && !accepted && (!status || status === "settled")) {
         const kind =
           review?.verdict === "approved"
             ? "accept"

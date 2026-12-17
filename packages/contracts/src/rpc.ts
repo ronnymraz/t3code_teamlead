@@ -1,6 +1,6 @@
 import {
   TeamleadScope,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadPlanInput,
   TeamleadHistoryInput,
   TeamleadHistoryPage,
@@ -3046,7 +3046,7 @@ export const WsRpcGroup = RpcGroup.make(
   }),
   Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadPlan, {
     payload: TeamleadPlanInput,
-    success: TeamleadPlan,
+    success: TeamleadStoredPlan,
     error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
   }),
   Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadHistory, {

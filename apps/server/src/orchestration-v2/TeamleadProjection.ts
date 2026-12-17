@@ -1,6 +1,7 @@
 import {
   OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
+  teamleadReviewerFor,
   type RunId,
   type TeamleadAttempt,
   type TeamleadAttemptRef,
@@ -9,6 +10,8 @@ import {
   type TeamleadPlan,
   type TeamleadQuestionRef,
   type TeamleadResultRef,
+  type TeamleadReviewGate,
+  type TeamleadReviewTarget,
   type TeamleadSession,
   type TeamleadTask,
   type TeamleadTaskId,
@@ -28,6 +31,22 @@ export function active(attempt: TeamleadAttempt) {
     attempt.pendingApproval !== null ||
     attempt.workState !== "result_available"
   );
+}
+
+export function reviewing(task: TeamleadTask) {
+  const reviewer = task.reviewGate?.reviewer;
+  return !!reviewer && !task.reviewGate?.stopFailed && active(reviewer);
+}
+
+export function occupied(task: TeamleadTask) {
+  return reviewing(task) || !!(task.currentAttempt && active(task.currentAttempt));
+}
+
+export function reviewTarget(attempt: TeamleadAttempt) {
+  const { planVersion, taskId, attemptId, resultSha, resultIdentity } = attempt;
+  return attempt.status === "completed" && !active(attempt) && resultIdentity && resultSha
+    ? { planVersion, taskId, attemptId, resultSha, ...resultIdentity }
+    : undefined;
 }
 
 function emptyTask(taskId: TeamleadTaskId): TeamleadTask {
@@ -94,10 +113,7 @@ export function projectCommand(
 ): TeamleadSession | TeamleadError {
   const { action, scope } = command;
   if (action._tag === "propose") {
-    if (
-      plan.version <= (previous?.planVersion ?? 0) ||
-      previous?.tasks.some((t) => t.currentAttempt && active(t.currentAttempt))
-    ) {
+    if (plan.version <= (previous?.planVersion ?? 0) || previous?.tasks.some(occupied)) {
       return invalid("A new plan requires a higher version and no active attempts.");
     }
     return {
@@ -119,10 +135,77 @@ export function projectCommand(
           code: "base-mismatch",
           message: "Approval requires the proposed base.",
         });
+      if (plan.tasks.some((spec) => spec.reviewer) && !action.confirmReviewers)
+        return invalid("Confirm the assigned reviewers before starting.");
       return {
         ...session,
-        startApproval: { planVersion: plan.version, confirmedBaseSha: plan.baseSha },
+        tasks: session.tasks.map((task) => {
+          const policy = plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer;
+          return policy ? { ...task, reviewGate: { policy, status: "pending" as const } } : task;
+        }),
+        startApproval: {
+          planVersion: plan.version,
+          confirmedBaseSha: plan.baseSha,
+          ...(action.confirmReviewers && { confirmReviewers: true }),
+        },
       };
+    case "attachReviewer": {
+      const task = resultTask(session, action.result);
+      if (isTeamleadError(task)) return task;
+      const spec = plan.tasks.find((t) => t.taskId === task.taskId);
+      if (
+        !session.startApproval ||
+        spec?.worker.role !== "implementation" ||
+        task.acceptedResult ||
+        reviewing(task) ||
+        (task.reviewGate && !["revoked", "blocked"].includes(task.reviewGate.status)) ||
+        spec.worker.providerInstanceId === action.policy.providerInstanceId ||
+        (task.currentAttempt?.resultIdentity &&
+          teamleadReviewerFor(task.currentAttempt.resultIdentity.driver)?.model !==
+            action.policy.model)
+      )
+        return invalid("Attach a separate reviewer to an unaccepted implementation result.");
+      return replace(session, {
+        ...task,
+        review: null,
+        ...(task.review?.verdict === "changes-requested" &&
+          !task.rejectionCount && { rejectionCount: 1 }),
+        reviewGate: { policy: action.policy, status: "pending" },
+      });
+    }
+    case "acceptWithoutReview": {
+      const task = resultTask(session, action.result);
+      if (isTeamleadError(task)) return task;
+      const gate = task.reviewGate;
+      if (
+        !gate ||
+        (gate.status !== "revoked" && gate.status !== "blocked") ||
+        task.acceptedResult ||
+        reviewing(task)
+      )
+        return invalid("Only a blocked or revoked review can be waived.");
+      return replace(session, {
+        ...task,
+        review: null,
+        reviewGate: { ...gate, status: "waived" },
+        acceptedResult: action.result,
+      });
+    }
+    case "revokeReviewer": {
+      const task = session.tasks.find((t) => t.taskId === action.attempt.taskId);
+      if (
+        !task?.reviewGate ||
+        task.acceptedResult ||
+        !matches(task.currentAttempt, action.attempt) ||
+        task.reviewGate.status === "revoked"
+      )
+        return invalid("No current reviewer to revoke.");
+      return replace(session, {
+        ...task,
+        review: null,
+        reviewGate: { ...task.reviewGate, status: "revoked" },
+      });
+    }
     case "decide":
       return action.decision.taskId &&
         !session.tasks.some((t) => t.taskId === action.decision.taskId)
@@ -139,9 +222,22 @@ export function projectCommand(
       if (action._tag === "cancel")
         return active(attempt) ? session : invalid("Attempt has finished.");
       if (action._tag === "retry") {
-        if (active(attempt) || task.acceptedResult)
+        if (occupied(task) || task.acceptedResult)
           return invalid("Cannot retry an active or accepted attempt.");
-        return replace(session, emptyTask(task.taskId));
+        const policy = plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer;
+        return replace(session, {
+          ...emptyTask(task.taskId),
+          ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
+          ...(task.reviewGate && {
+            reviewGate: {
+              policy: policy ?? task.reviewGate.policy,
+              status:
+                policy && task.reviewGate.status !== "revoked"
+                  ? ("pending" as const)
+                  : ("revoked" as const),
+            },
+          }),
+        });
       }
       const question = attempt.questions.find((q) => sameQuestion(q, action.question));
       if (!question || question.status !== "pending")
@@ -159,6 +255,7 @@ export function projectCommand(
     case "review": {
       const task = resultTask(session, action.review.result);
       if (isTeamleadError(task)) return task;
+      if (task.reviewGate) return invalid("Only the assigned reviewer may submit this verdict.");
       if (task.acceptedResult) return invalid("Result already accepted.");
       const reviewer = action.review.reviewerDelegationId;
       if (reviewer !== undefined) {
@@ -174,7 +271,14 @@ export function projectCommand(
         )
           return invalid("Reviewer must identify a completed review worker in this plan.");
       }
-      return replace(session, { ...task, review: action.review });
+      return replace(session, {
+        ...task,
+        review: action.review,
+        ...(action.review.verdict === "changes-requested" &&
+          task.review?.verdict !== "changes-requested" && {
+            rejectionCount: (task.rejectionCount ?? 0) + 1,
+          }),
+      });
     }
     case "accept": {
       const task = resultTask(session, action.result);
@@ -242,8 +346,8 @@ export function accepted(task: TeamleadTask | undefined) {
     attempt.status === "completed" &&
     !active(attempt) &&
     attempt.resultSha === result.resultSha &&
-    task.review?.verdict === "approved" &&
-    Equal.equals(task.review.result, result)
+    (task.reviewGate?.status === "waived" ||
+      (task.review?.verdict === "approved" && Equal.equals(task.review.result, result)))
   );
 }
 
@@ -257,8 +361,14 @@ function eligibleTask(session: TeamleadSession) {
 export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
   return (
     session.startApproval !== null &&
-    !session.tasks.some((t) => t.currentAttempt && active(t.currentAttempt)) &&
-    plan.tasks.some(eligibleTask(session))
+    (session.tasks.some(
+      (t) =>
+        reviewing(t) ||
+        (t.reviewGate &&
+          t.currentAttempt?.status === "completed" &&
+          t.reviewGate.status === "pending"),
+    ) ||
+      (!session.tasks.some(occupied) && plan.tasks.some(eligibleTask(session))))
   );
 }
 
@@ -303,10 +413,7 @@ export function projectAttempt(
       attempt.workState !== "working"
     )
       return invalid("Expected a fresh queued reservation.");
-    if (
-      session.tasks.filter((t) => t.currentAttempt && active(t.currentAttempt)).length >=
-      plan.maxParallelism
-    )
+    if (session.tasks.filter(occupied).length >= plan.maxParallelism)
       return invalid("Parallelism limit reached.");
     if (!eligibleTask(session)(spec)) return invalid("Dependencies have not been accepted.");
   } else if (
@@ -366,13 +473,127 @@ export function projectAttempt(
     Object.entries(attempt).filter(([, value]) => value !== undefined),
   );
   if (Equal.equals(old, observation)) return session;
+  const changed =
+    old?.resultSha !== attempt.resultSha ||
+    active(attempt) ||
+    attempt.status !== "completed" ||
+    (old?.resultIdentity && !Equal.equals(old.resultIdentity, attempt.resultIdentity));
+  const gate = task.reviewGate;
   return replace(
     { ...session, revision: session.revision + 1 },
     {
-      ...(old?.resultSha !== attempt.resultSha || active(attempt) || attempt.status !== "completed"
-        ? emptyTask(task.taskId)
-        : task),
+      ...(changed ? emptyTask(task.taskId) : task),
+      ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
+      ...(gate && {
+        reviewGate:
+          changed && (gate.target || old?.resultSha) && gate.status !== "revoked"
+            ? {
+                ...gate,
+                status: "blocked" as const,
+                reasonCode: "result-changed" as const,
+              }
+            : gate,
+      }),
       currentAttempt: attempt,
     },
   );
+}
+
+export function reviewBlockReason(target: TeamleadReviewTarget, reviewer: TeamleadAttempt) {
+  if (active(reviewer)) return "review-input";
+  if (reviewer.status !== "completed") return "review-failed";
+  if (
+    !reviewer.resultIdentity ||
+    reviewer.resultSha !== target.resultSha ||
+    reviewer.actualBaseSha !== target.resultSha
+  )
+    return "review-checkout";
+  const required = teamleadReviewerFor(target.driver);
+  if (
+    !required ||
+    reviewer.resultIdentity.driver !== required.driver ||
+    reviewer.executedModel !== required.model ||
+    reviewer.resultIdentity.runId !== reviewer.childRunId
+  )
+    return "identity";
+  if (reviewer.verdict?.resultSha !== target.resultSha) return "missing-verdict";
+}
+
+export function projectGate(
+  session: TeamleadSession,
+  taskId: TeamleadTaskId,
+  gate: TeamleadReviewGate,
+) {
+  const task = session.tasks.find((t) => t.taskId === taskId);
+  const attempt = task?.currentAttempt;
+  const prior = task?.reviewGate;
+  if (Equal.equals(prior, gate)) return session;
+  if (
+    !task ||
+    !attempt ||
+    !prior ||
+    task.acceptedResult ||
+    gate.status === "waived" ||
+    !Equal.equals(prior.policy, gate.policy) ||
+    (prior.status === "revoked" && gate.status !== "revoked") ||
+    (prior.status === "blocked" && gate.status !== "blocked") ||
+    (prior.status === "settled" && gate.status !== "blocked") ||
+    (prior.reviewer && prior.reviewer.attemptId !== gate.reviewer?.attemptId)
+  )
+    return invalid("Reviewer assignment changed.");
+  const next = { ...session, revision: session.revision + 1 };
+  if (gate.status === "blocked" || gate.status === "revoked")
+    return replace(next, {
+      ...task,
+      reviewGate: gate,
+      review: null,
+      acceptedResult: null,
+      landingCheck: null,
+      landingAuthorization: null,
+    });
+  const reviewer = gate.reviewer;
+  const target = gate.target;
+  if (
+    !reviewer ||
+    !target ||
+    !Equal.equals(target, reviewTarget(attempt)) ||
+    reviewer.providerInstanceId !== gate.policy.providerInstanceId ||
+    reviewer.model !== gate.policy.model ||
+    reviewer.taskId !== taskId ||
+    reviewer.planVersion !== session.planVersion ||
+    reviewer.delegationId === attempt.delegationId ||
+    (prior.reviewer?.childRunId && prior.reviewer.childRunId !== reviewer.childRunId) ||
+    (prior.reviewer?.child && !Equal.equals(prior.reviewer.child, reviewer.child))
+  )
+    return invalid("Reviewer does not match the reserved result.");
+  if (gate.status === "running") return replace(next, { ...task, reviewGate: gate });
+  const verdict = reviewer.verdict;
+  if (
+    gate.status !== "settled" ||
+    prior.status !== "running" ||
+    !verdict ||
+    !reviewer.child ||
+    reviewer.child.environmentId !== session.scope.environmentId ||
+    reviewer.child.threadId === session.scope.leadThreadId ||
+    reviewer.child.threadId === attempt.child?.threadId ||
+    reviewer.executedModel !== gate.policy.model ||
+    reviewBlockReason(target, reviewer)
+  )
+    return invalid("Only a settled, verified reviewer may sign off.");
+  const { planVersion, attemptId, resultSha } = target;
+  const result = { taskId, planVersion, attemptId, resultSha };
+  return replace(next, {
+    ...task,
+    reviewGate: gate,
+    review: {
+      result,
+      reviewerDelegationId: reviewer.delegationId,
+      verdict: verdict.verdict,
+      summary: verdict.summary,
+    },
+    ...(verdict.verdict === "changes-requested" && {
+      rejectionCount: (task.rejectionCount ?? 0) + 1,
+    }),
+    acceptedResult: verdict.verdict === "approved" && gate.policy.autoAccept ? result : null,
+  });
 }

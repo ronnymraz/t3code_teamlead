@@ -92,7 +92,7 @@ const handlers = {
       return { authorized: true } as const;
     }),
   ),
-  teamlead_action: McpToolAccess.actsAsCaller((input) => leadCommand(input)),
+  teamlead_action: McpToolAccess.actsAsCaller(leadCommand),
   teamlead_status: McpToolAccess.readsAsCaller(({ taskId }) =>
     Effect.gen(function* () {
       const { execution, scope } = yield* leadContext;

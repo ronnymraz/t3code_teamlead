@@ -1,3 +1,4 @@
+import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
 import { answeringLead, isReservedChild, reservedWorker } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
@@ -8269,6 +8270,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     answeringWorkerQuestion = false,
   ) {
+    if (
+      isReviewer(command.threadId) &&
+      command.threadId !== idAllocator.derive.delegatedTaskThread({ commandId: command.commandId })
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Reviewer threads accept only their original assignment.",
+      });
+    }
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
       command.manualContinuationOfRunId,
@@ -11406,6 +11417,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: childMessageId,
         text: command.task,
         attachments: [],
+        ...(reserved &&
+          isReviewer(childThreadId) &&
+          command.workspaceStrategy?.type === "worktree" && {
+            outputSchema: verdictSchema(command.workspaceStrategy.baseRef),
+          }),
         modelSelection: command.modelSelection,
         dispatchMode:
           command.workspaceStrategy === undefined
@@ -14167,7 +14183,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // The service picks the active run, but the run can end before this command is its turn. A
     // turn that completed without its result still owes it, and a later turn may give it.
-    const owes = run.status === "completed" && run.output === undefined;
+    const owes =
+      !isReviewer(command.threadId) && run.status === "completed" && run.output === undefined;
+    if (isReviewer(command.threadId) && (run.ordinal !== 1 || run.output !== undefined)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A reviewer can submit once on its assigned run.",
+      });
+    }
     if (!isActiveRun(run) && !owes) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -17087,6 +17111,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const cohort = input.parentRun?.delegatedCompletion;
     if (
+      (input.task.childThreadId && isReviewer(input.task.childThreadId)) ||
       input.parentRun === undefined ||
       input.parentProjection.thread.archivedAt !== null ||
       input.parentProjection.thread.deletedAt !== null ||

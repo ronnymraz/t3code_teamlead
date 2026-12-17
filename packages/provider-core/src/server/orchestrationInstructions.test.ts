@@ -66,6 +66,11 @@ describe("T3 Teamlead", () => {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");
       const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
       assert.include(lead, "## T3 Teamlead");
+      assert.notInclude(lead, "verdict approved or");
+      assert.include(lead, "reviewer");
+      assert.include(lead, "autoAccept");
+      assert.include(lead, "Never approve");
+      assert.include(lead, "Assign reviewer");
       const options = { themeRouting: true, widgetRouting: true };
       const sections = t3CodeOrchestrationSections(native, { ...options, teamleadRole: "lead" });
       for (const section of sections)

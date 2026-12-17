@@ -2,6 +2,7 @@ import "~/index.css";
 import { RegistryContext } from "@effect/atom-react";
 import { createTeamleadAtoms, type TeamleadReader } from "@t3tools/client-runtime/state/teamlead";
 import {
+  ServerProvider,
   TeamleadPlan,
   TeamleadScope,
   TeamleadTask,
@@ -16,9 +17,12 @@ import * as Stream from "effect/Stream";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
+import { page } from "vite-plus/test/browser";
+import { serverEnvironment } from "~/state/server";
 import { render } from "../../../test/render";
 import { TeamleadPanel } from "./TeamleadPanel";
 
+const decodeProvider = Schema.decodeSync(ServerProvider);
 const decodeTask = Schema.decodeSync(TeamleadTask);
 const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
 const baseSha = "a".repeat(40);
@@ -63,7 +67,25 @@ const atoms = createTeamleadAtoms({
 });
 
 it("gates a versioned start and exact landing target on live owner state", async () => {
-  const registry = AtomRegistry.make();
+  const providers = ["codex", "codex-2", "opus", "backup", "disabled"].map((instanceId) =>
+    decodeProvider({
+      instanceId,
+      driver: instanceId.startsWith("codex") ? "codex" : "claudeAgent",
+      enabled: instanceId !== "disabled",
+      installed: true,
+      status: "ready",
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-06-17T00:00:00.000Z",
+      models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+    }),
+  );
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.providersValueAtom(scope.environmentId), providers),
+    ],
+  });
+  registry.mount(serverEnvironment.providersValueAtom(scope.environmentId));
   const publish = (revision: number, tasks: TeamleadSession["tasks"]) =>
     registry.set(readerAtom, {
       snapshot: () => Effect.never,
@@ -232,9 +254,66 @@ it("gates a versioned start and exact landing target on live owner state", async
     },
   ]);
   await expect.element(revoke).toBeEnabled();
+  publish(10, [finished]);
+  await screen.getByText("Assign reviewer").click();
+  await screen.getByRole("combobox", { name: "Provider instance" }).click();
+  await expect.element(page.getByRole("option", { name: "codex-2" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("option", { name: "disabled" })).not.toBeInTheDocument();
+  await page.getByRole("option", { name: "backup" }).click();
+  await button("Approve and assign").click();
+  const policy = {
+    providerInstanceId: "backup",
+    model: "claude-opus-5-5",
+    autoAccept: false,
+  } as const;
+  expect(calls[8]).toMatchObject({
+    expectedRevision: 10,
+    action: { _tag: "attachReviewer", result, policy },
+  });
+  publish(11, [decodeTask({ ...finished, reviewGate: { policy, status: "running" } })]);
+  await expect.element(button("Approve review")).not.toBeInTheDocument();
+  await expect.element(button("Accept result")).not.toBeInTheDocument();
+  await button("Revoke review").click();
+  expect(calls[9]).toMatchObject({
+    expectedRevision: 11,
+    action: { _tag: "revokeReviewer", attempt: { attemptId: "a1" } },
+  });
+  publish(12, [decodeTask({ ...finished, reviewGate: { policy, status: "revoked" } })]);
+  await expect.element(button("Build UI · Review blocked")).toBeVisible();
+  await screen.getByText("Assign reviewer").click();
+  const assign = button("Approve and assign");
+  await expect.element(assign).toBeEnabled();
+  const waive = button("Accept without independent review");
+  await expect.element(waive).toBeEnabled();
+  publish(13, [
+    decodeTask({
+      ...finished,
+      reviewGate: { policy, status: "blocked", reasonCode: "missing-verdict" },
+    }),
+  ]);
+  await expect
+    .element(screen.getByText("The reviewer did not submit a valid verdict for this commit."))
+    .toBeVisible();
+  await waive.click();
+  expect(calls[10]).toMatchObject({
+    expectedRevision: 13,
+    action: { _tag: "acceptWithoutReview", result },
+  });
+  publish(14, [
+    decodeTask({ ...finished, acceptedResult: result, reviewGate: { policy, status: "waived" } }),
+  ]);
+  await expect
+    .element(screen.getByText("Accepted by the user without independent review"))
+    .toBeVisible();
+  await expect.element(button("Revoke review")).not.toBeInTheDocument();
+  await expect.element(waive).not.toBeInTheDocument();
+  publish(15, [decodeTask({ ...finished, reviewGate: { policy, status: "revoked" } })]);
+  await screen.getByText("Assign reviewer").click();
+  await expect.element(assign).toBeEnabled();
   registry.set(readerAtom, null);
-  await expect.element(revoke).toBeDisabled();
-  expect(calls).toHaveLength(8);
+  await expect.element(assign).toBeDisabled();
+  await expect.element(waive).toBeDisabled();
+  expect(calls).toHaveLength(11);
   await screen.unmount();
   registry.dispose();
 });

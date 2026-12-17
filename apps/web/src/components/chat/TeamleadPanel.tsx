@@ -8,6 +8,12 @@ import {
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   CommandId,
+  isProviderAvailable,
+  resolveProjectProviderInstanceEnabled,
+  type ProviderInstanceId,
+  type TeamleadReviewGate,
+  teamleadReviewerFor,
+  type TeamleadReviewerPolicy,
   OrchestratorMcpTerminalDelegatedTaskStatus,
   type TeamleadAttempt,
   type TeamleadCommand,
@@ -24,12 +30,16 @@ import { useGT, useMessages } from "gt-react";
 import { ArrowUpRightIcon } from "lucide-react";
 import { createContext, use, useId, useState, type ReactNode } from "react";
 import { randomUUID } from "~/lib/utils";
+import { serverEnvironment } from "~/state/server";
+import { environmentThreadShells } from "~/state/threads";
 import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import type { teamleadEnvironment } from "~/state/teamlead";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 
 type Task = ReturnType<typeof selectTeamlead>["tasks"][number];
@@ -128,6 +138,16 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+function ReviewerPolicy({ policy }: { policy: TeamleadReviewerPolicy }) {
+  const gt = useGT();
+  return (
+    <Field label={gt`Reviewer`}>
+      {policy.providerInstanceId} · {policy.model} · {gt`Read only`} ·{" "}
+      {policy.autoAccept ? gt`Accept automatically after approval` : gt`Accept manually`}
+    </Field>
+  );
+}
+
 function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean }) {
   const gt = useGT();
   const roles = {
@@ -146,7 +166,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
       <Field label={gt`Base commit`}>{plan.baseSha}</Field>
       <Field label={gt`Parallel workers`}>{plan.maxParallelism}</Field>
       <ol className="divide-y divide-border/60">
-        {plan.tasks.map(({ taskId, title, worker, brief, dependsOn }) => (
+        {plan.tasks.map(({ taskId, title, worker, brief, dependsOn, reviewer }) => (
           <li key={taskId} className="space-y-1 py-2">
             <strong>
               {taskId} · {title}
@@ -155,6 +175,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
               {roles[worker.role]} · {worker.providerInstanceId} · {worker.model} ·{" "}
               {worker.environmentId}
             </p>
+            {reviewer && <ReviewerPolicy policy={reviewer} />}
             <Field label={gt`Depends on`}>{dependsOn.join(", ") || gt`None`}</Field>
             <p className="whitespace-pre-wrap" dir="auto">
               {brief}
@@ -171,6 +192,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
             _tag: "approveAndStart",
             planVersion: plan.version,
             confirmedBaseSha: plan.baseSha,
+            ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
           }}
         >{gt`Approve and start`}</Command>
       )}
@@ -213,6 +235,7 @@ function Attempt({ attempt }: { attempt: TeamleadAttempt }) {
       </p>
       {attempt.branchProvenance && <code>{attempt.branchProvenance}</code>}
       {attempt.actualBaseSha && <Field label={gt`Base commit`}>{attempt.actualBaseSha}</Field>}
+      {attempt.resultIdentity && <Field label={gt`Branch`}>{attempt.resultIdentity.branch}</Field>}
       {attempt.resultSha && <Field label={gt`Result`}>{attempt.resultSha}</Field>}
       {attempt.setup && (
         <p className="text-warning-foreground">
@@ -316,6 +339,172 @@ function Landing({ row }: { row: Task }) {
   );
 }
 
+function ReviewReason({ gate }: { gate: TeamleadReviewGate }) {
+  const gt = useGT();
+  const reasons = {
+    "result-changed": gt`The implementation changed. Confirm a new review.`,
+    "unverified-result": gt`The implementation checkout is missing or not clean.`,
+    provider: gt`The required reviewer provider or model is unavailable.`,
+    "lead-unavailable": gt`The lead thread is unavailable for review.`,
+    verification: gt`Git could not verify the review checkouts.`,
+    dispatch: gt`The reviewer could not start.`,
+    identity: gt`The review run does not match its assignment.`,
+    "review-failed": gt`The reviewer stopped before completing the review.`,
+    "review-input": gt`The reviewer requested input or started other work.`,
+    "review-checkout": gt`The reviewer checkout is dirty or on the wrong commit.`,
+    "missing-verdict": gt`The reviewer did not submit a valid verdict for this commit.`,
+  };
+  const legacy = {
+    "The implementation changed. Confirm a new review.": reasons["result-changed"],
+    "Reviewer unavailable or dispatch could not be verified.": reasons.dispatch,
+    "Cannot verify a clean, settled result and the required opposite provider.": gt`The result or reviewer could not be verified.`,
+    "Reviewer unavailable, unsafe checkout or missing verified verdict.": gt`The result or reviewer could not be verified.`,
+  };
+  const reason = gate.reasonCode
+    ? reasons[gate.reasonCode]
+    : gate.reason
+      ? (legacy[gate.reason as keyof typeof legacy] ?? gate.reason)
+      : null;
+  return (
+    <>
+      {reason && <p className="text-warning-foreground">{reason}</p>}
+      {gate.stopFailed && (
+        <p className="text-warning-foreground">{gt`Could not confirm the reviewer stopped. Its verdict will be ignored.`}</p>
+      )}
+    </>
+  );
+}
+
+function reviewActive(gate: TeamleadReviewGate | undefined) {
+  const reviewer = gate?.reviewer;
+  return (
+    reviewer &&
+    !gate?.stopFailed &&
+    (!terminal(reviewer.status) ||
+      reviewer.workState !== "result_available" ||
+      reviewer.hasPendingChildRuns ||
+      !!reviewer.pendingApproval ||
+      reviewer.questions.some((q) => q.status === "pending"))
+  );
+}
+
+function Reviewer({ row }: { row: Task }) {
+  const gt = useGT();
+  const { task, attempt, result, spec, accepted } = row;
+  const gate = task.reviewGate;
+  const { scope } = use(Panel)!;
+  const providers = useAtomValue(serverEnvironment.providersValueAtom(scope.environmentId));
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(scope.environmentId));
+  const projectId = useAtomValue(
+    environmentThreadShells.quietThreadShellAtom(
+      scopeThreadRef(scope.environmentId, scope.leadThreadId),
+    ),
+    (thread) => thread?.projectId ?? null,
+  );
+  const implementation = providers?.find(
+    (provider) => provider.instanceId === attempt?.providerInstanceId,
+  );
+  const required = teamleadReviewerFor(
+    attempt?.resultIdentity?.driver ?? implementation?.driver ?? "",
+  );
+  const eligible =
+    providers?.filter(
+      (provider) =>
+        required &&
+        provider.driver === required.driver &&
+        provider.instanceId !== attempt?.providerInstanceId &&
+        isProviderAvailable(provider) &&
+        (settings
+          ? resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId)
+          : provider.enabled) &&
+        provider.installed &&
+        provider.status !== "disabled" &&
+        provider.status !== "error" &&
+        provider.auth.status !== "unauthenticated" &&
+        provider.models.some((model) => model.slug === required.model && !model.isCustom),
+    ) ?? [];
+  const [choice, setChoice] = useState<ProviderInstanceId | null>(null);
+  const instance =
+    eligible.find((p) => p.instanceId === (choice ?? gate?.policy.providerInstanceId))
+      ?.instanceId ?? eligible[0]?.instanceId;
+  const [autoAccept, setAutoAccept] = useState(false);
+  if (!attempt || (!gate && (spec?.worker.role !== "implementation" || accepted || !result)))
+    return null;
+  const { taskId, attemptId, planVersion } = attempt;
+  const canAssign =
+    result &&
+    row.settled &&
+    !accepted &&
+    (!gate || gate.status === "blocked" || gate.status === "revoked") &&
+    !reviewActive(gate);
+  return (
+    <div className="space-y-1.5">
+      {gate && (
+        <>
+          {gate.status === "waived" ? (
+            <p>{gt`Accepted by the user without independent review`}</p>
+          ) : (
+            <ReviewerPolicy policy={gate.policy} />
+          )}
+          {gate.reviewer?.child && (
+            <ChildLink child={gate.reviewer.child} label={gt`Open reviewer`} />
+          )}
+          <ReviewReason gate={gate} />
+          {gate.status === "revoked" ? (
+            <p>{gt`Review revoked`}</p>
+          ) : (
+            !accepted && (
+              <Command
+                action={{ _tag: "revokeReviewer", attempt: { taskId, attemptId, planVersion } }}
+              >{gt`Revoke review`}</Command>
+            )
+          )}
+        </>
+      )}
+      {!!task.rejectionCount && <Field label={gt`Changes requested`}>{task.rejectionCount}</Field>}
+      {canAssign && gate && (
+        <Command
+          action={{ _tag: "acceptWithoutReview", result }}
+        >{gt`Accept without independent review`}</Command>
+      )}
+      {canAssign && required && !instance && gate?.reasonCode !== "provider" && (
+        <p>{gt`The required reviewer provider or model is unavailable.`}</p>
+      )}
+      {canAssign && required && instance && (
+        <details>
+          <summary className={summaryClass}>{gt`Assign reviewer`}</summary>
+          <div className="space-y-2 pb-1">
+            <Field label={gt`Read only`}>{required.model}</Field>
+            <Select value={instance} onValueChange={setChoice}>
+              <SelectTrigger size="compact" aria-label={gt`Provider instance`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup>
+                {eligible.map((provider) => (
+                  <SelectItem key={provider.instanceId} value={provider.instanceId}>
+                    {provider.instanceId}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            <label className={controls}>
+              <Checkbox checked={autoAccept} onCheckedChange={setAutoAccept} />
+              {gt`Accept automatically after approval`}
+            </label>
+            <Command
+              action={{
+                _tag: "attachReviewer",
+                result,
+                policy: { providerInstanceId: instance, model: required.model, autoAccept },
+              }}
+            >{gt`Approve and assign`}</Command>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function Review({ row }: { row: Task }) {
   const gt = useGT();
   const [summary, setSummary] = useState("");
@@ -328,7 +517,10 @@ function Review({ row }: { row: Task }) {
       {review?.reviewerDelegationId && (
         <Field label={gt`Reviewer`}>{review.reviewerDelegationId}</Field>
       )}
-      {!accepted && (
+      {!accepted && row.task.reviewGate && review?.verdict === "approved" && (
+        <Command primary action={{ _tag: "accept", result }}>{gt`Accept result`}</Command>
+      )}
+      {!accepted && !row.task.reviewGate && (
         <>
           <Textarea
             size="sm"
@@ -440,12 +632,18 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
       attempt.pendingApproval ||
       attempt.questions.some((q) => q.status === "pending"));
   const verdict = accepted
-    ? gt`Accepted`
-    : review?.verdict === "approved"
-      ? gt`Reviewed`
-      : review?.verdict === "changes-requested"
-        ? gt`Changes requested`
-        : status;
+    ? task.reviewGate?.status === "waived"
+      ? gt`Accepted without review`
+      : gt`Accepted`
+    : task.reviewGate?.status === "running"
+      ? gt`Reviewing`
+      : task.reviewGate?.status === "blocked"
+        ? gt`Review blocked`
+        : review?.verdict === "approved"
+          ? gt`Reviewed`
+          : review?.verdict === "changes-requested"
+            ? gt`Changes requested`
+            : status;
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
@@ -492,20 +690,23 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
                     />
                   </div>
                 ))}
-              {!accepted && (
-                <Command
-                  action={{
-                    _tag: active ? "cancel" : "retry",
-                    attempt: {
-                      taskId: attempt.taskId,
-                      attemptId: attempt.attemptId,
-                      planVersion: attempt.planVersion,
-                    },
-                  }}
-                >
-                  {active ? gt`Cancel attempt` : gt`Retry`}
-                </Command>
-              )}
+              <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
+              {!accepted &&
+                task.reviewGate?.status !== "running" &&
+                !reviewActive(task.reviewGate) && (
+                  <Command
+                    action={{
+                      _tag: active ? "cancel" : "retry",
+                      attempt: {
+                        taskId: attempt.taskId,
+                        attemptId: attempt.attemptId,
+                        planVersion: attempt.planVersion,
+                      },
+                    }}
+                  >
+                    {active ? gt`Cancel attempt` : gt`Retry`}
+                  </Command>
+                )}
               {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
             </>
           )}
@@ -542,6 +743,7 @@ function Attention({
     failure:
       "attempt" in item && item.attempt.status === "interrupted" ? gt`Interrupted` : gt`Failed`,
     review: gt`Review`,
+    "review-blocked": gt`Review blocked`,
     "changes-requested": gt`Changes requested`,
     accept: gt`Accept result`,
     stale: gt`Target changed`,
@@ -585,6 +787,40 @@ function Attention({
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
+  if (change._tag === "reviewGate") {
+    const { gate } = change;
+    return (
+      <>
+        <strong>
+          {change.taskId} ·{" "}
+          {
+            {
+              pending: gt`Pending`,
+              running: gt`Reviewing`,
+              blocked: gt`Review blocked`,
+              revoked: gt`Review revoked`,
+              settled: gt`Reviewed`,
+              waived: gt`Accepted by the user without independent review`,
+            }[gate.status]
+          }
+        </strong>
+        <ReviewerPolicy policy={gate.policy} />
+        {gate.target && (
+          <Field label={gt`Result`}>
+            {gate.target.branch} · {gate.target.resultSha} · {gate.target.runId}
+          </Field>
+        )}
+        {gate.reviewer && <Attempt attempt={gate.reviewer} />}
+        {gate.status === "settled" && gate.reviewer?.verdict && (
+          <p>
+            {gate.reviewer.verdict.verdict === "approved" ? gt`Approved` : gt`Changes requested`} ·{" "}
+            {gate.reviewer.verdict.summary}
+          </p>
+        )}
+        <ReviewReason gate={gate} />
+      </>
+    );
+  }
   if (change._tag === "landingCheck")
     return (
       <>
@@ -603,6 +839,9 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const title = {
     propose: gt`Plan`,
     approveAndStart: gt`Approve and start`,
+    attachReviewer: gt`Assign reviewer`,
+    revokeReviewer: gt`Revoke review`,
+    acceptWithoutReview: gt`Accepted by the user without independent review`,
     review: gt`Review`,
     accept: gt`Accept result`,
     retry: gt`Retry`,
@@ -617,6 +856,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   return (
     <>
       <strong>{title}</strong> · {actor.id}
+      {"policy" in action && <ReviewerPolicy policy={action.policy} />}
       {"target" in action && <Target target={action.target} />}
       {"planVersion" in action && <> · v{action.planVersion}</>}
       {"confirmedBaseSha" in action && <code>{action.confirmedBaseSha}</code>}

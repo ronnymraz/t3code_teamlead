@@ -11,11 +11,14 @@ import {
   TeamleadHistoryInput,
   type TeamleadHistoryPage,
   TeamleadLandingCheck,
-  TeamleadPlan,
+  type TeamleadPlan,
+  TeamleadStoredPlan,
   type TeamleadPlanInput,
   type TeamleadReceipt,
   type TeamleadScope,
   TeamleadSession,
+  type TeamleadReviewGate,
+  type TeamleadTaskId,
   type TeamleadUpdate,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -34,11 +37,12 @@ import {
   launchable,
   projectAttempt,
   projectCheck,
+  projectGate,
   projectCommand,
 } from "./TeamleadProjection.ts";
 
 const SessionJson = Schema.fromJsonString(TeamleadSession);
-const PlanJson = Schema.fromJsonString(TeamleadPlan);
+const PlanJson = Schema.fromJsonString(TeamleadStoredPlan);
 const AttemptJson = Schema.fromJsonString(TeamleadAttempt);
 const EntryJson = Schema.fromJsonString(TeamleadHistoryEntry);
 const RequestJson = Schema.fromJsonString(
@@ -91,6 +95,12 @@ export class TeamleadProjectionStore extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
     ) => Write<TeamleadReceipt>;
+    readonly recordGate: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      taskId: TeamleadTaskId,
+      gate: TeamleadReviewGate,
+    ) => Write<number>;
     readonly reserveLaunch: AttemptWrite;
     readonly recordAttempt: AttemptWrite;
     readonly recordLandingCheck: (
@@ -202,7 +212,19 @@ const make = Effect.gen(function* () {
   ) {
     const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
       SELECT lead_id FROM teamlead_sessions WHERE environment_id = ${environmentId} AND launchable = 1`;
-    return rows.map((row) => ({ environmentId, leadThreadId: row.lead_id }));
+    const scopes: TeamleadScope[] = [];
+    for (const { lead_id: leadThreadId } of rows) {
+      const scope = { environmentId, leadThreadId };
+      const session = yield* getSession(scope);
+      const plan = session && (yield* getPlan(session));
+      if (!session || !plan) continue;
+      if (launchable(session, plan)) scopes.push(scope);
+      // Older servers indexed settled gates as launchable. Repair each stale entry
+      // once without refreshing its checkouts or racing a new revision.
+      else
+        yield* sql`UPDATE teamlead_sessions SET launchable=0 WHERE ${owned(scope)} AND revision=${session.revision}`;
+    }
+    return scopes;
   });
 
   const listActive = Effect.fn("TeamleadProjectionStore.listActive")(function* (
@@ -442,6 +464,21 @@ const make = Effect.gen(function* () {
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
+  const recordGate = Effect.fn("TeamleadProjectionStore.recordGate")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    taskId: TeamleadTaskId,
+    gate: TeamleadReviewGate,
+  ) {
+    const previous = yield* current(scope, expectedRevision);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const session = projectGate(previous, taskId, gate);
+    if (isTeamleadError(session)) return yield* session;
+    if (session === previous) return previous.revision;
+    return yield* save(session, yield* requirePlan(previous), { _tag: "reviewGate", taskId, gate });
+  }, sql.withTransaction);
+
   const recordLandingCheck = Effect.fn("TeamleadProjectionStore.recordLandingCheck")(function* (
     scope: TeamleadScope,
     requestRevision: number,
@@ -484,6 +521,7 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordGate,
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
     recordLandingCheck,

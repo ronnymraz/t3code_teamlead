@@ -14,6 +14,9 @@ import {
   type TeamleadPlan,
   type TeamleadReceipt,
   type TeamleadResultRef,
+  type TeamleadReviewGate,
+  type TeamleadReviewTarget,
+  teamleadReviewerFor,
   type TeamleadTaskId,
   type TeamleadScope,
   type TeamleadSession,
@@ -28,7 +31,14 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Schema from "effect/Schema";
-import { active, accepted } from "./TeamleadProjection.ts";
+import {
+  active,
+  accepted,
+  occupied,
+  reviewing,
+  reviewBlockReason,
+  reviewTarget,
+} from "./TeamleadProjection.ts";
 import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 
 type Operation<A> = Effect.Effect<A, TeamleadError>;
@@ -48,7 +58,18 @@ const boundary = <A>(
 
 export interface Workers {
   readonly environmentId: EnvironmentId;
-  readonly validate: (scope: TeamleadScope, plan: TeamleadPlan) => Operation<void>;
+  readonly validate: (
+    scope: TeamleadScope,
+    plan: TeamleadPlan,
+    review?:
+      | "admit"
+      | "accept"
+      | {
+          task: TeamleadTaskSpec;
+          policy: TeamleadReviewGate["policy"];
+          driver: string | undefined;
+        },
+  ) => Operation<void>;
   readonly reconcile: (
     scope: TeamleadScope,
     plan: TeamleadPlan,
@@ -56,6 +77,7 @@ export interface Workers {
     attempt: TeamleadAttempt,
     canLaunch: Operation<boolean>,
     cancelRequested?: boolean,
+    review?: TeamleadReviewTarget,
   ) => Operation<TeamleadAttempt>;
 }
 
@@ -124,9 +146,7 @@ const make = Effect.gen(function* () {
     )
       return;
     const byId = new Map(session.tasks.map((task) => [task.taskId, task]));
-    let slots =
-      plan.maxParallelism -
-      session.tasks.filter((task) => task.currentAttempt && active(task.currentAttempt)).length;
+    let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
     let revision = session.revision;
     for (const task of plan.tasks) {
       if (slots <= 0) break;
@@ -173,9 +193,31 @@ const make = Effect.gen(function* () {
     plan: TeamleadPlan,
     task: TeamleadTaskSpec,
     attempt: TeamleadAttempt,
+    attaching = false,
   ) {
     if (active(attempt) || attempt.status !== "completed") return;
-    const next = yield* workers.reconcile(scope, plan, task, attempt, Effect.succeed(false));
+    const observed = yield* workers
+      .reconcile(scope, plan, task, attempt, Effect.succeed(false))
+      .pipe(Effect.result);
+    if (observed._tag === "Failure") {
+      // A removed worktree cannot prove a dependency, but does not undo an acceptance.
+      if (
+        observed.failure.code === "not-found" &&
+        observed.failure.reviewReason === "unverified-result"
+      )
+        return;
+      return yield* observed.failure;
+    }
+    const next = observed.success;
+    // A pre-policy result has no branch or driver in storage. Persist that enrichment in
+    // reconciliation after the human command, without consuming its expected revision.
+    if (
+      attaching &&
+      !attempt.resultIdentity &&
+      next.resultIdentity &&
+      NodeUtil.isDeepStrictEqual({ ...attempt, resultIdentity: next.resultIdentity }, next)
+    )
+      return next.resultSha;
     if (NodeUtil.isDeepStrictEqual(next, attempt)) return next.resultSha;
     const latest = yield* store.getSession(scope);
     if (
@@ -190,9 +232,223 @@ const make = Effect.gen(function* () {
     return next.resultSha;
   });
 
+  const reconcileReviews = Effect.fn("TeamleadExecution.reconcileReviews")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadPlan,
+    deferred: Map<TeamleadTaskId, TeamleadError>,
+    exhausted: boolean,
+    changedChild?: ThreadId,
+  ) {
+    const initial = yield* store.getSession(scope);
+    if (!initial || initial.planVersion !== plan.version) return false;
+    let advanced = false;
+    for (const row of initial.tasks) {
+      const gate = row.reviewGate;
+      const implementation = row.currentAttempt;
+      const spec = plan.tasks.find((t) => t.taskId === row.taskId);
+      if (!gate || !implementation || spec?.worker.role !== "implementation") continue;
+      if (deferred.has(row.taskId)) continue;
+      if (gate.status === "settled" || gate.status === "waived") {
+        if (changedChild && implementation.child?.threadId === changedChild)
+          yield* refreshResult(scope, plan, spec, implementation);
+        continue;
+      }
+      if (
+        gate.status === "running" &&
+        changedChild &&
+        gate.reviewer?.child &&
+        gate.reviewer.child.threadId !== changedChild &&
+        implementation.child?.threadId !== changedChild
+      )
+        continue;
+      const stopping = gate.status === "revoked" || gate.status === "blocked";
+      if (stopping && !reviewing(row)) continue;
+      if (!stopping && (active(implementation) || implementation.status !== "completed")) continue;
+      const save = Effect.fn("TeamleadExecution.saveReview")(function* (next: TeamleadReviewGate) {
+        const current = yield* store.getSession(scope);
+        const task = current?.tasks.find((t) => t.taskId === row.taskId);
+        if (!current || task?.currentAttempt?.attemptId !== implementation.attemptId) return;
+        const revision = yield* store.recordGate(scope, current.revision, row.taskId, next);
+        if (revision !== current.revision) advanced = true;
+      });
+      const retry = (error: TeamleadError) => {
+        if (exhausted || (error.code === "forbidden" && error.reviewReason !== "provider"))
+          return false;
+        deferred.set(row.taskId, error);
+        return true;
+      };
+      const checked = stopping
+        ? undefined
+        : yield* boundary(refreshResult(scope, plan, spec, implementation)).pipe(Effect.result);
+      const current = yield* store.getSession(scope);
+      const latest = current?.tasks.find((t) => t.taskId === row.taskId);
+      const attempt = latest?.currentAttempt;
+      if (!current || attempt?.attemptId !== implementation.attemptId || !latest?.reviewGate)
+        continue;
+      if (attempt.child && !stopping) owners.set(attempt.child.threadId, scope);
+      if (!NodeUtil.isDeepStrictEqual(gate, latest.reviewGate)) {
+        advanced = true;
+        continue;
+      }
+      const target = stopping ? gate.target : reviewTarget(attempt);
+      const expected = target && teamleadReviewerFor(target.driver);
+      if (checked?._tag === "Failure") {
+        if (!retry(checked.failure))
+          yield* save({ ...gate, status: "blocked", reasonCode: "verification" });
+        continue;
+      }
+      if (
+        !target ||
+        (checked && checked.success !== target.resultSha) ||
+        !expected ||
+        expected.model !== gate.policy.model ||
+        (!stopping && gate.target && !NodeUtil.isDeepStrictEqual(target, gate.target))
+      ) {
+        if (stopping) yield* save({ ...gate, stopFailed: true });
+        else
+          yield* save({
+            ...gate,
+            status: "blocked",
+            reasonCode:
+              !target || checked?.success !== target.resultSha
+                ? "unverified-result"
+                : !expected || expected.model !== gate.policy.model
+                  ? "provider"
+                  : "result-changed",
+          });
+        continue;
+      }
+      if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
+      const id =
+        gate.reviewer?.attemptId ??
+        TeamleadAttemptId.make(`review:${attempt.attemptId}:${current.revision}`);
+      const commandId = workerCommandId(id);
+      const reviewer: TeamleadAttempt = gate.reviewer ?? {
+        taskId: row.taskId,
+        planVersion: plan.version,
+        attemptId: id,
+        delegationId: IdAllocator.derive.delegatedTaskNode({ commandId }),
+        child: null,
+        childRunId: null,
+        providerInstanceId: gate.policy.providerInstanceId,
+        model: gate.policy.model,
+        status: "queued",
+        workState: "working",
+        hasPendingChildRuns: false,
+        pendingApproval: null,
+        questions: [],
+      };
+      const running = { ...gate, target, reviewer, status: "running" as const };
+      if (!gate.reviewer) yield* save(running);
+      const child = IdAllocator.derive.delegatedTaskThread({ commandId });
+      owners.set(child, scope);
+      const canLaunch = boundary(
+        store.getSession(scope).pipe(
+          Effect.map((session) => {
+            const task = session?.tasks.find((t) => t.taskId === row.taskId);
+            return (
+              task?.reviewGate?.status === "running" &&
+              task.reviewGate.reviewer?.attemptId === id &&
+              !!task.currentAttempt &&
+              NodeUtil.isDeepStrictEqual(reviewTarget(task.currentAttempt), target)
+            );
+          }),
+        ),
+      );
+      const reviewSpec: TeamleadTaskSpec = {
+        taskId: row.taskId,
+        title: `Review ${row.taskId}`,
+        brief: spec.brief,
+        dependsOn: [],
+        worker: {
+          environmentId: scope.environmentId,
+          role: "review",
+          providerInstanceId: reviewer.providerInstanceId,
+          model: gate.policy.model,
+        },
+      };
+      const observed = yield* workers
+        .reconcile(scope, plan, reviewSpec, reviewer, canLaunch, stopping, target)
+        .pipe(Effect.result);
+      if (observed._tag === "Failure") {
+        if (retry(observed.failure)) continue;
+        if (stopping) {
+          yield* save({ ...gate, stopFailed: true });
+          owners.delete(child);
+        } else {
+          yield* save({
+            ...running,
+            status: "blocked",
+            reasonCode:
+              observed.failure.reviewReason ??
+              (observed.failure.code === "not-found" ? "identity" : "dispatch"),
+          });
+        }
+        continue;
+      }
+      const next = observed.success;
+      if (stopping) {
+        if (active(next)) {
+          if (retry(invalid("Reviewer stop is still pending."))) continue;
+          yield* save({ ...gate, reviewer: next, stopFailed: true });
+          owners.delete(child);
+        } else yield* save({ ...gate, reviewer: next });
+      } else if (
+        active(next) &&
+        !next.hasPendingChildRuns &&
+        !next.pendingApproval &&
+        !next.questions.some((q) => q.status === "pending")
+      ) {
+        yield* save({ ...running, reviewer: next });
+      } else {
+        const verified = yield* boundary(refreshResult(scope, plan, spec, attempt)).pipe(
+          Effect.result,
+        );
+        if (verified._tag === "Failure" && retry(verified.failure)) continue;
+        if (verified._tag === "Success" && verified.success !== target.resultSha) {
+          const latest = (yield* store.getSession(scope))?.tasks.find(
+            (task) => task.taskId === row.taskId,
+          );
+          if (latest?.reviewGate?.status === "running")
+            yield* save({
+              ...running,
+              reviewer: next,
+              status: "blocked",
+              reasonCode: "unverified-result",
+            });
+          advanced = true;
+          continue;
+        }
+        const reasonCode =
+          verified._tag === "Failure" ? "verification" : reviewBlockReason(target, next);
+        if (reasonCode) {
+          yield* save({ ...running, reviewer: next, status: "blocked", reasonCode });
+        } else {
+          if (gate.policy.autoAccept && next.verdict?.verdict === "approved") {
+            const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
+            if (valid._tag === "Failure") {
+              if (!retry(valid.failure))
+                yield* save({
+                  ...running,
+                  reviewer: next,
+                  status: "blocked",
+                  reasonCode: "lead-unavailable",
+                });
+              continue;
+            }
+          }
+          yield* save({ ...running, reviewer: next, status: "settled" });
+        }
+      }
+      if (!active(next)) owners.delete(child);
+    }
+    return advanced;
+  });
+
   const reconcileUnlocked = Effect.fn("TeamleadExecution.reconcile")(function* (
     scope: TeamleadScope,
     changedChild?: ThreadId,
+    exhausted = false,
   ) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
     const session = yield* store.getSession(scope);
@@ -243,7 +499,9 @@ const make = Effect.gen(function* () {
       yield* refreshSignoffs();
       yield* sql.withTransaction(reserve(scope, plan, verified));
     }
+    const deferred = new Map<TeamleadTaskId, TeamleadError>();
     const seen = new Set<TeamleadAttemptId>();
+    let reviewsChecked = false;
     while (true) {
       const current = yield* store.getSession(scope);
       if (!current || current.planVersion !== plan.version || !current.startApproval) return;
@@ -257,6 +515,21 @@ const make = Effect.gen(function* () {
             (!changedChild || !a.child || a.child.threadId === changedChild),
         );
       if (!attempt) {
+        if (!reviewsChecked && current.tasks.some((t) => t.reviewGate)) {
+          reviewsChecked = true;
+          if (yield* reconcileReviews(scope, plan, deferred, exhausted, changedChild)) {
+            const after = yield* store.getSession(scope);
+            reviewsChecked = !after?.tasks.some(
+              (t) =>
+                (t.reviewGate?.status === "pending" && t.currentAttempt?.status === "completed") ||
+                (t.reviewGate?.status === "blocked" && reviewing(t)),
+            );
+            yield* refreshSignoffs();
+            yield* sql.withTransaction(reserve(scope, plan, verified));
+            continue;
+          }
+        }
+        failure ??= deferred.values().next().value;
         if (failure) return yield* failure;
         return;
       }
@@ -331,11 +604,14 @@ const make = Effect.gen(function* () {
           if (!active(next)) yield* reserve(scope, plan, verified);
         }),
       );
-      if (!active(next) && seen.has(attempt.attemptId)) owners.delete(childId);
+      if (!active(next) && seen.has(attempt.attemptId)) {
+        owners.delete(childId);
+        reviewsChecked = false;
+      }
     }
   });
-  const runPass = (scope: TeamleadScope, changedChild?: ThreadId) =>
-    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild)));
+  const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
+    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)));
 
   // A deferred dependency may be the last event for this lead. Re-read durable state on
   // each retry, never replay the command or hold the lead lock across the delay.
@@ -348,9 +624,12 @@ const make = Effect.gen(function* () {
     retrying.add(leadThreadId);
     yield* Effect.gen(function* () {
       yield* Effect.logWarning("Teamlead reconciliation deferred", { leadThreadId, error });
-      for (const delay of ["1 second", "4 seconds", "16 seconds"] as const) {
+      const delays = ["1 second", "4 seconds", "16 seconds"] as const;
+      for (const [index, delay] of delays.entries()) {
         yield* Effect.sleep(delay);
-        const result = yield* runPass(scope).pipe(Effect.result);
+        const result = yield* runPass(scope, undefined, index === delays.length - 1).pipe(
+          Effect.result,
+        );
         if (result._tag === "Success") return;
         error = result.failure;
       }
@@ -376,25 +655,34 @@ const make = Effect.gen(function* () {
       const allowed =
         action._tag === "propose"
           ? lead
-          : ["review", "accept", "decide", "checkLanding"].includes(action._tag)
-            ? human || lead
-            : human &&
-              [
-                "approveAndStart",
-                "retry",
-                "cancel",
-                "reserveQuestion",
-                "releaseQuestion",
-                "authorizeLanding",
-                "revokeLanding",
-              ].includes(action._tag);
+          : action._tag === "review"
+            ? human ||
+              (lead && action.review.verdict !== "approved" && !action.review.reviewerDelegationId)
+            : ["accept", "decide", "checkLanding"].includes(action._tag)
+              ? human || lead
+              : human &&
+                [
+                  "approveAndStart",
+                  "acceptWithoutReview",
+                  "attachReviewer",
+                  "revokeReviewer",
+                  "retry",
+                  "cancel",
+                  "reserveQuestion",
+                  "releaseQuestion",
+                  "authorizeLanding",
+                  "revokeLanding",
+                ].includes(action._tag);
       if (scope.environmentId !== workers.environmentId || !allowed)
         return yield* denied("This actor cannot perform that TeamLead action.");
       const schedules =
         action._tag === "approveAndStart" ||
         action._tag === "retry" ||
         action._tag === "accept" ||
-        action._tag === "cancel";
+        action._tag === "acceptWithoutReview" ||
+        action._tag === "cancel" ||
+        action._tag === "attachReviewer" ||
+        action._tag === "revokeReviewer";
       const previous = yield* store.getReceipt(input, actor);
       if (previous) {
         if (schedules) yield* reconcile(scope).pipe(Effect.ignore);
@@ -427,8 +715,7 @@ const make = Effect.gen(function* () {
       }
       if (
         action._tag === "propose" &&
-        (plan.version <= (session?.planVersion ?? 0) ||
-          session?.tasks.some((t) => t.currentAttempt && active(t.currentAttempt)))
+        (plan.version <= (session?.planVersion ?? 0) || session?.tasks.some(occupied))
       ) {
         return yield* invalid("Propose a newer plan after active workers settle.");
       }
@@ -442,30 +729,59 @@ const make = Effect.gen(function* () {
         )
       )
         return yield* denied("Only local implementation and review workers are supported.");
-      if (action._tag === "review" || action._tag === "accept") {
+      if (
+        action._tag === "accept" &&
+        lead &&
+        session?.tasks.find((t) => t.taskId === action.result.taskId)?.reviewGate
+      )
+        return yield* denied("Reviewer policy requires explicit human acceptance.");
+      if (
+        action._tag === "review" ||
+        action._tag === "accept" ||
+        action._tag === "acceptWithoutReview" ||
+        action._tag === "attachReviewer"
+      ) {
         const ref = action._tag === "review" ? action.review.result : action.result;
         const spec = plan.tasks.find((t) => t.taskId === ref.taskId);
         const attempt = session?.tasks.find((t) => t.taskId === ref.taskId)?.currentAttempt;
         if (spec && attempt && attempt.attemptId === ref.attemptId) {
-          yield* lock.withLock(scope.leadThreadId, refreshResult(scope, plan, spec, attempt));
+          const verified = yield* lock.withLock(
+            scope.leadThreadId,
+            refreshResult(scope, plan, spec, attempt, action._tag === "attachReviewer"),
+          );
           const latest = (yield* store.getSession(scope))?.tasks.find(
             (t) => t.taskId === ref.taskId,
           )?.currentAttempt;
-          if (!latest || active(latest) || latest.resultSha !== ref.resultSha)
+          if (
+            verified !== ref.resultSha ||
+            !latest ||
+            active(latest) ||
+            latest.resultSha !== ref.resultSha
+          )
             return yield* new TeamleadError({
               code: "stale-result",
               message: "Refresh the worker result and review the current commit.",
             });
+          if (action._tag === "attachReviewer")
+            yield* workers.validate(scope, plan, {
+              task: spec,
+              policy: action.policy,
+              driver: latest.resultIdentity?.driver,
+            });
         }
       }
-      if (
-        action._tag === "propose" ||
-        action._tag === "approveAndStart" ||
-        action._tag === "retry" ||
-        action._tag === "accept"
-      )
-        yield* workers.validate(scope, plan);
-      const receipt = yield* sql.withTransaction(
+      if (action._tag === "propose" || action._tag === "approveAndStart")
+        yield* workers.validate(scope, plan, "admit");
+      if (action._tag === "retry") yield* workers.validate(scope, plan);
+      if (action._tag === "accept")
+        yield* workers.validate(
+          scope,
+          plan,
+          session?.tasks.find((t) => t.taskId === action.result.taskId)?.reviewGate
+            ? "accept"
+            : undefined,
+        );
+      const commit = sql.withTransaction(
         Effect.gen(function* () {
           if (action._tag === "reserveQuestion" || action._tag === "releaseQuestion") {
             const q = action.question;
@@ -480,6 +796,19 @@ const make = Effect.gen(function* () {
           return accepted;
         }),
       );
+      const changesAssignment =
+        action._tag === "acceptWithoutReview" ||
+        action._tag === "revokeReviewer" ||
+        action._tag === "attachReviewer" ||
+        action._tag === "retry" ||
+        action._tag === "propose";
+      const receipt = yield* changesAssignment ? lock.withLock(scope.leadThreadId, commit) : commit;
+      if (action._tag === "propose" || action._tag === "retry") {
+        for (const task of session?.tasks ?? []) {
+          if (action._tag === "retry" && task.taskId !== action.attempt.taskId) continue;
+          if (task.currentAttempt?.child) owners.delete(task.currentAttempt.child.threadId);
+        }
+      }
       if (schedules) yield* reconcile(scope).pipe(Effect.ignore);
       return receipt;
     },

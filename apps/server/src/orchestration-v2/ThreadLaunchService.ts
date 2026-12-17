@@ -1,3 +1,4 @@
+import { isReviewer } from "./TeamleadReviewer.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -448,6 +449,7 @@ const make = Effect.gen(function* () {
     input: PreparationInput,
     threadId: ThreadId,
   ) {
+    if (isReviewer(threadId)) return "agent-below-full-access" as const;
     if (input.askedByAgent === undefined)
       return TaskFolders.projectCommandsForLink(input.linkOrigin);
     const live = (id: ThreadId) =>

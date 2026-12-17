@@ -1,3 +1,4 @@
+import { isReviewer } from "./TeamleadReviewer.ts";
 import { isReservedChild } from "./TeamleadExecution.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -465,11 +466,26 @@ export const make = Effect.gen(function* () {
             ),
           )
         : [];
+      // A reviewer cannot take a follow-up message. Resend its original read-only
+      // assignment on the same run, through the bounded outbox path below.
+      const reviewer = isReviewer(projection.thread.id);
+      if (continueAfterRestart && reviewer) {
+        for (const run of runs) {
+          if (
+            run.status === "running" &&
+            projection.providerTurns.some(
+              (turn) => turn.runAttemptId === run.activeAttemptId && turn.status === "running",
+            )
+          )
+            unattendedRuns.push(run);
+        }
+      }
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of unattendedRuns) {
         if (
-          restartContinuationBlocked(projection, run, now, false) ||
+          (reviewer && (run.ordinal !== 1 || !run.outputSchema || run.output !== undefined)) ||
+          restartContinuationBlocked(projection, run, now, false, "resend") ||
           (yield* restartStopRequested(projections.getThreadRecords, projection.thread, run).pipe(
             Effect.mapError(
               (cause) =>
@@ -501,7 +517,9 @@ export const make = Effect.gen(function* () {
           });
           continue;
         }
-        resentRuns.push(run);
+        resentRuns.push(
+          run.status === "running" ? { ...run, status: "starting", startedAt: null } : run,
+        );
         resends.push({
           id: `effect:restart-resend:${run.id}:${commandId}`,
           commandId: resendCommandId,
@@ -533,7 +551,12 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "pending", startedAt: null },
+            payload: {
+              ...attempt,
+              status: "pending",
+              startedAt: null,
+              ...(reviewer && { providerTurnId: null }),
+            },
           });
         }
         for (const node of projection.nodes.filter(
@@ -699,19 +722,23 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      for (const run of runs) {
-        events.push({
-          id: yield* allocateEventId(),
-          type: "run.updated",
-          threadId: projection.thread.id,
-          runId: run.id,
-          providerInstanceId: run.providerInstanceId,
-          occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
-        });
+      const cutReviews = reviewer ? resentRuns : [];
+      for (const run of [...runs, ...cutReviews]) {
+        const resending = cutReviews.includes(run);
+        if (!resending)
+          events.push({
+            id: yield* allocateEventId(),
+            type: "run.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+          });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
             candidate.runId === run.id &&
+            !resending &&
             (candidate.status === "pending" || candidate.status === "running"),
         )) {
           events.push({
@@ -728,6 +755,7 @@ export const make = Effect.gen(function* () {
         for (const node of projection.nodes.filter(
           (candidate) =>
             candidate.runId === run.id &&
+            (!resending || candidate.id !== run.rootNodeId) &&
             !messageRequestNodeIds.has(candidate.id) &&
             !delegatedTaskNodeIds.has(candidate.id) &&
             (candidate.status === "pending" ||
@@ -816,7 +844,7 @@ export const make = Effect.gen(function* () {
           });
         }
         // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
-        if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
+        if (resending || run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "turn-item.updated",
@@ -869,7 +897,7 @@ export const make = Effect.gen(function* () {
           payload: { ...task, completionWake: "always", updatedAt: now },
         });
       }
-      const recoveredNonterminalRunIds = new Set(runs.map((run) => run.id));
+      const recoveredNonterminalRunIds = new Set([...runs, ...cutReviews].map((run) => run.id));
       // Past this point nothing belongs to a run this pass cut: the rest ends leftover state.
       const cutRunEventCount = events.length;
       const cancelledStaleNodeIds = new Set<string>();

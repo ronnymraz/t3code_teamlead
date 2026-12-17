@@ -19,7 +19,7 @@ import {
   OrchestratorMcpTaskRole,
 } from "./orchestratorMcp.ts";
 import { OrchestrationV2Actor } from "./orchestrationV2.ts";
-import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 export const TeamleadScope = Schema.Struct({
   environmentId: EnvironmentId,
@@ -38,7 +38,7 @@ export type TeamleadAttemptId = typeof TeamleadAttemptId.Type;
 
 const Text = TrimmedNonEmptyString.check(Schema.isMaxLength(16_384));
 const maxTasks = 100;
-export const TEAMLEAD_PLAN_MAX_BYTES = 128 * 1024;
+const TEAMLEAD_PLAN_MAX_BYTES = 128 * 1024;
 export const TEAMLEAD_HISTORY_MAX_ROWS = 50;
 export const TEAMLEAD_HISTORY_MAX_BYTES = 256 * 1024;
 const encoder = new TextEncoder();
@@ -52,11 +52,25 @@ export const TeamleadWorker = Schema.Struct({
 });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
 
+export const TeamleadReviewerPolicy = Schema.Struct({
+  providerInstanceId: ProviderInstanceId,
+  model: TeamleadWorker.fields.model,
+  autoAccept: Schema.Boolean,
+});
+export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
+
+export function teamleadReviewerFor(driver: string) {
+  if (driver === "codex") return { driver: "claudeAgent", model: "claude-opus-5-5" } as const;
+  if (driver === "claudeAgent") return { driver: "codex", model: "gpt-6.3-astra" } as const;
+  return undefined;
+}
+
 export const TeamleadTaskSpec = Schema.Struct({
   taskId: TeamleadTaskId,
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   brief: Text,
   worker: TeamleadWorker,
+  reviewer: Schema.optionalKey(TeamleadReviewerPolicy),
   dependsOn: Schema.Array(TeamleadTaskId).check(Schema.isMaxLength(maxTasks)),
 });
 export type TeamleadTaskSpec = typeof TeamleadTaskSpec.Type;
@@ -77,13 +91,19 @@ const validDependencies = Schema.makeFilter(
       visited.add(id);
       return true;
     }
-    return tasks.every(({ taskId }) => visit(taskId));
+    return tasks.every(
+      ({ taskId, worker, reviewer }) =>
+        visit(taskId) &&
+        (!reviewer ||
+          (worker.role === "implementation" &&
+            reviewer.providerInstanceId !== worker.providerInstanceId)),
+    );
   },
   { expected: "unique tasks with distinct, known, acyclic dependencies" },
 );
 
 // The owning thread's plan version identifies the entire immutable proposal, including briefs.
-export const TeamleadPlan = Schema.Struct({
+export const TeamleadStoredPlan = Schema.Struct({
   version: PositiveInt,
   brief: Text,
   baseSha: TeamleadSha,
@@ -98,6 +118,21 @@ export const TeamleadPlan = Schema.Struct({
     expected: "a plan within the UTF-8 JSON byte budget",
   }),
 );
+
+// Restrict new proposals only. Saved plans must survive model changes. Custom instance
+// ids have no driver information, so the server resolves both adapters on admission.
+export const TeamleadPlan = TeamleadStoredPlan.check(
+  Schema.makeFilter(
+    ({ tasks }) =>
+      tasks.every(({ worker, reviewer }) => {
+        if (!reviewer) return true;
+        const required = teamleadReviewerFor(worker.providerInstanceId);
+        return !required || required.model === reviewer.model;
+      }),
+    { expected: "the opposite provider's reviewer for each implementation" },
+  ),
+);
+
 export type TeamleadPlan = typeof TeamleadPlan.Type;
 
 export const TeamleadPlanInput = Schema.Struct({ scope: TeamleadScope, planVersion: PositiveInt });
@@ -132,6 +167,18 @@ export const TeamleadQuestion = Schema.Struct({
 });
 export type TeamleadQuestion = typeof TeamleadQuestion.Type;
 
+const TeamleadResultIdentity = Schema.Struct({
+  runId: RunId,
+  branch: GitRefName,
+  driver: ProviderDriverKind,
+});
+
+export const TeamleadVerdict = Schema.Struct({
+  resultSha: TeamleadSha,
+  verdict: Schema.Literals(["approved", "changes-requested"]),
+  summary: Text,
+});
+
 const delegate = OrchestratorMcpDelegateTaskResult.fields;
 export const TeamleadAttempt = Schema.Struct({
   ...TeamleadAttemptRef.fields,
@@ -145,6 +192,8 @@ export const TeamleadAttempt = Schema.Struct({
   setup: delegate.setup,
   actualBaseSha: Schema.optionalKey(TeamleadSha),
   resultSha: Schema.optionalKey(TeamleadSha),
+  resultIdentity: Schema.optionalKey(TeamleadResultIdentity),
+  verdict: Schema.optionalKey(TeamleadVerdict),
   status: OrchestratorMcpDelegatedTaskStatus,
   workState: delegate.workState,
   hasPendingChildRuns: Schema.Boolean,
@@ -152,6 +201,37 @@ export const TeamleadAttempt = Schema.Struct({
   questions: Schema.Array(TeamleadQuestion).check(Schema.isMaxLength(100)),
 });
 export type TeamleadAttempt = typeof TeamleadAttempt.Type;
+
+export const TeamleadReviewTarget = Schema.Struct({
+  ...TeamleadResultRef.fields,
+  ...TeamleadResultIdentity.fields,
+});
+export type TeamleadReviewTarget = typeof TeamleadReviewTarget.Type;
+
+const ReviewBlockReason = Schema.Literals([
+  "result-changed",
+  "unverified-result",
+  "provider",
+  "lead-unavailable",
+  "verification",
+  "dispatch",
+  "identity",
+  "review-failed",
+  "review-input",
+  "review-checkout",
+  "missing-verdict",
+]);
+
+export const TeamleadReviewGate = Schema.Struct({
+  policy: TeamleadReviewerPolicy,
+  status: Schema.Literals(["pending", "running", "blocked", "revoked", "settled", "waived"]),
+  target: Schema.optionalKey(TeamleadReviewTarget),
+  reviewer: Schema.optionalKey(TeamleadAttempt),
+  reasonCode: Schema.optionalKey(ReviewBlockReason),
+  stopFailed: Schema.optionalKey(Schema.Literal(true)),
+  reason: Schema.optionalKey(Text),
+});
+export type TeamleadReviewGate = typeof TeamleadReviewGate.Type;
 
 export const TeamleadReview = Schema.Struct({
   result: TeamleadResultRef,
@@ -204,6 +284,8 @@ export const TeamleadTask = Schema.Struct({
   taskId: TeamleadTaskId,
   currentAttempt: Schema.NullOr(TeamleadAttempt),
   review: Schema.NullOr(TeamleadReview),
+  reviewGate: Schema.optionalKey(TeamleadReviewGate),
+  rejectionCount: Schema.optionalKey(NonNegativeInt),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
@@ -220,6 +302,7 @@ export type TeamleadDecision = typeof TeamleadDecision.Type;
 export const TeamleadStartApproval = Schema.Struct({
   planVersion: PositiveInt,
   confirmedBaseSha: TeamleadSha,
+  confirmReviewers: Schema.optionalKey(Schema.Literal(true)),
 });
 export type TeamleadStartApproval = typeof TeamleadStartApproval.Type;
 
@@ -235,6 +318,12 @@ export type TeamleadSession = typeof TeamleadSession.Type;
 const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
 const sharedActions = [
   Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("attachReviewer", {
+    result: TeamleadResultRef,
+    policy: TeamleadReviewerPolicy,
+  }),
+  Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
+  Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("reserveQuestion", questionTarget),
@@ -289,6 +378,7 @@ export const TeamleadHistoryEntry = Schema.Struct({
       ]),
     }),
     Schema.TaggedStruct("attempt", { attempt: TeamleadAttempt }),
+    Schema.TaggedStruct("reviewGate", { taskId: TeamleadTaskId, gate: TeamleadReviewGate }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
   ]),
 });
@@ -340,5 +430,6 @@ export class TeamleadError extends Schema.TaggedError<TeamleadError>()("Teamlead
     "landing-blocked",
   ]),
   message: Schema.String,
+  reviewReason: Schema.optionalKey(ReviewBlockReason),
   currentRevision: Schema.optionalKey(NonNegativeInt),
 }) {}
