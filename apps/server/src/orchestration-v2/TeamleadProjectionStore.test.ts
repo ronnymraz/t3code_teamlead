@@ -493,12 +493,23 @@ it.effect(
       assert.strictEqual(task?.currentAttempt?.executedModel, "actual");
       yield* store.commitCommand(command(12, { _tag: "revokeLanding", target }), actor);
       assert.isNull((yield* store.getSession(scope))?.tasks[0]?.landingAuthorization);
+      const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
       const dependent = {
         ...queued,
         taskId: TeamleadTaskId.make("second"),
         attemptId: TeamleadAttemptId.make("next"),
         delegationId: NodeId.make("next"),
+        baseSha: "c".repeat(40),
+        inputs,
       };
+      // A dependent starts only from a commit prepared from exactly its accepted dependencies.
+      const { inputs: _unpinned, ...unpinned } = dependent;
+      for (const wrong of [
+        { ...unpinned, baseSha },
+        { ...dependent, inputs: { ...inputs, results: [{ ...result, resultSha: baseSha }] } },
+        { ...dependent, inputs: { ...inputs, planBaseSha: "c".repeat(40) } },
+      ])
+        yield* Effect.flip(store.reserveLaunch(scope, 13, wrong));
       yield* store.reserveLaunch(scope, 13, dependent);
       yield* Effect.flip(
         store.recordAttempt(scope, 14, {
@@ -952,6 +963,96 @@ it.effect("replaces only the notes when retrying a launched correction after a f
       notes: "New notes",
     });
   }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "holds a dependent on conflicting inputs and withdraws acceptance built on changed inputs",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      const lead = { kind: "agent", id: scope.leadThreadId } as const;
+      const taskId = TeamleadTaskId.make("second");
+      const task = Effect.map(store.getSession(scope), (s) => s!.tasks[1]!);
+      const accept = Effect.fn(function* (revision: number, accepted: typeof result) {
+        const review = { result: accepted, verdict: "approved" } as const;
+        yield* store.commitCommand(command(revision, { _tag: "review", review }), actor);
+        yield* store.commitCommand(
+          command(revision + 1, { _tag: "accept", result: accepted }),
+          actor,
+        );
+      });
+      yield* store.reserveLaunch(scope, 2, queued);
+      yield* store.recordAttempt(scope, 3, done);
+      yield* accept(4, result);
+      const conflict = {
+        inputs: [result],
+        inputTaskId: result.taskId,
+        reason: "conflict",
+        files: ["shared.txt"],
+        fileCount: 21,
+      } as const;
+      yield* Effect.flip(
+        store.holdTask(scope, taskId, { ...conflict, inputs: [{ ...result, resultSha: baseSha }] }),
+      );
+      yield* store.holdTask(scope, taskId, conflict);
+      assert.deepEqual((yield* task).inputConflict, conflict);
+      const entries = (yield* store.history({ scope, limit: 10 })).entries;
+      assert.deepEqual(entries.find(({ change }) => change._tag === "inputConflict")?.change, {
+        _tag: "inputConflict",
+        taskId,
+        conflict,
+      });
+      const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
+      const dependent = {
+        ...queued,
+        taskId,
+        attemptId: TeamleadAttemptId.make("next"),
+        delegationId: NodeId.make("next"),
+        baseSha: "c".repeat(40),
+        inputs,
+      };
+      yield* Effect.flip(store.reserveLaunch(scope, 7, dependent));
+      // A changed prerequisite result releases the hold.
+      const moved = { ...result, resultSha: "e".repeat(40) };
+      yield* store.recordAttempt(scope, 7, { ...done, resultSha: moved.resultSha });
+      assert.isUndefined((yield* task).inputConflict);
+      yield* accept(8, moved);
+      const pinned = { ...dependent, inputs: { ...inputs, results: [moved] } };
+      yield* store.reserveLaunch(scope, 10, pinned);
+      const built = { ...ref, taskId, attemptId: pinned.attemptId, resultSha: "f".repeat(40) };
+      yield* store.recordAttempt(scope, 11, {
+        ...pinned,
+        child: { ...child, threadId: ThreadId.make("child-2") },
+        childRunId: RunId.make("run-2"),
+        status: "completed",
+        workState: "result_available",
+        actualBaseSha: pinned.baseSha,
+        resultSha: built.resultSha,
+      });
+      yield* accept(12, built);
+      assert.deepEqual((yield* task).acceptedResult, built);
+      // Acceptance of a result built on inputs that are no longer accepted is withdrawn.
+      yield* store.recordAttempt(scope, 14, { ...done, resultSha: "1".repeat(40) });
+      const stale = yield* task;
+      assert.isNull(stale.acceptedResult);
+      assert.isTrue(stale.inputsChanged);
+      assert.equal(stale.review?.verdict, "approved");
+      const refused = yield* Effect.flip(
+        store.commitCommand(command(15, { _tag: "accept", result: built }), actor),
+      );
+      assert.include(refused.message, "prerequisite results changed");
+      yield* store.commitCommand(
+        command(15, {
+          _tag: "retry",
+          attempt: { planVersion: 1, taskId, attemptId: pinned.attemptId },
+        }),
+        lead,
+      );
+      const retried = yield* task;
+      assert.isNull(retried.currentAttempt);
+      assert.isUndefined(retried.inputsChanged);
+      assert.equal(retried.correction?.from.attemptId, pinned.attemptId);
+    }).pipe(Effect.provide(memory)),
 );
 
 it.effect("preserves approval but prevents acceptance of a cancelled task until restore", () =>

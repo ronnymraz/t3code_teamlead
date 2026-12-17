@@ -4,7 +4,9 @@ import {
   teamleadIndependence,
   sameScope,
   type TeamleadCorrection,
+  type TeamleadInputConflict,
   type TeamleadTaskEdit,
+  type TeamleadTaskSpec,
   independenceAllows,
   reviewMinimum,
   type RunId,
@@ -80,6 +82,12 @@ function emptyTask(taskId: TeamleadTaskId): TeamleadTask {
 function invalid(message: string) {
   return new TeamleadError({ code: "invalid-transition", message });
 }
+
+const inputsChanged = () =>
+  new TeamleadError({
+    code: "stale-result",
+    message: "Its prerequisite results changed after this attempt started. Retry the task.",
+  });
 
 function matches(
   attempt: TeamleadAttempt | null,
@@ -478,6 +486,7 @@ export function projectCommand(
     case "acceptWithoutReview": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (task.inputsChanged) return inputsChanged();
       const gate = task.reviewGate;
       if (
         !gate ||
@@ -552,8 +561,8 @@ export function projectCommand(
         const correction = rejected(task, attempt);
         const by = actor.kind === "user" ? "user" : "lead";
         if (by === "lead") {
-          if (!correction && !failed(attempt))
-            return invalid("Retry requires a failure or a rejected result.");
+          if (!correction && !failed(attempt) && !task.inputsChanged)
+            return invalid("Retry requires a failure, a rejected result or changed prerequisites.");
           if (correctionLimitReached(task, plan.limits!.correctionCycles))
             return invalid("Correction limit reached. Ask the user to retry.");
         }
@@ -633,6 +642,7 @@ export function projectCommand(
     case "accept": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (task.inputsChanged) return inputsChanged();
       if (
         task.acceptedResult ||
         task.review?.verdict !== "approved" ||
@@ -701,15 +711,90 @@ export function accepted(task: TeamleadTask | undefined) {
   );
 }
 
+/** The accepted results a dependent starts from, in dependsOn order, once all are accepted. */
+export function dependencyInputs(session: TeamleadSession, spec: TeamleadTaskSpec) {
+  const results: TeamleadResultRef[] = [];
+  for (const id of spec.dependsOn) {
+    const dependency = session.tasks.find((t) => t.taskId === id);
+    if (!dependency?.acceptedResult || userControlled(dependency) || !accepted(dependency))
+      return undefined;
+    results.push(dependency.acceptedResult);
+  }
+  return results;
+}
+
 export function eligibleTask(session: TeamleadSession) {
   const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
-  return (spec: TeamleadStoredPlan["tasks"][number]) =>
-    !spec.cancelled &&
-    tasks.get(spec.taskId)?.currentAttempt === null &&
-    spec.dependsOn.every((id) => {
-      const dependency = tasks.get(id);
-      return dependency && !userControlled(dependency) && accepted(dependency);
+  return (spec: TeamleadStoredPlan["tasks"][number]) => {
+    const task = tasks.get(spec.taskId);
+    return (
+      !spec.cancelled &&
+      task?.currentAttempt === null &&
+      !task.inputConflict &&
+      !!dependencyInputs(session, spec)
+    );
+  };
+}
+
+/**
+ * Keeps derived input state true after every change. A result built on inputs that are no
+ * longer the accepted results of exactly its dependencies loses its acceptance and landing
+ * permission, which in turn invalidates its own dependents. A conflict hold lasts only while
+ * the dependent would be prepared from the same inputs.
+ */
+export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan) {
+  const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
+  let current = session;
+  for (let changed = true; changed;) {
+    changed = false;
+    const before = current;
+    const tasks = before.tasks.map((task) => {
+      const spec = specs.get(task.taskId);
+      const inputs = spec && dependencyInputs(before, spec);
+      const pinned = task.currentAttempt?.inputs;
+      const stale = !!pinned && !Equal.equals(pinned.results, inputs);
+      let next = task;
+      // Clearing an acceptance can make another task's inputs stale, so repeat until stable.
+      if (stale && (task.acceptedResult || task.landingCheck || task.landingAuthorization)) {
+        changed = true;
+        next = { ...next, acceptedResult: null, landingCheck: null, landingAuthorization: null };
+      }
+      if (stale !== !!task.inputsChanged)
+        next = stale ? { ...next, inputsChanged: true } : Struct.omit(next, ["inputsChanged"]);
+      const conflict = task.inputConflict;
+      if (conflict && (task.currentAttempt || !Equal.equals(conflict.inputs, inputs)))
+        next = Struct.omit(next, ["inputConflict"]);
+      return next;
     });
+    if (tasks.some((task, index) => task !== before.tasks[index])) current = { ...before, tasks };
+  }
+  return current;
+}
+
+/** Holds a dependent whose prerequisites cannot be combined. It takes no slot and never launches. */
+export function projectHold(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  taskId: TeamleadTaskId,
+  conflict: TeamleadInputConflict,
+) {
+  const spec = plan.tasks.find((t) => t.taskId === taskId);
+  const task = session.tasks.find((t) => t.taskId === taskId);
+  if (
+    !spec ||
+    spec.cancelled ||
+    task?.currentAttempt !== null ||
+    session.halted ||
+    session.startApproval?.planVersion !== plan.version ||
+    !conflict.inputs.some((input) => input.taskId === conflict.inputTaskId) ||
+    !Equal.equals(conflict.inputs, dependencyInputs(session, spec))
+  )
+    return invalid("Task is not waiting to start from these inputs.");
+  if (Equal.equals(task.inputConflict, conflict)) return session;
+  return replace(
+    { ...session, revision: session.revision + 1 },
+    { ...task, inputConflict: conflict },
+  );
 }
 
 export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
@@ -726,6 +811,29 @@ export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
             t.reviewGate.status === "pending")),
     ) ||
       (!session.tasks.some(occupied) && plan.tasks.some(eligibleTask(session))))
+  );
+}
+
+// A dependent starts from the commit prepared from exactly its accepted dependencies. A correction
+// whose inputs changed since its rejected attempt starts there too, instead of at the rejected commit.
+function reservedInputs(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  spec: TeamleadTaskSpec,
+  task: TeamleadTask,
+  attempt: TeamleadAttempt,
+) {
+  const pinned = attempt.inputs;
+  const sameCorrection = Equal.equals(task.correction, attempt.correction);
+  if (!spec.dependsOn.length) return !pinned && attempt.baseSha === plan.baseSha && sameCorrection;
+  return (
+    !!pinned &&
+    !!attempt.baseSha &&
+    pinned.planBaseSha === plan.baseSha &&
+    Equal.equals(pinned.results, dependencyInputs(session, spec)) &&
+    (sameCorrection ||
+      (!!task.correction?.resultSha &&
+        Equal.equals(Struct.omit(task.correction, ["resultSha", "branch"]), attempt.correction)))
   );
 }
 
@@ -746,8 +854,7 @@ export function projectAttempt(
       (attempt.planVersion !== plan.version ||
         session.startApproval?.planVersion !== plan.version ||
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
-        attempt.baseSha !== plan.baseSha ||
-        !Equal.equals(task.correction, attempt.correction) ||
+        !reservedInputs(session, plan, spec, task, attempt) ||
         attempt.providerInstanceId !== spec.worker.providerInstanceId ||
         attempt.model !== spec.worker.model))
   ) {
@@ -784,6 +891,7 @@ export function projectAttempt(
     old.providerInstanceId !== attempt.providerInstanceId ||
     old.model !== attempt.model ||
     old.baseSha !== attempt.baseSha ||
+    !Equal.equals(old.inputs, attempt.inputs) ||
     !Equal.equals(old.correction, attempt.correction) ||
     old.control !== attempt.control ||
     (old.child && !Equal.equals(old.child, attempt.child)) ||

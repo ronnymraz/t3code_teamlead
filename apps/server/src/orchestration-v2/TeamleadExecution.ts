@@ -10,14 +10,18 @@ import {
   type TeamleadActor,
   type TeamleadAttempt,
   TeamleadAttemptId,
+  type TeamleadAttemptInputs,
   type TeamleadCommand,
+  type TeamleadInputConflict,
   TeamleadError,
   type TeamleadStoredPlan,
   type TeamleadReceipt,
   type TeamleadResultRef,
   type TeamleadReviewGate,
   type TeamleadReviewTarget,
+  type TeamleadSha,
   teamleadModelAllowed,
+  type TeamleadTask,
   type TeamleadTaskId,
   type TeamleadScope,
   type TeamleadSession,
@@ -32,6 +36,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   active,
@@ -39,6 +44,7 @@ import {
   controlError,
   applyEdits,
   authorityError,
+  dependencyInputs,
   eligibleTask,
   launchConfirmed,
   occupied,
@@ -66,8 +72,25 @@ const boundary = <A>(
     ),
   );
 
+export type Prepared =
+  | {
+      readonly _tag: "prepared";
+      readonly inputs: TeamleadAttemptInputs;
+      readonly candidateSha: TeamleadSha;
+    }
+  | { readonly _tag: "conflict"; readonly conflict: TeamleadInputConflict };
+
 export interface Workers {
   readonly environmentId: EnvironmentId;
+  /** Builds a dependent's starting commit from its accepted prerequisite results, outside SQL. */
+  readonly prepare: (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    task: TeamleadTaskSpec,
+    results: readonly TeamleadResultRef[],
+  ) => Operation<Prepared>;
+  /** Fails with stale-result unless a dependent's result contains its starting commit. */
+  readonly verifyResult: (scope: TeamleadScope, attempt: TeamleadAttempt) => Operation<void>;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
@@ -94,7 +117,10 @@ export interface Workers {
     attempt: TeamleadAttempt,
     canLaunch: Operation<boolean>,
     cancelRequested?: boolean,
-    review?: TeamleadReviewTarget & { requestedModel?: string | null },
+    review?: TeamleadReviewTarget & {
+      requestedModel?: string | null;
+      inputs?: readonly TeamleadResultRef[];
+    },
     predecessors?: readonly TeamleadAttempt[],
   ) => Operation<TeamleadAttempt>;
 }
@@ -149,6 +175,8 @@ export const answeringLead = Context.Reference<TeamleadScope | undefined>(
 // Only server-created commands can carry this property. A wire command cannot opt into idle dispatch.
 export const reservedWorker = Symbol("reserved Teamlead worker");
 
+type Ready = Extract<Prepared, { _tag: "prepared" }> & { readonly restart: boolean };
+
 const make = Effect.gen(function* () {
   const landing = yield* Landing.TeamleadLanding;
   const store = yield* TeamleadProjectionStore;
@@ -165,6 +193,7 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     verified?: ReadonlyMap<TeamleadTaskId, TeamleadResultRef>,
+    prepared?: ReadonlyMap<TeamleadTaskId, Ready | null>,
   ) {
     const session = yield* store.getSession(scope);
     if (
@@ -181,24 +210,31 @@ const make = Effect.gen(function* () {
     let revision = session.revision;
     for (const task of plan.tasks) {
       if (slots <= 0) break;
-      if (
-        !eligible(task) ||
-        !task.dependsOn.every((id) =>
-          NodeUtil.isDeepStrictEqual(byId.get(id)?.acceptedResult, verified?.get(id)),
-        )
-      )
-        continue;
+      if (!eligible(task)) continue;
+      let inputs: Ready | null | undefined;
+      if (task.dependsOn.length) {
+        const results = dependencyInputs(session, task);
+        if (!results?.every((r) => NodeUtil.isDeepStrictEqual(verified?.get(r.taskId), r)))
+          continue;
+        inputs = prepared?.get(task.taskId);
+        if (inputs === null) continue;
+        // A dependent keeps its place in plan order until it is prepared.
+        if (!inputs || !NodeUtil.isDeepStrictEqual(inputs.inputs.results, results)) break;
+      }
       const key = [scope.environmentId, scope.leadThreadId, plan.version, task.taskId, revision]
         .map((value) => encodeURIComponent(value))
         .join(":");
       const attemptId = TeamleadAttemptId.make(
         Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(key))),
       );
-      const correction = byId.get(task.taskId)?.correction;
+      const pending = byId.get(task.taskId)?.correction;
+      const correction =
+        inputs?.restart && pending ? Struct.omit(pending, ["resultSha", "branch"]) : pending;
       revision = yield* store.reserveLaunch(scope, revision, {
         taskId: task.taskId,
         planVersion: plan.version,
-        baseSha: plan.baseSha,
+        baseSha: inputs?.candidateSha ?? plan.baseSha,
+        ...(inputs && { inputs: inputs.inputs }),
         ...(correction && { correction }),
         attemptId,
         delegationId: IdAllocator.derive.delegatedTaskNode({
@@ -217,6 +253,89 @@ const make = Effect.gen(function* () {
       });
       slots--;
     }
+  });
+
+  // Preparation runs Git outside SQL. A conflict holds the dependent without taking a slot.
+  const readyInputs = Effect.fn("TeamleadExecution.readyInputs")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    spec: TeamleadTaskSpec,
+    results: readonly TeamleadResultRef[],
+    correction: TeamleadTask["correction"],
+  ) {
+    // A correction continues on its rejected commit only while its inputs are unchanged and
+    // that commit still contains them.
+    if (correction?.resultSha) {
+      const prior = yield* store.getAttempt(scope, correction.from);
+      if (
+        prior?.inputs &&
+        prior.baseSha &&
+        prior.inputs.planBaseSha === plan.baseSha &&
+        NodeUtil.isDeepStrictEqual(prior.inputs.results, results)
+      ) {
+        const kept = yield* workers
+          .verifyResult(scope, { ...prior, resultSha: correction.resultSha })
+          .pipe(Effect.result);
+        if (kept._tag === "Success")
+          return {
+            _tag: "prepared",
+            inputs: prior.inputs,
+            candidateSha: prior.baseSha,
+            restart: false,
+          } as const;
+        if (kept.failure.code !== "stale-result") return yield* kept.failure;
+      }
+    }
+    const prepared = yield* workers.prepare(scope, plan, spec, results);
+    return prepared._tag === "conflict"
+      ? prepared
+      : { ...prepared, restart: !!correction?.resultSha };
+  });
+
+  const schedule = Effect.fn("TeamleadExecution.schedule")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    verified: ReadonlyMap<TeamleadTaskId, TeamleadResultRef>,
+  ) {
+    let failure: TeamleadError | undefined;
+    const prepared = new Map<TeamleadTaskId, Ready | null>();
+    const session = yield* store.getSession(scope);
+    if (session && !session.halted && session.planVersion === plan.version) {
+      const eligible = eligibleTask(session);
+      let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+      for (const spec of plan.tasks) {
+        if (slots <= 0) break;
+        const results = dependencyInputs(session, spec);
+        if (
+          !eligible(spec) ||
+          !results ||
+          !results.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
+        )
+          continue;
+        if (results.length) {
+          const task = session.tasks.find((t) => t.taskId === spec.taskId);
+          const ready = yield* boundary(
+            readyInputs(scope, plan, spec, results, task?.correction),
+          ).pipe(Effect.result);
+          if (ready._tag === "Failure") {
+            failure ??= ready.failure;
+            break;
+          }
+          if (ready.success._tag === "conflict") {
+            const held = yield* boundary(
+              store.holdTask(scope, spec.taskId, ready.success.conflict),
+            ).pipe(Effect.result);
+            if (held._tag === "Failure") failure ??= held.failure;
+            prepared.set(spec.taskId, null);
+            continue;
+          }
+          prepared.set(spec.taskId, ready.success);
+        }
+        slots--;
+      }
+    }
+    yield* sql.withTransaction(reserve(scope, plan, verified, prepared));
+    return failure;
   });
 
   const refreshResult = Effect.fn("TeamleadExecution.refreshResult")(function* (
@@ -363,6 +482,19 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
+      // A commit cannot change, so its prerequisites need checking once, before review starts.
+      if (!gate.reviewer && !stopping && attempt.inputs) {
+        const contained = yield* workers.verifyResult(scope, attempt).pipe(Effect.result);
+        if (contained._tag === "Failure") {
+          if (contained.failure.code === "stale-result" || !retry(contained.failure))
+            yield* save({
+              ...reviewAssignment(gate),
+              status: "blocked",
+              reasonCode: "unverified-result",
+            });
+          continue;
+        }
+      }
       const id =
         gate.reviewer?.attemptId ??
         TeamleadAttemptId.make(`review:${attempt.attemptId}:${current.revision}`);
@@ -419,6 +551,7 @@ const make = Effect.gen(function* () {
         .reconcile(scope, plan, reviewSpec, reviewer, canLaunch, stopping, {
           ...target,
           requestedModel: attempt.model,
+          ...(attempt.inputs && { inputs: attempt.inputs.results }),
         })
         .pipe(Effect.result);
       if (observed._tag === "Failure") {
@@ -585,7 +718,7 @@ const make = Effect.gen(function* () {
     });
     if (!changedChild) {
       yield* refreshSignoffs();
-      yield* sql.withTransaction(reserve(scope, plan, verified));
+      failure ??= yield* schedule(scope, plan, verified);
     }
     const deferred = new Map<TeamleadTaskId, TeamleadError>();
     const seen = new Set<TeamleadAttemptId>();
@@ -613,7 +746,7 @@ const make = Effect.gen(function* () {
                 (t.reviewGate?.status === "blocked" && reviewing(t)),
             );
             yield* refreshSignoffs();
-            yield* sql.withTransaction(reserve(scope, plan, verified));
+            failure ??= yield* schedule(scope, plan, verified);
             continue;
           }
         }
@@ -635,8 +768,18 @@ const make = Effect.gen(function* () {
         WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId}
           AND a.attempt_id=${attempt.attemptId}
           AND a.active=1 AND a.is_current=1`.pipe(Effect.map((rows) => rows[0]));
+      const inputsCurrent = Effect.map(store.getSession(scope), (latest) => {
+        const inputs = latest && dependencyInputs(latest, task);
+        return (
+          !task.dependsOn.length || NodeUtil.isDeepStrictEqual(attempt.inputs?.results, inputs)
+        );
+      });
       const canLaunch = boundary(
-        permission.pipe(Effect.map((row) => !!row && !row.cancel_requested && !row.held)),
+        permission.pipe(
+          Effect.flatMap((row) =>
+            !!row && !row.cancel_requested && !row.held ? inputsCurrent : Effect.succeed(false),
+          ),
+        ),
       );
       const state = yield* permission;
       if (!state) continue;
@@ -653,18 +796,13 @@ const make = Effect.gen(function* () {
         if (task.dependsOn.some((id) => unavailable.has(id))) continue;
         const latest = yield* store.getSession(scope);
         if (!latest) return;
+        const inputs = dependencyInputs(latest, task);
         // A crash can leave a dispatched, preparing child behind a reservation with no child id.
-        cancelled = !task.dependsOn.every((id) =>
-          accepted(latest.tasks.find((t) => t.taskId === id)),
-        );
+        // A reservation without pinned inputs, or with changed ones, must not start.
+        cancelled = !inputs || !NodeUtil.isDeepStrictEqual(attempt.inputs?.results, inputs);
         if (
           !cancelled &&
-          !task.dependsOn.every((id) =>
-            NodeUtil.isDeepStrictEqual(
-              verified.get(id),
-              latest.tasks.find((t) => t.taskId === id)?.acceptedResult,
-            ),
-          )
+          !inputs?.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
         ) {
           failure ??= invalid("Dependency acceptance changed during verification.");
           continue;
@@ -721,6 +859,7 @@ const make = Effect.gen(function* () {
           return prior.control === "user" && next.status === "completed";
         }),
       );
+      if (!active(next)) failure ??= yield* schedule(scope, plan, verified);
       if (!active(next) && seen.has(attempt.attemptId)) {
         if (!keepWatching) owners.delete(childId);
         reviewsChecked = false;
@@ -872,6 +1011,9 @@ const make = Effect.gen(function* () {
               code: "stale-result",
               message: "Refresh the worker result and review the current commit.",
             });
+          // Approving or accepting a dependent's result requires it to contain its prerequisites.
+          if (latest.inputs && (action._tag !== "review" || action.review.verdict === "approved"))
+            yield* workers.verifyResult(scope, latest);
           if (action._tag === "attachReviewer")
             yield* workers.validate(scope, plan, {
               task: spec,

@@ -57,6 +57,8 @@ import {
   RuntimeRequestId,
   type TeamleadActor,
   type TeamleadCommand,
+  type TeamleadResultRef,
+  TeamleadTaskId,
   type TeamleadUpdate,
   TeamleadAttemptId,
   TeamleadPlan,
@@ -73,6 +75,7 @@ import {
   ProviderTurnId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -2470,7 +2473,10 @@ it.live.each([
         yield* execution.recover;
         const next = yield* readAttempt(1);
         const dependent = yield* preparedChild(next.child!.threadId);
-        assert.equal(yield* head(dependent.thread.worktreePath!), expectedBaseSha);
+        const prerequisite = (yield* session).tasks[0]!.acceptedResult!;
+        assert.deepEqual(next.inputs?.results, [prerequisite]);
+        assert.equal(next.baseSha, prerequisite.resultSha);
+        assert.equal(yield* head(dependent.thread.worktreePath!), prerequisite.resultSha);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
         yield* fs.rename(gitFile, gitFile + ".missing");
         yield* execution.reconcile(owner);
@@ -3124,123 +3130,159 @@ it.live.each([
   },
 );
 
-// Defect: a dependent worker is pinned to the plan base, so its checkout lacks the accepted prerequisite result.
-it.live.fails("starts a dependent worker from its accepted prerequisite result", () => {
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const git = yield* GitVcsDriver.GitVcsDriver;
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const execution = yield* TeamleadExecution;
-    const store = yield* Store.TeamleadProjectionStore;
-    const workspaceRoot = yield* fs.realPath(
-      yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-stack-" }),
+// A stacked team in a real repository. Every task edits one file; workers finish by committing.
+const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
+  tasks: ReadonlyArray<{
+    readonly taskId: string;
+    readonly dependsOn?: readonly string[];
+  }>,
+  maxParallelism: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const store = yield* Store.TeamleadProjectionStore;
+  const workspaceRoot = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-stack-" }),
+  );
+  const git_ = (cwd: string, ...args: string[]) =>
+    git.execute({ operation: "teamlead-test", cwd, args, allowNonZeroExit: true });
+  const head = (cwd: string) =>
+    git.resolveCommit({ cwd, revision: "HEAD" }).pipe(Effect.map((commit) => commit.commitSha));
+  yield* git_(workspaceRoot, "init", "-b", "main");
+  yield* git_(workspaceRoot, "config", "user.email", "worker@example.test");
+  yield* git_(workspaceRoot, "config", "user.name", "Worker");
+  yield* fs.writeFileString(`${workspaceRoot}/shared.txt`, "base\n");
+  yield* git_(workspaceRoot, "add", "shared.txt");
+  yield* git_(workspaceRoot, "commit", "-m", "base");
+  const baseSha = yield* head(workspaceRoot);
+  const projectId = ProjectId.make("project:teamlead");
+  const threadId = ThreadId.make("thread:lead");
+  yield* (yield* ProjectService.ProjectService).create({
+    commandId: CommandId.make("project"),
+    projectId,
+    title: "Teamlead",
+    workspaceRoot,
+  });
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("create-lead"),
+    threadId,
+    projectId,
+    title: "Lead",
+    teamleadRole: "lead",
+    modelSelection: { instanceId, model },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: "main",
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make("start-lead"),
+    threadId,
+    messageId: MessageId.make("lead-message"),
+    text: "Plan stacked work",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+  const owner = { environmentId: EnvironmentId.make("env-local"), leadThreadId: threadId };
+  const lead = { kind: "agent", id: threadId } as const;
+  const human = { kind: "user", id: "human" } as const;
+  const worker = {
+    environmentId: owner.environmentId,
+    providerInstanceId: instanceId,
+    model,
+    role: "implementation",
+  } as const;
+  const review = {
+    providerInstanceId: reviewer.instanceId,
+    model: reviewer.model,
+    autoAccept: true,
+  } as const;
+  const plan = decodePlan({
+    version: 1,
+    brief: "Stacked",
+    limits: { workers: [worker], reviewers: [review], maxTasks: 5, requireReview: false },
+    baseSha,
+    maxParallelism,
+    tasks: tasks.map(({ taskId, dependsOn = [] }) => ({
+      taskId,
+      title: taskId,
+      brief: `Write ${taskId}.`,
+      dependsOn,
+      worker,
+    })),
+  });
+  const session = store.getSession(owner).pipe(Effect.map((s) => s!));
+  const task = (taskId: string) =>
+    Effect.map(session, (s) => s.tasks.find((t) => t.taskId === taskId)!);
+  let step = 0;
+  const command = (
+    execution: TeamleadExecution["Service"],
+    action: TeamleadCommand["action"],
+    actor: TeamleadActor = lead,
+  ) =>
+    Effect.flatMap(session, ({ revision }) =>
+      execution.command(
+        {
+          scope: owner,
+          commandId: CommandId.make(`step-${++step}`),
+          expectedRevision: revision,
+          action,
+        },
+        actor,
+      ),
     );
-    const run = (...args: string[]) =>
-      git.execute({ operation: "teamlead-test", cwd: workspaceRoot, args });
-    const head = (cwd: string) =>
-      git.resolveCommit({ cwd, revision: "HEAD" }).pipe(Effect.map((commit) => commit.commitSha));
-    yield* run("init", "-b", "main");
-    yield* run("config", "user.email", "worker@example.test");
-    yield* run("config", "user.name", "Worker");
-    yield* run("commit", "--allow-empty", "-m", "base");
-    const baseSha = yield* head(workspaceRoot);
-    const projectId = ProjectId.make("project:teamlead");
-    const threadId = ThreadId.make("thread:lead");
-    yield* (yield* ProjectService.ProjectService).create({
-      commandId: CommandId.make("project"),
-      projectId,
-      title: "Teamlead",
-      workspaceRoot,
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create-lead"),
-      threadId,
-      projectId,
-      title: "Lead",
-      teamleadRole: "lead",
-      modelSelection: { instanceId, model },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: "main",
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("start-lead"),
-      threadId,
-      messageId: MessageId.make("lead-message"),
-      text: "Plan stacked work",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const owner = { environmentId: EnvironmentId.make("env-local"), leadThreadId: threadId };
-    const lead = { kind: "agent", id: threadId } as const;
-    const worker = {
-      environmentId: owner.environmentId,
-      providerInstanceId: instanceId,
-      model,
-      role: "implementation",
-    } as const;
-    const plan = decodePlan({
-      version: 1,
-      brief: "Stacked",
-      limits: { workers: [worker], reviewers: [], maxTasks: 2, requireReview: false },
-      baseSha,
-      maxParallelism: 2,
-      tasks: [
-        { taskId: "first", title: "First", brief: "Add the base.", dependsOn: [], worker },
-        { taskId: "next", title: "Next", brief: "Build on first.", dependsOn: ["first"], worker },
-      ],
-    });
-    const session = store.getSession(owner).pipe(Effect.map((s) => s!));
-    let step = 0;
-    const command = (action: TeamleadCommand["action"], actor: TeamleadActor = lead) =>
-      Effect.flatMap(session, ({ revision }) =>
-        execution.command(
-          {
-            scope: owner,
-            commandId: CommandId.make(`step-${++step}`),
-            expectedRevision: revision,
-            action,
-          },
-          actor,
-        ),
+  const start = (execution: TeamleadExecution["Service"]) =>
+    Effect.gen(function* () {
+      yield* execution.command(
+        {
+          scope: owner,
+          commandId: CommandId.make("propose"),
+          expectedRevision: 0,
+          action: { _tag: "propose", plan },
+        },
+        lead,
       );
-    yield* execution.command(
-      {
-        scope: owner,
-        commandId: CommandId.make("propose"),
-        expectedRevision: 0,
-        action: { _tag: "propose", plan },
-      },
-      lead,
-    );
-    yield* command(
-      { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
-      {
-        kind: "user",
-        id: "human",
-      },
-    );
-    const preparedChild = (id: ThreadId) =>
-      orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
-        Stream.filter(
-          ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
-        ),
-        Stream.take(1),
-        Stream.runDrain,
-        Effect.andThen(orchestrator.getThreadProjection(id)),
+      yield* command(
+        execution,
+        { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
+        human,
       );
-    const first = (yield* session).tasks[0]!.currentAttempt!;
-    const child = yield* preparedChild(first.child!.threadId);
+    });
+  const preparedChild = (id: ThreadId) =>
+    orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
+      Stream.filter(
+        ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+      Effect.andThen(orchestrator.getThreadProjection(id)),
+    );
+  const worktree = Effect.fn("Story.worktree")(function* (taskId: string) {
+    const attempt = (yield* task(taskId)).currentAttempt!;
+    return (yield* preparedChild(attempt.child!.threadId)).thread.worktreePath!;
+  });
+  const read = (cwd: string, file: string) => fs.readFileString(`${cwd}/${file}`);
+  const prompt = Effect.fn("Story.prompt")(function* (threadId: ThreadId) {
+    const child = yield* preparedChild(threadId);
+    return child.messages.find((m) => m.id === child.runs[0]!.userMessageId)!.text;
+  });
+  // The worker commits in its own worktree, then its run completes.
+  const finish = Effect.fn("Story.finish")(function* <E>(
+    execution: TeamleadExecution["Service"],
+    taskId: string,
+    edit: (cwd: string) => Effect.Effect<void, E>,
+  ) {
+    const attempt = (yield* task(taskId)).currentAttempt!;
+    const child = yield* preparedChild(attempt.child!.threadId);
     const cwd = child.thread.worktreePath!;
-    yield* run("-C", cwd, "commit", "--allow-empty", "-m", "first result");
-    const resultSha = yield* head(cwd);
+    yield* edit(cwd);
     const completed = child.runs[0]!;
     yield* (yield* EventSinkV2).write({
       events: [
@@ -3248,37 +3290,348 @@ it.live.fails("starts a dependent worker from its accepted prerequisite result",
           type: "run.updated",
           threadId: child.thread.id,
           runId: completed.id,
-          id: EventId.make("first-completed"),
+          id: EventId.make(`${taskId}-completed`),
           occurredAt: completed.requestedAt,
           payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
         },
       ],
     });
     yield* execution.recover;
-    const result = {
-      planVersion: 1,
-      taskId: first.taskId,
-      attemptId: first.attemptId,
-      resultSha,
+    return {
+      planVersion: attempt.planVersion,
+      taskId: attempt.taskId,
+      attemptId: attempt.attemptId,
+      resultSha: yield* head(cwd),
     };
-    yield* command(
-      { _tag: "review", review: { result, verdict: "approved" } },
-      { kind: "user", id: "human" },
+  });
+  const put = (cwd: string, file: string, body: string) =>
+    fs.writeFileString(`${cwd}/${file}`, body).pipe(Effect.andThen(git_(cwd, "add", file)));
+  const write = (file: string, body: string) => (cwd: string) =>
+    put(cwd, file, body).pipe(
+      Effect.andThen(git_(cwd, "commit", "-m", `write ${file}`)),
+      Effect.asVoid,
     );
-    yield* command({ _tag: "accept", result });
-    assert.deepEqual((yield* session).tasks[0]!.acceptedResult, result);
-    const next = (yield* session).tasks[1]!.currentAttempt!;
-    const dependent = yield* preparedChild(next.child!.threadId);
-    const contains = yield* git.execute({
-      operation: "teamlead-test",
-      cwd: dependent.thread.worktreePath!,
-      args: ["merge-base", "--is-ancestor", resultSha, "HEAD"],
-      allowNonZeroExit: true,
-    });
-    assert.equal(
-      contains.exitCode,
-      0,
-      `dependent HEAD ${yield* head(dependent.thread.worktreePath!)} lacks accepted ${resultSha} (plan base ${baseSha})`,
-    );
-  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped);
+  const accept = Effect.fn("Story.accept")(function* (
+    execution: TeamleadExecution["Service"],
+    result: TeamleadResultRef,
+  ) {
+    yield* command(execution, { _tag: "review", review: { result, verdict: "approved" } }, human);
+    yield* command(execution, { _tag: "accept", result });
+    assert.deepEqual((yield* task(result.taskId)).acceptedResult, result);
+  });
+  const contains = (cwd: string, sha: string) =>
+    git_(cwd, "merge-base", "--is-ancestor", sha, "HEAD").pipe(Effect.map((r) => r.exitCode === 0));
+  const launches = orchestrator
+    .getThreadProjection(threadId)
+    .pipe(Effect.map((lead) => lead.subagents.length));
+  return {
+    owner,
+    plan,
+    session,
+    task,
+    command,
+    start,
+    finish,
+    put,
+    write,
+    accept,
+    worktree,
+    preparedChild,
+    prompt,
+    read,
+    head,
+    contains,
+    launches,
+    git: git_,
+    workspaceRoot,
+    threadId,
+    review,
+    worker,
+  };
+});
+
+it.live(
+  "starts a dependent worker from the merge of its accepted prerequisites, prepared and launched once across a restart",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b" }, { taskId: "next", dependsOn: ["b", "a"] }],
+        2,
+      );
+      let prepared = 0;
+      const counted = {
+        ...service.workers,
+        environmentId: team.owner.environmentId,
+        prepare: (...args: Parameters<typeof service.workers.prepare>) =>
+          service.workers.prepare(...args).pipe(Effect.tap(() => Effect.sync(() => prepared++))),
+      };
+      const runtime = (workers: WorkerRuntime["Service"]) =>
+        Layer.build(
+          Layer.fresh(executionLayer).pipe(Layer.provide(Layer.succeed(WorkerRuntime, workers))),
+        ).pipe(Effect.map((context) => Context.get(context, TeamleadExecution)));
+      // The first server stops after reserving the dependent, before dispatching its worker.
+      const stopping = yield* runtime({
+        ...counted,
+        reconcile: (scope, plan, task, attempt, ...rest) =>
+          task.taskId === "next" && !attempt.child
+            ? Effect.succeed(attempt)
+            : service.workers.reconcile(scope, plan, task, attempt, ...rest),
+      });
+      yield* team.start(stopping);
+      const a = yield* team.finish(stopping, "a", team.write("a.txt", "from a\n"));
+      const b = yield* team.finish(stopping, "b", team.write("b.txt", "from b\n"));
+      yield* team.accept(stopping, a);
+      assert.isNull((yield* team.task("next")).currentAttempt);
+      yield* team.accept(stopping, b);
+      const reserved = (yield* team.task("next")).currentAttempt!;
+      assert.isNull(reserved.child);
+      assert.equal(prepared, 1);
+      assert.deepEqual(reserved.inputs?.results, [b, a]);
+      assert.equal(reserved.inputs?.planBaseSha, team.plan.baseSha);
+      const candidate = reserved.baseSha!;
+      const parents = yield* team.git(
+        team.workspaceRoot,
+        "rev-list",
+        "--parents",
+        "-n1",
+        candidate,
+      );
+      assert.deepEqual(parents.stdout.trim().split(" ").slice(1), [b.resultSha, a.resultSha]);
+      assert.equal(yield* team.launches, 2);
+      // Restart drops the unreferenced starting commit; the next server rebuilds the same one.
+      yield* team.git(team.workspaceRoot, "gc", "--prune=now", "--quiet");
+      assert.notEqual(
+        (yield* team.git(team.workspaceRoot, "cat-file", "-e", candidate)).exitCode,
+        0,
+      );
+      const restarted = yield* runtime(counted);
+      yield* restarted.recover;
+      yield* restarted.recover;
+      const next = (yield* team.task("next")).currentAttempt!;
+      assert.equal(next.attemptId, reserved.attemptId);
+      assert.equal(prepared, 1);
+      assert.equal(yield* team.launches, 3);
+      const cwd = yield* team.worktree("next");
+      assert.equal(yield* team.head(cwd), candidate);
+      assert.isTrue(yield* team.contains(cwd, a.resultSha));
+      assert.isTrue(yield* team.contains(cwd, b.resultSha));
+      assert.equal(yield* team.read(cwd, "a.txt"), "from a\n");
+      assert.equal(yield* team.read(cwd, "b.txt"), "from b\n");
+      assert.equal(yield* team.read(cwd, "shared.txt"), "base\n");
+      assert.include(
+        yield* team.prompt(next.child!.threadId),
+        `accepted results of its prerequisites: b (${b.resultSha}), a (${a.resultSha})`,
+      );
+      // A result that dropped a prerequisite cannot be approved. Its correction restarts from
+      // the prerequisites instead of the rejected commit.
+      const dropped = yield* team.finish(restarted, "next", (cwd) =>
+        team
+          .git(cwd, "reset", "--hard", a.resultSha)
+          .pipe(Effect.andThen(team.write("next.txt", "from next\n")(cwd))),
+      );
+      const human = { kind: "user", id: "human" } as const;
+      const refused = yield* team
+        .command(
+          restarted,
+          { _tag: "review", review: { result: dropped, verdict: "approved" } },
+          human,
+        )
+        .pipe(Effect.flip);
+      assert.deepInclude(refused, { code: "stale-result" });
+      assert.include(refused.message, "prerequisite");
+      yield* team.command(
+        restarted,
+        {
+          _tag: "review",
+          review: { result: dropped, verdict: "changes-requested", summary: "Keep b.txt." },
+        },
+        human,
+      );
+      yield* team.command(restarted, {
+        _tag: "retry",
+        attempt: { planVersion: 1, taskId: dropped.taskId, attemptId: dropped.attemptId },
+      });
+      const retried = (yield* team.task("next")).currentAttempt!;
+      assert.equal(retried.baseSha, candidate);
+      assert.deepEqual(retried.inputs, reserved.inputs);
+      assert.isUndefined(retried.correction?.resultSha);
+      assert.equal(retried.correction?.findings, "Keep b.txt.");
+      assert.equal(prepared, 2);
+      const again = yield* team.worktree("next");
+      assert.notEqual(again, cwd);
+      assert.equal(yield* team.head(again), candidate);
+      assert.equal(yield* team.read(again, "b.txt"), "from b\n");
+      const retryPrompt = yield* team.prompt(retried.child!.threadId);
+      assert.include(retryPrompt, "Its result lost its prerequisite results");
+      assert.include(retryPrompt, "Keep b.txt.");
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live(
+  "holds a dependent whose prerequisites conflict until a reviewed resolution is accepted",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const server = yield* McpServer.McpServer;
+      const store = yield* Store.TeamleadProjectionStore;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const team = yield* stackedTeam(
+        [
+          { taskId: "left" },
+          { taskId: "right" },
+          { taskId: "next", dependsOn: ["left", "right"] },
+          { taskId: "sibling", dependsOn: ["right"] },
+        ],
+        1,
+      );
+      yield* team.start(execution);
+      const left = yield* team.finish(execution, "left", team.write("shared.txt", "left\n"));
+      yield* team.accept(execution, left);
+      const right = yield* team.finish(execution, "right", team.write("shared.txt", "right\n"));
+      assert.equal(yield* team.launches, 2);
+      yield* team.accept(execution, right);
+      // The held dependent takes no slot, so the sibling starts with the only one.
+      const held = yield* team.task("next");
+      assert.isNull(held.currentAttempt);
+      assert.deepEqual(held.inputConflict, {
+        inputs: [left, right],
+        inputTaskId: right.taskId,
+        reason: "conflict",
+        files: ["shared.txt"],
+        fileCount: 1,
+      });
+      assert.isNotNull((yield* team.task("sibling")).currentAttempt?.child);
+      assert.equal(yield* team.launches, 3);
+      const siblingCwd = yield* team.worktree("sibling");
+      assert.equal(yield* team.read(siblingCwd, "shared.txt"), "right\n");
+      yield* execution.recover;
+      assert.equal(yield* team.launches, 3);
+      const holds = (yield* store.history({ scope: team.owner, limit: 50 })).entries.filter(
+        ({ change }) => change._tag === "inputConflict",
+      );
+      assert.lengthOf(holds, 1);
+      // The lead adds a reviewed task that resolves the conflict and makes it an input.
+      yield* team.command(execution, {
+        _tag: "revise",
+        edits: [
+          {
+            _tag: "add",
+            before: TeamleadTaskId.make("next"),
+            task: {
+              taskId: TeamleadTaskId.make("resolve"),
+              title: "Resolve",
+              brief: `Merge ${right.resultSha} and resolve shared.txt.`,
+              dependsOn: [TeamleadTaskId.make("left")],
+              worker: team.worker,
+              reviewer: team.review,
+            },
+          },
+          {
+            _tag: "update",
+            taskId: TeamleadTaskId.make("next"),
+            dependsOn: ["left", "right", "resolve"].map((id) => TeamleadTaskId.make(id)),
+          },
+        ],
+      });
+      assert.isUndefined((yield* team.task("next")).inputConflict);
+      yield* team.finish(execution, "sibling", team.write("sibling.txt", "sibling\n"));
+      const resolved = yield* team.finish(execution, "resolve", (cwd) =>
+        Effect.gen(function* () {
+          assert.equal(yield* team.read(cwd, "shared.txt"), "left\n");
+          yield* team.git(cwd, "merge", "--no-edit", right.resultSha);
+          yield* team.put(cwd, "shared.txt", "left and right\n");
+          yield* team.git(cwd, "commit", "--no-edit");
+        }),
+      );
+      assert.isNull((yield* team.task("next")).currentAttempt);
+      const gate = (yield* team.task("resolve")).reviewGate!;
+      assert.equal(gate.status, "running");
+      const reviewId = gate.reviewer!.child!.threadId;
+      assert.include(
+        yield* team.prompt(reviewId),
+        `builds on accepted prerequisite results left (${left.resultSha}). ${left.resultSha} already contains them`,
+      );
+      const reviewRun = (yield* team.preparedChild(reviewId)).runs[0]!;
+      const verdict = yield* server
+        .callTool({
+          name: "t3_submit_output",
+          arguments: {
+            json: JSON.stringify({
+              verdict: "approved",
+              summary: "Both sides are kept.",
+              resultSha: resolved.resultSha,
+            }),
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            environmentId: team.owner.environmentId,
+            requestNamespace: "session:review",
+            thread: {
+              threadId: reviewId,
+              providerSessionId: "review",
+              providerInstanceId: reviewer.instanceId,
+              subagent: true,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"] as const),
+            issuedAt: 1,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, stackedClient),
+        );
+      assert.isNotTrue(verdict.isError, JSON.stringify(verdict));
+      const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
+      yield* (yield* EventSinkV2).write({
+        events: [
+          {
+            type: "provider-turn.updated",
+            id: EventId.make("resolve-review-turn"),
+            threadId: reviewId,
+            occurredAt: reviewRun.requestedAt,
+            payload: {
+              id: ProviderTurnId.make("resolve-review-turn"),
+              providerThreadId: submitted.providerThreadId!,
+              nodeId: submitted.rootNodeId!,
+              runAttemptId: submitted.activeAttemptId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: reviewRun.requestedAt,
+              completedAt: reviewRun.requestedAt,
+              model: reviewer.model,
+            },
+          },
+          {
+            type: "run.updated",
+            id: EventId.make("resolve-review-done"),
+            threadId: reviewId,
+            runId: submitted.id,
+            occurredAt: reviewRun.requestedAt,
+            payload: { ...submitted, status: "completed", completedAt: reviewRun.requestedAt },
+          },
+        ],
+      });
+      yield* execution.observe(reviewId)!;
+      assert.deepEqual((yield* team.task("resolve")).acceptedResult, resolved);
+      const next = (yield* team.task("next")).currentAttempt!;
+      assert.deepEqual(next.inputs?.results, [left, right, resolved]);
+      assert.equal(next.baseSha, resolved.resultSha);
+      const cwd = yield* team.worktree("next");
+      assert.isTrue(yield* team.contains(cwd, resolved.resultSha));
+      assert.equal(yield* team.read(cwd, "shared.txt"), "left and right\n");
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+const stackedClient = McpSchema.McpServerClient.of({
+  clientId: 1,
+  protocolVersion: "2025-06-18",
+  clientCapabilities: {},
+  clientInfo: { name: "teamlead", version: "1" },
+  initializePayload: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "teamlead", version: "1" },
+  },
+  getClient: Effect.die("unused"),
 });

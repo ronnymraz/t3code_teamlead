@@ -10,6 +10,7 @@ import {
   TeamleadHistoryEntry,
   TeamleadHistoryInput,
   type TeamleadHistoryPage,
+  type TeamleadInputConflict,
   TeamleadLandingCheck,
   TeamleadStoredPlan,
   type TeamleadPlanInput,
@@ -40,6 +41,8 @@ import {
   projectCheck,
   projectGate,
   projectCommand,
+  projectHold,
+  settleInputs,
 } from "./TeamleadProjection.ts";
 
 const SessionJson = Schema.fromJsonString(TeamleadSession);
@@ -106,6 +109,12 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly reserveLaunch: AttemptWrite;
     readonly recordAttempt: AttemptWrite;
     readonly supersede: (scope: TeamleadScope, successor: TeamleadAttempt) => Write<void>;
+    /** Holds a dependent at the inputs it was prepared from, if they are still its inputs. */
+    readonly holdTask: (
+      scope: TeamleadScope,
+      taskId: TeamleadTaskId,
+      conflict: TeamleadInputConflict,
+    ) => Write<number>;
     readonly recordLandingCheck: (
       scope: TeamleadScope,
       requestRevision: number,
@@ -329,11 +338,12 @@ const make = Effect.gen(function* () {
 
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
   const save = Effect.fn("TeamleadProjectionStore.save")(function* (
-    session: TeamleadSession,
+    projected: TeamleadSession,
     plan: TeamleadStoredPlan,
     change: TeamleadHistoryEntry["change"],
     request: string | null = null,
   ) {
+    const session = settleInputs(projected, plan);
     const { scope, revision, planVersion } = session;
     const state = yield* encodeSession({
       ...session,
@@ -563,6 +573,21 @@ const make = Effect.gen(function* () {
     return yield* save(session, plan, { _tag: "reviewGate", taskId, gate });
   }, sql.withTransaction);
 
+  const holdTask = Effect.fn("TeamleadProjectionStore.holdTask")(function* (
+    scope: TeamleadScope,
+    taskId: TeamleadTaskId,
+    conflict: TeamleadInputConflict,
+  ) {
+    const previous = yield* load(scope);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const plan = yield* requirePlan(previous);
+    const session = projectHold(previous, plan, taskId, conflict);
+    if (isTeamleadError(session)) return yield* session;
+    if (session === previous) return previous.revision;
+    return yield* save(session, plan, { _tag: "inputConflict", taskId, conflict });
+  }, sql.withTransaction);
+
   const recordLandingCheck = Effect.fn("TeamleadProjectionStore.recordLandingCheck")(function* (
     scope: TeamleadScope,
     requestRevision: number,
@@ -610,6 +635,7 @@ const make = Effect.gen(function* () {
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
     supersede,
+    holdTask,
     recordLandingCheck,
   });
 });

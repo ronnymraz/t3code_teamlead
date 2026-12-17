@@ -44,6 +44,16 @@ const landingSupport = Layer.mergeAll(
   }),
 ).pipe(Layer.provideMerge([NodeServices.layer, NodeCrypto.layer]));
 const baseSha = "a".repeat(40);
+// Dependents start from the plan base here; TeamleadDependencyInputs.test.ts covers real candidates.
+const pinnedInputs = {
+  prepare: (_, plan, __, results) =>
+    Effect.succeed({
+      _tag: "prepared",
+      inputs: { results: [...results], planBaseSha: plan.baseSha, digest: "0".repeat(64) },
+      candidateSha: plan.baseSha,
+    } as const),
+  verifyResult: () => Effect.void,
+} satisfies Pick<Execution.Workers, "prepare" | "verifyResult">;
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const plan = decodePlan({
   version: 1,
@@ -85,6 +95,7 @@ it.effect(
     const running = new Set(["first", "other"]);
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      ...pinnedInputs,
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
@@ -309,6 +320,7 @@ it.effect(
     let dispatches = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      ...pinnedInputs,
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
@@ -434,6 +446,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     let verified = false;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      ...pinnedInputs,
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
@@ -640,6 +653,7 @@ it.effect.each([
   let complete = false;
   const workers = Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
+    ...pinnedInputs,
     retire: () => Effect.void,
     resumeQueue: () => Effect.void,
     validate: () => Effect.void,
@@ -1027,6 +1041,7 @@ it.effect(
       let interrupted = false;
       const workers = Execution.WorkerRuntime.of({
         environmentId: scope.environmentId,
+        ...pinnedInputs,
         retire: () => Effect.void,
         resumeQueue: (id) =>
           Effect.sync(() => {
@@ -1153,6 +1168,7 @@ const settle = (
 ) =>
   Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
+    ...pinnedInputs,
     retire: () => Effect.void,
     resumeQueue: () => Effect.void,
     validate: () => Effect.void,
