@@ -15601,7 +15601,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* markStoppedRun({ ...input, thread, run });
       }
       if (run.status !== "queued") continue;
-      if (bufferedMessageIds.has(run.userMessageId)) {
+      // Stop also ends the turn a restart left for TeamLead to continue, so Release cannot revive it.
+      if (bufferedMessageIds.has(run.userMessageId) || isTeamleadRestartWork(thread, run)) {
         yield* dispatchQueuedRunCancel(
           {
             type: "queued-run.cancel",
