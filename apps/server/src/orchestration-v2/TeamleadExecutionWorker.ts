@@ -14,6 +14,7 @@ export const layer = Layer.effectDiscard(
     const execution = yield* TeamleadExecution;
     const runner = yield* KeyedLock.makeRunner<ThreadId>();
     const pending = new Set<ThreadId>();
+    let retryMs = 1000;
     const follow = Effect.gen(function* () {
       yield* startup.awaitCommandReady;
       // Include changes committed while the durable reservations are being recovered.
@@ -21,6 +22,7 @@ export const layer = Layer.effectDiscard(
       yield* execution.recover;
       yield* events.stream({ afterSequence }).pipe(
         Stream.runForEach(({ event }) => {
+          retryMs = 1000;
           const child =
             event.type === "subagent.updated"
               ? event.payload.origin === "provider_native"
@@ -46,6 +48,19 @@ export const layer = Layer.effectDiscard(
         }),
       );
     });
-    yield* follow.pipe(Effect.tapError(Effect.logError), Effect.forkScoped);
+    yield* follow.pipe(
+      Effect.matchCauseEffect({
+        onFailure: (cause) => Effect.logError("Teamlead event stream failed", cause),
+        onSuccess: () => Effect.logWarning("Teamlead event stream ended"),
+      }),
+      Effect.andThen(() => Effect.sleep(retryMs)),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          retryMs = Math.min(30000, retryMs * 2);
+        }),
+      ),
+      Effect.forever,
+      Effect.forkScoped,
+    );
   }),
 );

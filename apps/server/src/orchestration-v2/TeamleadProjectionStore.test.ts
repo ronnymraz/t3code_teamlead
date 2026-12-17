@@ -1,6 +1,10 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthOrchestrationReadScope,
+  ORCHESTRATION_V2_WS_METHODS as methods,
+  type TeamleadUpdate,
+  WsRpcGroup,
   CommandId,
   EnvironmentId,
   NodeId,
@@ -24,6 +28,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as Stream from "effect/Stream";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as RpcTest from "effect/rpc/RpcTest";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as TeamleadSync from "./TeamleadSync.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 
 const actor = { kind: "user", id: "owner" } as const;
@@ -107,6 +117,15 @@ it.effect(
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const filename = path.join(yield* fs.makeTempDirectoryScoped(), "statev2.sqlite");
+      const question = {
+        child,
+        runId,
+        requestId: RuntimeRequestId.make("persisted"),
+        status: "pending",
+        ownership: "lead-answerable",
+        blocking: true,
+      } as const;
+      const blocked = { ...scope, leadThreadId: ThreadId.make("blocked") };
       const database = Store.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename })));
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -121,6 +140,21 @@ it.effect(
         yield* ready;
         yield* store.reserveLaunch(scope, 2, queued);
         yield* store.commitCommand(command(3, { _tag: "cancel", attempt: ref }), actor);
+        yield* store.commitCommand({ ...proposal, scope: blocked }, actor);
+        yield* store.commitCommand({ ...approval, scope: blocked }, actor);
+        yield* store.reserveLaunch(blocked, 2, {
+          ...queued,
+          delegationId: NodeId.make("blocked-delegation"),
+        });
+        yield* store.recordAttempt(blocked, 3, {
+          ...running,
+          delegationId: NodeId.make("blocked-delegation"),
+          questions: [question],
+        });
+        yield* store.commitCommand(
+          { ...command(4, { _tag: "reserveQuestion", attempt: ref, question }), scope: blocked },
+          actor,
+        );
         yield* sql`INSERT INTO orchestration_events
           (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
           VALUES ('event','thread','lead',1,'thread.created','2026-12-16T00:00:00Z','user','{}','{}',2)`;
@@ -131,9 +165,21 @@ it.effect(
       }).pipe(Effect.provide(database));
       yield* Effect.gen(function* () {
         const store = yield* Store.TeamleadProjectionStore;
-        assert.deepStrictEqual(yield* store.listActive(scope.environmentId), [
+        const active = yield* store.listActive(scope.environmentId);
+        assert.lengthOf(active, 2);
+        assert.deepStrictEqual(
+          active.find((row) => row.scope.leadThreadId === scope.leadThreadId),
           { scope, attempt: queued, cancelRequested: true },
-        ]);
+        );
+        const handlers = TeamleadSync.handlers(scope.environmentId, store);
+        const restored = yield* handlers[methods.subscribeTeamlead](blocked).pipe(
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        assert.deepStrictEqual(
+          restored._tag === "snapshot" && restored.session?.tasks[0]?.currentAttempt?.questions,
+          [{ ...question, ownership: "human-reserved" }],
+        );
         assert.deepStrictEqual((yield* store.getSession(scope))?.tasks[0]?.currentAttempt, queued);
         assert.deepStrictEqual(yield* store.getPlan({ scope, planVersion: 1 }), plan);
         assert.strictEqual((yield* store.commitCommand(approval, actor)).revision, 2);
@@ -155,6 +201,60 @@ it.effect(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const store = yield* Store.TeamleadProjectionStore;
+      const handlers = TeamleadSync.handlers(scope.environmentId, store);
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+            keyof typeof handlers
+          > => !(tag in handlers),
+        ),
+      );
+      const client = (allowed = true) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              group.toLayer(handlers),
+              RpcAuthorization.layer(allowed ? [AuthOrchestrationReadScope] : []),
+            ),
+          ),
+        );
+      const outsider = yield* client(false);
+      assert.strictEqual(
+        (yield* outsider[methods.subscribeTeamlead](scope).pipe(Stream.runHead, Effect.flip))._tag,
+        "EnvironmentAuthorizationError",
+      );
+      const first = yield* client();
+      const second = yield* client();
+      assert.strictEqual(
+        (yield* first[methods.teamleadSnapshot](other).pipe(Effect.flip))._tag,
+        "TeamleadError",
+      );
+      assert.strictEqual(
+        (yield* first[methods.teamleadHistory]({ scope: other, limit: 1 }).pipe(Effect.flip))._tag,
+        "TeamleadError",
+      );
+      assert.strictEqual(
+        (yield* first[methods.subscribeTeamlead](other).pipe(Stream.runHead, Effect.flip))._tag,
+        "TeamleadError",
+      );
+      const watch = Effect.fnUntraced(function* (rpc: typeof first) {
+        const queue = yield* Queue.unbounded<TeamleadUpdate>();
+        yield* rpc[methods.subscribeTeamlead](scope).pipe(
+          Stream.runForEach((item) => Queue.offer(queue, item)),
+          Effect.forkScoped,
+        );
+        assert.deepStrictEqual(yield* Queue.take(queue), {
+          _tag: "snapshot",
+          scope,
+          session: null,
+        });
+        return Queue.take(queue);
+      });
+      const a = yield* watch(first);
+      const b = yield* watch(second);
       const rolledBack = yield* sql
         .withTransaction(
           Effect.gen(function* () {
@@ -174,6 +274,19 @@ it.effect(
         { concurrency: 2 },
       );
       assert.deepStrictEqual(attempts[0], attempts[1]);
+      for (const next of [a, b])
+        assert.deepStrictEqual(yield* next, { _tag: "changed", scope, revision: 1 });
+      assert.deepStrictEqual(
+        yield* first[methods.teamleadSnapshot](scope),
+        yield* second[methods.teamleadSnapshot](scope),
+      );
+      assert.deepStrictEqual(yield* first[methods.teamleadPlan]({ scope, planVersion: 1 }), plan);
+      assert.strictEqual(
+        (yield* first[methods.teamleadPlan]({ scope: other, planVersion: 1 }).pipe(Effect.flip))
+          ._tag,
+        "TeamleadError",
+      );
+      assert.lengthOf((yield* second[methods.teamleadHistory]({ scope, limit: 1 })).entries, 1);
       const conflict = yield* Effect.flip(store.commitCommand(proposal, { ...actor, id: "other" }));
       assert.strictEqual(conflict._tag === "TeamleadError" && conflict.code, "command-conflict");
       yield* Effect.flip(

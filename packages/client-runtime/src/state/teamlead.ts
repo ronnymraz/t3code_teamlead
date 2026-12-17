@@ -1,4 +1,5 @@
 import {
+  ORCHESTRATION_V2_WS_METHODS,
   TEAMLEAD_HISTORY_MAX_ROWS,
   type EnvironmentId,
   TeamleadError,
@@ -12,14 +13,24 @@ import {
   type TeamleadSnapshot,
   type TeamleadUpdate,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import { isAuthorizationFailure, subscriptionRetryDelay } from "../rpc/client.ts";
+import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { teamleadReaders } from "../rpc/teamlead.ts";
+import {
+  type AtomCommand,
+  createEnvironmentRpcCommand,
+  followStreamInEnvironment,
+} from "./runtime.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
-import type { AtomCommand } from "./runtime.ts";
+
 import { selectTeamlead } from "./teamleadView.ts";
 export * from "./teamleadView.ts";
 
@@ -72,21 +83,54 @@ const scopeKey = (scope: TeamleadScope) =>
 
 function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E> | null) {
   const cache = Atom.make(initial).pipe(Atom.setIdleTTL(ttl));
+  let retries = 0;
   const live = Atom.make((get) => {
     const reader = registration && get(registration.readerAtom);
     const registry = get.registry;
-    const read = () => registry.get(cache);
-    const patch = (change: Partial<TeamleadState>) => registry.set(cache, { ...read(), ...change });
+    // Derive the initial status without writing to a dependency while the atom builds.
+    let initialized = false;
+    const current = (state: TeamleadState): TeamleadState =>
+      initialized ? state : { ...state, status: reader ? "syncing" : "offline", error: undefined };
+    const read = () => current(registry.get(cache));
+    const patch = (change: Partial<TeamleadState>) => {
+      const next = { ...read(), ...change };
+      initialized = true;
+      registry.set(cache, next);
+    };
     get.mount(cache);
-    patch({ status: reader ? "syncing" : "offline", error: undefined });
-    if (!reader)
-      return (revision: number) => {
-        if (revision > read().requiredRevision) patch({ requiredRevision: revision });
+    if (!reader) {
+      return {
+        current,
+        invalidate: (revision: number) => {
+          if (revision > read().requiredRevision) patch({ requiredRevision: revision });
+        },
       };
+    }
     let active = true;
     let refreshing: Fiber.Fiber<void> | undefined;
+    let retry: Fiber.Fiber<void> | undefined;
     const fail = (error: unknown) => {
-      if (active) patch({ status: "failed", error });
+      if (!active) return;
+      patch({ status: "failed", error });
+      if (
+        Cause.isCause(error) &&
+        (isAuthorizationFailure(error) ||
+          error.reasons.some(
+            (reason) =>
+              reason._tag === "Fail" &&
+              isTeamleadError(reason.error) &&
+              reason.error.code === "forbidden",
+          ))
+      ) {
+        retry?.interruptUnsafe();
+        return;
+      }
+      if (retry) return;
+      retry = Effect.runFork(
+        Effect.sleep(subscriptionRetryDelay("1 second", retries++)).pipe(
+          Effect.andThen(() => Effect.sync(() => get.refreshSelf())),
+        ),
+      );
     };
     function apply(snapshot: TeamleadSnapshot) {
       const state = read();
@@ -101,6 +145,9 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
       const previous = state.snapshot;
       if (previous && (previous.session?.revision ?? 0) === revision && state.status === "live")
         return;
+      retries = 0;
+      retry?.interruptUnsafe();
+      retry = undefined;
       patch({ snapshot, requiredRevision: revision, status: "live", error: undefined });
     }
     function invalidate(revision: number) {
@@ -115,8 +162,10 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
     function refresh() {
       if (!reader || refreshing || !active) return;
       const requested = read().requiredRevision;
+      // runFork starts synchronously. Install the handle before a fast reply can clear it.
       refreshing = Effect.runFork(
-        reader.snapshot(scope).pipe(
+        Effect.yieldNow.pipe(
+          Effect.andThen(() => reader.snapshot(scope)),
           Effect.matchCause({
             onFailure: (error) => {
               if (active && read().status === "syncing" && requested === read().requiredRevision)
@@ -143,7 +192,7 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
       );
     }
     const subscription = Effect.runFork(
-      reader.subscribe(scope).pipe(
+      Stream.unwrap(Effect.map(Effect.yieldNow, () => reader.subscribe(scope))).pipe(
         Stream.runForEach((update) =>
           Effect.sync(() => {
             if (!active || !matches(scope, update.scope)) return;
@@ -165,14 +214,14 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
     );
     get.addFinalizer(() => {
       active = false;
+      retry?.interruptUnsafe();
       subscription.interruptUnsafe();
       refreshing?.interruptUnsafe();
     });
-    return invalidate;
+    return { current, invalidate };
   }).pipe(Atom.setIdleTTL(0));
   const state = Atom.make((get) => {
-    get(live);
-    return get(cache);
+    return get(live).current(get(cache));
   }).pipe(Atom.setIdleTTL(0));
   const plans = Atom.family((planVersion: number) =>
     Atom.make((get) => {
@@ -253,7 +302,8 @@ export function createTeamleadAtoms<E>(boundary: TeamleadBoundary<E>) {
         return yield* Effect.fail("missing-session");
       // Only a receipt or an owner-reported revision can invalidate the projection.
       const invalidate = (revision: number) => {
-        if (registry.get(leads(scopeKey(scope))) === lead) registry.get(lead.live)(revision);
+        if (registry.get(leads(scopeKey(scope))) === lead)
+          registry.get(lead.live).invalidate(revision);
       };
       registry.set(lead.cache, { ...state, pending: true });
       return yield* boundary.command
@@ -318,4 +368,35 @@ export function createTeamleadAtoms<E>(boundary: TeamleadBoundary<E>) {
     refresh: (registry: AtomRegistry.AtomRegistry, scope: TeamleadScope) =>
       registry.refresh(registry.get(leads(scopeKey(scope))).live),
   };
+}
+
+/** Share one instance per client runtime across the queue, team and history views. */
+export function createTeamleadEnvironmentAtoms<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+) {
+  const registrationAtom = Atom.family((environmentId: EnvironmentId) => {
+    const registrations = runtime.atom(
+      followStreamInEnvironment(
+        environmentId,
+        Stream.fromEffect(EnvironmentSupervisor).pipe(
+          Stream.map((supervisor) => ({
+            readerAtom: Atom.map(
+              runtime.atom(teamleadReaders(supervisor), { initialValue: null }),
+              (result) => AsyncResult.getOrElse(result, () => null),
+            ),
+          })),
+        ),
+        { onRemoved: Stream.make(null) },
+      ),
+      { initialValue: null },
+    );
+    return Atom.map(registrations, (result) => AsyncResult.getOrElse(result, () => null));
+  });
+  return createTeamleadAtoms({
+    registrationAtom,
+    command: createEnvironmentRpcCommand(runtime, {
+      label: "teamlead:command",
+      tag: ORCHESTRATION_V2_WS_METHODS.teamleadCommand,
+    }),
+  });
 }

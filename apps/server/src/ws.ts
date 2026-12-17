@@ -1,3 +1,5 @@
+import * as TeamleadSync from "./orchestration-v2/TeamleadSync.ts";
+import * as TeamleadProjectionStore from "./orchestration-v2/TeamleadProjectionStore.ts";
 import * as TeamleadRpc from "./orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecution from "./orchestration-v2/TeamleadExecution.ts";
 import {
@@ -3442,6 +3444,8 @@ const layerWsRpc = (
         const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
         const execution = yield* TeamleadExecution.TeamleadExecution;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        const supervision = yield* TeamleadProjectionStore.TeamleadProjectionStore;
+        const owner = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
         const taskFolders = yield* TaskFolders.TaskFolders;
@@ -3741,6 +3745,7 @@ const layerWsRpc = (
                   }),
               ),
             ),
+          ...TeamleadSync.handlers(owner, supervision),
           [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
             taskFolders.worktreeThreadIds(input.worktreePath).pipe(
               Effect.map((threadIds) => ({ threadIds })),
@@ -5165,6 +5170,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const execution = yield* TeamleadExecution.TeamleadExecution;
+    const supervision = yield* TeamleadProjectionStore.TeamleadProjectionStore;
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5186,6 +5192,9 @@ export const layer = Layer.unwrap(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
+              Layer.provide(
+                Layer.succeed(TeamleadProjectionStore.TeamleadProjectionStore, supervision),
+              ),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
               Layer.provide(Layer.succeed(TeamleadExecution.TeamleadExecution, execution)),
               // Installs outlive the connection that started them and lock across clients.
@@ -5235,4 +5244,4 @@ export const layer = Layer.unwrap(
       ),
     );
   }),
-).pipe(Layer.provide(NpmRelease.layer));
+).pipe(Layer.provide(NpmRelease.layer), Layer.provide(TeamleadProjectionStore.layer));

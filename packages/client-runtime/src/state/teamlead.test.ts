@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  ORCHESTRATION_V2_WS_METHODS as methods,
   CommandId,
   EnvironmentId,
   TEAMLEAD_HISTORY_MAX_ROWS,
@@ -13,6 +14,12 @@ import {
   type TeamleadSnapshot,
   type TeamleadUpdate,
 } from "@t3tools/contracts";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,6 +29,7 @@ import * as Stream from "effect/Stream";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import {
   createTeamleadAtoms,
+  createTeamleadEnvironmentAtoms,
   selectTeamlead,
   type TeamleadReader,
   type TeamleadRegistration,
@@ -152,6 +160,106 @@ const fixture = Effect.fn("fixture")(function* () {
 });
 
 describe("Teamlead projection", () => {
+  it.effect("converges across session replacement without loading a plan for the queue", () =>
+    Effect.gen(function* () {
+      let revision = 1;
+      let planReads = 0;
+      const read = (): TeamleadSnapshot =>
+        revision === 1
+          ? snapshot(1)
+          : {
+              _tag: "snapshot",
+              scope,
+              session: view(
+                {
+                  currentAttempt: {
+                    ...attempt,
+                    status: "waiting",
+                    workState: "working",
+                    questions: [
+                      {
+                        ...question,
+                        ownership: revision === 4 ? "human-reserved" : "lead-answerable",
+                      },
+                    ],
+                  },
+                },
+                revision,
+              ).session,
+            };
+      const connect = Effect.fnUntraced(function* () {
+        const updates = yield* Queue.unbounded<TeamleadUpdate>();
+        const client = {
+          [methods.subscribeTeamlead]: () =>
+            Stream.concat(Stream.make(read()), Stream.fromQueue(updates)),
+          [methods.teamleadSnapshot]: () => Effect.sync(read),
+          [methods.teamleadPlan]: () =>
+            Effect.sync(() => {
+              planReads++;
+              return plan;
+            }),
+        };
+        return { updates, transport: Option.some({ client } as unknown as RpcSession) };
+      });
+      const mount = Effect.fnUntraced(function* () {
+        const socket = yield* connect();
+        const session = yield* SubscriptionRef.make(socket.transport);
+        const supervisor = {
+          session,
+          target: { environmentId: scope.environmentId, label: "owner" },
+        } as unknown as EnvironmentSupervisor["Service"];
+        const followStream: EnvironmentRegistry["Service"]["followStream"] = (id, stream) => {
+          expect(id).toBe(scope.environmentId);
+          return Stream.provideService(stream, EnvironmentSupervisor, supervisor);
+        };
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry, { followStream } as EnvironmentRegistry["Service"]),
+        );
+        const atoms = createTeamleadEnvironmentAtoms(runtime);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+          Effect.sync(() => registry.dispose()),
+        );
+        const queue = atoms.needsYouAtom(scope);
+        yield* AtomRegistry.mount(registry, queue);
+        const wait = (status: TeamleadState["status"], requiredRevision: number) =>
+          AtomRegistry.toStream(registry, atoms.stateAtom(scope)).pipe(
+            Stream.filter((s) => s.status === status && s.requiredRevision === requiredRevision),
+            Stream.runHead,
+          );
+        yield* wait("live", 1);
+        return { session, wait, socket, queue: () => registry.get(queue), registry, atoms };
+      });
+      const a = yield* mount();
+      const b = yield* mount();
+      yield* SubscriptionRef.set(b.session, Option.none());
+      yield* b.wait("offline", 1);
+      revision = 4;
+      yield* Queue.offerAll(a.socket.updates, [changed(3), changed(3), changed(2)]);
+      yield* a.wait("live", 4);
+      expect(b.queue()[0]?.expectedRevision).toBe(1);
+      const replacement = yield* connect();
+      yield* SubscriptionRef.set(b.session, replacement.transport);
+      yield* b.wait("live", 4);
+      expect(b.queue()).toEqual(a.queue());
+      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+        "releaseQuestion",
+      );
+      expect(planReads).toBe(0);
+      yield* AtomRegistry.mount(b.registry, b.atoms.teamAtom(scope));
+      yield* AtomRegistry.getResult(b.registry, b.atoms.planAtom({ scope, planVersion: 1 }));
+      yield* SubscriptionRef.set(b.session, (yield* connect()).transport);
+      revision = 5;
+      yield* Queue.offer(a.socket.updates, changed(5));
+      yield* a.wait("live", 5);
+      yield* SubscriptionRef.set(b.session, (yield* connect()).transport);
+      yield* b.wait("live", 5);
+      expect(b.queue()).toEqual(a.queue());
+      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+        "reserveQuestion",
+      );
+      expect(planReads).toBe(1);
+    }),
+  );
   it.effect("requires a fresh snapshot before a remounted lead can send commands", () =>
     Effect.gen(function* () {
       const { registry, atoms, updates, live, unmount, closed, calls, read, finish } =

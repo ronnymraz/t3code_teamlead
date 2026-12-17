@@ -16,6 +16,7 @@ import {
   type TeamleadReceipt,
   type TeamleadScope,
   TeamleadSession,
+  type TeamleadUpdate,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Equal from "effect/Equal";
@@ -23,6 +24,8 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -64,6 +67,9 @@ type AttemptWrite = (
 export class TeamleadProjectionStore extends Context.Service<
   TeamleadProjectionStore,
   {
+    readonly subscribe: (
+      scope: TeamleadScope,
+    ) => Stream.Stream<TeamleadUpdate, SqlError.SqlError | Schema.SchemaError>;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadPlan | null>;
     readonly getAttempt: (
@@ -126,6 +132,51 @@ const make = Effect.gen(function* () {
   ) {
     return yield* sql.withTransaction(load(scope)).pipe(NodeSqliteClient.readOnly);
   });
+
+  const watchers = new Map<string, Set<Queue.Queue<void>>>();
+  const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
+  const subscribe = (scope: TeamleadScope) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const id = key(scope);
+        const wake = yield* Queue.sliding<void>(1);
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const group = watchers.get(id) ?? new Set<Queue.Queue<void>>();
+            watchers.set(id, group);
+            group.add(wake);
+            return group;
+          }),
+          (group) =>
+            Effect.sync(() => {
+              group.delete(wake);
+              if (!group.size) watchers.delete(id);
+            }),
+        );
+        // Both reads queue on the writer behind any enclosing transaction, including a
+        // save before registration. A wake is only a hint and can precede rollback.
+        const session = yield* sql.withTransaction(load(scope));
+        let last = session?.revision ?? 0;
+        return Stream.succeed<TeamleadUpdate>({ _tag: "snapshot", scope, session }).pipe(
+          Stream.concat(
+            Stream.fromQueue(wake).pipe(
+              Stream.mapEffect(
+                () =>
+                  sql<{
+                    revision: number;
+                  }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`,
+              ),
+              Stream.map((rows) => rows[0]?.revision ?? 0),
+              Stream.filter((revision) => revision > last),
+              Stream.map((revision): TeamleadUpdate => {
+                last = revision;
+                return { _tag: "changed", scope, revision };
+              }),
+            ),
+          ),
+        );
+      }),
+    );
 
   const getPlan = Effect.fn("TeamleadProjectionStore.getPlan")(function* ({
     scope,
@@ -266,6 +317,8 @@ const make = Effect.gen(function* () {
       revision=excluded.revision,plan_version=excluded.plan_version,state_json=excluded.state_json,launchable=excluded.launchable`;
     yield* sql`INSERT INTO teamlead_history(environment_id,lead_id,revision,command_id,request_json,entry_json)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
+    const group = watchers.get(key(scope));
+    if (group) for (const wake of group) Queue.offerUnsafe(wake, undefined);
     return revision;
   });
 
@@ -422,6 +475,7 @@ const make = Effect.gen(function* () {
   }, sql.withTransaction);
 
   return TeamleadProjectionStore.of({
+    subscribe,
     getSession,
     getPlan,
     getAttempt,

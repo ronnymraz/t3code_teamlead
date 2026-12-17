@@ -290,8 +290,10 @@ const make = Effect.gen(function* () {
               latest.tasks.find((t) => t.taskId === id)?.acceptedResult,
             ),
           )
-        )
+        ) {
+          failure ??= invalid("Dependency acceptance changed during verification.");
           continue;
+        }
       }
       const result = yield* workers
         .reconcile(scope, plan, task, attempt, canLaunch, cancelled)
