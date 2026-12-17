@@ -104,6 +104,8 @@ const make = Effect.gen(function* () {
   const workers = yield* WorkerRuntime;
   const lock = yield* KeyedLock.make<ThreadId>();
   const owners = new Map<ThreadId, TeamleadScope>();
+  const serverScope = yield* Effect.scope;
+  const retrying = new Set<ThreadId>();
 
   const reserve = Effect.fn("TeamleadExecution.reserve")(function* (
     scope: TeamleadScope,
@@ -202,6 +204,7 @@ const make = Effect.gen(function* () {
     // A stored acceptance is not proof that Git was readable during this pass.
     const verified = new Map<TeamleadTaskId, TeamleadResultRef>();
     const unavailable = new Set<TeamleadTaskId>();
+    let failure: TeamleadError | undefined;
     const refreshSignoffs = Effect.fn("TeamleadExecution.refreshSignoffs")(function* (
       dependencies?: TeamleadTaskSpec["dependsOn"],
     ) {
@@ -217,16 +220,13 @@ const make = Effect.gen(function* () {
           continue;
         const spec = plan.tasks.find((t) => t.taskId === task.taskId);
         if (!spec) continue;
-        const checked = yield* refreshResult(scope, plan, spec, task.currentAttempt).pipe(
+        const checked = yield* boundary(refreshResult(scope, plan, spec, task.currentAttempt)).pipe(
           Effect.result,
         );
         if (checked._tag === "Failure") {
           verified.delete(task.taskId);
           unavailable.add(task.taskId);
-          yield* Effect.logWarning("Teamlead result verification deferred", {
-            taskId: task.taskId,
-            error: checked.failure,
-          });
+          failure ??= checked.failure;
         } else if (
           task.acceptedResult &&
           accepted(task) &&
@@ -241,7 +241,6 @@ const make = Effect.gen(function* () {
       yield* sql.withTransaction(reserve(scope, plan, verified));
     }
     const seen = new Set<TeamleadAttemptId>();
-    let failure: TeamleadError | undefined;
     while (true) {
       const current = yield* store.getSession(scope);
       if (!current || current.planVersion !== plan.version || !current.startApproval) return;
@@ -330,14 +329,39 @@ const make = Effect.gen(function* () {
       if (!active(next) && seen.has(attempt.attemptId)) owners.delete(childId);
     }
   });
+  const runPass = (scope: TeamleadScope, changedChild?: ThreadId) =>
+    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild)));
+
+  // A deferred dependency may be the last event for this lead. Re-read durable state on
+  // each retry, never replay the command or hold the lead lock across the delay.
+  const defer = Effect.fn("TeamleadExecution.defer")(function* (
+    scope: TeamleadScope,
+    error: TeamleadError,
+  ) {
+    const { leadThreadId } = scope;
+    if (scope.environmentId !== workers.environmentId || retrying.has(leadThreadId)) return;
+    retrying.add(leadThreadId);
+    yield* Effect.gen(function* () {
+      yield* Effect.logWarning("Teamlead reconciliation deferred", { leadThreadId, error });
+      for (const delay of ["1 second", "4 seconds", "16 seconds"] as const) {
+        yield* Effect.sleep(delay);
+        const result = yield* runPass(scope).pipe(Effect.result);
+        if (result._tag === "Success") return;
+        error = result.failure;
+      }
+      yield* Effect.logError("Teamlead reconciliation retries exhausted", { leadThreadId, error });
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => retrying.delete(leadThreadId))),
+      Effect.forkIn(serverScope, { startImmediately: true }),
+    );
+  }, Effect.uninterruptible);
+
+  const reconcile = (scope: TeamleadScope, changedChild?: ThreadId) =>
+    runPass(scope, changedChild).pipe(Effect.tapError((error) => defer(scope, error)));
   const observe = (childThreadId: ThreadId) => {
     const scope = owners.get(childThreadId);
-    return (
-      scope && lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, childThreadId)))
-    );
+    return scope && reconcile(scope, childThreadId);
   };
-  const reconcile = (scope: TeamleadScope) =>
-    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)));
 
   const command = Effect.fn("TeamleadExecution.command")(
     function* (input: TeamleadCommand, actor: TeamleadActor) {
@@ -362,7 +386,7 @@ const make = Effect.gen(function* () {
         action._tag === "cancel";
       const previous = yield* store.getReceipt(input, actor);
       if (previous) {
-        if (schedules) yield* reconcile(scope);
+        if (schedules) yield* reconcile(scope).pipe(Effect.ignore);
         return previous;
       }
       const session = yield* store.getSession(scope);
@@ -441,7 +465,7 @@ const make = Effect.gen(function* () {
           return accepted;
         }),
       );
-      if (schedules) yield* reconcile(scope);
+      if (schedules) yield* reconcile(scope).pipe(Effect.ignore);
       return receipt;
     },
     (effect) => boundary(effect),
@@ -452,11 +476,9 @@ const make = Effect.gen(function* () {
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
     for (const scope of yield* store.listLaunchable(workers.environmentId))
       scopes.set(scope.leadThreadId, scope);
-    yield* Effect.forEach(
-      scopes.values(),
-      (scope) => reconcile(scope).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
-      { discard: true },
-    );
+    yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {
+      discard: true,
+    });
   });
   const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");

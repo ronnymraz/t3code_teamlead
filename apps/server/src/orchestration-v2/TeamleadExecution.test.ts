@@ -15,6 +15,7 @@ import {
   type TeamleadAttempt,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Execution from "./TeamleadExecution.ts";
@@ -59,7 +60,7 @@ it.effect(
       reconcile: (_, __, task, attempt) =>
         Effect.suspend(() => {
           calls.push(attempt);
-          if (calls.length === 1)
+          if (calls.length <= 2)
             return Effect.fail(new TeamleadError({ code: "not-found", message: "lost reply" }));
           return Effect.succeed({
             ...attempt,
@@ -114,11 +115,13 @@ it.effect(
       assert.isNull(yield* store.getReceipt(start, human));
       assert.isNull((yield* read).startApproval);
       yield* sql`DROP TRIGGER fail_launch`;
-      yield* execution.command(start, human).pipe(Effect.flip);
+      const receipt = yield* execution.command(start, human);
+      assert.deepEqual(yield* execution.command(start, human), receipt);
       session = yield* read;
       assert.equal(session.revision, 3);
-      yield* execution.recover;
-      assert.deepEqual(calls[0], calls[1]);
+      yield* TestClock.adjust("1 second");
+      assert.lengthOf(calls, 3);
+      assert.deepEqual(calls[0], calls[2]);
       assert.deepEqual(
         yield* execution.command(start, human),
         yield* store.getReceipt(start, human),
@@ -326,10 +329,188 @@ it.effect(
       assert.equal(reserved.status, "queued");
       assert.equal(dispatches, 0);
       failure = undefined;
-      yield* execution.recover;
+      yield* TestClock.adjust("1 second");
       assert.equal((yield* read).tasks[1]?.currentAttempt?.attemptId, reserved.attemptId);
       assert.equal((yield* read).tasks[1]?.currentAttempt?.status, "running");
       assert.equal(dispatches, 1);
+    }).pipe(
+      Effect.provide(
+        Execution.layer.pipe(
+          Layer.provideMerge([
+            Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            Layer.succeed(Execution.WorkerRuntime, workers),
+            NodeCrypto.layer,
+          ]),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"] as const)(
+  "retries deferred Teamlead work without new worker events after %s",
+  (scenario) => {
+    const spec = TeamleadPlan.make({
+      ...plan,
+      maxParallelism: 2,
+      tasks: scenario === "sibling" ? plan.tasks : plan.tasks.slice(0, 2),
+    });
+    let completed = scenario !== "observe";
+    let unavailable = false;
+    let failures = 0;
+    let launches = 0;
+    let committed: Effect.Effect<boolean> = Effect.succeed(false);
+    let verified = false;
+    const workers = Execution.WorkerRuntime.of({
+      environmentId: scope.environmentId,
+      validate: () => Effect.void,
+      reconcile: (_, __, task, attempt, _canLaunch, cancel) =>
+        Effect.gen(function* () {
+          if (scenario !== "observe" && !failures && !unavailable) {
+            unavailable = yield* committed;
+            if (scenario === "reserved" && unavailable && !verified) {
+              verified = true;
+              unavailable = false;
+            }
+          }
+          if (unavailable && task.taskId === (scenario === "sibling" ? "other" : "first")) {
+            failures++;
+            return yield* new TeamleadError({
+              code: "invalid-transition",
+              message: "Git unavailable",
+            });
+          }
+          if (cancel)
+            return {
+              ...attempt,
+              status: "cancelled" as const,
+              workState: "result_available" as const,
+            };
+          if (task.taskId === "dependent" && !attempt.child) launches++;
+          const child = {
+            environmentId: scope.environmentId,
+            threadId: IdAllocator.derive.delegatedTaskThread({
+              commandId: Execution.workerCommandId(attempt.attemptId),
+            }),
+          };
+          return {
+            ...attempt,
+            child,
+            childRunId: RunId.make(task.taskId),
+            actualBaseSha: baseSha,
+            ...(task.taskId === "first" && completed
+              ? {
+                  status: "completed" as const,
+                  workState: "result_available" as const,
+                  resultSha: baseSha,
+                }
+              : { status: "running" as const }),
+          };
+        }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      committed = read.pipe(
+        Effect.map((s) => !!s.tasks[0]?.acceptedResult),
+        Effect.orDie,
+      );
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("propose"),
+          expectedRevision: 0,
+          action: { _tag: "propose", plan: spec },
+        },
+        lead,
+      );
+      yield* execution.command(start, human);
+      const first = (yield* read).tasks[0]!.currentAttempt!;
+      if (scenario === "observe") {
+        completed = true;
+        unavailable = true;
+        yield* execution.observe(first.child!.threadId)!.pipe(Effect.ignore);
+        unavailable = false;
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* read).tasks[0]!.currentAttempt!.resultSha, baseSha);
+        return;
+      }
+      const result = {
+        planVersion: 1,
+        taskId: first.taskId,
+        attemptId: first.attemptId,
+        resultSha: baseSha,
+      };
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("review"),
+          expectedRevision: (yield* read).revision,
+          action: { _tag: "review", review: { result, verdict: "approved" } },
+        },
+        lead,
+      );
+      const accept = {
+        scope,
+        commandId: CommandId.make("accept"),
+        expectedRevision: (yield* read).revision,
+        action: { _tag: "accept", result },
+      } as const;
+      if (scenario === "startup") {
+        yield* store.commitCommand(accept, lead);
+        unavailable = true;
+        yield* execution.recover;
+      } else {
+        const receipt = yield* execution.command(accept, lead);
+        assert.deepEqual(receipt, yield* store.getReceipt(accept, lead));
+        if (scenario === "sibling") {
+          assert.deepEqual(yield* execution.command(accept, lead), receipt);
+          const dependent = (yield* read).tasks[1]!.currentAttempt!;
+          const attempt = {
+            taskId: dependent.taskId,
+            planVersion: 1,
+            attemptId: dependent.attemptId,
+          };
+          for (const tag of ["cancel", "retry"] as const) {
+            const command = {
+              scope,
+              commandId: CommandId.make(tag),
+              expectedRevision: (yield* read).revision,
+              action: { _tag: tag, attempt },
+            } as const;
+            const saved = yield* execution.command(command, human);
+            assert.deepEqual(saved, yield* store.getReceipt(command, human));
+            assert.deepEqual(yield* execution.command(command, human), saved);
+          }
+          assert.equal(failures, 6);
+          assert.notEqual((yield* read).tasks[1]!.currentAttempt!.attemptId, dependent.attemptId);
+        }
+      }
+      assert.deepEqual((yield* read).tasks[0]!.acceptedResult, result);
+      assert.equal(launches, scenario === "sibling" ? 2 : 0);
+      const reserved = (yield* read).tasks[1]!.currentAttempt;
+      if (scenario === "reserved") assert.equal(reserved?.status, "queued");
+      if (scenario === "exhaust") {
+        yield* TestClock.adjust("1 second");
+        assert.equal(failures, 2);
+        yield* TestClock.adjust("4 seconds");
+        assert.equal(failures, 3);
+        yield* TestClock.adjust("16 seconds");
+        assert.equal(failures, 4);
+        yield* TestClock.adjust("1 hour");
+        assert.equal(failures, 4);
+        assert.equal(launches, 0);
+        unavailable = false;
+        yield* execution.reconcile(scope);
+      } else {
+        unavailable = false;
+        yield* TestClock.adjust("1 second");
+      }
+      assert.equal(launches, scenario === "sibling" ? 2 : 1);
+      if (reserved)
+        assert.equal((yield* read).tasks[1]!.currentAttempt?.attemptId, reserved.attemptId);
+      assert.equal((yield* read).tasks[1]!.currentAttempt?.status, "running");
     }).pipe(
       Effect.provide(
         Execution.layer.pipe(
