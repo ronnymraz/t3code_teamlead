@@ -13,12 +13,12 @@ const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Beta)";
+const APP_DISPLAY_NAME = isDevelopment ? "TeamLead (Dev)" : "TeamLead";
 const APP_BUNDLE_ID = isDevelopment
-  ? `com.t3tools.t3code.dev.${devBundleIdSuffix || "local"}`
-  : "com.t3tools.t3code";
-const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3code-dev"] : ["t3code"];
-const LAUNCHER_VERSION = 21;
+  ? `io.arcantus.teamlead.dev.${devBundleIdSuffix || "local"}`
+  : "io.arcantus.teamlead";
+const APP_PROTOCOL_SCHEMES = isDevelopment ? ["teamlead-app-dev"] : ["teamlead-app"];
+const LAUNCHER_VERSION = 22;
 const developmentMacIconPngPath = NodePath.join(
   repoRoot,
   "assets",
@@ -109,14 +109,14 @@ function shellSingleQuote(value) {
 function makeDevelopmentEnvironmentScript(environment) {
   const envEntries = [
     ["VITE_DEV_SERVER_URL", environment.VITE_DEV_SERVER_URL],
-    ["T3CODE_PORT", environment.T3CODE_PORT],
-    ["T3CODE_HOME", environment.T3CODE_HOME],
-    ["T3CODE_COMMIT_HASH", environment.T3CODE_COMMIT_HASH],
-    ["T3CODE_OTLP_TRACES_URL", environment.T3CODE_OTLP_TRACES_URL],
-    ["T3CODE_OTLP_EXPORT_INTERVAL_MS", environment.T3CODE_OTLP_EXPORT_INTERVAL_MS],
-    ["T3CODE_OTLP_HEADERS", environment.T3CODE_OTLP_HEADERS],
-    ["T3CODE_OTLP_PROTOCOL", environment.T3CODE_OTLP_PROTOCOL],
-    ["T3CODE_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
+    ["TEAMLEAD_APP_PORT", environment.TEAMLEAD_APP_PORT],
+    ["TEAMLEAD_APP_HOME", environment.TEAMLEAD_APP_HOME],
+    ["TEAMLEAD_APP_COMMIT_HASH", environment.TEAMLEAD_APP_COMMIT_HASH],
+    ["TEAMLEAD_APP_OTLP_TRACES_URL", environment.TEAMLEAD_APP_OTLP_TRACES_URL],
+    ["TEAMLEAD_APP_OTLP_EXPORT_INTERVAL_MS", environment.TEAMLEAD_APP_OTLP_EXPORT_INTERVAL_MS],
+    ["TEAMLEAD_APP_OTLP_HEADERS", environment.TEAMLEAD_APP_OTLP_HEADERS],
+    ["TEAMLEAD_APP_OTLP_PROTOCOL", environment.TEAMLEAD_APP_OTLP_PROTOCOL],
+    ["TEAMLEAD_APP_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
   ].filter((entry) => typeof entry[1] === "string" && entry[1].trim().length > 0);
   return [
     ...envEntries.map(
@@ -268,10 +268,10 @@ function resolveMacBundleInfoPlistStrings(executableName) {
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
     NSScreenCaptureUsageDescription:
-      "T3 Code uses screen access for window snapshots and to start chat minimap audio sync. Sync stops video immediately.",
+      "TeamLead uses screen access for window snapshots and to start chat minimap audio sync. Sync stops video immediately.",
     NSAudioCaptureUsageDescription:
       "The chat minimap reacts to system audio, including calls and alerts. Audio stays on this Mac and is never saved.",
-    NSDocumentsFolderUsageDescription: "T3 Code reads project files you open in the desktop app.",
+    NSDocumentsFolderUsageDescription: "TeamLead reads project files you open in the desktop app.",
   };
 }
 

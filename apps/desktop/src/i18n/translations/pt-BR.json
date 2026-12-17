@@ -45,14 +45,14 @@
   "1f0546c43b56fda7": "O T3 Code vai usar o backend do Windows nesta execução e tentar o WSL de novo na próxima vez que o app iniciar.",
   "1d2cdba7f33a334f": "O backend do WSL não pôde iniciar",
   "c3833e8fb4e7d79b": "Usando o backend do Windows para que o T3 Code possa abrir. Reative o backend do WSL em Configurações > Compartilhamento e acesso quando a distro do WSL for corrigida.",
-  "f2fcf18e12c0e62e": "Outro servidor do T3 Code, como o serviço em segundo plano, está usando este diretório de dados, ou um serviço em segundo plano mais antigo está configurado para ele. Pare esse servidor ou tente `t3 update`. Se o inicializador mais antigo não conseguir atualizar, execute `t3 service uninstall` e, se quiser, reinstale com `t3 service install` a partir de uma CLI atual. Use `npx t3@latest` se o `t3` estiver ausente ou desatualizado e passe `--base-dir` com o T3 home do serviço em cada comando. Depois, reabra o T3 Code. Você também pode definir um T3CODE_HOME separado e parear com o servidor em execução.",
-  "f0c0472d40ded9c8": [
-    "Outro servidor do T3 Code, como o serviço em segundo plano, está usando este diretório de dados, ou um serviço em segundo plano mais antigo está configurado para ele. Pare esse servidor ou tente `t3 update`. Se o inicializador mais antigo não conseguir atualizar, execute `t3 service uninstall` e, se quiser, reinstale com `t3 service install` a partir de uma CLI atual. Use `npx t3@latest` se o `t3` estiver ausente ou desatualizado e passe `",
+  "7d0a2a25482d8aaa": "Outro servidor do TeamLead, como o serviço em segundo plano, está usando este diretório de dados, ou um serviço em segundo plano mais antigo está configurado para ele. Pare esse servidor ou tente `teamlead-app update`. Se o inicializador mais antigo não conseguir atualizar, execute `teamlead-app service uninstall` e, se quiser, reinstale com `teamlead-app service install` a partir de uma CLI atual. Use `npx teamlead-app@latest` se o `teamlead-app` estiver ausente ou desatualizado e passe `--base-dir` com o TeamLead home do serviço em cada comando. Depois, reabra o TeamLead. Você também pode definir um TEAMLEAD_APP_HOME separado e parear com o servidor em execução.",
+  "066ca7944b0a0a3a": [
+    "Outro servidor do TeamLead, como o serviço em segundo plano, está usando este diretório de dados, ou um serviço em segundo plano mais antigo está configurado para ele. Pare esse servidor ou tente `teamlead-app update`. Se o inicializador mais antigo não conseguir atualizar, execute `teamlead-app service uninstall` e, se quiser, reinstale com `teamlead-app service install` a partir de uma CLI atual. Use `npx teamlead-app@latest` se o `teamlead-app` estiver ausente ou desatualizado e passe `",
     ["flag"],
-    "` em cada comando. Depois, reabra o T3 Code. Você também pode definir um T3CODE_HOME separado e parear com o servidor em execução."
+    "` em cada comando. Depois, reabra o TeamLead. Você também pode definir um TEAMLEAD_APP_HOME separado e parear com o servidor em execução."
   ],
-  "da633553704329ef": [
-    "O serviço em segundo plano do T3 Code está usando este T3 home (PID ",
+  "02b780ab5d6fdc17": [
+    "O serviço em segundo plano do TeamLead está usando este TeamLead home (PID ",
     ["pid"],
     ", porta ",
     ["port"],
@@ -60,32 +60,32 @@
     ["version"],
     "). Pare-o com `",
     ["command"],
-    "` e reabra o T3 Code. Você também pode definir um T3CODE_HOME separado e parear com o servidor em execução."
+    "` e reabra o TeamLead. Você também pode definir um TEAMLEAD_APP_HOME separado e parear com o servidor em execução."
   ],
-  "8d2a42527fff502b": [
-    "O serviço em segundo plano do T3 Code está usando este T3 home (PID ",
+  "871d3d31fcea8ed9": [
+    "O serviço em segundo plano do TeamLead está usando este TeamLead home (PID ",
     ["pid"],
     ", porta ",
     ["port"],
     "). Pare-o com `",
     ["command"],
-    "` e reabra o T3 Code. Você também pode definir um T3CODE_HOME separado e parear com o servidor em execução."
+    "` e reabra o TeamLead. Você também pode definir um TEAMLEAD_APP_HOME separado e parear com o servidor em execução."
   ],
-  "57a607f86f2e172e": [
-    "Outro servidor do T3 Code (por exemplo, `t3 serve` ou um iniciado por SSH) está usando este T3 home (PID ",
+  "d45b255ea9ef1596": [
+    "Outro servidor do TeamLead (por exemplo, `teamlead-app serve` ou um iniciado por SSH) está usando este TeamLead home (PID ",
     ["pid"],
     ", porta ",
     ["port"],
     ", versão ",
     ["version"],
-    "). Se um app do T3 Code em outra máquina o iniciou por SSH, esse app o reinicia: remova ou desconecte esse ambiente SSH lá ou feche esse app. Depois, pare o servidor e reabra o T3 Code. Você também pode definir um T3CODE_HOME separado e parear com o servidor em execução."
+    "). Se um app do TeamLead em outra máquina o iniciou por SSH, esse app o reinicia: remova ou desconecte esse ambiente SSH lá ou feche esse app. Depois, pare o servidor e reabra o TeamLead. Você também pode definir um TEAMLEAD_APP_HOME separado e parear com o servidor em execução."
   ],
-  "ced465c680b76749": [
-    "Outro servidor do T3 Code (por exemplo, `t3 serve` ou um iniciado por SSH) está usando este T3 home (PID ",
+  "1a6109979b79bacb": [
+    "Outro servidor do TeamLead (por exemplo, `teamlead-app serve` ou um iniciado por SSH) está usando este TeamLead home (PID ",
     ["pid"],
     ", porta ",
     ["port"],
-    "). Se um app do T3 Code em outra máquina o iniciou por SSH, esse app o reinicia: remova ou desconecte esse ambiente SSH lá ou feche esse app. Depois, pare o servidor e reabra o T3 Code. Você também pode definir um T3CODE_HOME separado e parear com o servidor em execução."
+    "). Se um app do TeamLead em outra máquina o iniciou por SSH, esse app o reinicia: remova ou desconecte esse ambiente SSH lá ou feche esse app. Depois, pare o servidor e reabra o TeamLead. Você também pode definir um TEAMLEAD_APP_HOME separado e parear com o servidor em execução."
   ],
   "8d0e24a49eef1cd1": "Verifique o servidor de desenvolvimento e tente novamente.",
   "84da4a267b180590": "Compile o app web nesta pasta. A janela recarrega quando o index.html aparecer.",
