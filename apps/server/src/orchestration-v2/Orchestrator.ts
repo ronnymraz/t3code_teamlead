@@ -5012,6 +5012,76 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return decided.success;
   });
 
+  const cancelPendingRequests = Effect.fn("Orchestrator.cancelPendingRequests")(function* (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "thread.archive" | "thread.stop" }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    records: Pick<OrchestrationV2ThreadProjection, "nodes" | "runtimeRequests" | "turnItems">,
+    now: DateTime.Utc,
+    cancelledRuns?: ReadonlyMap<RunId, OrchestrationV2Run>,
+  ) {
+    const emitEvent = emit(events, command);
+    const pendingRequests = records.runtimeRequests;
+    if (pendingRequests.length > 0) {
+      const pendingRequestIds = new Set(pendingRequests.map((request) => request.id));
+      const pendingRequestNodeIds = new Set(pendingRequests.map((request) => request.nodeId));
+      for (const request of pendingRequests) {
+        yield* emitEvent({
+          type: "runtime-request.updated",
+          threadId: command.threadId,
+          nodeId: request.nodeId,
+          occurredAt: now,
+          payload: {
+            ...request,
+            status: "cancelled",
+            responseCapability: {
+              type: "not_resumable",
+              reason:
+                command.type === "thread.archive"
+                  ? "The thread was archived."
+                  : "The worker was stopped.",
+            },
+            resolvedAt: now,
+          },
+        });
+      }
+      for (const node of records.nodes.filter(
+        (candidate) =>
+          pendingRequestNodeIds.has(candidate.id) &&
+          (candidate.runId === null || !cancelledRuns?.has(candidate.runId)) &&
+          isOrchestrationV2WorkActive(candidate.status),
+      )) {
+        yield* emitEvent({
+          type: "node.updated",
+          threadId: command.threadId,
+          ...(node.runId === null ? {} : { runId: node.runId }),
+          nodeId: node.id,
+          occurredAt: now,
+          payload: { ...node, status: "cancelled", completedAt: now },
+        });
+      }
+      for (const item of records.turnItems) {
+        if (
+          (item.type !== "approval_request" && item.type !== "user_input_request") ||
+          !pendingRequestIds.has(item.requestId) ||
+          !["pending", "running", "waiting"].includes(item.status)
+        ) {
+          continue;
+        }
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          occurredAt: now,
+          payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+        });
+      }
+    }
+  });
+
   const dispatchThreadMutation = Effect.fn("orchestrationV2.dispatch.threadMutation")(function* (
     command: Extract<
       OrchestrationV2ServerCommand,
@@ -6623,57 +6693,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: { ...node, status: "cancelled", completedAt: now },
         });
       }
-      const pendingRequests = archive.runtimeRequests;
-      if (pendingRequests.length > 0) {
-        const pendingRequestIds = new Set(pendingRequests.map((request) => request.id));
-        const pendingRequestNodeIds = new Set(pendingRequests.map((request) => request.nodeId));
-        for (const request of pendingRequests) {
-          yield* emitEvent({
-            type: "runtime-request.updated",
-            threadId: command.threadId,
-            nodeId: request.nodeId,
-            occurredAt: now,
-            payload: {
-              ...request,
-              status: "cancelled",
-              responseCapability: { type: "not_resumable", reason: "The thread was archived." },
-              resolvedAt: now,
-            },
-          });
-        }
-        for (const node of archive.nodes.filter(
-          (candidate) =>
-            pendingRequestNodeIds.has(candidate.id) &&
-            (candidate.runId === null || !cancelledRuns.has(candidate.runId)) &&
-            isOrchestrationV2WorkActive(candidate.status),
-        )) {
-          yield* emitEvent({
-            type: "node.updated",
-            threadId: command.threadId,
-            ...(node.runId === null ? {} : { runId: node.runId }),
-            nodeId: node.id,
-            occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
-          });
-        }
-        for (const item of archive.turnItems) {
-          if (
-            (item.type !== "approval_request" && item.type !== "user_input_request") ||
-            !pendingRequestIds.has(item.requestId) ||
-            !["pending", "running", "waiting"].includes(item.status)
-          ) {
-            continue;
-          }
-          yield* emitEvent({
-            type: "turn-item.updated",
-            threadId: command.threadId,
-            ...(item.runId === null ? {} : { runId: item.runId }),
-            ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
-            occurredAt: now,
-            payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
-          });
-        }
-      }
+      yield* cancelPendingRequests(command, events, archive, now, cancelledRuns);
       // Disposal emits whole runs. Reuse the cancellations so it cannot put a run back in the queue.
       const runs = yield* holdRunAwaitingCapture(archive.runs);
       yield* disposeAllDelegatedCompletionCohorts({
@@ -18577,6 +18597,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.stop":
         cancelUnsettledEffects = yield* dispatchThreadStop(command, events, effects);
+        if (isReservedChild(command.threadId)) {
+          // A stopped worker may never get a provider callback. Close the cards without sending a permission decision.
+          const records = yield* loadProjectionForCommand(
+            command,
+            ["nodes", "runtimeRequests", "turnItems"],
+            {
+              archiveWorkOnly: true,
+              runtimeRequestStatuses: ["pending"],
+              turnItemTypes: ["approval_request", "user_input_request"],
+              turnItemStatuses: ["pending", "running", "waiting"],
+            },
+          );
+          yield* cancelPendingRequests(
+            command,
+            events,
+            {
+              runtimeRequests: records.runtimeRequests.filter(
+                (r) => r.responseCapability.type === "live",
+              ),
+              nodes: records.nodes.filter(
+                (n) => n.kind === "approval_request" || n.kind === "user_input_request",
+              ),
+              turnItems: records.turnItems,
+            },
+            yield* DateTime.now,
+          );
+        }
         break;
       case "queued-message.promote-to-steer":
         cancelUnsettledEffects = yield* dispatchQueuedMessagePromoteToSteer(

@@ -391,6 +391,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             Effect.provideService(
               answeringLead,
               caller?.teamleadRole === "lead" &&
+                caller.archivedAt === null &&
                 caller.interactionMode !== "plan" &&
                 !scope.client &&
                 !scope.thread?.subagent

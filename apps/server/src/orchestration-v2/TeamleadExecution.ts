@@ -12,6 +12,8 @@ import {
   TeamleadError,
   type TeamleadPlan,
   type TeamleadReceipt,
+  type TeamleadResultRef,
+  type TeamleadTaskId,
   type TeamleadScope,
   type TeamleadSession,
   type TeamleadTaskSpec,
@@ -106,6 +108,7 @@ const make = Effect.gen(function* () {
   const reserve = Effect.fn("TeamleadExecution.reserve")(function* (
     scope: TeamleadScope,
     plan: TeamleadPlan,
+    verified?: ReadonlyMap<TeamleadTaskId, TeamleadResultRef>,
   ) {
     const session = yield* store.getSession(scope);
     if (
@@ -124,7 +127,13 @@ const make = Effect.gen(function* () {
       if (slots <= 0) break;
       if (
         byId.get(task.taskId)?.currentAttempt !== null ||
-        !task.dependsOn.every((id) => accepted(byId.get(id)))
+        !task.dependsOn.every((id) => {
+          const dependency = byId.get(id);
+          return (
+            accepted(dependency) &&
+            NodeUtil.isDeepStrictEqual(dependency?.acceptedResult, verified?.get(id))
+          );
+        })
       )
         continue;
       const key = [scope.environmentId, scope.leadThreadId, plan.version, task.taskId, revision]
@@ -161,14 +170,8 @@ const make = Effect.gen(function* () {
     attempt: TeamleadAttempt,
   ) {
     if (active(attempt) || attempt.status !== "completed") return;
-    const next = yield* workers.reconcile(scope, plan, task, attempt, Effect.succeed(false)).pipe(
-      Effect.catch((error) => {
-        if (error.code !== "not-found" && error.code !== "stale-result") return Effect.fail(error);
-        const { resultSha: _sha, ...unverified } = attempt;
-        return Effect.succeed(unverified);
-      }),
-    );
-    if (NodeUtil.isDeepStrictEqual(next, attempt)) return;
+    const next = yield* workers.reconcile(scope, plan, task, attempt, Effect.succeed(false));
+    if (NodeUtil.isDeepStrictEqual(next, attempt)) return next.resultSha;
     const latest = yield* store.getSession(scope);
     if (
       !latest ||
@@ -179,23 +182,7 @@ const make = Effect.gen(function* () {
       return;
     yield* store.recordAttempt(scope, latest.revision, next);
     if (active(next) && next.child) owners.set(next.child.threadId, scope);
-  });
-
-  const refreshSignoffs = Effect.fn("TeamleadExecution.refreshSignoffs")(function* (
-    scope: TeamleadScope,
-    plan: TeamleadPlan,
-    dependencies?: TeamleadTaskSpec["dependsOn"],
-  ) {
-    const current = yield* store.getSession(scope);
-    for (const task of current?.tasks ?? []) {
-      if (
-        !task.currentAttempt ||
-        (dependencies ? !dependencies.includes(task.taskId) : !task.review && !task.acceptedResult)
-      )
-        continue;
-      const spec = plan.tasks.find((t) => t.taskId === task.taskId);
-      if (spec) yield* refreshResult(scope, plan, spec, task.currentAttempt);
-    }
+    return next.resultSha;
   });
 
   const reconcileUnlocked = Effect.fn("TeamleadExecution.reconcile")(function* (
@@ -212,9 +199,46 @@ const make = Effect.gen(function* () {
       plan.baseSha !== session.startApproval.confirmedBaseSha
     )
       return;
+    // A stored acceptance is not proof that Git was readable during this pass.
+    const verified = new Map<TeamleadTaskId, TeamleadResultRef>();
+    const unavailable = new Set<TeamleadTaskId>();
+    const refreshSignoffs = Effect.fn("TeamleadExecution.refreshSignoffs")(function* (
+      dependencies?: TeamleadTaskSpec["dependsOn"],
+    ) {
+      const current = yield* store.getSession(scope);
+      for (const task of current?.tasks ?? []) {
+        if (
+          !task.currentAttempt ||
+          unavailable.has(task.taskId) ||
+          (dependencies
+            ? !dependencies.includes(task.taskId)
+            : !task.review && !task.acceptedResult)
+        )
+          continue;
+        const spec = plan.tasks.find((t) => t.taskId === task.taskId);
+        if (!spec) continue;
+        const checked = yield* refreshResult(scope, plan, spec, task.currentAttempt).pipe(
+          Effect.result,
+        );
+        if (checked._tag === "Failure") {
+          verified.delete(task.taskId);
+          unavailable.add(task.taskId);
+          yield* Effect.logWarning("Teamlead result verification deferred", {
+            taskId: task.taskId,
+            error: checked.failure,
+          });
+        } else if (
+          task.acceptedResult &&
+          accepted(task) &&
+          checked.success === task.acceptedResult.resultSha
+        ) {
+          verified.set(task.taskId, task.acceptedResult);
+        } else verified.delete(task.taskId);
+      }
+    });
     if (!changedChild) {
-      yield* refreshSignoffs(scope, plan);
-      yield* sql.withTransaction(reserve(scope, plan));
+      yield* refreshSignoffs();
+      yield* sql.withTransaction(reserve(scope, plan, verified));
     }
     const seen = new Set<TeamleadAttemptId>();
     let failure: TeamleadError | undefined;
@@ -250,14 +274,25 @@ const make = Effect.gen(function* () {
         ),
       );
       let cancelled = !(yield* canLaunch);
-      if (!cancelled && !attempt.child && task.dependsOn.length) {
-        yield* refreshSignoffs(scope, plan, task.dependsOn);
+      if (!cancelled && !attempt.actualBaseSha && task.dependsOn.length) {
+        yield* refreshSignoffs(task.dependsOn);
+        if (task.dependsOn.some((id) => unavailable.has(id))) continue;
         const latest = yield* store.getSession(scope);
         if (!latest) return;
         // A crash can leave a dispatched, preparing child behind a reservation with no child id.
         cancelled = !task.dependsOn.every((id) =>
           accepted(latest.tasks.find((t) => t.taskId === id)),
         );
+        if (
+          !cancelled &&
+          !task.dependsOn.every((id) =>
+            NodeUtil.isDeepStrictEqual(
+              verified.get(id),
+              latest.tasks.find((t) => t.taskId === id)?.acceptedResult,
+            ),
+          )
+        )
+          continue;
       }
       const result = yield* workers
         .reconcile(scope, plan, task, attempt, canLaunch, cancelled)
@@ -269,7 +304,7 @@ const make = Effect.gen(function* () {
       }
       const next = result.success;
       if (NodeUtil.isDeepStrictEqual(attempt, next)) continue;
-      if (!active(next) && changedChild) yield* refreshSignoffs(scope, plan);
+      if (!active(next) && changedChild) yield* refreshSignoffs();
       yield* sql.withTransaction(
         Effect.gen(function* () {
           // Cancellation and question ownership can change while Git or a provider is running.
@@ -289,7 +324,7 @@ const make = Effect.gen(function* () {
                 q.ownership,
             })),
           });
-          if (!active(next)) yield* reserve(scope, plan);
+          if (!active(next)) yield* reserve(scope, plan, verified);
         }),
       );
       if (!active(next) && seen.has(attempt.attemptId)) owners.delete(childId);
@@ -423,22 +458,10 @@ const make = Effect.gen(function* () {
       { discard: true },
     );
   });
-  const status = Effect.fn("TeamleadExecution.status")(
-    function* (scope: TeamleadScope) {
-      if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
-      const session = yield* store.getSession(scope);
-      if (!session) return null;
-      const plan = yield* store.getPlan(session);
-      if (plan)
-        yield* refreshSignoffs(
-          scope,
-          plan,
-          plan.tasks.map((t) => t.taskId),
-        );
-      return yield* store.getSession(scope);
-    },
-    (effect, scope) => lock.withLock(scope.leadThreadId, boundary(effect)),
-  );
+  const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
+    if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
+    return yield* boundary(store.getSession(scope));
+  });
   return TeamleadExecution.of({ status, command, recover: boundary(recover), reconcile, observe });
 });
 

@@ -10,6 +10,7 @@ import {
   RunId,
   TeamleadError,
   TeamleadPlan,
+  TeamleadTaskId,
   ThreadId,
   type TeamleadAttempt,
 } from "@t3tools/contracts";
@@ -202,6 +203,133 @@ it.effect(
       assert.notEqual(replacement.attemptId, failed.attemptId);
       assert.equal(replacement.providerInstanceId, failed.providerInstanceId);
       assert.equal(replacement.model, failed.model);
+    }).pipe(
+      Effect.provide(
+        Execution.layer.pipe(
+          Layer.provideMerge([
+            Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            Layer.succeed(Execution.WorkerRuntime, workers),
+            NodeCrypto.layer,
+          ]),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "isolates failed signoff reads from sibling settlement, reservations and recovery",
+  () => {
+    const parallel = TeamleadPlan.make({
+      ...plan,
+      maxParallelism: 2,
+      tasks: [
+        ...plan.tasks,
+        ...["waiting", "tail"].map((id) => ({
+          ...plan.tasks[2]!,
+          taskId: TeamleadTaskId.make(id),
+        })),
+      ],
+    });
+    let failure: TeamleadError["code"] | undefined;
+    let finishOther = false;
+    let verification = 0;
+    let dispatches = 0;
+    const workers = Execution.WorkerRuntime.of({
+      environmentId: scope.environmentId,
+      validate: () => Effect.void,
+      reconcile: (_, __, task, attempt) =>
+        Effect.gen(function* () {
+          if (task.taskId === "first" && attempt.resultSha) {
+            verification++;
+            if (failure && (failure !== "not-found" || verification === 2))
+              return yield* new TeamleadError({ code: failure, message: "temporary failure" });
+          }
+          if (task.taskId === "dependent") dispatches++;
+          const complete = task.taskId === "first" || (finishOther && task.taskId === "other");
+          return {
+            ...attempt,
+            child: { environmentId: scope.environmentId, threadId: ThreadId.make(task.taskId) },
+            childRunId: RunId.make(task.taskId),
+            ...(complete
+              ? {
+                  status: "completed" as const,
+                  workState: "result_available" as const,
+                  actualBaseSha: baseSha,
+                  resultSha: baseSha,
+                }
+              : { status: "running" as const }),
+          };
+        }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("plan"),
+          expectedRevision: 0,
+          action: { _tag: "propose", plan: parallel },
+        },
+        lead,
+      );
+      yield* execution.command(start, human);
+      const first = (yield* read).tasks[0]!.currentAttempt!;
+      const result = {
+        planVersion: 1,
+        taskId: first.taskId,
+        attemptId: first.attemptId,
+        resultSha: baseSha,
+      };
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("review"),
+          expectedRevision: (yield* read).revision,
+          action: { _tag: "review", review: { result, verdict: "approved" } },
+        },
+        lead,
+      );
+      yield* store.commitCommand(
+        {
+          scope,
+          commandId: CommandId.make("accept"),
+          expectedRevision: (yield* read).revision,
+          action: { _tag: "accept", result },
+        },
+        lead,
+      );
+      finishOther = true;
+      failure = "stale-revision";
+      yield* execution.recover;
+      const tasks = (yield* read).tasks;
+      assert.equal(tasks[2]?.currentAttempt?.status, "completed");
+      assert.equal(tasks[4]?.currentAttempt?.status, "running");
+      assert.isNull(tasks[1]?.currentAttempt);
+      assert.deepEqual(tasks[0]?.acceptedResult, result);
+      const waiting = tasks[3]!.currentAttempt!;
+      yield* store.recordAttempt(scope, (yield* read).revision, {
+        ...waiting,
+        status: "failed",
+        workState: "result_available",
+      });
+      failure = "stale-result";
+      yield* execution.recover;
+      assert.deepEqual((yield* read).tasks[0]?.acceptedResult, result);
+      assert.isNull((yield* read).tasks[1]?.currentAttempt);
+      verification = 0;
+      failure = "not-found";
+      yield* execution.recover;
+      const reserved = (yield* read).tasks[1]!.currentAttempt!;
+      assert.equal(reserved.status, "queued");
+      assert.equal(dispatches, 0);
+      failure = undefined;
+      yield* execution.recover;
+      assert.equal((yield* read).tasks[1]?.currentAttempt?.attemptId, reserved.attemptId);
+      assert.equal((yield* read).tasks[1]?.currentAttempt?.status, "running");
+      assert.equal(dispatches, 1);
     }).pipe(
       Effect.provide(
         Execution.layer.pipe(

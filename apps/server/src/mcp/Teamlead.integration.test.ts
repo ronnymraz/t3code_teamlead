@@ -297,6 +297,13 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
       const execution = yield* TeamleadExecution;
       const store = yield* Store.TeamleadProjectionStore;
       const plan = planAt(expectedBaseSha);
+      if (scenario === "dependencies") {
+        const config = `${workspaceRoot}/.git/config`;
+        const original = yield* fs.readFileString(config);
+        yield* fs.writeFileString(config, "[broken");
+        yield* launch(expectedBaseSha, "unavailable-base").pipe(Effect.flip);
+        yield* fs.writeFileString(config, original);
+      }
       const tasks =
         scenario === "implementation"
           ? [
@@ -529,6 +536,13 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
             },
           ],
         });
+        const gitFile = `${cwd}/.git`;
+        const checkout = yield* fs.readFileString(gitFile);
+        const failReads = fs.writeFileString(gitFile, "gitdir: unavailable");
+        const restore = fs.writeFileString(gitFile, checkout);
+        yield* failReads;
+        yield* execution.recover;
+        yield* restore;
         yield* execution.recover;
         const session = store.getSession(owner).pipe(Effect.map((s) => s!));
         assert.isNull((yield* session).tasks[1]!.currentAttempt);
@@ -553,8 +567,21 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
           } as const;
         });
         // Simulate shutdown after the acceptance commit and before scheduling the dependent.
-        yield* store.commitCommand(yield* review(), actor);
+        const reviewed = yield* review();
+        const beforeFailure = yield* session;
+        yield* failReads;
+        yield* execution.command(reviewed, actor).pipe(Effect.flip);
+        assert.deepEqual(yield* session, beforeFailure);
+        yield* restore;
+        yield* store.commitCommand(reviewed, actor);
+        const committed = yield* session;
+        yield* failReads;
+        yield* execution.recover;
+        assert.deepEqual(yield* session, committed);
+        yield* restore;
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
+        assert.deepEqual(yield* execution.status(owner), committed);
+        assert.deepEqual(yield* session, committed);
         yield* TeamleadExecution.pipe(
           Effect.flatMap((runtime) => runtime.recover),
           Effect.provide(
@@ -580,6 +607,11 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
         const dependent = yield* preparedChild(next.child!.threadId);
         assert.equal(yield* head(dependent.thread.worktreePath!), expectedBaseSha);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+        yield* fs.rename(gitFile, gitFile + ".missing");
+        yield* execution.reconcile(owner);
+        yield* fs.rename(gitFile + ".missing", gitFile);
+        assert.isNull((yield* session).tasks[0]!.acceptedResult);
+        assert.isNull((yield* session).tasks[0]!.review);
         return;
       }
       if (sibling) {
@@ -874,6 +906,23 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
           human,
         );
         const revision = (yield* store.getSession(owner))!.revision;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const lead = (yield* orchestrator.getThreadProjection(threadId)).thread;
+        yield* projections.apply({
+          type: "thread.archived",
+          threadId,
+          id: EventId.make("lead-archive"),
+          occurredAt: now,
+          payload: { ...lead, archivedAt: now },
+        });
+        assert.isTrue((yield* answer).isError);
+        yield* projections.apply({
+          type: "thread.unarchived",
+          threadId,
+          id: EventId.make("lead-restore"),
+          occurredAt: now,
+          payload: lead,
+        });
         const answered = yield* answer;
         assert.isNotTrue(answered.isError, JSON.stringify(answered));
         yield* execution
@@ -1008,6 +1057,46 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
         yield* execution.recover;
         assert.isTrue((yield* readAttempt(0)).questions.every((q) => q.status === "resolved"));
         assert.equal((yield* readAttempt(0)).pendingApproval?.requestId, nativeId);
+        const blockedId = RuntimeRequestId.make("blocked-at-stop");
+        yield* events.write({
+          events: [
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("blocked-at-stop"),
+              occurredAt: now,
+              payload: { ...live, id: blockedId, nodeId: first.rootNodeId! },
+            },
+          ],
+        });
+        yield* execution.recover;
+        assert.isTrue(
+          (yield* readAttempt(0)).questions.some(
+            (q) => q.requestId === blockedId && q.blocking && q.status === "pending",
+          ),
+        );
+        yield* execution.command(
+          {
+            ...reserve,
+            commandId: CommandId.make("cancel-blocked"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: { _tag: "cancel", attempt },
+          },
+          human,
+        );
+        yield* execution.recover;
+        const cancelled = yield* readAttempt(0);
+        assert.equal(cancelled.status, "cancelled");
+        assert.isEmpty(yield* store.listActive(owner.environmentId));
+        assert.isTrue(cancelled.questions.every((q) => q.status === "resolved"));
+        assert.isNull(cancelled.pendingApproval);
+        const stopped = yield* orchestrator.getThreadProjection(childThreadId);
+        assert.equal(stopped.runtimeRequests.find((r) => r.id === blockedId)?.status, "cancelled");
+        assert.equal(stopped.runtimeRequests.find((r) => r.id === nativeId)?.status, "cancelled");
+        yield* orchestrator
+          .dispatch({ ...agent, commandId: CommandId.make("late-permission"), createdBy: "user" })
+          .pipe(Effect.flip);
         assert.equal(worker.setup?.status, "not-configured");
         assert.equal(worker.setup?.actionName, "Setup Worktree");
         assert.include(worker.setup?.next, "Settings > Projects > Actions");

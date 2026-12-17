@@ -103,10 +103,10 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import type * as FileSystem from "effect/FileSystem";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import type * as Path from "effect/Path";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -1570,6 +1570,8 @@ const make = Effect.gen(function* () {
   const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
 
@@ -2814,15 +2816,20 @@ const make = Effect.gen(function* () {
         message: "Refresh the plan at the current committed parent HEAD.",
       });
     if (yield* threadLaunch.isNonGitProject(parent.thread.projectId)) return yield* mismatch();
+    const unavailable = () =>
+      new TeamleadError({
+        code: "invalid-transition",
+        message: "Unable to verify the parent checkout. Retry when Git is available.",
+      });
     const head = yield* gitDriver
       .resolveCommit({ cwd, revision: "HEAD" })
-      .pipe(Effect.mapError(mismatch));
+      .pipe(Effect.mapError(unavailable));
     const base = head.commitSha.toLowerCase();
     if (base !== plan.baseSha) return yield* mismatch();
     if (cwd !== project.workspaceRoot)
       yield* gitDriver
         .resolveCommit({ cwd: project.workspaceRoot, revision: base })
-        .pipe(Effect.mapError(mismatch));
+        .pipe(Effect.mapError(unavailable));
     return { parent, project, cwd, base, run, parentNodeId: run.rootNodeId };
   });
 
@@ -2893,13 +2900,22 @@ const make = Effect.gen(function* () {
       if (cancelRequested && !attempt.child)
         return { ...attempt, status: "cancelled", workState: "result_available" };
       if (attempt.child) {
+        if (attempt.resultSha) {
+          const { resultSha: _missing, ...withoutResult } = attempt;
+          return withoutResult;
+        }
         return yield* new TeamleadError({
           code: "not-found",
           message: "Reserved delegation is missing.",
         });
       }
+      const checkout = yield* leadCheckout(scope, plan).pipe(Effect.result);
+      if (checkout._tag === "Failure") {
+        if (checkout.failure.code === "invalid-transition") return yield* checkout.failure;
+        return { ...attempt, status: "failed", workState: "result_available" };
+      }
       const prepared = yield* Effect.gen(function* () {
-        const { parent, cwd, project, base, run, parentNodeId } = yield* leadCheckout(scope, plan);
+        const { parent, cwd, project, base, run, parentNodeId } = checkout.success;
         const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
         const target = yield* workerTarget(parent, cwd, providers, task);
         setup = yield* missingWorktreeSetup(project, parent.thread);
@@ -3063,17 +3079,23 @@ const make = Effect.gen(function* () {
     const lastRun = delegatedTaskResultRun(ownedRuns);
     const status = result.status === "completed" ? taskStatusForRun(lastRun) : result.status;
     const { resultSha: _previous, ...identity } = attempt;
+    const unavailable = () =>
+      new TeamleadError({
+        code: "invalid-transition",
+        message: "Unable to verify the worker checkout. Retry when Git is available.",
+      });
     const resultSha =
       !cancelRequested &&
       cwd &&
       status === "completed" &&
       result.workState === "result_available" &&
       !hasPendingChildRuns &&
-      pending.length === 0
+      pending.length === 0 &&
+      (yield* fs.exists(path.join(cwd, ".git")).pipe(Effect.mapError(unavailable)))
         ? yield* gitDriver.resolveCommit({ cwd, revision: "HEAD" }).pipe(
             Effect.map((r) => r.commitSha.toLowerCase()),
             Effect.tapError(Effect.logWarning),
-            Effect.orElseSucceed(() => undefined),
+            Effect.mapError(unavailable),
           )
         : undefined;
     return {
