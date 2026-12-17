@@ -76,7 +76,7 @@ it.effect(
   "binds approval to the revision, recovers the same reservation and fills only eligible slots",
   () => {
     const calls: TeamleadAttempt[] = [];
-    let done = false;
+    const running = new Set(["first", "other"]);
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       resumeQueue: () => Effect.void,
@@ -95,15 +95,15 @@ it.effect(
               }),
             },
             childRunId: RunId.make(task.taskId),
-            ...(done
-              ? {
+            ...(running.has(task.taskId)
+              ? { status: "running" as const }
+              : {
                   status:
                     task.taskId === "dependent" ? ("failed" as const) : ("completed" as const),
                   workState: "result_available" as const,
                   actualBaseSha: baseSha,
                   resultSha: baseSha,
-                }
-              : { status: "running" as const }),
+                }),
           });
         }),
     });
@@ -160,12 +160,45 @@ it.effect(
       assert.deepEqual([...new Set(calls.map((a) => a.taskId))], ["first"]);
       assert.isUndefined(execution.observe(ThreadId.make("ordinary")));
       const child = session.tasks[0]!.currentAttempt!.child!.threadId;
-      done = true;
-      yield* execution.observe(child)!;
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("raise-parallelism"),
+          expectedRevision: session.revision,
+          action: { _tag: "propose", plan: { ...plan, version: 2, maxParallelism: 2 } },
+        },
+        lead,
+      );
+      assert.isNull((yield* read).tasks[2]!.currentAttempt);
+      running.delete("first");
+      const observeFirst = execution.observe(child);
+      assert.isDefined(observeFirst);
+      yield* observeFirst;
       assert.isUndefined(execution.observe(child));
       assert.deepEqual([...new Set(calls.map((a) => a.taskId))], ["first", "other"]);
       session = yield* read;
       const first = session.tasks[0]!.currentAttempt!;
+      assert.equal(first.status, "completed");
+      assert.equal(session.proposedPlanVersion, 2);
+      const other = session.tasks[2]!.currentAttempt!;
+      assert.equal(other.planVersion, 1);
+      assert.equal(other.status, "running");
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("decline"),
+          expectedRevision: session.revision,
+          action: { _tag: "declineProposal", planVersion: 2 },
+        },
+        human,
+      );
+      running.delete("other");
+      const observeOther = execution.observe(other.child!.threadId);
+      assert.isDefined(observeOther);
+      yield* observeOther;
+      session = yield* read;
+      assert.isUndefined(session.proposedPlanVersion);
+      assert.equal(session.tasks[2]!.currentAttempt?.status, "completed");
       const result = {
         planVersion: 1,
         taskId: first.taskId,

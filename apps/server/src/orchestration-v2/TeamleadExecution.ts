@@ -889,21 +889,13 @@ const make = Effect.gen(function* () {
         action._tag === "retry" ||
         action._tag === "propose";
       const receipt = yield* changesAssignment ? lock.withLock(scope.leadThreadId, commit) : commit;
-      if (action._tag === "takeControl") {
+      if (action._tag === "takeControl" || action._tag === "retry") {
         const attempt = session?.tasks.find(
           (t) => t.taskId === action.attempt.taskId,
         )?.currentAttempt;
-        if (
-          attempt?.child &&
-          attempt.status === "completed" &&
-          attempt.attemptId === action.attempt.attemptId
-        )
-          owners.set(attempt.child.threadId, scope);
-      }
-      if (action._tag === "propose" || action._tag === "retry") {
-        for (const task of session?.tasks ?? []) {
-          if (action._tag === "retry" && task.taskId !== action.attempt.taskId) continue;
-          if (task.currentAttempt?.child) owners.delete(task.currentAttempt.child.threadId);
+        if (attempt?.child && attempt.attemptId === action.attempt.attemptId) {
+          if (action._tag === "retry") owners.delete(attempt.child.threadId);
+          else if (attempt.status === "completed") owners.set(attempt.child.threadId, scope);
         }
       }
       if (schedules || action._tag === "resume" || action._tag === "releaseControl")
