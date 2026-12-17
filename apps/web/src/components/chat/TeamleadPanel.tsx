@@ -838,6 +838,10 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const { action, actor } = change;
   const title = {
     propose: gt`Plan`,
+    halt: gt`Halt`,
+    resume: gt`Resume`,
+    takeControl: gt`Take control`,
+    releaseControl: gt`Release control`,
     approveAndStart: gt`Approve and start`,
     attachReviewer: gt`Assign reviewer`,
     revokeReviewer: gt`Revoke review`,
