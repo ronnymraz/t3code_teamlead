@@ -477,7 +477,12 @@ function ReviewReason({ gate }: { gate: TeamleadReviewGate }) {
   const reasons = {
     "result-changed": gt`The implementation changed. Confirm a new review.`,
     "unverified-result": gt`The implementation checkout is missing or not clean.`,
-    provider: gt`The required reviewer provider or model is unavailable.`,
+    provider:
+      gate.independence === "same-model"
+        ? gt`The approved plan does not allow the same model to review its own work.`
+        : gate.independence === "same-provider"
+          ? gt`The approved plan requires a reviewer from a different provider.`
+          : gt`The required reviewer provider or model is unavailable.`,
     "lead-unavailable": gt`The lead thread is unavailable for review.`,
     verification: gt`Git could not verify the review checkouts.`,
     dispatch: gt`The reviewer could not start.`,
@@ -493,14 +498,11 @@ function ReviewReason({ gate }: { gate: TeamleadReviewGate }) {
     "Cannot verify a clean, settled result and the required opposite provider.": gt`The result or reviewer could not be verified.`,
     "Reviewer unavailable, unsafe checkout or missing verified verdict.": gt`The result or reviewer could not be verified.`,
   };
-  const reason =
-    gate.reasonCode === "provider" && gate.independence
-      ? gate.reason
-      : gate.reasonCode
-        ? reasons[gate.reasonCode]
-        : gate.reason
-          ? (legacy[gate.reason as keyof typeof legacy] ?? gate.reason)
-          : null;
+  const reason = gate.reasonCode
+    ? reasons[gate.reasonCode]
+    : gate.reason
+      ? (legacy[gate.reason as keyof typeof legacy] ?? gate.reason)
+      : null;
   return (
     <>
       {reason && <p className="text-warning-foreground">{reason}</p>}
@@ -573,7 +575,7 @@ function AssignReviewer({
         ? plan.limits.reviewers
             .filter((p) => p.providerInstanceId === providerInstanceId)
             .map((p) => p.model)
-        : provider.models.map((m) => m.slug);
+        : provider.models.filter((m) => !m.isCustom).map((m) => m.slug);
       return [...new Set(models)].flatMap((model) => {
         const level = teamleadIndependence(work, { driver: provider.driver, model });
         if (!independenceAllows(reviewMinimum(plan), level)) return [];

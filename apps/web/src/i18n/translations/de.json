@@ -18978,6 +18978,8 @@
   "9c7925256c2a1faf": "Freigabe widerrufen",
   "dce5da85ae6bf08a": "Die Implementierung wurde geändert. Bestätige eine neue Prüfung.",
   "7af993be4f5334cf": "Die Arbeitskopie der Implementierung fehlt oder enthält lokale Änderungen.",
+  "346a76588a978632": "Der freigegebene Plan erlaubt es dem Modell nicht, seine eigene Arbeit zu prüfen.",
+  "5e07e83975b04ba1": "Der freigegebene Plan erfordert eine Prüfung durch einen anderen Anbieter.",
   "00cf5b0cbc39b81f": "Der erforderliche Anbieter oder das Modell für die Prüfung ist nicht verfügbar.",
   "0c553e9d4bc6a3cf": "Der Lead-Thread ist für die Prüfung nicht verfügbar.",
   "c7868f8473a56381": "Git konnte die Arbeitskopien für die Prüfung nicht verifizieren.",

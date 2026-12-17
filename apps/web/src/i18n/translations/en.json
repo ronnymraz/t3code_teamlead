@@ -18699,6 +18699,8 @@
   "9c7925256c2a1faf": "Revoke authorization",
   "dce5da85ae6bf08a": "The implementation changed. Confirm a new review.",
   "7af993be4f5334cf": "The implementation checkout is missing or not clean.",
+  "346a76588a978632": "The approved plan does not allow the same model to review its own work.",
+  "5e07e83975b04ba1": "The approved plan requires a reviewer from a different provider.",
   "00cf5b0cbc39b81f": "The required reviewer provider or model is unavailable.",
   "0c553e9d4bc6a3cf": "The lead thread is unavailable for review.",
   "c7868f8473a56381": "Git could not verify the review checkouts.",

@@ -18810,6 +18810,8 @@
   "9c7925256c2a1faf": "Återkalla tillstånd",
   "dce5da85ae6bf08a": "Implementeringen har ändrats. Bekräfta en ny granskning.",
   "7af993be4f5334cf": "Implementeringens arbetskopia saknas eller innehåller lokala ändringar.",
+  "346a76588a978632": "Den godkända planen tillåter inte att modellen granskar sitt eget arbete.",
+  "5e07e83975b04ba1": "Den godkända planen kräver att en modell från en annan leverantör granskar arbetet.",
   "00cf5b0cbc39b81f": "Leverantören eller modellen som krävs för granskningen är inte tillgänglig.",
   "0c553e9d4bc6a3cf": "Ledarens tråd är inte tillgänglig för granskning.",
   "c7868f8473a56381": "Git kunde inte verifiera arbetskopiorna för granskningen.",

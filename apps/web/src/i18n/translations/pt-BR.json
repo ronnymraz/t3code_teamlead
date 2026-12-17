@@ -18946,6 +18946,8 @@
   "9c7925256c2a1faf": "Revogar autorização",
   "dce5da85ae6bf08a": "A implementação mudou. Confirme uma nova revisão.",
   "7af993be4f5334cf": "A cópia de trabalho da implementação está ausente ou contém alterações locais.",
+  "346a76588a978632": "O plano aprovado não permite que o mesmo modelo revise o próprio trabalho.",
+  "5e07e83975b04ba1": "O plano aprovado exige revisão por um modelo de outro provedor.",
   "00cf5b0cbc39b81f": "O provedor ou modelo necessário para a revisão não está disponível.",
   "0c553e9d4bc6a3cf": "A conversa do líder não está disponível para revisão.",
   "c7868f8473a56381": "O Git não conseguiu verificar as cópias de trabalho da revisão.",
