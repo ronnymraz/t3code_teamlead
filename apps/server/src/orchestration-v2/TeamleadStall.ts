@@ -8,13 +8,14 @@ import type {
   TeamleadSession,
   TeamleadTaskId,
   ThreadId,
-  TurnItemId,
 } from "@t3tools/contracts";
+import { TurnItemId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import { accepted, active } from "./TeamleadProjection.ts";
 
@@ -30,19 +31,23 @@ export const defaultStallPolicy: StallPolicy = {
   toolMs: 60 * 60_000,
 };
 
-export interface ProviderInterruption {
-  readonly at: number;
-  readonly cause: "error" | "detached";
-  /** Set when the provider announced a retry; the attempt may still recover on its own. */
-  readonly retryDelayMs: number | null;
-}
-
-/** What a child thread did lately, in epoch milliseconds. Rebuilt from turn items after a restart. */
-export interface ChildActivity {
-  readonly lastMeaningfulAt: number;
-  readonly openTools: ReadonlyMap<TurnItemId, number>;
-  readonly interruption: ProviderInterruption | null;
-}
+/** Persist this projection with the child event cursor before older events leave the replay window. */
+export const ChildActivityJson = Schema.fromJsonString(
+  Schema.toCodecJson(
+    Schema.Struct({
+      lastMeaningfulAt: Schema.Int,
+      openTools: Schema.ReadonlyMap(TurnItemId, Schema.Int),
+      interruption: Schema.NullOr(
+        Schema.Struct({
+          at: Schema.Int,
+          cause: Schema.Literals(["error", "detached"]),
+          retryDelayMs: Schema.NullOr(Schema.Int),
+        }),
+      ),
+    }),
+  ),
+);
+export type ChildActivity = typeof ChildActivityJson.Type;
 
 export const emptyActivity = (since: number): ChildActivity => ({
   lastMeaningfulAt: since,
@@ -153,33 +158,42 @@ export function applyEvent(
   }
 }
 
-// A running tool's item only keeps its latest output time; live, it was folded when it started.
-const persistedAt = (item: OrchestrationV2TurnItem) =>
-  toolTypes.has(item.type) && unfinished.has(item.status) && item.startedAt !== null
-    ? ms(item.startedAt)
-    : ms(item.updatedAt);
+// Leaving a wait gives the child time to progress, but cannot clear an interruption.
+const anchoredAt = (activity: ChildActivity, at: number): ChildActivity =>
+  at > activity.lastMeaningfulAt ? { ...activity, lastMeaningfulAt: at } : activity;
 
 /**
- * Rebuilds activity from a child's persisted turn items, for restart reconciliation.
- * `since` must be persisted too: when the attempt was last tracked or left a wait, never the restart time.
+ * Replay this attempt's child events in commit order after the checkpoint. Item snapshots
+ * lose cleanup, detach and run progress. `since` is the persisted reservation or last wait
+ * exit, never the restart time.
  */
 export function restoreActivity(
-  items: Iterable<OrchestrationV2TurnItem>,
+  events: Iterable<OrchestrationV2DomainEvent>,
   since: number,
+  checkpoint: ChildActivity = emptyActivity(since),
 ): ChildActivity {
-  return [...items]
-    .toSorted((a, b) => persistedAt(a) - persistedAt(b))
-    .reduce<ChildActivity>(
-      (activity, item) => applyItem(activity, item, persistedAt(item), false),
-      emptyActivity(since),
-    );
+  let activity = anchoredAt(checkpoint, since);
+  for (const event of events) activity = applyEvent(activity, event);
+  return activity;
 }
 
-const waiting = (attempt: TeamleadAttempt) =>
-  attempt.pendingApproval !== null ||
-  attempt.questions.some((q) => q.status === "pending") ||
-  attempt.hasPendingChildRuns ||
-  attempt.workState === "waiting_for_children";
+function waitCondition(attempt: TeamleadAttempt): TaskCondition | null {
+  if (attempt.pendingApproval !== null) return { kind: "human-input", reason: "approval" };
+  let waitingForLead = false;
+  for (const question of attempt.questions) {
+    if (
+      question.status !== "pending" ||
+      (!question.blocking && attempt.workState !== "result_available")
+    )
+      continue;
+    if (question.ownership === "human-reserved") return { kind: "human-input", reason: "question" };
+    waitingForLead = true;
+  }
+  if (waitingForLead) return { kind: "peer-wait", on: "lead" };
+  if (attempt.hasPendingChildRuns || attempt.workState === "waiting_for_children")
+    return { kind: "peer-wait", on: "children" };
+  return null;
+}
 
 /** Classifies an attempt from its projected facts and the child's activity at `now`. */
 export function classifyAttempt(
@@ -193,15 +207,8 @@ export function classifyAttempt(
     return { kind: "provider-interruption", cause: "terminal", since: null, deadline: null };
   if (attempt.status === "cancelled") return { kind: "idle" };
   if (!active(attempt)) return { kind: "review", verdict: "none" };
-  if (waiting(attempt)) {
-    const pending = attempt.questions.filter((q) => q.status === "pending");
-    if (attempt.pendingApproval !== null) return { kind: "human-input", reason: "approval" };
-    if (pending.some((q) => q.ownership === "human-reserved"))
-      return { kind: "human-input", reason: "question" };
-    return pending.length > 0
-      ? { kind: "peer-wait", on: "lead" }
-      : { kind: "peer-wait", on: "children" };
-  }
+  const wait = waitCondition(attempt);
+  if (wait) return wait;
 
   const due = (
     live: Extract<TaskCondition, { kind: "working" | "long-tool" | "provider-interruption" }> & {
@@ -219,7 +226,7 @@ export function classifyAttempt(
     // Without an announced retry nothing will resume the attempt, so there is no deadline to wait for.
     if (retryDelayMs === null)
       return { kind: "provider-interruption", cause, since: at, deadline: null };
-    const deadline = at + retryDelayMs + policy.progressMs;
+    const deadline = Math.max(at + retryDelayMs, activity.lastMeaningfulAt) + policy.progressMs;
     return due({ kind: "provider-interruption", cause, since: at, deadline });
   }
   const progressDeadline = activity.lastMeaningfulAt + policy.progressMs;
@@ -278,11 +285,19 @@ export interface StallSignal {
   readonly key: string;
 }
 
-export const stallKey = (
-  attempt: TeamleadAttemptRef,
-  previous: StallSignal["previous"],
-  since: number,
-) => `teamlead-stall:${attempt.attemptId}:${previous}:${since}`;
+export function stallKey(attempt: TeamleadAttemptRef, activity: ChildActivity) {
+  const { lastMeaningfulAt, interruption, openTools } = activity;
+  const key = `teamlead-stall:${attempt.attemptId}:${lastMeaningfulAt}`;
+  if (interruption)
+    return `${key}:${interruption.cause}:${interruption.at}:${interruption.retryDelayMs}`;
+  return openTools.size > 0 ? `${key}:tool:${Math.min(...openTools.values())}` : key;
+}
+
+// Cleanup can turn a long-tool stall into a working stall without ending the silence.
+// A receipt for that tool already covers the same progress timestamp.
+function alreadyRaised(key: string, receipt: string | null | undefined) {
+  return receipt === key || receipt?.startsWith(`${key}:tool:`) === true;
+}
 
 export interface WatchedAttempt {
   readonly scope: TeamleadScope;
@@ -326,8 +341,9 @@ export class TeamleadStallMonitor extends Context.Service<
 >()("t3/orchestration-v2/TeamleadStall/TeamleadStallMonitor") {}
 
 /**
- * Raises each stall once through `raise`. The monitor never calls a model and never polls:
- * it sleeps until the earliest deadline and wakes early only when a change moves that deadline earlier.
+ * Sleeps until the earliest deadline or a change that brings it forward. Each due
+ * episode starts one scoped delivery. Callbacks can overlap and must use the key
+ * for durable deduplication across restarts.
  */
 export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
   readonly policy?: StallPolicy;
@@ -358,7 +374,7 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
     // A change can leave an attempt already overdue; that stall is due now unless already raised.
     const deadline =
       condition.kind === "stalled"
-        ? stallKey(ref(entry.attempt), condition.previous, condition.since) === entry.raisedKey
+        ? alreadyRaised(stallKey(entry.attempt, entry.activity), entry.raisedKey)
           ? null
           : condition.deadline
         : deadlineOf(condition);
@@ -370,14 +386,15 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
   const evaluate = Effect.gen(function* () {
     evaluations++;
     const now = yield* Clock.currentTimeMillis;
+    const due: StallSignal[] = [];
     let next: number | null = null;
     for (const entry of entries.values()) {
       const condition = classifyAttempt(entry.attempt, entry.activity, now, policy);
       if (condition.kind === "stalled") {
-        const key = stallKey(ref(entry.attempt), condition.previous, condition.since);
-        if (key === entry.raisedKey) continue;
+        const key = stallKey(entry.attempt, entry.activity);
+        if (alreadyRaised(key, entry.raisedKey)) continue;
         entry.raisedKey = key;
-        yield* options.raise({
+        due.push({
           scope: entry.scope,
           attempt: ref(entry.attempt),
           child: entry.attempt.child,
@@ -391,11 +408,15 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
       const deadline = deadlineOf(condition);
       if (deadline !== null && (next === null || deadline < next)) next = deadline;
     }
+    // Publish the entire scan before a callback can change an entry or suspend delivery.
     armedDeadline = next;
+    for (const signal of due) yield* Effect.forkScoped(options.raise(signal));
     if (next === null) return yield* Queue.take(wake);
-    yield* Queue.take(wake).pipe(
-      Effect.timeoutOrElse({ duration: next - now, orElse: () => Effect.void }),
-    );
+    const remaining = next - (yield* Clock.currentTimeMillis);
+    if (remaining > 0)
+      yield* Queue.take(wake).pipe(
+        Effect.timeoutOrElse({ duration: remaining, orElse: () => Effect.void }),
+      );
   });
   yield* Effect.forkScoped(Effect.forever(evaluate));
 
@@ -408,11 +429,14 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
     for (const watched of attempts) {
       if (!active(watched.attempt)) continue;
       const key = watched.attempt.attemptId;
+      const prior = previous.get(key)?.raisedKey;
       entries.set(key, {
         scope: watched.scope,
         attempt: watched.attempt,
         activity: watched.activity,
-        raisedKey: watched.raisedKey ?? previous.get(key)?.raisedKey ?? null,
+        raisedKey: alreadyRaised(stallKey(watched.attempt, watched.activity), prior)
+          ? (prior ?? null)
+          : (watched.raisedKey ?? null),
       });
       index(key, watched.attempt);
     }
@@ -430,18 +454,13 @@ export const make = Effect.fn("TeamleadStallMonitor.make")(function* (options: {
     if (previous?.attempt.child && previous.attempt.child.threadId !== attempt.child?.threadId)
       byChild.delete(previous.attempt.child.threadId);
     // Silence before or during a wait does not count toward a stall once the wait ends.
-    const resumed = previous && waiting(previous.attempt) && !waiting(attempt);
+    const resumed = previous && waitCondition(previous.attempt) && !waitCondition(attempt);
     const entry: Entry = previous
       ? {
           ...previous,
           scope,
           attempt,
-          activity: resumed
-            ? {
-                ...previous.activity,
-                lastMeaningfulAt: Math.max(previous.activity.lastMeaningfulAt, at),
-              }
-            : previous.activity,
+          activity: resumed ? anchoredAt(previous.activity, at) : previous.activity,
         }
       : { scope, attempt, activity: emptyActivity(at), raisedKey: null };
     entries.set(key, entry);

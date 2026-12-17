@@ -16,11 +16,17 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { makeDynamicToolItem, turnItemUpdatedEvent } from "../../testkit/PersistenceFixtures.ts";
+import {
+  makeDynamicToolItem,
+  makeRun,
+  runEvent,
+  turnItemUpdatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
 import * as Stall from "./TeamleadStall.ts";
 
 const minute = 60_000;
@@ -51,7 +57,8 @@ const plan = Schema.decodeUnknownSync(TeamleadPlan)({
 });
 const first = TeamleadTaskId.make("first");
 const second = TeamleadTaskId.make("second");
-const running = Schema.decodeSync(TeamleadAttempt)({
+const decodeAttempt = Schema.decodeSync(TeamleadAttempt);
+const running = decodeAttempt({
   planVersion: 1,
   taskId: "first",
   attemptId: "attempt-1",
@@ -161,6 +168,14 @@ const providerError = (offset: number, retryDelayMs: number | null): Orchestrati
     failure: { class: "usage_limit", message: "Limit reached", code: null, retryable: true },
     ...(retryDelayMs === null ? {} : { retry: { attempt: 1, maxAttempts: 3, retryDelayMs } }),
   } as OrchestrationV2TurnItem);
+
+const detach: OrchestrationV2DomainEvent = {
+  id: EventId.make("detached"),
+  type: "provider-session.detached",
+  threadId: childThread,
+  occurredAt: at(5 * minute),
+  payload: { providerSessionId: ProviderSessionId.make("session"), detachedAt: at(5 * minute) },
+};
 
 describe("classifyTask", () => {
   const classify = (s: TeamleadSession, now = t0, activity = Stall.emptyActivity(t0)) =>
@@ -297,13 +312,8 @@ describe("activity", () => {
     const finished = Stall.applyEvent(started, toolEvent("build", "completed", 0, 4 * minute));
     assert.strictEqual(finished.openTools.size, 0);
     assert.strictEqual(finished.lastMeaningfulAt, t0 + 4 * minute);
-    const detached = Stall.applyEvent(finished, {
-      id: EventId.make("detached"),
-      type: "provider-session.detached",
-      threadId: childThread,
-      occurredAt: at(5 * minute),
-      payload: { providerSessionId: ProviderSessionId.make("session"), detachedAt: at(5 * minute) },
-    });
+    const detached = Stall.applyEvent(finished, detach);
+
     assert.deepStrictEqual(detached.interruption, {
       at: t0 + 5 * minute,
       cause: "detached",
@@ -311,25 +321,62 @@ describe("activity", () => {
     });
   });
 
-  it("rebuilds the same activity from persisted turn items", () => {
-    const items = [
-      tool("done", "completed", 0, 2 * minute),
-      tool("build", "running", 3 * minute, 3 * minute),
-    ];
-    const live = items.reduce(
-      (activity, item) => Stall.applyEvent(activity, turnItemUpdatedEvent(item.id, item)),
-      Stall.emptyActivity(t0),
-    );
-    assert.deepStrictEqual(Stall.restoreActivity(items.toReversed(), t0), live);
+  const retry = providerError(2 * minute, minute);
+  const cancel = toolEvent("build", "cancelled", 0, 30 * minute, true);
+  const stream = (offset: number) =>
+    turnItemUpdatedEvent("stream", {
+      ...tool("stream", "running", 0, offset),
+      startedAt: null,
+    });
+  const update = runEvent("update", "run.updated", makeRun(childThread, runId, at(5 * minute)));
+  const delayed = turnItemUpdatedEvent(
+    "delayed",
+    tool("done", "completed", 0, minute),
+    at(3 * minute),
+  );
+  const cases = [
+    {
+      name: "cleanup closes a tool without progress",
+      events: [toolEvent("build", "running", 0, 0), cancel],
+    },
+    { name: "run progress supersedes an old retry", events: [retry, update] },
+    { name: "a detached session stays interrupted", events: [detach] },
+    {
+      name: "a tool without a start keeps its first observation",
+      events: [stream(minute), stream(55 * minute)],
+    },
+    { name: "event time differs from item update time", events: [delayed] },
+    {
+      name: "a completed tool precedes a running tool",
+      events: [
+        toolEvent("done", "completed", 0, 2 * minute),
+        toolEvent("build", "running", 3 * minute, 3 * minute),
+      ],
+    },
+  ];
+  const encode = Schema.encodeSync(Stall.ChildActivityJson);
+  const decode = Schema.decodeSync(Stall.ChildActivityJson);
+  it.each(cases)("restores live activity when $name", ({ events }) => {
+    const live = events.reduce(Stall.applyEvent, Stall.emptyActivity(t0));
+    for (let split = 0; split <= events.length; split++) {
+      const prefix = events.slice(0, split).reduce(Stall.applyEvent, Stall.emptyActivity(t0));
+      const restored = Stall.restoreActivity(events.slice(split), t0, decode(encode(prefix)));
+      assert.deepStrictEqual(restored, live);
+      assert.strictEqual(Stall.stallKey(running, restored), Stall.stallKey(running, live));
+      assert.deepStrictEqual(
+        Stall.classifyAttempt(running, restored, t0 + 14 * minute),
+        Stall.classifyAttempt(running, live, t0 + 14 * minute),
+      );
+    }
   });
 
   it("anchors a running tool at its persisted start, however late its output was persisted", () => {
-    const error = providerError(4 * minute, minute).payload as OrchestrationV2TurnItem;
-    const live = [
+    const events = [
       toolEvent("build", "running", 3 * minute, 3 * minute),
-      turnItemUpdatedEvent("error", error),
+      providerError(4 * minute, minute),
       toolEvent("build", "running", 3 * minute, 6 * minute),
-    ].reduce(Stall.applyEvent, Stall.emptyActivity(t0));
+    ];
+    const live = events.reduce(Stall.applyEvent, Stall.emptyActivity(t0));
     assert.strictEqual(live.lastMeaningfulAt, t0 + 3 * minute);
     // First seen late, as after a restart, the tool still counts from its start.
     assert.strictEqual(
@@ -339,26 +386,234 @@ describe("activity", () => {
       ).lastMeaningfulAt,
       t0 + 3 * minute,
     );
-    // Persisted, the running tool only carries its last output time.
-    const restored = Stall.restoreActivity(
-      [tool("build", "running", 3 * minute, 6 * minute), error],
-      t0,
-    );
+    const restored = Stall.restoreActivity(events, t0);
     assert.deepStrictEqual(restored, live);
   });
 });
 
 describe("TeamleadStallMonitor", () => {
-  // Lets the forked deadline fiber run the evaluation a change requested.
-  const settle = Effect.repeat(Effect.yieldNow, { times: 4 });
-  const monitor = Effect.fn(function* () {
+  const monitor = Effect.fn(function* (onFirst: Effect.Effect<void> = Effect.void) {
+    const firstRaised = yield* Deferred.make<void>();
     const raised: Stall.StallSignal[] = [];
     const service = yield* Stall.make({
       policy,
-      raise: (signal) => Effect.sync(() => void raised.push(signal)),
+      raise: (signal) =>
+        Effect.gen(function* () {
+          raised.push(signal);
+          if (raised.length === 1) {
+            yield* Deferred.succeed(firstRaised, undefined);
+            yield* onFirst;
+          }
+        }),
     });
-    return { service, raised };
+    return { service, raised, firstRaised: Deferred.await(firstRaised) };
   });
+
+  it.effect("re-arms progress received while raising the previous stall", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const release = yield* Deferred.make<void>();
+      const { service, raised } = yield* monitor(Deferred.await(release));
+      yield* service.track(scope, running, t0);
+      yield* TestClock.adjust(10 * minute);
+      assert.strictEqual(raised.length, 1);
+      yield* service.observe(toolEvent("done", "completed", 0, 10 * minute));
+      yield* Deferred.succeed(release, undefined);
+      yield* TestClock.adjust(11 * minute);
+      assert.deepStrictEqual(
+        raised.map((s) => s.deadline),
+        [t0 + 10 * minute, t0 + 20 * minute],
+      );
+    }),
+  );
+
+  it.effect("keeps another attempt's deadline while the first notification is suspended", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const release = yield* Deferred.make<void>();
+      const { service, raised } = yield* monitor(Deferred.await(release));
+      yield* service.track(scope, running, t0);
+      yield* TestClock.adjust(5 * minute);
+      yield* service.track(
+        scope,
+        {
+          ...running,
+          attemptId: TeamleadAttemptId.make("other"),
+          child: { ...child, threadId: ThreadId.make("other") },
+        },
+        t0 + 5 * minute,
+      );
+      yield* TestClock.adjust(10 * minute);
+      assert.deepStrictEqual(
+        raised.map((s) => s.deadline),
+        [t0 + 10 * minute, t0 + 15 * minute],
+      );
+      yield* Deferred.succeed(release, undefined);
+    }),
+  );
+
+  it.effect("distinguishes successive stalls of the same open tool across reconciliation", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      const build = toolEvent("build", "running", 0, 0);
+      const progress = toolEvent("other", "completed", 0, 61 * minute);
+      yield* service.track(scope, running, t0);
+      yield* service.observe(build);
+      yield* TestClock.adjust(61 * minute);
+      assert.strictEqual(raised.length, 1);
+      yield* service.observe(progress);
+      yield* TestClock.adjust(11 * minute);
+      assert.deepStrictEqual(
+        raised.map((s) => s.deadline),
+        [t0 + 60 * minute, t0 + 71 * minute],
+      );
+      assert.notStrictEqual(raised[1]!.key, raised[0]!.key);
+      const restored = yield* monitor();
+      const activity = Stall.restoreActivity([build, progress], t0);
+      yield* restored.service.reconcile([
+        { scope, attempt: running, activity, raisedKey: raised[0]!.key },
+      ]);
+      yield* restored.firstRaised;
+      assert.deepStrictEqual(restored.raised, [raised[1]]);
+    }),
+  );
+
+  it.effect("a late tool start can move the deadline without moving the progress timestamp", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0);
+      yield* TestClock.adjust(15 * minute);
+      yield* service.observe(toolEvent("build", "running", 0, 15 * minute));
+      yield* TestClock.adjust(45 * minute);
+      assert.deepStrictEqual(
+        raised.map((s) => s.deadline),
+        [t0 + 10 * minute, t0 + 60 * minute],
+      );
+      assert.notStrictEqual(raised[1]?.key, raised[0]?.key);
+    }),
+  );
+
+  it.effect("cleanup alone cannot raise a second stall for the same silence", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0);
+      const build = toolEvent("build", "running", 0, 0);
+      const cancel = toolEvent("build", "cancelled", 0, 61 * minute, true);
+      yield* service.observe(build);
+      yield* TestClock.adjust(61 * minute);
+      yield* service.observe(cancel);
+      const restored = yield* monitor();
+      yield* restored.service.reconcile([
+        {
+          scope,
+          attempt: running,
+          activity: Stall.restoreActivity([build, cancel], t0),
+          raisedKey: raised[0]!.key,
+        },
+      ]);
+      yield* TestClock.adjust(minute);
+      assert.strictEqual(raised.length, 1);
+      assert.deepStrictEqual(restored.raised, []);
+    }),
+  );
+
+  it.effect("a nonblocking question only holds the attempt once work finishes", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      const questions = [{ ...question("lead-answerable"), blocking: false }];
+      yield* service.track(scope, decodeAttempt({ ...running, questions }), t0);
+      yield* TestClock.adjust(60 * minute);
+      assert.strictEqual(raised.length, 1);
+      assert.strictEqual(raised[0]!.deadline, t0 + 10 * minute);
+      const classify = (attempt: TeamleadAttempt) =>
+        Stall.classifyAttempt(attempt, Stall.emptyActivity(t0), t0);
+      assert.deepStrictEqual(classify({ ...completed, questions }), {
+        kind: "peer-wait",
+        on: "lead",
+      });
+      assert.deepStrictEqual(classify({ ...running, questions, hasPendingChildRuns: true }), {
+        kind: "peer-wait",
+        on: "children",
+      });
+    }),
+  );
+
+  it.effect("a wait after a retry stall starts a distinct episode", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0);
+      yield* service.observe(providerError(0, minute));
+      yield* TestClock.adjust(11 * minute);
+      assert.strictEqual(raised.length, 1);
+      yield* service.track(scope, { ...running, hasPendingChildRuns: true }, t0 + 11 * minute);
+      yield* TestClock.adjust(minute);
+      yield* service.track(scope, running, t0 + 12 * minute);
+      yield* TestClock.adjust(10 * minute);
+      assert.strictEqual(raised[1]?.deadline, t0 + 22 * minute);
+      assert.notStrictEqual(raised[1]?.key, raised[0]?.key);
+    }),
+  );
+
+  it.effect("reconciliation with an older receipt cannot repeat a newer signal", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0);
+      yield* TestClock.adjust(11 * minute);
+      const progress = progressEvent(11 * minute);
+      yield* service.observe(progress);
+      yield* TestClock.adjust(10 * minute);
+      assert.strictEqual(raised.length, 2);
+      const activity = Stall.applyEvent(Stall.emptyActivity(t0), progress);
+      yield* service.reconcile([{ scope, attempt: running, activity, raisedKey: raised[0]!.key }]);
+      yield* TestClock.adjust(0);
+      assert.strictEqual(raised.length, 2);
+    }),
+  );
+
+  it.effect("allows progress from the later of wait exit and provider retry", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(t0 + 60 * minute);
+      const { service, raised } = yield* monitor();
+      yield* service.track(scope, running, t0 + 60 * minute);
+      const retry = providerError(60 * minute, minute);
+      yield* service.observe(retry);
+      yield* service.track(scope, { ...running, hasPendingChildRuns: true }, t0 + 60 * minute);
+      yield* TestClock.adjust(120 * minute);
+      const resumedAt = t0 + 180 * minute;
+      yield* service.track(scope, running, resumedAt);
+      const checkpoint = Stall.applyEvent(Stall.emptyActivity(t0 + 60 * minute), retry);
+      const restored = yield* monitor();
+      yield* restored.service.reconcile([
+        {
+          scope,
+          attempt: running,
+          activity: Stall.restoreActivity([], resumedAt, checkpoint),
+        },
+      ]);
+      yield* TestClock.adjust(10 * minute - 1);
+      assert.deepStrictEqual(raised, []);
+      assert.deepStrictEqual(restored.raised, []);
+      yield* TestClock.adjust(1);
+      assert.strictEqual(raised[0]?.deadline, t0 + 190 * minute);
+      assert.deepStrictEqual(restored.raised, raised);
+      const future = Stall.restoreActivity(
+        [providerError(201 * minute, 30 * minute)],
+        t0 + 202 * minute,
+      );
+      assert.deepStrictEqual(Stall.classifyAttempt(running, future, t0 + 240 * minute), {
+        kind: "provider-interruption",
+        cause: "error",
+        since: t0 + 201 * minute,
+        deadline: t0 + 241 * minute,
+      });
+    }),
+  );
 
   it.effect("raises one stall at the fake-clock deadline and re-arms after new progress", () =>
     Effect.gen(function* () {
@@ -377,7 +632,7 @@ describe("TeamleadStallMonitor", () => {
         previous: "working",
         since: t0,
         deadline: t0 + 10 * minute,
-        key: Stall.stallKey(raised[0]!.attempt, "working", t0),
+        key: Stall.stallKey(running, Stall.emptyActivity(t0)),
       });
 
       // Deduplicated: nothing is armed and nothing evaluates while the stall stands.
@@ -390,7 +645,7 @@ describe("TeamleadStallMonitor", () => {
 
       const resumedAt = t0 + 24 * 60 * minute + 10 * minute;
       yield* service.observe(progressEvent(resumedAt - t0));
-      yield* settle;
+      yield* TestClock.adjust(0);
       assert.strictEqual((yield* service.diagnostics).armedDeadline, resumedAt + 10 * minute);
       yield* TestClock.adjust(20 * minute);
       assert.strictEqual(raised.length, 2);
@@ -413,7 +668,7 @@ describe("TeamleadStallMonitor", () => {
         },
         t0,
       );
-      yield* settle;
+      yield* TestClock.adjust(0);
       const before = yield* service.diagnostics;
       assert.strictEqual(before.armedDeadline, null);
       yield* TestClock.adjust(7 * 24 * 60 * minute);
@@ -435,7 +690,7 @@ describe("TeamleadStallMonitor", () => {
       const { service, raised } = yield* monitor();
       yield* service.track(scope, running, t0);
       yield* service.observe(toolEvent("build", "running", 0, 0));
-      yield* settle;
+      yield* TestClock.adjust(0);
       const { evaluations } = yield* service.diagnostics;
       for (let i = 1; i <= 50; i++) {
         yield* TestClock.adjust(minute);
@@ -461,20 +716,16 @@ describe("TeamleadStallMonitor", () => {
       assert.strictEqual(before.raised.length, 1);
       const persistedKey = before.raised[0]!.key;
 
-      // The server was down for an hour. Activity comes back from the child's turn items.
       yield* TestClock.adjust(60 * minute);
-      const items = [
-        { ...tool("file", "completed", minute, minute), type: "file_change", fileName: "a.ts" },
-      ] as OrchestrationV2TurnItem[];
-      const activity = Stall.restoreActivity(items, t0);
+      const activity = Stall.restoreActivity([progressEvent(minute)], t0);
       const fresh = yield* monitor();
       yield* fresh.service.reconcile([{ scope, attempt: running, activity }]);
-      yield* settle;
+      yield* fresh.firstRaised;
       assert.strictEqual(fresh.raised.length, 1);
       assert.strictEqual(fresh.raised[0]!.key, persistedKey);
       // Repeating reconciliation keeps the raised stall.
       yield* fresh.service.reconcile([{ scope, attempt: running, activity }]);
-      yield* settle;
+      yield* TestClock.adjust(0);
       assert.strictEqual(fresh.raised.length, 1);
 
       const remembered = yield* monitor();
@@ -503,7 +754,7 @@ describe("TeamleadStallMonitor", () => {
       // The wait ends and the child goes silent.
       const resumedAt = t0 + 121 * minute;
       yield* service.track(scope, running, resumedAt);
-      yield* settle;
+      yield* TestClock.adjust(0);
       assert.strictEqual((yield* service.diagnostics).armedDeadline, resumedAt + 10 * minute);
       yield* TestClock.adjust(10 * minute - 1);
       assert.deepStrictEqual(raised, []);
@@ -519,13 +770,13 @@ describe("TeamleadStallMonitor", () => {
   it.effect("raises at once when a change leaves an attempt already overdue", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(t0);
-      const { service, raised } = yield* monitor();
+      const { service, raised, firstRaised } = yield* monitor();
       yield* service.track(scope, running, t0);
       yield* service.observe(toolEvent("build", "running", 0, 0));
       yield* TestClock.adjust(30 * minute);
       // Recovery closes the tool without progress; nothing has happened since t0.
       yield* service.observe(toolEvent("build", "interrupted", 0, 30 * minute, true));
-      yield* settle;
+      yield* firstRaised;
       assert.strictEqual(raised.length, 1);
       assert.deepStrictEqual(
         { previous: raised[0]!.previous, since: raised[0]!.since },
@@ -545,12 +796,12 @@ describe("TeamleadStallMonitor", () => {
 
       // The server restarts at t0 + 55m; the tool keeps streaming output.
       const restored = yield* monitor();
-      const activity = Stall.restoreActivity([tool("build", "running", 0, 55 * minute)], t0);
+      const activity = Stall.restoreActivity([toolEvent("build", "running", 0, 55 * minute)], t0);
       yield* restored.service.reconcile([{ scope, attempt: running, activity }]);
       // An attempt change persisted before the restart keeps its own time, not the restart's.
       const tracked = yield* monitor();
       yield* tracked.service.track(scope, running, t0 + 50 * minute);
-      yield* settle;
+      yield* TestClock.adjust(0);
       for (const { service } of [before, restored, tracked])
         assert.strictEqual((yield* service.diagnostics).armedDeadline, t0 + 60 * minute);
 
