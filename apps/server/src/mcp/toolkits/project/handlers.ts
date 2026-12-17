@@ -142,7 +142,7 @@ const projectWorktreePath = Effect.fn("mcp.assertProjectWorktree")(function* (
 const projectFileThreadEnvMode = Effect.fn("mcp.projectFileThreadEnvMode")(function* (
   workspaceRoot: string,
 ) {
-  const files = yield* T3ProjectFileLoader.make;
+  const files = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   return resolveProjectFileBackedSetting(
     "defaultThreadEnvMode",
     null,

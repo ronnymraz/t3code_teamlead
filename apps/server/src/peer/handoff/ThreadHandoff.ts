@@ -41,6 +41,7 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
+import * as T3ProjectFileLoader from "../../project/T3ProjectFileLoader.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
@@ -200,6 +201,7 @@ const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const random = yield* SecureRandom.SecureRandom;
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
@@ -651,6 +653,7 @@ const make = Effect.gen(function* () {
                 }).pipe(
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
                   Effect.provideService(Path.Path, path),
+                  Effect.provideService(T3ProjectFileLoader.T3ProjectFileLoader, projectFiles),
                 )
               : [];
       const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-handoff-" }).pipe(
@@ -1318,4 +1321,6 @@ const make = Effect.gen(function* () {
   return ThreadHandoff.of({ options, propose, start, cancel, adopt, start_, settle });
 });
 
-export const layer = Layer.effect(ThreadHandoff, make);
+export const layer = Layer.effect(ThreadHandoff, make).pipe(
+  Layer.provide(T3ProjectFileLoader.layer),
+);

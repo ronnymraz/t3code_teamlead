@@ -426,6 +426,7 @@ const isGitCommandError = Schema.is(GitCommandError);
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -470,6 +471,7 @@ const make = Effect.gen(function* () {
     projectFolders(project).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(T3ProjectFileLoader.T3ProjectFileLoader, projectFiles),
     );
   // The repository that pins a submodule owns its checkout: Git, a hook or a setup script puts it
   // in that repository's worktree, so it never gets one of its own here.
@@ -494,7 +496,6 @@ const make = Effect.gen(function* () {
     (cause: unknown): TaskFolderError =>
       new TaskFolderError({ operation, detail: `${prefix}: ${failureDetail(cause)}`, cause });
 
-  const projectFiles = yield* T3ProjectFileLoader.make;
   const projectFile = (projectRoot: string) =>
     projectFiles.load(projectRoot).pipe(Effect.map(Option.getOrNull));
   /**
@@ -2050,4 +2051,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(TaskFolders, make);
+export const layer = Layer.effect(TaskFolders, make).pipe(Layer.provide(T3ProjectFileLoader.layer));

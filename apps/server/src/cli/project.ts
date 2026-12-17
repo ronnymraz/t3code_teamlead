@@ -418,6 +418,7 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
     | FileSystem.FileSystem
     | HttpClient.HttpClient
     | Path.Path
+    | T3ProjectFileLoader.T3ProjectFileLoader
     | WorkspacePaths.WorkspacePaths
   >,
 ) {
@@ -461,7 +462,11 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   }).pipe(
     Effect.scoped,
     Effect.provide(
-      Layer.mergeAll(EnvironmentAuth.layerRuntime, WorkspacePaths.layer).pipe(
+      Layer.mergeAll(
+        EnvironmentAuth.layerRuntime,
+        WorkspacePaths.layer,
+        T3ProjectFileLoader.layer,
+      ).pipe(
         Layer.provideMerge(ServerConfig.layer(config)),
         Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
       ),

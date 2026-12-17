@@ -32,7 +32,7 @@ export class T3ProjectFileLoadError extends Schema.TaggedError<T3ProjectFileLoad
 export class T3ProjectFileLoader extends Context.Service<
   T3ProjectFileLoader,
   {
-    /** Never fails; missing/unreadable/invalid files return none, with warnings for invalid files. */
+    /** Never fails; missing/unreadable/invalid files return none, with debug logs for read and decode errors. */
     readonly load: (
       workspaceRoot: string,
     ) => Effect.Effect<Option.Option<T3ProjectFile & { readonly fileName: T3ProjectFileName }>>;
@@ -40,7 +40,7 @@ export class T3ProjectFileLoader extends Context.Service<
 >()("t3/project/T3ProjectFileLoader") {}
 
 const logT3ProjectFileLoadError = (error: T3ProjectFileLoadError) =>
-  Effect.logWarning(error).pipe(
+  Effect.logDebug(error).pipe(
     Effect.annotateLogs({
       operation: error.operation,
       workspaceRoot: error.workspaceRoot,
@@ -49,8 +49,7 @@ const logT3ProjectFileLoadError = (error: T3ProjectFileLoadError) =>
     }),
   );
 
-/** @public */
-export const make = Effect.gen(function* () {
+const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 

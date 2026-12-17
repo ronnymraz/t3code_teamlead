@@ -378,11 +378,15 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
  */
 export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* (
   workspaceRoot: string,
-): Effect.fn.Return<ReadonlyArray<ProjectTrackedFolder>, never, FileSystem.FileSystem | Path.Path> {
+): Effect.fn.Return<
+  ReadonlyArray<ProjectTrackedFolder>,
+  never,
+  FileSystem.FileSystem | Path.Path | T3ProjectFileLoader.T3ProjectFileLoader
+> {
   const path = yield* Path.Path;
   const { realPath, ownsHistory } = yield* folderProbes;
   const root = path.resolve(expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory));
-  const files = yield* T3ProjectFileLoader.make;
+  const files = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const file = Option.getOrNull(yield* files.load(root));
   const ignored = (file?.ignoreRepositories ?? []).map((entry) => path.resolve(root, entry));
   // Everything the scan could find would be dropped, so skip the walk.
@@ -435,7 +439,7 @@ export const projectFolders = Effect.fn("WorkspaceFolders.projectFolders")(funct
 }): Effect.fn.Return<
   ReadonlyArray<ProjectTrackedFolder>,
   never,
-  FileSystem.FileSystem | Path.Path
+  FileSystem.FileSystem | Path.Path | T3ProjectFileLoader.T3ProjectFileLoader
 > {
   return mergeProjectFolders(yield* discoverFolders(project.workspaceRoot), project.trackedFolders);
 });
@@ -456,6 +460,7 @@ export const sameProjectFolders = (
   });
 
 const make = Effect.gen(function* () {
+  const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -489,6 +494,7 @@ const make = Effect.gen(function* () {
     projectFolders(project).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(T3ProjectFileLoader.T3ProjectFileLoader, projectFiles),
     );
 
   // `identity` is `root` in the checkout the thread's was made from: it names the same submodule
@@ -698,4 +704,6 @@ const make = Effect.gen(function* () {
   return WorkspaceFolders.of({ forThread, submodules, list, scan });
 });
 
-export const layer = Layer.effect(WorkspaceFolders, make);
+export const layer = Layer.effect(WorkspaceFolders, make).pipe(
+  Layer.provide(T3ProjectFileLoader.layer),
+);
