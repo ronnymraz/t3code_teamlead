@@ -928,6 +928,20 @@ describe("DesktopUpdates under a managed policy", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it.effect("rejects an upstream release URL in a managed feed", () => {
+    const harness = makeHarness({
+      policy: managed({ feedUrl: "https://github.com/pingdotgg/t3code/releases/latest/download" }),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        assert.isFalse((yield* updates.check("menu")).checked);
+        assert.deepEqual(harness.feedUrls(), []);
+      }),
+    ).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("updates from the administrator's feed", () => {
     const harness = makeHarness({
       // Any user can set the mock flag; it must not redirect a managed feed.

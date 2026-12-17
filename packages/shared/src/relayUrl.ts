@@ -1,9 +1,13 @@
+export function isUpstreamServiceHost(hostname: string): boolean {
+  return /(^|\.)t3\.codes\.?$/i.test(hostname);
+}
+
 export function normalizeSecureRelayUrl(value: string): string | null {
   try {
     const url = new URL(value.trim());
     if (
       url.protocol !== "https:" ||
-      /(^|\.)t3\.codes\.?$/i.test(url.hostname) ||
+      isUpstreamServiceHost(url.hostname) ||
       url.username.length > 0 ||
       url.password.length > 0 ||
       url.search.length > 0 ||

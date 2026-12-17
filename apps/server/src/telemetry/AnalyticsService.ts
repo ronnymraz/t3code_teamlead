@@ -1,4 +1,4 @@
-// T3 ingest retains events and deduplicates retries by UUID.
+import { isUpstreamServiceHost } from "@t3tools/shared/relayUrl";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   PRODUCT_TELEMETRY_ENABLED_BY_DEFAULT,
@@ -146,13 +146,14 @@ function serverOsFromNodePlatform(platform: string): ClientOs {
 }
 
 /** @public */
-/** @public */
 export const make = Effect.gen(function* () {
   const telemetryConfig = yield* TelemetryEnvConfig;
   const hostEnvironment = yield* HostProcess.Environment;
   const awaitingShellConsent = hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1";
+  const collector = URL.parse(telemetryConfig.ingestHost);
   const enabledAtStartup =
-    telemetryConfig.ingestHost !== "" &&
+    collector !== null &&
+    !isUpstreamServiceHost(collector.hostname) &&
     telemetryConfig.ingestKey !== "" &&
     Option.getOrElse(telemetryConfig.enabled, () => PRODUCT_TELEMETRY_ENABLED_BY_DEFAULT);
   // A managed policy can switch analytics off over the environment, never on.

@@ -23,6 +23,7 @@ import { HttpClient } from "effect/http";
 
 import {
   CLI_RELEASE_BASE_URL_ENV,
+  isAllowedReleaseSource,
   cliReleaseChannelOf,
   crossesReleaseTrack,
 } from "@t3tools/shared/cliRelease";
@@ -160,6 +161,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const releaseBaseUrl =
     mirror?.feedUrl ??
     Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
+  const allowedSource = isAllowedReleaseSource(releaseBaseUrl);
   const installing = yield* Ref.make(false);
 
   yield* pruneRuntimes({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
@@ -184,6 +186,9 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
     "cloud.server_self_update.update",
   )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
+    if (capability === "boot-service" && !allowedSource) {
+      return yield* failWith("This update source cannot supply TeamLead releases.");
+    }
     const policyRefusal = managedUpdateRefusal(
       policy.document,
       capability === "boot-service" ? cliReleaseChannelOf(input.targetVersion.trim()) : undefined,
@@ -307,6 +312,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const channel = cliReleaseChannelOf(packageJson.version);
   if (
     capability === "boot-service" &&
+    allowedSource &&
     launcher.protocol !== undefined &&
     serverConfig.devUrl === undefined &&
     channel !== "preview" &&

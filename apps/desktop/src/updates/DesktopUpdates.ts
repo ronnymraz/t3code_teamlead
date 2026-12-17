@@ -48,7 +48,11 @@ import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
 } from "./releaseNotes.ts";
-import { desktopUpdateChannelOf, RELEASE_REPOSITORY } from "@t3tools/shared/cliRelease";
+import {
+  desktopUpdateChannelOf,
+  isAllowedReleaseSource,
+  RELEASE_REPOSITORY,
+} from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
   createInitialDesktopUpdateState,
@@ -373,7 +377,7 @@ function getAutoUpdateDisabledReason(args: {
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
   }
-  if (!args.hasUpdateFeedConfig) {
+  if (!args.hasUpdateFeedConfig || !isAllowedReleaseSource(args.policy.feedUrl)) {
     return "Automatic updates are not available because no update feed is configured.";
   }
   if (args.isDevelopment || !args.isPackaged) {
@@ -1484,7 +1488,7 @@ export const make = Effect.gen(function* () {
           provider: "generic",
           url: `http://localhost:${config.mockUpdateServerPort}`,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
-      } else if (policy.feedUrl !== undefined) {
+      } else if (policy.feedUrl !== undefined && isAllowedReleaseSource(policy.feedUrl)) {
         // The administrator's mirror replaces the GitHub feed baked into app-update.yml.
         yield* electronUpdater.setFeedURL({
           provider: "generic",

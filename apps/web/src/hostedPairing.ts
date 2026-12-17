@@ -1,3 +1,4 @@
+import { isUpstreamServiceHost } from "@t3tools/shared/relayUrl";
 import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "@t3tools/shared/remote";
 
 export interface HostedPairingRequest {
@@ -9,7 +10,14 @@ export interface HostedPairingRequest {
 export type HostedAppChannel = "latest" | "nightly";
 
 export function configuredHostedAppUrl(): string {
-  return import.meta.env.VITE_HOSTED_APP_URL?.trim() || "";
+  const value = import.meta.env.VITE_HOSTED_APP_URL?.trim();
+  if (!value) return "";
+  try {
+    const url = new URL(value);
+    return isUpstreamServiceHost(url.hostname) ? "" : url.origin;
+  } catch {
+    return "";
+  }
 }
 
 function configuredBackendUrl(): string {
@@ -87,7 +95,7 @@ export function buildHostedPairingUrl(input: {
 export function buildHostedChannelSelectionUrl(input: {
   readonly channel: HostedAppChannel;
 }): string {
-  const url = new URL("/__t3code/channel", configuredHostedAppUrl());
+  const url = new URL("/__t3code/channel", configuredHostedAppUrl() || window.location.origin);
   url.searchParams.set("channel", input.channel);
   return url.toString();
 }

@@ -1,6 +1,7 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { isUpstreamServiceHost } from "./relayUrl.ts";
 import { compareSemverVersions } from "./semver.ts";
 
 export const RELEASE_REPOSITORY = "ronnymraz/t3code_teamlead";
@@ -8,6 +9,19 @@ export const DESKTOP_UPDATES_ENABLED_BY_DEFAULT = false;
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
+
+// Administrators may supply a private mirror, but a GitHub release must belong to the fork.
+export function isAllowedReleaseSource(value: string | undefined): boolean {
+  if (!value?.trim()) return true;
+  const url = URL.parse(value);
+  if (!url || isUpstreamServiceHost(url.hostname)) return false;
+  const host = url.hostname.replace(/\.$/, "");
+  if (host === "github.com" || host === "www.github.com" || host === "api.github.com") {
+    const prefix = host === "api.github.com" ? "/repos/" : "/";
+    return url.pathname.toLowerCase().startsWith(prefix + RELEASE_REPOSITORY + "/");
+  }
+  return true;
+}
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.

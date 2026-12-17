@@ -10,6 +10,10 @@ You need at least one installed, authenticated coding agent (provider) before st
 
 Follow the [development runbook](https://github.com/ronnymraz/t3code_teamlead/blob/main/docs/operations/00_development.md#first-checkout) to run TeamLead from source. With the TeamLead CLI installed, run `teamlead-app` on the host to start the server and open its web app.
 
+### Intel Macs
+
+There is no standalone Intel Mac CLI archive. Follow the development runbook above to run the server from source.
+
 ## Desktop app
 
 Check [TeamLead releases](https://github.com/ronnymraz/t3code_teamlead/releases) for packaged builds. If your platform has no release yet, use the development runbook above.
