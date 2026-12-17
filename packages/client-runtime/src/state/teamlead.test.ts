@@ -557,6 +557,14 @@ describe("Teamlead attention", () => {
     }
     const review = { result, verdict: "changes-requested" };
     expect(kinds({ review, rejectionCount: 2 })).toEqual(["limit"]);
+    const cancelled = decodePlan({
+      ...bounded,
+      tasks: [{ ...bounded.tasks[0]!, cancelled: true }],
+    });
+    expect(selectTeamlead(view({ review, rejectionCount: 2 }).session, cancelled).needsYou).toEqual(
+      [],
+    );
+    expect(selectTeamlead(view({}).session, cancelled).needsYou).toEqual([]);
     expect(kinds({ review, rejectionCount: 1, failureCount: 2 })).toEqual(["changes-requested"]);
     expect(
       kinds({ review: { ...review, result: { ...result, attemptId: "old" } }, rejectionCount: 2 }),

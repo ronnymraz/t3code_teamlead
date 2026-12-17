@@ -917,6 +917,38 @@ it.effect(
     }).pipe(Effect.provide(memory)),
 );
 
+it.effect("preserves approval but prevents acceptance of a cancelled task until restore", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const lead = { kind: "agent", id: scope.leadThreadId } as const;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, done);
+    yield* store.commitCommand(
+      command(4, { _tag: "review", review: { result, verdict: "approved" } }),
+      actor,
+    );
+    const revise = (revision: number, tag: "cancel" | "restore") =>
+      store.commitCommand(
+        command(revision, {
+          _tag: "revise",
+          edits: [
+            { _tag: tag, taskId: ref.taskId },
+            { _tag: tag, taskId: plan.tasks[1]!.taskId },
+          ],
+        }),
+        lead,
+      );
+    yield* revise(5, "cancel");
+    const accept = (revision: number) =>
+      store.commitCommand(command(revision, { _tag: "accept", result }), lead);
+    assert.include((yield* accept(6).pipe(Effect.flip)).message, "Restore the task");
+    yield* revise(6, "restore");
+    yield* accept(7);
+    assert.deepEqual((yield* store.getSession(scope))?.tasks[0]?.acceptedResult, result);
+    assert.include((yield* revise(8, "cancel").pipe(Effect.flip)).message, "accepted");
+  }).pipe(Effect.provide(memory)),
+);
+
 const [first, second, third] = plan.tasks;
 const { limits: _limits, ...legacyPlan } = plan;
 const part = { ...third!, taskId: TeamleadTaskId.make("part") };

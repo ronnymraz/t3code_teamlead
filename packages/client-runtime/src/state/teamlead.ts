@@ -345,7 +345,12 @@ export function createTeamleadAtoms<E>(boundary: TeamleadBoundary<E>) {
     Atom.make((get) => {
       const session = get(sessions(key));
       if (!session) return [];
-      const plan = session.tasks.some((task) => task.failureCount || task.rejectionCount)
+      const plan = session.tasks.some(
+        (task) =>
+          task.failureCount ||
+          task.rejectionCount ||
+          (task.currentAttempt?.status === "completed" && !task.acceptedResult),
+      )
         ? AsyncResult.getOrElse(get(planAtoms(key)(session.planVersion)), () => undefined)
         : undefined;
       return selectTeamlead(session, plan).needsYou;

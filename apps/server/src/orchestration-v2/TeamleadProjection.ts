@@ -145,6 +145,16 @@ export function authorityError(
   session: TeamleadSession | null,
   plan: TeamleadStoredPlan,
 ) {
+  if (
+    action._tag === "review" ||
+    action._tag === "accept" ||
+    action._tag === "acceptWithoutReview" ||
+    action._tag === "attachReviewer"
+  ) {
+    const result = action._tag === "review" ? action.review.result : action.result;
+    if (plan.tasks.some((spec) => spec.taskId === result.taskId && spec.cancelled))
+      return invalid("Restore the task before reviewing or accepting its result.");
+  }
   if (!["revise", "retry", "cancel", "attachReviewer"].includes(action._tag)) return;
   if (!session?.startApproval || session.startApproval.planVersion !== plan.version)
     return invalid("No approved plan.");
@@ -426,7 +436,6 @@ export function projectCommand(
       if (
         !session.startApproval ||
         spec?.worker.role !== "implementation" ||
-        spec.cancelled ||
         (actor.kind === "agent" && task.reviewGate) ||
         task.acceptedResult ||
         reviewing(task) ||
