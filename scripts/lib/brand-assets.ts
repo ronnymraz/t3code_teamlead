@@ -1,10 +1,13 @@
 function iconPaths(directory: "dev" | "nightly" | "prod") {
   const prefix = `assets/${directory}/teamlead`;
+  const suffix = directory === "prod" ? "" : `-${directory}`;
   return {
     ios: `${prefix}-ios-1024.png`,
     macos: `${prefix}-macos-1024.png`,
     linux: `${prefix}-universal-1024.png`,
     windows: `${prefix}-windows.ico`,
+    androidForeground: `apps/mobile/assets/android-icon-foreground${suffix}.png`,
+    androidMonochrome: `apps/mobile/assets/android-icon-mark${suffix}.png`,
     androidBackground: `apps/mobile/assets/android-icon-background-${directory}.png`,
     web: {
       "favicon.ico": `${prefix}-web-favicon.ico`,
@@ -44,3 +47,10 @@ export const DEVELOPMENT_PUBLIC_ICON_OVERRIDES = resolveWebIconOverrides(
   "development",
   "apps/web/public",
 );
+
+// Desktop packagers also request intermediate sizes, including Linux's 22 px icon.
+export function desktopIconSource(source: string, pixels: number) {
+  if (pixels >= 48) return source;
+  const small = source.endsWith("-macos-1024.png") ? 16 : 24;
+  return source.replace(/-1024\.png$/, `-${pixels < 32 ? small : 32}.png`);
+}

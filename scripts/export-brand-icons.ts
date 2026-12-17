@@ -10,7 +10,12 @@ import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
 import sharp from "sharp";
 
-import { BRAND_ASSET_PATHS, DEVELOPMENT_PUBLIC_ICON_OVERRIDES } from "./lib/brand-assets.ts";
+import {
+  BRAND_ASSET_PATHS,
+  DEVELOPMENT_PUBLIC_ICON_OVERRIDES,
+  desktopIconSource,
+  type WebAssetBrand,
+} from "./lib/brand-assets.ts";
 import { encodePngIco, WINDOWS_ICON_SIZES } from "./lib/icon-export.ts";
 
 const mobile = "apps/mobile/assets";
@@ -55,6 +60,39 @@ async function macIcon(tile: string) {
     .toBuffer();
 }
 
+// Outlined caps keep the badges font-independent. Themed Android masks use the letter cutouts.
+const badges = {
+  development: {
+    ink: "#093E4D",
+    pill: "M47 90H81a13 13 0 0 1 0 26H47a13 13 0 0 1 0-26Z",
+    letters: [
+      "M44 95H49Q56 95 56 103T49 111H44ZM48 98.5V107.5H49Q52 107.5 52 103T49 98.5Z",
+      "M58 95H69V98.5H62V101.25H68V104.75H62V107.5H69V111H58Z",
+      "M70 95H74.3L77.5 106L80.7 95H85L79.8 111H75.2Z",
+    ],
+  },
+  nightly: {
+    ink: "#321643",
+    pill: "M27 90H101a13 13 0 0 1 0 26H27a13 13 0 0 1 0-26Z",
+    letters: [
+      "M22 95H26L31 104V95H34.5V111H30.5L25.5 102V111H22Z",
+      "M37 95H41V111H37Z",
+      "M56 97L53.5 100Q52 98.4 50 98.4Q47 98.4 47 103T50 107.6H52.2V105H49.6V101.8H56V109.5Q53 111.3 50 111.3Q43 111.3 43 103T50 94.7Q54 94.7 56 97Z",
+      "M58 95H62V101H67V95H71V111H67V105H62V111H58Z",
+      "M72.5 95H85V98.6H80.75V111H76.75V98.6H72.5Z",
+      "M86.5 95H90.5V107.4H97V111H86.5Z",
+      "M94 95H98.5L101 101L103.5 95H108L103 105V111H99V105Z",
+    ],
+  },
+};
+
+function channelMark(brand: WebAssetBrand, chevrons: string, monochrome = false) {
+  if (brand === "production") return chevrons;
+  const { pill, letters, ink } = badges[brand];
+  const backing = monochrome ? "" : `<path d="${pill}" fill="${ink}"/>`;
+  return `<g transform="translate(16 0) scale(.75)">${chevrons}</g>${backing}<path d="${pill}${letters.join("")}" fill-rule="evenodd" fill="#FFFFFF"/>`;
+}
+
 async function renderIcons(source: string, mark: string, androidOnly: boolean) {
   const files = new Map<string, Buffer>();
   const paths = source.match(/<path\b[^>]*\/>/g);
@@ -71,55 +109,79 @@ async function renderIcons(source: string, mark: string, androidOnly: boolean) {
     nightly: defs.replace("#546EC6", "#8E487F").replace("#433679", "#321643"),
   };
 
-  // The farthest tip must fit inside Android's 66dp safe circle on the 108dp canvas.
-  const foreground = svg(`<g transform="translate(25.6 25.6) scale(.6)">${chevrons}</g>`);
-  const adaptive = await png(foreground, 432);
-  const mono = await png(
-    foreground.replace('stroke="#C4C8EF"', 'stroke="#FFFFFF" stroke-opacity=".58"'),
-    432,
-  );
-  files.set(`${mobile}/android-icon-foreground.png`, adaptive);
-  files.set(`${mobile}/android-icon-mark.png`, mono);
   files.set(
     `${mobile}/android-notification-icon.png`,
     await sharp(Buffer.from(mark.replaceAll("currentColor", "white")), { density: 288 })
       .png()
       .toBuffer(),
   );
-  files.set(`${android}/main/res/drawable-nodpi/ic_launcher_foreground.png`, adaptive);
-  files.set(`${android}/main/res/drawable-nodpi/ic_launcher_monochrome.png`, mono);
-
   for (const brand of ["production", "development", "nightly"] as const) {
     const output = BRAND_ASSET_PATHS[brand];
+    const artwork = channelMark(brand, chevrons);
+    const themed = channelMark(
+      brand,
+      chevrons.replace('stroke="#C4C8EF"', 'stroke="#FFFFFF" stroke-opacity=".58"'),
+      true,
+    );
+    // Fit the tips and pill inside the 66dp safe circle on Android's 108dp canvas.
+    const scale = brand === "production" ? 0.6 : 0.57;
+    const adaptiveLayer = (body: string) =>
+      png(
+        svg(`<g transform="translate(64 64) scale(${scale}) translate(-64 -64)">${body}</g>`),
+        432,
+      );
+    const foreground = await adaptiveLayer(artwork);
+    const mono = await adaptiveLayer(themed);
+    files.set(output.androidForeground, foreground);
+    files.set(output.androidMonochrome, mono);
     const backdrop = variants[brand] + square;
     const gradient = await png(svg(backdrop), 432, true);
     files.set(output.androidBackground, gradient);
     if (brand !== "nightly") {
       const build = brand === "development" ? "debug" : "main";
-      files.set(`${android}/${build}/res/drawable-nodpi/ic_launcher_background.png`, gradient);
+      const drawable = `${android}/${build}/res/drawable-nodpi`;
+      files.set(`${drawable}/ic_launcher_background.png`, gradient);
+      files.set(`${drawable}/ic_launcher_foreground.png`, foreground);
+      files.set(`${drawable}/ic_launcher_monochrome.png`, mono);
       if (!androidOnly) {
         const icon = brand === "development" ? "AppIconDev" : "AppIcon";
         const assets = `${ios}/${icon}.icon/Assets`;
         files.set(`${assets}/background.svg`, Buffer.from(svg(backdrop, 1024)));
-        files.set(`${assets}/chevrons.svg`, Buffer.from(svg(chevrons, 1024)));
+        files.set(`${assets}/chevrons.svg`, Buffer.from(svg(artwork, 1024)));
       }
     }
     if (androidOnly) continue;
 
-    const tile = svg(variants[brand] + rects.join("") + chevrons);
-    const fullBleed = svg(backdrop + chevrons);
+    const base = variants[brand] + rects.join("");
+    const tile = svg(base + artwork);
+    const plain = svg(base + chevrons);
+    const simple = svg(`${base}<g transform="translate(-22 0)">${paths[1]}</g>`);
+    const fullBleed = svg(backdrop + artwork);
     files.set(output.ios, await png(fullBleed, 1024, true));
     files.set(output.macos, await macIcon(tile));
     files.set(output.linux, await png(tile, 1024));
+    for (const [size, image] of [
+      [16, simple],
+      [32, plain],
+    ] as const) {
+      files.set(
+        desktopIconSource(output.macos, size),
+        await sharp(await macIcon(image))
+          .resize(size)
+          .png()
+          .toBuffer(),
+      );
+    }
     const sizes = await Promise.all(
       WINDOWS_ICON_SIZES.map(async (size) => ({
         size,
-        contents: await png(tile, size),
+        contents: await png(size < 32 ? simple : size < 48 ? plain : tile, size),
       })),
     );
     files.set(output.windows, encodePngIco(sizes));
     files.set(output.web["favicon.ico"], encodePngIco(sizes.filter(({ size }) => size <= 48)));
     for (const { size, contents } of sizes) {
+      if (size === 24 || size === 32) files.set(desktopIconSource(output.linux, size), contents);
       if (size === 16) files.set(output.web["favicon-16x16.png"], contents);
       if (size === 32) files.set(output.web["favicon-32x32.png"], contents);
     }

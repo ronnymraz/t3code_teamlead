@@ -33,6 +33,7 @@ import {
 import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
 import {
   BRAND_ASSET_PATHS,
+  desktopIconSource,
   resolveWebAssetBrandForChannel,
   type WebAssetBrand,
 } from "./lib/brand-assets.ts";
@@ -2624,7 +2625,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
     yield* runCommand(
       ChildProcess.make(
         {},
-      )`sips -z ${size} ${size} ${sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}.png`)}`,
+      )`sips -z ${size} ${size} ${desktopIconSource(sourcePng, size)} --out ${path.join(iconsetDir, `icon_${size}x${size}.png`)}`,
       { label: `sips icon ${size}x${size}`, verbose },
     );
 
@@ -2632,7 +2633,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
     yield* runCommand(
       ChildProcess.make(
         {},
-      )`sips -z ${retinaSize} ${retinaSize} ${sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}@2x.png`)}`,
+      )`sips -z ${retinaSize} ${retinaSize} ${desktopIconSource(sourcePng, retinaSize)} --out ${path.join(iconsetDir, `icon_${size}x${size}@2x.png`)}`,
       { label: `sips icon ${size}x${size}@2x`, verbose },
     );
   }
@@ -2726,7 +2727,7 @@ const stageLinuxIcons = Effect.fn("build-desktop-artifact.stageLinuxIcons")(func
   yield* fs.makeDirectory(iconsDir, { recursive: true });
   for (const iconSize of LINUX_ICON_SIZES) {
     yield* stageLinuxIconSize(
-      sourcePng,
+      desktopIconSource(sourcePng, iconSize),
       path.join(iconsDir, `${iconSize}x${iconSize}.png`),
       iconSize,
       verbose,

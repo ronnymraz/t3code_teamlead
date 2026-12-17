@@ -26,7 +26,6 @@ const observeEndpointUrl = repoEnv.TEAMLEAD_APP_RELAY_URL?.trim()
   : "https://observe.invalid";
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
-const androidAdaptiveForeground = "./assets/android-icon-foreground.png";
 
 if (
   isIosPersonalTeamBuild &&
@@ -40,30 +39,33 @@ if (
 
 const DEVELOPMENT_ASSETS = {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.development.ios),
-  androidAdaptiveForeground,
+  favicon: fromRepoRoot(BRAND_ASSET_PATHS.development.web["favicon-32x32.png"]),
+  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.development.androidForeground),
   androidAdaptiveBackgroundColor: "#127B82",
   androidAdaptiveBackgroundImage: fromRepoRoot(BRAND_ASSET_PATHS.development.androidBackground),
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  androidMonochromeIcon: fromRepoRoot(BRAND_ASSET_PATHS.development.androidMonochrome),
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#00639B",
 } as const;
 
 const PREVIEW_ASSETS = {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightly.ios),
-  androidAdaptiveForeground,
+  favicon: fromRepoRoot(BRAND_ASSET_PATHS.nightly.web["favicon-32x32.png"]),
+  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.nightly.androidForeground),
   androidAdaptiveBackgroundColor: "#48205E",
   androidAdaptiveBackgroundImage: fromRepoRoot(BRAND_ASSET_PATHS.nightly.androidBackground),
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  androidMonochromeIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightly.androidMonochrome),
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#7565C7",
 } as const;
 
 const RELEASE_ASSETS = {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.production.ios),
-  androidAdaptiveForeground,
+  favicon: fromRepoRoot(BRAND_ASSET_PATHS.production.web["favicon-32x32.png"]),
+  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.production.androidForeground),
   androidAdaptiveBackgroundColor: "#433679",
   androidAdaptiveBackgroundImage: fromRepoRoot(BRAND_ASSET_PATHS.production.androidBackground),
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  androidMonochromeIcon: fromRepoRoot(BRAND_ASSET_PATHS.production.androidMonochrome),
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#FFFFFF",
 } as const;
@@ -299,7 +301,7 @@ const config: ExpoConfig = {
     blockedPermissions: ["android.permission.ACTIVITY_RECOGNITION"],
   },
   web: {
-    favicon: variant.assets.appIcon,
+    favicon: variant.assets.favicon,
   },
   plugins: [
     "expo-asset",

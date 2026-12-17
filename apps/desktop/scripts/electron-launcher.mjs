@@ -4,6 +4,7 @@ import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { desktopIconSource } from "../../../scripts/lib/brand-assets.ts";
 import { ensureElectronRuntime } from "./ensure-electron-runtime.mjs";
 
 const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
@@ -18,7 +19,7 @@ const APP_BUNDLE_ID = isDevelopment
   ? `io.arcantus.teamlead.dev.${devBundleIdSuffix || "local"}`
   : "io.arcantus.teamlead";
 const APP_PROTOCOL_SCHEMES = isDevelopment ? ["teamlead-app-dev"] : ["teamlead-app"];
-const LAUNCHER_VERSION = 22;
+const LAUNCHER_VERSION = 23;
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
@@ -217,7 +218,11 @@ function ensureMacIconIcns(runtimeDir) {
     throw new Error(`Desktop macOS icon source is missing at ${sourceIconPath}`);
   }
 
-  const sourceMtimeMs = NodeFS.statSync(sourceIconPath).mtimeMs;
+  const sourceMtimeMs = Math.max(
+    ...[16, 32, 1024].map(
+      (size) => NodeFS.statSync(desktopIconSource(sourceIconPath, size)).mtimeMs,
+    ),
+  );
   if (
     NodeFS.existsSync(generatedIconPath) &&
     NodeFS.statSync(generatedIconPath).mtimeMs >= sourceMtimeMs
@@ -235,7 +240,7 @@ function ensureMacIconIcns(runtimeDir) {
         "-z",
         String(size),
         String(size),
-        sourceIconPath,
+        desktopIconSource(sourceIconPath, size),
         "--out",
         NodePath.join(iconsetDir, `icon_${size}x${size}.png`),
       ]);
@@ -245,7 +250,7 @@ function ensureMacIconIcns(runtimeDir) {
         "-z",
         String(retinaSize),
         String(retinaSize),
-        sourceIconPath,
+        desktopIconSource(sourceIconPath, retinaSize),
         "--out",
         NodePath.join(iconsetDir, `icon_${size}x${size}@2x.png`),
       ]);
