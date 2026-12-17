@@ -114,12 +114,6 @@ export function teamleadModelAllowed(
   );
 }
 
-export function teamleadReviewerFor(driver: string) {
-  if (driver === "codex") return { driver: "claudeAgent", model: "claude-opus-5-5" } as const;
-  if (driver === "claudeAgent") return { driver: "codex", model: "gpt-6.3-astra" } as const;
-  return undefined;
-}
-
 export const TeamleadTaskSpec = Schema.Struct({
   taskId: TeamleadTaskId,
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),

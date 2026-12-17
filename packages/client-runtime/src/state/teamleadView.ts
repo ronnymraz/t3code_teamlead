@@ -32,16 +32,16 @@ export function sameLandingTarget(a: TeamleadLandingTarget, b: TeamleadLandingTa
   );
 }
 
-function taskView(task: TeamleadTask, version: number) {
+function taskView(task: TeamleadTask) {
   const {
     currentAttempt: attempt,
     landingCheck: check,
     landingAuthorization: authorization,
   } = task;
   const result =
-    attempt?.resultSha && attempt.planVersion === version && attempt.taskId === task.taskId
+    attempt?.resultSha && attempt.taskId === task.taskId
       ? {
-          planVersion: version,
+          planVersion: attempt.planVersion,
           taskId: task.taskId,
           attemptId: attempt.attemptId,
           resultSha: attempt.resultSha,
@@ -105,10 +105,18 @@ export type TeamleadAttention = Attention &
 
 export function selectTeamlead(session: TeamleadSession, plan?: TeamleadPlan) {
   const { scope, revision, planVersion } = session;
-  const proposal = plan?.version === planVersion ? plan : undefined;
-  const specs = new Map(proposal?.tasks.map((spec) => [spec.taskId, spec]));
+  const current = plan?.version === planVersion ? plan : undefined;
+  const proposal =
+    session.proposedPlanVersion === undefined
+      ? undefined
+      : {
+          planVersion: session.proposedPlanVersion,
+          stale: session.proposedPlanVersion <= planVersion,
+        };
+  const specs = new Map(current?.tasks.map((spec) => [spec.taskId, spec]));
   const tasks = session.tasks.map((task) => ({
-    ...taskView(task, planVersion),
+    ...taskView(task),
+    independence: task.reviewGate?.independence,
     spec: specs.get(task.taskId),
   }));
   const items = new Map<string, TeamleadAttention>();
@@ -123,8 +131,10 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadPlan) {
     items.set(key, { ...item, key, scope, expectedRevision: revision });
   }
   if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
+  if (proposal && !proposal.stale)
+    add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
   for (const { task, attempt, settled, result, review, accepted, signoff } of tasks) {
-    if (attempt && attempt.planVersion === planVersion && attempt.taskId === task.taskId) {
+    if (attempt && attempt.taskId === task.taskId) {
       const id = [task.taskId, attempt.attemptId];
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
       if (attempt.status === "failed" || attempt.status === "interrupted")
@@ -183,7 +193,9 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadPlan) {
   }
   return {
     session,
-    plan: proposal,
+    plan: current,
+    proposal,
+    limits: current?.limits,
     tasks,
     needsYou: [...items.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
   };
