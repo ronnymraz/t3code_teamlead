@@ -2,7 +2,7 @@
 
 Check a `teamlead.json` file into your repository root to share project actions (setup, dev, test, and cleanup scripts), worktree defaults, icons, and multi-repo settings with everyone opening the repo in TeamLead.
 
-For existing repositories, TeamLead reads `t3.json` only when `teamlead.json` is absent. If both exist, TeamLead ignores the older file entirely, even when the new file is invalid.
+For existing repositories, TeamLead reads `t3.json` only when `teamlead.json` is absent. If both exist, TeamLead ignores the older file entirely, even when the new file is invalid. TeamLead still sets `T3CODE_*` variables for scripts written for the older file.
 
 ## Inheritance order
 
@@ -56,7 +56,7 @@ Add `"$schema": "https://raw.githubusercontent.com/ronnymraz/t3code_teamlead/mai
 | Field                        | Values / Description                                                                                                                                                                          |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `iconPath`                   | Workspace-relative path to a project icon (checked before auto-detected icons).                                                                                                               |
-| `defaultThreadEnvMode`       | `"local"` or `"worktree"` - default workspace mode for new threads.                                                                                                                           |
+| `defaultThreadEnvMode`       | `"local"` or `"worktree"` — default workspace mode for new threads.                                                                                                                           |
 | `worktreeSubmodules`         | `"recursive"` (default), `"top-level"`, or `"none"`.                                                                                                                                          |
 | `worktreeSparsePatternsPath` | Repo-relative path to a Git sparse-checkout pattern file (non-cone syntax; Git 2.35+).                                                                                                        |
 | `ignoreRepositories`         | Repo-relative paths to exclude in [multi-repo projects](./multi-repo-projects.md).                                                                                                            |
