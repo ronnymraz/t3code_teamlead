@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Etag from "effect/http/Etag";
@@ -60,6 +61,13 @@ const makeLayerRoutes = (
       Layer.provide(
         McpOAuthHttp.layerWithLinkState(() => Effect.succeed(linkState)).pipe(
           Layer.provide(McpOAuth.layer),
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: { TEAMLEAD_APP_HOSTED_APP_URL: "https://hosted.example.test" },
+              }),
+            ),
+          ),
           Layer.provide(ServerSettings.layerTest()),
         ),
       ),
@@ -750,7 +758,9 @@ it.effect(
 
       const onTunnel = yield* handoff("box.example.ts.net");
       const hosted = new URL(onTunnel.location);
-      expect(`${hosted.origin}${hosted.pathname}`).toBe("https://app.t3.codes/approve-agent");
+      expect(`${hosted.origin}${hosted.pathname}`).toBe(
+        "https://hosted.example.test/approve-agent",
+      );
       expect(hosted.searchParams.get("environment")).toEqual(expect.any(String));
       hosted.searchParams.delete("environment");
       expect(hosted.searchParams.toString()).toBe(onTunnel.query);

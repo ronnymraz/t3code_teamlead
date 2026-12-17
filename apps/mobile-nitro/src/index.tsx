@@ -1,5 +1,6 @@
 // Must stay first: installs the globals the shared runtime expects.
 import "./platform/globals.ts";
+import { cloudConfigured } from "./cloud/config.ts";
 import {
   Component,
   type ComponentType,
@@ -88,7 +89,7 @@ const appLoad = import("./platform/intlPolyfills.ts")
     ]): Promise<AppLoad> => {
       const prewarmStops: Array<() => void> = [];
       const prewarmedShells = new Set<string>();
-      let cloudStarted = false;
+      let cloudStarted = !cloudConfigured;
       let cloudFallbackTimer: ReturnType<typeof setTimeout> | undefined;
       let stopLiveListener: (() => void) | undefined;
 
@@ -123,7 +124,7 @@ const appLoad = import("./platform/intlPolyfills.ts")
           (catalog) => {
             const entries = [...catalog.entries.values()];
             // Before Clerk loads, so a saved relay token connects without waiting for it.
-            restoreRelaySession(entries);
+            if (cloudConfigured) restoreRelaySession(entries);
             const enabled = entries.filter((entry) => entry.enabled);
             for (const entry of enabled) {
               const id = entry.target.environmentId;

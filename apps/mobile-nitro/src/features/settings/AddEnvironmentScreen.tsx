@@ -1,3 +1,4 @@
+import { cloudConfigured } from "../../cloud/config.ts";
 import { useAtomValue } from "@effect/atom-react";
 import { hasRelayRoute } from "@t3tools/client-runtime/connection";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -61,7 +62,7 @@ export function AddEnvironmentScreen() {
   const [cameraGranted, setCameraGranted] = useState(() => cameraPermission() === "granted");
   const signedIn = useAtomValue(cloudAccountAtom) !== null;
   const loaded = useAtomValue(cloudAccountLoadedAtom);
-  const showSignIn = !signedIn && params?.mode !== "direct";
+  const showSignIn = cloudConfigured && !signedIn && params?.mode !== "direct";
   const signInFirst = showSignIn && !linkedPairingUrl;
   // Wait for a tap when sign-in comes first, and park the camera after a good scan.
   const [scannerPaused, setScannerPaused] = useState(signInFirst);

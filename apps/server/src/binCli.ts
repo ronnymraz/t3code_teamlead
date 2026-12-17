@@ -229,7 +229,7 @@ function makeSubcommandEntries(
     {
       name: "feedback",
       description:
-        "Send feedback about T3 Code to the T3 team. Needs Agent feedback set to Automatic in Settings > Labs; to approve a report first, ask your agent in a thread.",
+        "Review local agent feedback reports. TeamLead does not send reports by default.",
       load: () => import("./cli/feedback.ts").then((m) => m.feedbackCommand),
     },
     {

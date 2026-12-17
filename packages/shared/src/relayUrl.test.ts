@@ -13,6 +13,7 @@ describe("normalizeSecureRelayUrl", () => {
   });
 
   it.each([
+    "https://relay.t3.codes",
     "http://relay.example.test",
     "https://user:password@relay.example.test",
     "https://relay.example.test/path",

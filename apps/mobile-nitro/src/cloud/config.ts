@@ -1,4 +1,7 @@
-// Production T3 Connect public configuration, the same values the store builds embed.
-export const CLERK_PUBLISHABLE_KEY = "pk_live_Y2xlcmsudDMuY29kZXMk";
-export const CLERK_RELAY_JWT_TEMPLATE = "t3-relay";
-export const RELAY_URL = "https://relay.t3.codes";
+// Supply all three public values together for a self-hosted relay.
+export const CLERK_PUBLISHABLE_KEY = "";
+export const CLERK_RELAY_JWT_TEMPLATE = "";
+export const RELAY_URL = "";
+export const cloudConfigured = Boolean(
+  RELAY_URL && CLERK_PUBLISHABLE_KEY && CLERK_RELAY_JWT_TEMPLATE,
+);

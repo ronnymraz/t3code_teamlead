@@ -1,3 +1,4 @@
+import { cloudConfigured } from "../../cloud/config.ts";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
@@ -57,7 +58,7 @@ export function WelcomeCoordinator() {
   return (
     <PresentedGroup presentation="fullScreenModal" detents={[]} onDismiss={() => setVisible(false)}>
       <NavigationContainer>
-        <Stack.Navigator initialRouteName="Welcome">
+        <Stack.Navigator initialRouteName={cloudConfigured ? "Welcome" : "AddEnvironment"}>
           <Stack.Screen name="Welcome" component={Welcome} options={{ headerShown: false }} />
           <Stack.Screen
             name="AddEnvironment"
