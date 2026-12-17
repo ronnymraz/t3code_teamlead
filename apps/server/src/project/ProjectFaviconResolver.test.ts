@@ -86,20 +86,31 @@ it.layer(layerTest)("ProjectFaviconResolverLive", (it) => {
   });
 
   describe("resolvePath", () => {
-    it.effect("prefers a t3.json iconPath over well-known files", () =>
-      Effect.gen(function* () {
-        const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
-        const path = yield* Path.Path;
-        const cwd = yield* makeTempDir;
-        yield* writeTextFile(cwd, "t3.json", '{ "iconPath": "brand/mark.svg" }');
-        yield* writeTextFile(cwd, "brand/mark.svg", "<svg>mark</svg>");
-        yield* writeTextFile(cwd, "favicon.svg", "<svg>favicon</svg>");
-
-        const resolved = yield* resolver.resolvePath(cwd);
-
-        expect(resolved).not.toBeNull();
-        expect(resolved).toBe(path.join(cwd, "brand", "mark.svg"));
-      }),
+    it.effect.each([
+      [undefined, undefined, "favicon.svg"],
+      [
+        undefined,
+        '{"$schema":"https://t3.codes/schema/t3.json","iconPath":"legacy.svg"}',
+        "legacy.svg",
+      ],
+      ['{"iconPath":"brand.svg"}', undefined, "brand.svg"],
+      ['{"iconPath":"brand.svg"}', '{"iconPath":"legacy.svg"}', "brand.svg"],
+      ["{}", '{"iconPath":"legacy.svg"}', "favicon.svg"],
+      ["{", '{"iconPath":"legacy.svg"}', "favicon.svg"],
+    ] as const)(
+      "resolves the icon with teamlead.json %s and t3.json %s",
+      ([primary, legacy, expected]) =>
+        Effect.gen(function* () {
+          const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          if (primary !== undefined) yield* writeTextFile(cwd, "teamlead.json", primary);
+          if (legacy !== undefined) yield* writeTextFile(cwd, "t3.json", legacy);
+          for (const name of ["brand.svg", "legacy.svg", "favicon.svg"]) {
+            yield* writeTextFile(cwd, name, "<svg>icon</svg>");
+          }
+          expect(yield* resolver.resolvePath(cwd)).toBe(path.join(cwd, expected));
+        }),
     );
 
     it.effect("finds the favicon of a Vite app in a web/ folder", () =>

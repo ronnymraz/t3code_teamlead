@@ -250,13 +250,7 @@ export function scopedSettingsSource(
   const scoped = keys.filter(isProjectScopedSettingKey);
   if (scoped.length === 0 || targets.length === 0) return "environment";
   const sources = new Set(targets.flatMap((target) => scoped.map((key) => target.sources[key])));
-  return sources.size > 1
-    ? "mixed"
-    : sources.has("project")
-      ? "project"
-      : sources.has("t3.json")
-        ? "t3.json"
-        : "environment";
+  return sources.size > 1 ? "mixed" : (sources.values().next().value ?? "environment");
 }
 
 interface ScopedServerWrite {

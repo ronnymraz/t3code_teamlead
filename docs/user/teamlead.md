@@ -4,7 +4,7 @@ Use Teamlead when you want one agent to plan work with you, assign tasks to work
 
 ## Start a team
 
-If your project provides a [worktree setup action in `t3.json`](./t3-json.md#project-actions-scripts), review and import it in **Settings → Projects → Actions** before starting a team. Automatic setup requires **Full access**.
+If your project provides a [worktree setup action in `teamlead.json`](./teamlead-json.md#project-actions-scripts), review and import it in **Settings → Projects → Actions** before starting a team. Automatic setup requires **Full access**.
 
 1. Open a Git project with at least one commit in the desktop or web app. Choose **New Teamlead** beside **New thread** in the sidebar, or search for **New Teamlead** in the command palette.
 2. Choose a model that can use T3 tools. Describe your goal, any constraints and how you want the team to check the result. To switch back to an ordinary thread before sending, choose **Remove the Teamlead role**.

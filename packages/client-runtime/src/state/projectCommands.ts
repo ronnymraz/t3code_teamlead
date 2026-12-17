@@ -2,6 +2,9 @@ import { msg } from "gt-i18n";
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
 import {
   type EnvironmentId,
+  LEGACY_T3_PROJECT_FILE_NAME,
+  T3_PROJECT_FILE_NAME,
+  type T3ProjectFileName,
   ProjectId,
   type ProjectReadFileResult,
   type ScopedProjectRef,
@@ -13,7 +16,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import {
   type EnvironmentRpcInput,
@@ -127,6 +130,33 @@ export function createProjectEnvironmentAtoms<R, E>(
           : fileMetadata.rememberFile(input.cwd, result, isCurrent),
       ),
   });
+  const projectConfig = Atom.family((key: string) => {
+    const [environmentId, cwd] = JSON.parse(key) as [EnvironmentId, string];
+    const query = (relativePath: T3ProjectFileName) =>
+      readFile({ environmentId, input: { cwd, relativePath, allowMissing: true } });
+    const primary = query(T3_PROJECT_FILE_NAME);
+    const legacy = query(LEGACY_T3_PROJECT_FILE_NAME);
+    return Atom.readable(
+      (get) => {
+        const read = (relativePath: T3ProjectFileName, atom: typeof primary) => {
+          const result = get(atom);
+          const overlay = get(
+            optimisticFileFamily(optimisticProjectFileKey({ environmentId, cwd, relativePath })),
+          );
+          return overlay ? AsyncResult.success(overlay.data) : result;
+        };
+        // Keep precedence in sync with T3ProjectFileLoader and readGitProjectFile.
+        const current = read(T3_PROJECT_FILE_NAME, primary);
+        if (!AsyncResult.isSuccess(current) || current.value.exists !== false) return current;
+        const fallback = read(LEGACY_T3_PROJECT_FILE_NAME, legacy);
+        return current.waiting ? AsyncResult.waiting(fallback) : fallback;
+      },
+      (refresh) => {
+        refresh(primary);
+        refresh(legacy);
+      },
+    ).pipe(Atom.withLabel(`environment-data:projects:config:${key}`));
+  });
   const projectConcurrency = {
     mode: "serial" as const,
     key: ({ environmentId, input }: { environmentId: string; input: { projectId: string } }) =>
@@ -175,6 +205,8 @@ export function createProjectEnvironmentAtoms<R, E>(
       staleTimeMs: 15_000,
     }),
     readFile,
+    readProjectConfig: (environmentId: EnvironmentId, cwd: string) =>
+      projectConfig(JSON.stringify([environmentId, cwd])),
     optimisticFile: (target: OptimisticProjectFileTarget) =>
       optimisticFileFamily(optimisticProjectFileKey(target)),
     create: createEnvironmentCommand(runtime, {

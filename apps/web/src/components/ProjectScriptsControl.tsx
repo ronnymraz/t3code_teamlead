@@ -5,6 +5,8 @@ import {
   type EnvironmentId,
   type ProjectScript,
   type T3ProjectFileScript,
+  T3_PROJECT_FILE_NAME,
+  type T3ProjectFileName,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
@@ -69,6 +71,7 @@ interface ProjectScriptsControlProps {
   onRequestMenuClose?: () => void;
   environmentId: EnvironmentId;
   scripts: ReadonlyArray<ProjectScript>;
+  fileName?: T3ProjectFileName;
   fileScripts?: ReadonlyArray<T3ProjectFileScript>;
   onActionsMenuOpen?: () => void;
   preferredScriptId?: string | null;
@@ -91,6 +94,7 @@ export default function ProjectScriptsControl({
   onRequestMenuClose,
   environmentId,
   scripts,
+  fileName = T3_PROJECT_FILE_NAME,
   fileScripts = NO_FILE_SCRIPTS,
   onActionsMenuOpen,
   preferredScriptId = null,
@@ -195,7 +199,7 @@ export default function ProjectScriptsControl({
       <MenuGroup>
         <MenuGroupLabel>
           <T>
-            From <Var>t3.json</Var>
+            From <Var>{fileName}</Var>
           </T>
         </MenuGroupLabel>
         {importableScripts.map((fileScript) => (
@@ -209,7 +213,7 @@ export default function ProjectScriptsControl({
             <MenuShortcut>
               <DownloadIcon
                 className="size-3.5"
-                aria-label={gt({ context: "verb, import an action from t3.json" })`Import`}
+                aria-label={gt({ context: "verb, import an action from teamlead.json" })`Import`}
               />
             </MenuShortcut>
           </MenuItem>

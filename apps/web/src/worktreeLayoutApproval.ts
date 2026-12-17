@@ -6,6 +6,8 @@ import {
   type EnvironmentId,
   type ProjectId,
   type WorktreeLayoutCommand,
+  type T3ProjectFileName,
+  T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
 import { getMessages, msg } from "gt-react";
 
@@ -18,6 +20,7 @@ export interface WorktreeLayoutApprovalRequest {
   /** Names this request, so an answer reaches only the request whose commands were on screen. */
   readonly id: number;
   readonly projectTitle: string;
+  readonly fileName: T3ProjectFileName;
   /** The commands that need approval, with the exact text that will be approved. */
   readonly commands: ReadonlyArray<WorktreeLayoutCommand>;
 }
@@ -117,7 +120,13 @@ export async function ensureWorktreeLayoutApproved(input: {
       ),
     };
   }
-  if (!(await requestWorktreeLayoutApproval({ projectTitle: input.projectTitle, commands }))) {
+  if (
+    !(await requestWorktreeLayoutApproval({
+      projectTitle: input.projectTitle,
+      commands,
+      fileName: read.value.fileName ?? T3_PROJECT_FILE_NAME,
+    }))
+  ) {
     return { status: "cancelled" };
   }
   const approved = await runAtomCommand(

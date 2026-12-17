@@ -1603,11 +1603,11 @@ const make = Effect.gen(function* () {
             saved.name.toLowerCase() === candidate.name.toLowerCase(),
         ),
     );
-    if (!action) return;
+    if (!file || !action) return;
     return {
       status: "not-configured",
       actionName: cutGraphemes(action.name, 128),
-      next: "Setup skipped because no setup action is configured. Tell the user they can review and import this t3.json action in Settings > Projects > Actions for future worktrees.",
+      next: `Setup skipped because no setup action is configured. Tell the user they can review and import this action from ${file.fileName} in Settings > Projects > Actions for future worktrees.`,
     };
   });
 

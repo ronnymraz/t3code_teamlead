@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 
+import { T3_PROJECT_FILE_NAMES } from "./t3ProjectFile.ts";
 import { NonBlankString, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /** `git` folders are repositories with their own history; `plain` folders are only files. */
@@ -107,7 +108,7 @@ export type WorkspaceAddTaskFolderRepositoryInput =
 export const WorktreeLayoutCommandKind = Schema.Literals(["create", "remove"]);
 export type WorktreeLayoutCommandKind = typeof WorktreeLayoutCommandKind.Type;
 
-/** One of a project's `worktreeLayout` commands, as its `t3.json` holds it now. */
+/** One of a project's `worktreeLayout` commands, as its `teamlead.json` holds it now. */
 export const WorktreeLayoutCommand = Schema.Struct({
   kind: WorktreeLayoutCommandKind,
   command: Schema.String,
@@ -122,6 +123,7 @@ export const WorkspaceLayoutCommandsInput = Schema.Struct({
 export type WorkspaceLayoutCommandsInput = typeof WorkspaceLayoutCommandsInput.Type;
 
 export const WorkspaceLayoutCommandsResult = Schema.Struct({
+  fileName: Schema.optionalKey(Schema.Literals(T3_PROJECT_FILE_NAMES)),
   /** Empty for a project that declares no `worktreeLayout`. */
   commands: Schema.Array(WorktreeLayoutCommand),
 });

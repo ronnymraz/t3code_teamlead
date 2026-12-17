@@ -29,6 +29,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -215,6 +216,7 @@ describe("assertCheckoutIdle", () => {
       Layer.provideMerge(layerPlatform),
     );
     const layerTaskFolders = TaskFolders.layer.pipe(
+      Layer.provideMerge(T3ProjectFileLoader.layer),
       Layer.provideMerge(TaskFolderStore.layer),
       Layer.provideMerge(LayoutCommandApprovals.layer),
       Layer.provideMerge(ProjectStore.layer),

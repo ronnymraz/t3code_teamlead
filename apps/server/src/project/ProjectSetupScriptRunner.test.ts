@@ -407,6 +407,8 @@ describe("ProjectSetupScriptRunner", () => {
       expect(processes).toHaveLength(2);
       expect(processes[0]?.killed).toBe(true);
       expect(processes[1]?.env).toMatchObject({
+        TEAMLEAD_APP_PROJECT_ROOT: projectRoot,
+        TEAMLEAD_APP_WORKTREE_PATH: worktreePath,
         T3CODE_PROJECT_ROOT: projectRoot,
         T3CODE_WORKTREE_PATH: worktreePath,
       });
