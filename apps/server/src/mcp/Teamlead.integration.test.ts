@@ -54,6 +54,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderTurnId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -78,12 +79,25 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
-it.live.each(["implementation", "review", "ordinary review", "dependencies", "landing"] as const)(
+it.live.each([
+  "implementation",
+  "review",
+  "ordinary review",
+  "dependencies",
+  "cross-provider",
+  "landing",
+] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
     const model = "test-model";
+    const reviewer = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      model: "claude-opus-5-5",
+    };
+    const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
     let branchNumber = 0;
     const layer = Layer.mergeAll(
@@ -105,28 +119,34 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
       Layer.provideMerge(
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
-          adapterRegistry: ProviderAdapterRegistry.layerSingle({
-            instanceId,
-            driver,
-            getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
-            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-            openSession: () => Effect.die("Provider execution is disabled in this test."),
-          }),
-          providerRegistry: ProviderRegistryMock.layer([
-            {
-              instanceId,
-              driver,
-              enabled: true,
-              installed: true,
-              version: "test",
-              status: "ready",
-              auth: { status: "authenticated" },
-              checkedAt: "2026-06-17T00:00:00.000Z",
-              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
-              slashCommands: [],
-              skills: [],
-            },
-          ]),
+          adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
+            [{ instanceId, driver }, reviewer, { ...alias, driver }].map(
+              ({ instanceId, driver }) => ({
+                instanceId,
+                driver,
+                getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+                planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+                openSession: () => Effect.die("Provider execution is disabled in this test."),
+              }),
+            ),
+          ),
+          providerRegistry: ProviderRegistryMock.layer(
+            [{ instanceId, driver, model }, reviewer, alias].map(
+              ({ instanceId, driver, model }) => ({
+                instanceId,
+                driver,
+                enabled: true,
+                installed: true,
+                version: "test",
+                status: "ready",
+                auth: { status: "authenticated" },
+                checkedAt: "2026-06-17T00:00:00.000Z",
+                models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+                slashCommands: [],
+                skills: [],
+              }),
+            ),
+          ),
         }),
       ),
     );
@@ -195,7 +215,10 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           scenario === "implementation"
             ? "Implement the approved change."
             : `Review branch reviewed at ${proposed}.`,
-        role: scenario === "implementation" ? "implementation" : "review",
+        role:
+          scenario === "implementation" || scenario === "cross-provider"
+            ? "implementation"
+            : "review",
         mode: "async",
         isolation: "worktree",
         clientRequestId: "worker-1",
@@ -524,7 +547,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
-      if (scenario !== "dependencies" && scenario !== "landing")
+      if (scenario !== "cross-provider" && scenario !== "dependencies" && scenario !== "landing")
         yield* run("commit", "--allow-empty", "-m", "after acceptance");
       assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
       const retry = yield* readAttempt(0);
@@ -569,7 +592,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
         child.thread.branch,
       );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
-      if (scenario === "dependencies" || scenario === "landing") {
+      if (scenario === "cross-provider" || scenario === "dependencies" || scenario === "landing") {
         const first = child.runs[0]!;
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
         const events = yield* EventSinkV2;
@@ -606,7 +629,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
               expectedRevision: (yield* session).revision,
               action: { _tag: "review", review: { result, verdict: "approved" } },
             },
-            actor,
+            { kind: "user", id: "human" },
           );
           return {
             ...approval,
@@ -618,6 +641,180 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
         const finished = (yield* session).tasks[0]!;
         assert.equal(finished.currentAttempt?.status, "completed");
         assert.isNull(finished.acceptedResult);
+        if (scenario === "cross-provider") {
+          assert.equal(finished.currentAttempt?.workState, "result_available");
+          assert.equal(finished.currentAttempt?.resultSha, yield* head(cwd));
+          assert.isNull(finished.review);
+          const result = { ...ref, resultSha: yield* head(cwd) };
+          const humanAction = rpc("administrative-bootstrap");
+          yield* humanAction({
+            ...approval,
+            commandId: CommandId.make("review-before-attachment"),
+            expectedRevision: (yield* session).revision,
+            action: {
+              _tag: "review",
+              review: { result, verdict: "changes-requested", summary: "Verify worker evidence" },
+            },
+          });
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("decision-before-attachment"),
+              expectedRevision: (yield* session).revision,
+              action: {
+                _tag: "decide",
+                decision: {
+                  taskId: result.taskId,
+                  summary: "Use a second provider",
+                  rationale: "Independent review",
+                },
+              },
+            },
+            actor,
+          );
+          const attach = Effect.fn("Story.attachReviewer")(function* (
+            providerInstanceId: ProviderInstanceId,
+          ) {
+            return yield* humanAction({
+              ...approval,
+              commandId: CommandId.make("attach-" + providerInstanceId),
+              expectedRevision: (yield* session).revision,
+              action: {
+                _tag: "attachReviewer",
+                result,
+                policy: {
+                  providerInstanceId,
+                  model: "claude-opus-5-5",
+                  autoAccept: true,
+                },
+              },
+            });
+          });
+          yield* attach(alias.instanceId);
+          assert.equal((yield* session).tasks[0]!.reviewGate?.status, "blocked");
+          assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
+          yield* attach(reviewer.instanceId);
+          const attached = (yield* session).tasks[0]!;
+          assert.deepEqual(attached.currentAttempt, finished.currentAttempt);
+          assert.equal(attached.rejectionCount, 1);
+          assert.isTrue(
+            (yield* store.history({ scope: owner, limit: 50 })).entries.some(
+              ({ change }) =>
+                change._tag === "command" &&
+                change.action._tag === "decide" &&
+                change.actor.id === threadId,
+            ),
+          );
+          const gate = attached.reviewGate;
+          assert.equal(gate?.status, "running", JSON.stringify((yield* session).tasks[0]));
+          assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+          const reviewId = gate!.reviewer!.child!.threadId;
+          const reviewChild = yield* preparedChild(reviewId);
+          const reviewRun = reviewChild.runs[0]!;
+          assert.equal(reviewChild.thread.runtimeMode, "approval-required");
+          assert.equal(yield* head(reviewChild.thread.worktreePath!), result.resultSha);
+          assert.notEqual(reviewChild.thread.worktreePath, cwd);
+          assert.isDefined(reviewRun.outputSchema);
+          const projection = yield* ProjectionStore.ProjectionStoreV2;
+          assert.isTrue(
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+          );
+          assert.isFalse(
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
+          );
+          assert.equal(branchNumber, 1);
+          const submit = (json: string) =>
+            server.callTool({ name: "t3_submit_output", arguments: { json } }).pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                ...scope,
+                thread: {
+                  threadId: reviewId,
+                  providerSessionId: "review",
+                  providerInstanceId: reviewer.instanceId,
+                  subagent: true,
+                },
+              }),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+          assert.isTrue((yield* submit(JSON.stringify({ verdict: "approved" }))).isError);
+          assert.isTrue(
+            (yield* submit(
+              JSON.stringify({
+                verdict: "approved",
+                summary: "Wrong commit",
+                resultSha: expectedBaseSha,
+              }),
+            )).isError,
+          );
+          const submission = yield* submit(
+            JSON.stringify({
+              verdict: "approved",
+              summary: "Checked the diff.",
+              resultSha: result.resultSha,
+            }),
+          );
+          assert.isNotTrue(submission.isError, JSON.stringify(submission));
+          assert.isTrue(
+            (yield* submit(
+              JSON.stringify({
+                verdict: "changes-requested",
+                summary: "Duplicate",
+                resultSha: result.resultSha,
+              }),
+            )).isError,
+          );
+          yield* execution.recover;
+          assert.isNull((yield* session).tasks[0]!.acceptedResult);
+          const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
+          yield* events.write({
+            events: [
+              {
+                type: "provider-turn.updated",
+                id: EventId.make("review-turn"),
+                threadId: reviewId,
+                occurredAt: submitted.requestedAt,
+                payload: {
+                  id: ProviderTurnId.make("review-turn"),
+                  providerThreadId: submitted.providerThreadId!,
+                  nodeId: submitted.rootNodeId!,
+                  runAttemptId: submitted.activeAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "completed",
+                  startedAt: submitted.requestedAt,
+                  completedAt: submitted.requestedAt,
+                  model: reviewer.model,
+                },
+              },
+              {
+                type: "run.updated",
+                id: EventId.make("review-done"),
+                threadId: reviewId,
+                runId: submitted.id,
+                occurredAt: submitted.requestedAt,
+                payload: { ...submitted, status: "completed", completedAt: submitted.requestedAt },
+              },
+            ],
+          });
+          yield* execution.observe(reviewId)!;
+          const settled = (yield* session).tasks[0]!;
+          assert.deepEqual(settled.acceptedResult, result, JSON.stringify(settled));
+          assert.equal(settled.review?.reviewerDelegationId, gate!.reviewer!.delegationId);
+          assert.isFalse(
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+          );
+          yield* execution.recover;
+          assert.deepEqual((yield* session).tasks[0], settled);
+          yield* fs.writeFileString(cwd + "/untracked.txt", "new unreviewed changes");
+          yield* execution.recover;
+          const dirty = (yield* session).tasks[0]!;
+          assert.isNull(dirty.acceptedResult);
+          assert.isNull(dirty.review);
+          assert.equal(dirty.reviewGate?.status, "blocked");
+          assert.equal(dirty.rejectionCount, 1);
+          assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+          return;
+        }
         const reviewed = yield* review();
         assert.isNull((yield* session).tasks[0]!.acceptedResult);
         if (scenario === "landing") {
@@ -1368,7 +1565,16 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           expectedRevision: (yield* store.getSession(owner))!.revision,
           action: { _tag: "review", review: { result, verdict: "approved" } },
         });
-        assert.isNotTrue(review.isError, JSON.stringify(review));
+        assert.isTrue(review.isError, JSON.stringify(review));
+        yield* execution.command(
+          {
+            ...approval,
+            commandId: CommandId.make("human-review"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: { _tag: "review", review: { result, verdict: "approved" } },
+          },
+          { kind: "user", id: "human" },
+        );
         const movedBase = yield* execution
           .command(
             {

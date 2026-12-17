@@ -873,6 +873,11 @@ export interface ProjectionStoreV2Shape {
   readonly findGuestShareThreadId: (
     shareId: GuestShareId,
   ) => Effect.Effect<ThreadId | null, ProjectionStoreV2Error>;
+  readonly reviewerAuthorized: (
+    thread: OrchestrationV2AppThread,
+    run: OrchestrationV2Run,
+    driver: string,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getThread: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2AppThread, ProjectionStoreV2Error>;
@@ -7863,6 +7868,40 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
       );
 
+    const reviewerAuthorized: ProjectionStoreV2Shape["reviewerAuthorized"] = Effect.fn(
+      "ProjectionStore.reviewerAuthorized",
+    )(function* (thread, run, driver) {
+      const parent = thread.lineage.parentThreadId;
+      const preparation = run.workspacePreparation;
+      if (
+        !parent ||
+        thread.forkedFrom?.type !== "node" ||
+        preparation?.type !== "worktree" ||
+        !preparation.verifyBaseCommit ||
+        !thread.worktreePath ||
+        !thread.branch
+      )
+        return false;
+      const rows =
+        yield* sql`SELECT 1 FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+        JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
+          AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
+          AND a.plan_version=s.plan_version AND a.is_current=1 AND a.active=0
+        WHERE s.lead_id=${parent}
+          AND json_extract(t.value, '$.reviewGate.status')='running'
+          AND json_extract(t.value, '$.reviewGate.reviewer.delegationId')=${thread.forkedFrom.nodeId}
+          AND json_extract(t.value, '$.reviewGate.target.resultSha')=${preparation.baseRef}
+          AND json_extract(a.attempt_json,'$.resultSha')=${preparation.baseRef}
+          AND json_extract(a.attempt_json,'$.resultIdentity.runId')=json_extract(t.value,'$.reviewGate.target.runId')
+          AND json_extract(t.value, '$.reviewGate.policy.providerInstanceId')=${run.providerInstanceId}
+          AND json_extract(t.value, '$.reviewGate.policy.model')=${run.modelSelection.model}
+          AND json_extract(t.value, '$.reviewGate.target.driver')!=${driver}
+        LIMIT 1`.pipe(
+          Effect.mapError((cause) => new ProjectionStoreReadError({ threadId: thread.id, cause })),
+        );
+      return rows.length === 1;
+    });
+
     const getThread: ProjectionStoreV2Shape["getThread"] = Effect.fn("ProjectionStore.getThread")(
       function* (threadId) {
         const thread = yield* selectThread(threadId);
@@ -13157,6 +13196,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadShell: readOnReader(getThreadShell),
       hasProviderThread: readOnReader(hasProviderThread),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
+      reviewerAuthorized: readOnReader(reviewerAuthorized),
       getThread: readOnReader(getThread),
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),

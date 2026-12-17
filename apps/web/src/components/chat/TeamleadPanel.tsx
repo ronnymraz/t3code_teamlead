@@ -8,6 +8,9 @@ import {
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   CommandId,
+  ProviderInstanceId,
+  teamleadReviewerFor,
+  type TeamleadReviewerPolicy,
   OrchestratorMcpTerminalDelegatedTaskStatus,
   type TeamleadAttempt,
   type TeamleadCommand,
@@ -24,11 +27,13 @@ import { useGT, useMessages } from "gt-react";
 import { ArrowUpRightIcon } from "lucide-react";
 import { createContext, use, useId, useState, type ReactNode } from "react";
 import { randomUUID } from "~/lib/utils";
+import { serverEnvironment } from "~/state/server";
 import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import type { teamleadEnvironment } from "~/state/teamlead";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
 
@@ -128,6 +133,16 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+function ReviewerPolicy({ policy }: { policy: TeamleadReviewerPolicy }) {
+  const gt = useGT();
+  return (
+    <Field label={gt`Reviewer`}>
+      {policy.providerInstanceId} · {policy.model} · {gt`Read only`} ·{" "}
+      {policy.autoAccept ? gt`Accept automatically after approval` : gt`Accept manually`}
+    </Field>
+  );
+}
+
 function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean }) {
   const gt = useGT();
   const roles = {
@@ -146,7 +161,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
       <Field label={gt`Base commit`}>{plan.baseSha}</Field>
       <Field label={gt`Parallel workers`}>{plan.maxParallelism}</Field>
       <ol className="divide-y divide-border/60">
-        {plan.tasks.map(({ taskId, title, worker, brief, dependsOn }) => (
+        {plan.tasks.map(({ taskId, title, worker, brief, dependsOn, reviewer }) => (
           <li key={taskId} className="space-y-1 py-2">
             <strong>
               {taskId} · {title}
@@ -155,6 +170,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
               {roles[worker.role]} · {worker.providerInstanceId} · {worker.model} ·{" "}
               {worker.environmentId}
             </p>
+            {reviewer && <ReviewerPolicy policy={reviewer} />}
             <Field label={gt`Depends on`}>{dependsOn.join(", ") || gt`None`}</Field>
             <p className="whitespace-pre-wrap" dir="auto">
               {brief}
@@ -171,6 +187,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
             _tag: "approveAndStart",
             planVersion: plan.version,
             confirmedBaseSha: plan.baseSha,
+            ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
           }}
         >{gt`Approve and start`}</Command>
       )}
@@ -213,6 +230,7 @@ function Attempt({ attempt }: { attempt: TeamleadAttempt }) {
       </p>
       {attempt.branchProvenance && <code>{attempt.branchProvenance}</code>}
       {attempt.actualBaseSha && <Field label={gt`Base commit`}>{attempt.actualBaseSha}</Field>}
+      {attempt.resultIdentity && <Field label={gt`Branch`}>{attempt.resultIdentity.branch}</Field>}
       {attempt.resultSha && <Field label={gt`Result`}>{attempt.resultSha}</Field>}
       {attempt.setup && (
         <p className="text-warning-foreground">
@@ -316,6 +334,88 @@ function Landing({ row }: { row: Task }) {
   );
 }
 
+const isInstance = Schema.is(ProviderInstanceId);
+
+function Reviewer({ row }: { row: Task }) {
+  const gt = useGT();
+  const { task, attempt, result, spec, accepted } = row;
+  const gate = task.reviewGate;
+  const { scope } = use(Panel)!;
+  const providers = useAtomValue(serverEnvironment.providersValueAtom(scope.environmentId));
+  const implementation = providers?.find(
+    (provider) => provider.instanceId === attempt?.providerInstanceId,
+  );
+  const required = teamleadReviewerFor(
+    attempt?.resultIdentity?.driver ?? implementation?.driver ?? attempt?.providerInstanceId ?? "",
+  );
+  const [instance, setInstance] = useState<string>(
+    gate?.policy.providerInstanceId ?? required?.driver ?? "",
+  );
+  const [autoAccept, setAutoAccept] = useState(false);
+  if (!attempt || (!gate && (spec?.worker.role !== "implementation" || accepted || !result)))
+    return null;
+  const { taskId, attemptId, planVersion } = attempt;
+  const canAssign =
+    result &&
+    row.settled &&
+    !accepted &&
+    (!gate || gate.status === "blocked" || gate.status === "revoked") &&
+    (!gate?.reviewer || terminal(gate.reviewer.status));
+  return (
+    <div className="space-y-1.5">
+      {gate && (
+        <>
+          <ReviewerPolicy policy={gate.policy} />
+          {gate.reviewer?.child && (
+            <ChildLink child={gate.reviewer.child} label={gt`Open reviewer`} />
+          )}
+          {gate.status === "blocked" && (
+            <p className="text-warning-foreground">{gate.reason ?? gt`Review blocked`}</p>
+          )}
+          {gate.status === "revoked" ? (
+            <p>{gt`Review revoked`}</p>
+          ) : (
+            <Command
+              action={{ _tag: "revokeReviewer", attempt: { taskId, attemptId, planVersion } }}
+            >{gt`Revoke review`}</Command>
+          )}
+        </>
+      )}
+      {!!task.rejectionCount && <Field label={gt`Changes requested`}>{task.rejectionCount}</Field>}
+      {canAssign && required && (
+        <details>
+          <summary className={summaryClass}>{gt`Assign reviewer`}</summary>
+          <div className="space-y-2 pb-1">
+            <Field label={gt`Read only`}>{required.model}</Field>
+            <label>
+              {gt`Provider instance`}
+              <Input
+                size="compact"
+                maxLength={64}
+                value={instance}
+                onChange={(e) => setInstance(e.target.value)}
+              />
+            </label>
+            <label className={controls}>
+              <Checkbox checked={autoAccept} onCheckedChange={setAutoAccept} />
+              {gt`Accept automatically after approval`}
+            </label>
+            {isInstance(instance) && (
+              <Command
+                action={{
+                  _tag: "attachReviewer",
+                  result,
+                  policy: { providerInstanceId: instance, model: required.model, autoAccept },
+                }}
+              >{gt`Approve and assign`}</Command>
+            )}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function Review({ row }: { row: Task }) {
   const gt = useGT();
   const [summary, setSummary] = useState("");
@@ -328,7 +428,10 @@ function Review({ row }: { row: Task }) {
       {review?.reviewerDelegationId && (
         <Field label={gt`Reviewer`}>{review.reviewerDelegationId}</Field>
       )}
-      {!accepted && (
+      {!accepted && row.task.reviewGate && review?.verdict === "approved" && (
+        <Command primary action={{ _tag: "accept", result }}>{gt`Accept result`}</Command>
+      )}
+      {!accepted && !row.task.reviewGate && (
         <>
           <Textarea
             size="sm"
@@ -441,11 +544,15 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
       attempt.questions.some((q) => q.status === "pending"));
   const verdict = accepted
     ? gt`Accepted`
-    : review?.verdict === "approved"
-      ? gt`Reviewed`
-      : review?.verdict === "changes-requested"
-        ? gt`Changes requested`
-        : status;
+    : task.reviewGate?.status === "running"
+      ? gt`Reviewing`
+      : task.reviewGate?.status === "blocked"
+        ? gt`Review blocked`
+        : review?.verdict === "approved"
+          ? gt`Reviewed`
+          : review?.verdict === "changes-requested"
+            ? gt`Changes requested`
+            : status;
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
@@ -492,7 +599,8 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
                     />
                   </div>
                 ))}
-              {!accepted && (
+              <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
+              {!accepted && task.reviewGate?.status !== "running" && (
                 <Command
                   action={{
                     _tag: active ? "cancel" : "retry",
@@ -542,6 +650,7 @@ function Attention({
     failure:
       "attempt" in item && item.attempt.status === "interrupted" ? gt`Interrupted` : gt`Failed`,
     review: gt`Review`,
+    "review-blocked": gt`Review blocked`,
     "changes-requested": gt`Changes requested`,
     accept: gt`Accept result`,
     stale: gt`Target changed`,
@@ -585,6 +694,39 @@ function Attention({
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
+  if (change._tag === "reviewGate") {
+    const { gate } = change;
+    return (
+      <>
+        <strong>
+          {change.taskId} ·{" "}
+          {
+            {
+              pending: gt`Pending`,
+              running: gt`Reviewing`,
+              blocked: gt`Review blocked`,
+              revoked: gt`Review revoked`,
+              settled: gt`Reviewed`,
+            }[gate.status]
+          }
+        </strong>
+        <ReviewerPolicy policy={gate.policy} />
+        {gate.target && (
+          <Field label={gt`Result`}>
+            {gate.target.branch} · {gate.target.resultSha} · {gate.target.runId}
+          </Field>
+        )}
+        {gate.reviewer && <Attempt attempt={gate.reviewer} />}
+        {gate.status === "settled" && gate.reviewer?.verdict && (
+          <p>
+            {gate.reviewer.verdict.verdict === "approved" ? gt`Approved` : gt`Changes requested`} ·{" "}
+            {gate.reviewer.verdict.summary}
+          </p>
+        )}
+        {gate.reason}
+      </>
+    );
+  }
   if (change._tag === "landingCheck")
     return (
       <>
@@ -603,6 +745,8 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const title = {
     propose: gt`Plan`,
     approveAndStart: gt`Approve and start`,
+    attachReviewer: gt`Assign reviewer`,
+    revokeReviewer: gt`Revoke review`,
     review: gt`Review`,
     accept: gt`Accept result`,
     retry: gt`Retry`,
@@ -617,6 +761,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   return (
     <>
       <strong>{title}</strong> · {actor.id}
+      {"policy" in action && <ReviewerPolicy policy={action.policy} />}
       {"target" in action && <Target target={action.target} />}
       {"planVersion" in action && <> · v{action.planVersion}</>}
       {"confirmedBaseSha" in action && <code>{action.confirmedBaseSha}</code>}

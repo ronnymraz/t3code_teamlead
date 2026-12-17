@@ -13,6 +13,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  ProviderDriverKind,
   RunId,
   TeamleadError,
   TeamleadPlan,
@@ -38,7 +39,8 @@ const landingSupport = Layer.mergeAll(
   }),
 ).pipe(Layer.provideMerge([NodeServices.layer, NodeCrypto.layer]));
 const baseSha = "a".repeat(40);
-const plan = Schema.decodeUnknownSync(TeamleadPlan)({
+const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
+const plan = decodePlan({
   version: 1,
   brief: "Plan",
   baseSha,
@@ -182,7 +184,7 @@ it.effect(
             commandId: CommandId.make(verdict),
             action: { _tag: "review", review: { result, verdict } },
           },
-          lead,
+          human,
         );
         if (verdict === "changes-requested")
           yield* execution
@@ -309,7 +311,7 @@ it.effect(
           expectedRevision: (yield* read).revision,
           action: { _tag: "review", review: { result, verdict: "approved" } },
         },
-        lead,
+        human,
       );
       yield* store.commitCommand(
         {
@@ -465,7 +467,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
           expectedRevision: (yield* read).revision,
           action: { _tag: "review", review: { result, verdict: "approved" } },
         },
-        lead,
+        human,
       );
       const accept = {
         scope,
@@ -527,6 +529,210 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
       if (reserved)
         assert.equal((yield* read).tasks[1]!.currentAttempt?.attemptId, reserved.attemptId);
       assert.equal((yield* read).tasks[1]!.currentAttempt?.status, "running");
+    }).pipe(
+      Effect.provide(
+        Execution.layer.pipe(
+          Layer.provideMerge([
+            Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            landingSupport,
+            Layer.succeed(Execution.WorkerRuntime, workers),
+          ]),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "reconciles five independent cross-provider reviews without replaying or carrying signoff to new work",
+  () => {
+    const tasks = ["first", "second", "rejected", "manual", "unavailable"].map((taskId, index) => ({
+      ...plan.tasks[0]!,
+      taskId: TeamleadTaskId.make(taskId),
+      worker: { ...plan.tasks[0]!.worker, providerInstanceId: index % 2 ? "opus" : "astra" },
+      reviewer: {
+        providerInstanceId: index % 2 ? "astra" : "opus",
+        model: index % 2 ? "gpt-6.3-astra" : "claude-opus-5-5",
+        autoAccept: taskId !== "manual",
+      },
+    }));
+    const approved = decodePlan({ ...plan, maxParallelism: 5, tasks });
+    const launches: string[] = [];
+    let moved = false;
+    let descendant = false;
+    let complete = false;
+    const workers = Execution.WorkerRuntime.of({
+      environmentId: scope.environmentId,
+      validate: () => Effect.void,
+      reconcile: Effect.fn("fixture.reconcile")(
+        function* (
+          _,
+          __,
+          task,
+          attempt,
+          canLaunch,
+          cancel,
+          target,
+        ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
+          const child = {
+            environmentId: scope.environmentId,
+            threadId: IdAllocator.derive.delegatedTaskThread({
+              commandId: Execution.workerCommandId(attempt.attemptId),
+            }),
+          };
+          const runId = RunId.make("run:" + attempt.attemptId);
+          const current = {
+            ...attempt,
+            child,
+            childRunId: runId,
+            actualBaseSha: target?.resultSha ?? baseSha,
+          };
+          if (!attempt.child && (yield* canLaunch)) launches.push(attempt.attemptId);
+          if (cancel) return { ...current, status: "cancelled", workState: "result_available" };
+          if (target && task.taskId === "unavailable")
+            return { ...current, status: "failed", workState: "result_available" };
+          if (target && !complete) return { ...current, status: "running" };
+          const sha =
+            target?.resultSha ?? (moved && task.taskId === "first" ? "f" : "b").repeat(40);
+          return {
+            ...current,
+            status: "completed",
+            workState: "result_available",
+            hasPendingChildRuns: descendant && task.taskId === "second" && !target,
+            resultIdentity: {
+              runId,
+              branch: "t3/" + task.taskId,
+              driver: ProviderDriverKind.make(
+                attempt.providerInstanceId === "astra" ? "codex" : "claudeAgent",
+              ),
+            },
+            resultSha: sha,
+            executedModel: task.worker.model,
+            ...(target && {
+              verdict: {
+                resultSha: sha,
+                verdict:
+                  task.taskId === "rejected"
+                    ? ("changes-requested" as const)
+                    : ("approved" as const),
+                summary: "Checked this commit.",
+              },
+            }),
+          };
+        },
+      ),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      yield* execution.command(
+        {
+          ...start,
+          commandId: CommandId.make("propose"),
+          expectedRevision: 0,
+          action: { _tag: "propose", plan: approved },
+        },
+        lead,
+      );
+      yield* execution.command(start, human).pipe(Effect.flip);
+      yield* execution.command(
+        { ...start, action: { ...start.action, confirmReviewers: true } },
+        human,
+      );
+      const running = yield* read;
+      assert.deepEqual(
+        running.tasks.map((t) => t.reviewGate?.status),
+        ["running", "running", "running", "running", "blocked"],
+      );
+      assert.lengthOf(launches, 10);
+      const first = running.tasks[0]!;
+      const target = first.reviewGate!.target!;
+      const result = {
+        taskId: target.taskId,
+        planVersion: target.planVersion,
+        attemptId: target.attemptId,
+        resultSha: target.resultSha,
+      };
+      for (const actor of [lead, human])
+        yield* execution
+          .command(
+            {
+              ...start,
+              commandId: CommandId.make("spoof"),
+              expectedRevision: running.revision,
+              action: { _tag: "review", review: { result, verdict: "approved" } },
+            },
+            actor,
+          )
+          .pipe(Effect.flip);
+      yield* execution.recover;
+      assert.deepEqual(yield* read, running);
+      complete = true;
+      const restart = Execution.TeamleadExecution.pipe(
+        Effect.flatMap((restarted) => restarted.recover),
+        Effect.provide(
+          Layer.fresh(Execution.layer).pipe(
+            Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
+          ),
+        ),
+      );
+      yield* restart;
+      const done = yield* read;
+      assert.deepEqual(
+        done.tasks.map((t) => !!t.acceptedResult),
+        [true, true, false, false, false],
+      );
+      assert.deepEqual(
+        done.tasks.map((t) => t.review?.verdict),
+        ["approved", "approved", "changes-requested", "approved", undefined],
+      );
+      assert.equal(done.tasks[2]?.rejectionCount, 1);
+      yield* restart;
+      assert.deepEqual(yield* read, done);
+      assert.lengthOf(launches, 10);
+      const ref = (index: number) => {
+        const { attemptId, planVersion, taskId } = done.tasks[index]!.currentAttempt!;
+        return { attemptId, planVersion, taskId };
+      };
+      yield* execution.command(
+        {
+          ...start,
+          commandId: CommandId.make("revoke"),
+          expectedRevision: done.revision,
+          action: { _tag: "revokeReviewer", attempt: ref(3) },
+        },
+        human,
+      );
+      assert.isNull((yield* read).tasks[3]!.review);
+      moved = true;
+      descendant = true;
+      yield* restart;
+      const stale = yield* read;
+      assert.isTrue(stale.tasks.every((t) => !t.acceptedResult));
+      assert.isNull(stale.tasks[0]!.review);
+      assert.isNull(stale.tasks[1]!.review);
+      assert.equal(stale.tasks[3]!.reviewGate?.status, "revoked");
+      yield* execution.command(
+        {
+          ...start,
+          commandId: CommandId.make("retry"),
+          expectedRevision: stale.revision,
+          action: { _tag: "retry", attempt: ref(2) },
+        },
+        human,
+      );
+      const retried = (yield* read).tasks[2]!;
+      assert.notEqual(retried.currentAttempt!.attemptId, ref(2).attemptId);
+      assert.notEqual(
+        retried.review?.reviewerDelegationId,
+        done.tasks[2]!.review?.reviewerDelegationId,
+      );
+      assert.equal(retried.rejectionCount, 2);
+      yield* store
+        .recordGate(scope, (yield* read).revision, ref(2).taskId, done.tasks[2]!.reviewGate!)
+        .pipe(Effect.flip);
+      assert.lengthOf(launches, 12);
     }).pipe(
       Effect.provide(
         Execution.layer.pipe(

@@ -232,9 +232,34 @@ it("gates a versioned start and exact landing target on live owner state", async
     },
   ]);
   await expect.element(revoke).toBeEnabled();
+  publish(10, [finished]);
+  await screen.getByText("Assign reviewer").click();
+  await button("Approve and assign").click();
+  const policy = {
+    providerInstanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    autoAccept: false,
+  } as const;
+  expect(calls[8]).toMatchObject({
+    expectedRevision: 10,
+    action: { _tag: "attachReviewer", result, policy },
+  });
+  publish(11, [decodeTask({ ...finished, reviewGate: { policy, status: "running" } })]);
+  await expect.element(button("Approve review")).not.toBeInTheDocument();
+  await expect.element(button("Accept result")).not.toBeInTheDocument();
+  await button("Revoke review").click();
+  expect(calls[9]).toMatchObject({
+    expectedRevision: 11,
+    action: { _tag: "revokeReviewer", attempt: { attemptId: "a1" } },
+  });
+  publish(12, [decodeTask({ ...finished, reviewGate: { policy, status: "revoked" } })]);
+  await expect.element(button("Build UI · Review blocked")).toBeVisible();
+  await screen.getByText("Assign reviewer").click();
+  const assign = button("Approve and assign");
+  await expect.element(assign).toBeEnabled();
   registry.set(readerAtom, null);
-  await expect.element(revoke).toBeDisabled();
-  expect(calls).toHaveLength(8);
+  await expect.element(assign).toBeDisabled();
+  expect(calls).toHaveLength(10);
   await screen.unmount();
   registry.dispose();
 });

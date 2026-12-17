@@ -28,7 +28,9 @@ export const layer = Layer.effectDiscard(
               ? event.payload.origin === "provider_native"
                 ? event.threadId
                 : event.payload.childThreadId
-              : event.type === "run.updated" ||
+              : event.type === "run.created" ||
+                  event.type === "run.updated" ||
+                  event.type === "thread.metadata-updated" ||
                   event.type === "runtime-request.updated" ||
                   event.type === "provider-thread.updated"
                 ? event.threadId

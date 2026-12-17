@@ -19,7 +19,7 @@ import {
   OrchestratorMcpTaskRole,
 } from "./orchestratorMcp.ts";
 import { OrchestrationV2Actor } from "./orchestrationV2.ts";
-import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 export const TeamleadScope = Schema.Struct({
   environmentId: EnvironmentId,
@@ -38,7 +38,7 @@ export type TeamleadAttemptId = typeof TeamleadAttemptId.Type;
 
 const Text = TrimmedNonEmptyString.check(Schema.isMaxLength(16_384));
 const maxTasks = 100;
-export const TEAMLEAD_PLAN_MAX_BYTES = 128 * 1024;
+const TEAMLEAD_PLAN_MAX_BYTES = 128 * 1024;
 export const TEAMLEAD_HISTORY_MAX_ROWS = 50;
 export const TEAMLEAD_HISTORY_MAX_BYTES = 256 * 1024;
 const encoder = new TextEncoder();
@@ -52,11 +52,25 @@ export const TeamleadWorker = Schema.Struct({
 });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
 
+export const TeamleadReviewerPolicy = Schema.Struct({
+  providerInstanceId: ProviderInstanceId,
+  model: Schema.Literals(["claude-opus-5-5", "gpt-6.3-astra"]),
+  autoAccept: Schema.Boolean,
+});
+export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
+
+export function teamleadReviewerFor(driver: string) {
+  if (driver === "codex") return { driver: "claudeAgent", model: "claude-opus-5-5" } as const;
+  if (driver === "claudeAgent") return { driver: "codex", model: "gpt-6.3-astra" } as const;
+  return undefined;
+}
+
 export const TeamleadTaskSpec = Schema.Struct({
   taskId: TeamleadTaskId,
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   brief: Text,
   worker: TeamleadWorker,
+  reviewer: Schema.optionalKey(TeamleadReviewerPolicy),
   dependsOn: Schema.Array(TeamleadTaskId).check(Schema.isMaxLength(maxTasks)),
 });
 export type TeamleadTaskSpec = typeof TeamleadTaskSpec.Type;
@@ -77,7 +91,13 @@ const validDependencies = Schema.makeFilter(
       visited.add(id);
       return true;
     }
-    return tasks.every(({ taskId }) => visit(taskId));
+    return tasks.every(
+      ({ taskId, worker, reviewer }) =>
+        visit(taskId) &&
+        (!reviewer ||
+          (worker.role === "implementation" &&
+            reviewer.providerInstanceId !== worker.providerInstanceId)),
+    );
   },
   { expected: "unique tasks with distinct, known, acyclic dependencies" },
 );
@@ -132,6 +152,18 @@ export const TeamleadQuestion = Schema.Struct({
 });
 export type TeamleadQuestion = typeof TeamleadQuestion.Type;
 
+const TeamleadResultIdentity = Schema.Struct({
+  runId: RunId,
+  branch: GitRefName,
+  driver: ProviderDriverKind,
+});
+
+export const TeamleadVerdict = Schema.Struct({
+  resultSha: TeamleadSha,
+  verdict: Schema.Literals(["approved", "changes-requested"]),
+  summary: Text,
+});
+
 const delegate = OrchestratorMcpDelegateTaskResult.fields;
 export const TeamleadAttempt = Schema.Struct({
   ...TeamleadAttemptRef.fields,
@@ -145,6 +177,8 @@ export const TeamleadAttempt = Schema.Struct({
   setup: delegate.setup,
   actualBaseSha: Schema.optionalKey(TeamleadSha),
   resultSha: Schema.optionalKey(TeamleadSha),
+  resultIdentity: Schema.optionalKey(TeamleadResultIdentity),
+  verdict: Schema.optionalKey(TeamleadVerdict),
   status: OrchestratorMcpDelegatedTaskStatus,
   workState: delegate.workState,
   hasPendingChildRuns: Schema.Boolean,
@@ -152,6 +186,21 @@ export const TeamleadAttempt = Schema.Struct({
   questions: Schema.Array(TeamleadQuestion).check(Schema.isMaxLength(100)),
 });
 export type TeamleadAttempt = typeof TeamleadAttempt.Type;
+
+export const TeamleadReviewTarget = Schema.Struct({
+  ...TeamleadResultRef.fields,
+  ...TeamleadResultIdentity.fields,
+});
+export type TeamleadReviewTarget = typeof TeamleadReviewTarget.Type;
+
+export const TeamleadReviewGate = Schema.Struct({
+  policy: TeamleadReviewerPolicy,
+  status: Schema.Literals(["pending", "running", "blocked", "revoked", "settled"]),
+  target: Schema.optionalKey(TeamleadReviewTarget),
+  reviewer: Schema.optionalKey(TeamleadAttempt),
+  reason: Schema.optionalKey(Text),
+});
+export type TeamleadReviewGate = typeof TeamleadReviewGate.Type;
 
 export const TeamleadReview = Schema.Struct({
   result: TeamleadResultRef,
@@ -204,6 +253,8 @@ export const TeamleadTask = Schema.Struct({
   taskId: TeamleadTaskId,
   currentAttempt: Schema.NullOr(TeamleadAttempt),
   review: Schema.NullOr(TeamleadReview),
+  reviewGate: Schema.optionalKey(TeamleadReviewGate),
+  rejectionCount: Schema.optionalKey(NonNegativeInt),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
@@ -220,6 +271,7 @@ export type TeamleadDecision = typeof TeamleadDecision.Type;
 export const TeamleadStartApproval = Schema.Struct({
   planVersion: PositiveInt,
   confirmedBaseSha: TeamleadSha,
+  confirmReviewers: Schema.optionalKey(Schema.Literal(true)),
 });
 export type TeamleadStartApproval = typeof TeamleadStartApproval.Type;
 
@@ -235,6 +287,11 @@ export type TeamleadSession = typeof TeamleadSession.Type;
 const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
 const sharedActions = [
   Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("attachReviewer", {
+    result: TeamleadResultRef,
+    policy: TeamleadReviewerPolicy,
+  }),
+  Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("reserveQuestion", questionTarget),
@@ -289,6 +346,7 @@ export const TeamleadHistoryEntry = Schema.Struct({
       ]),
     }),
     Schema.TaggedStruct("attempt", { attempt: TeamleadAttempt }),
+    Schema.TaggedStruct("reviewGate", { taskId: TeamleadTaskId, gate: TeamleadReviewGate }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
   ]),
 });

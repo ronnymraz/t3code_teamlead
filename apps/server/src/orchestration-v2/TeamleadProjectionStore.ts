@@ -16,6 +16,8 @@ import {
   type TeamleadReceipt,
   type TeamleadScope,
   TeamleadSession,
+  type TeamleadReviewGate,
+  type TeamleadTaskId,
   type TeamleadUpdate,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -34,6 +36,7 @@ import {
   launchable,
   projectAttempt,
   projectCheck,
+  projectGate,
   projectCommand,
 } from "./TeamleadProjection.ts";
 
@@ -91,6 +94,12 @@ export class TeamleadProjectionStore extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
     ) => Write<TeamleadReceipt>;
+    readonly recordGate: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      taskId: TeamleadTaskId,
+      gate: TeamleadReviewGate,
+    ) => Write<number>;
     readonly reserveLaunch: AttemptWrite;
     readonly recordAttempt: AttemptWrite;
     readonly recordLandingCheck: (
@@ -442,6 +451,21 @@ const make = Effect.gen(function* () {
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
+  const recordGate = Effect.fn("TeamleadProjectionStore.recordGate")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    taskId: TeamleadTaskId,
+    gate: TeamleadReviewGate,
+  ) {
+    const previous = yield* current(scope, expectedRevision);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const session = projectGate(previous, taskId, gate);
+    if (isTeamleadError(session)) return yield* session;
+    if (session === previous) return previous.revision;
+    return yield* save(session, yield* requirePlan(previous), { _tag: "reviewGate", taskId, gate });
+  }, sql.withTransaction);
+
   const recordLandingCheck = Effect.fn("TeamleadProjectionStore.recordLandingCheck")(function* (
     scope: TeamleadScope,
     requestRevision: number,
@@ -484,6 +508,7 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordGate,
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
     recordLandingCheck,
