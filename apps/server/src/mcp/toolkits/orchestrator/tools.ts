@@ -103,7 +103,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const TeamleadProposeTool = Tool.make("teamlead_propose", {
   description:
-    "TeamLead only. Submit a local plan for human Approve and start. Assign an implementation task a separate local reviewer (providerInstanceId, model and autoAccept). Codex work requires claude-opus-5-5, Claude work requires gpt-6.3-astra. Never use dependsOn for review. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
+    "TeamLead only. Submit a local plan for human Approve and start. For independent review include reviewer {providerInstanceId, model, autoAccept} on the implementation task. Codex work requires a local Claude Agent instance with claude-opus-5-5. Claude work requires local Codex with gpt-6.3-astra. The user confirms reviewers at start. Only the user can attach a reviewer to an existing result. Never use dependsOn for review. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -147,7 +147,7 @@ const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
 
 const TeamleadActionTool = Tool.make("teamlead_action", {
   description:
-    "Lead only. Record a decision or request changes. Never approve your own work. Assigned reviewers submit typed output. Only accepted reviews without a policy can be confirmed by the lead. Acceptance can start dependencies on the approved base. Read teamlead_status first. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
+    "Lead only. Read teamlead_status first. Record decisions with decide. Never approve or supply reviewerDelegationId. Only for settled results without a reviewGate, use review with pending or changes-requested, or accept an already approved exact result. Only the user can assign or revoke reviewers. The server records assigned verdicts. Acceptance can start dependencies on the approved base. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
