@@ -48,9 +48,11 @@ export const DEVELOPMENT_PUBLIC_ICON_OVERRIDES = resolveWebIconOverrides(
   "apps/web/public",
 );
 
+export const CHANNEL_BADGE_MIN_SIZE = 64;
+
 // Desktop packagers also request intermediate sizes, including Linux's 22 px icon.
 export function desktopIconSource(source: string, pixels: number) {
-  if (pixels >= 48) return source;
+  if (pixels >= CHANNEL_BADGE_MIN_SIZE) return source;
   const small = source.endsWith("-macos-1024.png") ? 16 : 24;
-  return source.replace(/-1024\.png$/, `-${pixels < 32 ? small : 32}.png`);
+  return source.replace(/-1024\.png$/, `-${pixels < 32 ? small : pixels}.png`);
 }

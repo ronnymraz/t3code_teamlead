@@ -12,6 +12,7 @@ import sharp from "sharp";
 
 import {
   BRAND_ASSET_PATHS,
+  CHANNEL_BADGE_MIN_SIZE,
   DEVELOPMENT_PUBLIC_ICON_OVERRIDES,
   desktopIconSource,
   type WebAssetBrand,
@@ -175,13 +176,17 @@ async function renderIcons(source: string, mark: string, androidOnly: boolean) {
     const sizes = await Promise.all(
       WINDOWS_ICON_SIZES.map(async (size) => ({
         size,
-        contents: await png(size < 32 ? simple : size < 48 ? plain : tile, size),
+        contents: await png(
+          size < 32 ? simple : size < CHANNEL_BADGE_MIN_SIZE ? plain : tile,
+          size,
+        ),
       })),
     );
     files.set(output.windows, encodePngIco(sizes));
     files.set(output.web["favicon.ico"], encodePngIco(sizes.filter(({ size }) => size <= 48)));
     for (const { size, contents } of sizes) {
-      if (size === 24 || size === 32) files.set(desktopIconSource(output.linux, size), contents);
+      if (size >= 24 && size < CHANNEL_BADGE_MIN_SIZE)
+        files.set(desktopIconSource(output.linux, size), contents);
       if (size === 16) files.set(output.web["favicon-16x16.png"], contents);
       if (size === 32) files.set(output.web["favicon-32x32.png"], contents);
     }
