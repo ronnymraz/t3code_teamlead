@@ -193,6 +193,7 @@ import {
   isRestartContinuationSource,
   latestRestartContinuation,
   runOutcome,
+  supersedesRestartSource,
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
@@ -2883,9 +2884,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued" && !held(run),
             );
+      // A TeamLead hold can keep a continuation queued while the user redirects the thread.
+      const supersededContinuation = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+        if (!hold || run.restartContinuationOfRunId === undefined) return false;
+        const { runs } = yield* projectionStore
+          .getThreadRecords(threadId, ["runs"])
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+        const source = runs.find((candidate) => candidate.id === run.restartContinuationOfRunId);
+        return source !== undefined && supersedesRestartSource(runs, source);
+      });
       while (
         storedQueuedRun !== undefined &&
-        isStalePullRequestWatchWake(projection, storedQueuedRun)
+        (isStalePullRequestWatchWake(projection, storedQueuedRun) ||
+          (yield* supersededContinuation(storedQueuedRun)))
       ) {
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),

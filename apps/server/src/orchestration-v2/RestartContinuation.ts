@@ -30,11 +30,11 @@ import {
   continuationFailedBeforePrompt,
   isAwaitedWork,
   isRestartContinuationSource,
-  cancelledBeforeStart,
   isRestartNoteSource,
   neverStarted,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
+  supersedesRestartSource,
 } from "./RestartBackgroundNote.ts";
 
 const CONTINUE_PROMPT =
@@ -289,16 +289,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       isRestartNoteSource(source, projection.providerTurns),
     );
     if (reason) return yield* skip(reason);
-    if (
-      projection.runs.some(
-        (run) =>
-          run.id !== source.id &&
-          run.status !== "queued" &&
-          !cancelledBeforeStart(run) &&
-          runRanAfter(run, source),
-      )
-    )
-      return yield* skip("newer-run");
+    if (supersedesRestartSource(projection.runs, source)) return yield* skip("newer-run");
     if (projection.thread.providerInstanceId !== source.providerInstanceId)
       return yield* skip("provider-changed");
     // A turn that keeps crashing the server would otherwise restart it forever.

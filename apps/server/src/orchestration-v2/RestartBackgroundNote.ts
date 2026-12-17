@@ -348,6 +348,20 @@ export function cancelledBeforeStart(
   return run.status === "cancelled" && neverStarted(run);
 }
 
+/** Work that ran after a restart's cut turn supersedes continuing that turn. */
+export function supersedesRestartSource(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  source: OrchestrationV2Run,
+): boolean {
+  return runs.some(
+    (run) =>
+      run.id !== source.id &&
+      run.status !== "queued" &&
+      !cancelledBeforeStart(run) &&
+      runRanAfter(run, source),
+  );
+}
+
 /** A follow-up task's runs: those tagged with it, and the untagged wakes for subagents they started. */
 export function delegatedTaskRuns(
   projection: {

@@ -107,6 +107,8 @@ it.live.each([
   "halt restart",
   "takeover restart",
   "takeover resend",
+  "halt stale",
+  "takeover stale",
   "takeover follow-up",
   "restart disabled",
   "stop retry",
@@ -120,6 +122,8 @@ it.live.each([
       scenario === "halt restart" ||
       scenario === "takeover restart" ||
       scenario === "takeover resend" ||
+      scenario === "halt stale" ||
+      scenario === "takeover stale" ||
       scenario === "restart disabled" ||
       scenario === "stop retry";
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
@@ -749,10 +753,15 @@ it.live.each([
         });
       });
       if (restarting) {
-        const halted = scenario === "halt restart";
-        const taken = scenario === "takeover restart" || scenario === "takeover resend";
+        const halted = scenario === "halt restart" || scenario === "halt stale";
+        const taken =
+          scenario === "takeover restart" ||
+          scenario === "takeover resend" ||
+          scenario === "takeover stale";
         const resend = scenario === "takeover resend";
+        const stale = scenario === "halt stale" || scenario === "takeover stale";
         const graceful =
+          stale ||
           scenario === "graceful restart" ||
           scenario === "halt restart" ||
           scenario === "takeover restart";
@@ -970,6 +979,79 @@ it.live.each([
           const release = halted
             ? control({ _tag: "resume", planVersion: 1 })
             : control({ _tag: "releaseControl", attempt });
+          if (stale) {
+            // The user redirects the held thread, so its cut turn is superseded.
+            const target = halted ? lead : child;
+            const source = target.runs[0]!;
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("redirect"),
+              threadId: target.thread.id,
+              messageId: MessageId.make("redirect"),
+              text: "Do it differently",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+            });
+            const redirect = (yield* orchestrator.getThreadProjection(target.thread.id)).runs.find(
+              (r) => r.userMessageId === "redirect",
+            )!;
+            assert.equal(redirect.status, "starting");
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  id: EventId.make("redirected"),
+                  threadId: target.thread.id,
+                  runId: redirect.id,
+                  occurredAt: redirect.requestedAt,
+                  payload: {
+                    ...redirect,
+                    status: "completed",
+                    startedAt: redirect.requestedAt,
+                    completedAt: redirect.requestedAt,
+                  },
+                },
+              ],
+            });
+            yield* release;
+            assert.deepEqual(
+              (yield* orchestrator.getThreadProjection(target.thread.id)).runs
+                .map((r) => [
+                  r.id === source.id
+                    ? "source"
+                    : r.restartContinuationOfRunId === source.id
+                      ? "continuation"
+                      : r.id === redirect.id
+                        ? "redirect"
+                        : r.id,
+                  r.status,
+                ])
+                .toSorted(),
+              [
+                ["continuation", "cancelled"],
+                ["redirect", "completed"],
+                ["source", "cancelled"],
+              ],
+            );
+            if (halted) {
+              // The worker was not redirected, so Resume continues its cut turn once.
+              const runs = (yield* orchestrator.getThreadProjection(childThreadId)).runs;
+              assert.deepEqual(
+                runs.map((r) => [r.restartContinuationOfRunId === first.id, r.status]),
+                [
+                  [false, "cancelled"],
+                  [true, "starting"],
+                ],
+              );
+            }
+            yield* execution.recover;
+            const after = yield* readAttempt(0);
+            assert.equal(after.attemptId, worker.attemptId);
+            assert.equal(after.status, halted ? "starting" : "completed");
+            return;
+          }
           yield* release;
           if (halted)
             assert.equal(
