@@ -15,6 +15,7 @@ import { loadDeviceId, loadOrCreateDeviceId } from "../../connection/backgroundA
 import { connectionAtomRuntime } from "../../connection/runtime.ts";
 import { m } from "../../i18n/messages.ts";
 import { onAppStateChange } from "../../platform/deviceSignals.ts";
+import { appUrlScheme } from "../../navigation/appLinks.ts";
 import { t3Platform } from "../../platform/native.ts";
 import { markStartupPhase } from "../../platform/startupTrace.ts";
 import { loadPreferences, readPreferences } from "../../state/preferences.ts";
@@ -127,10 +128,6 @@ function readPushToken(): Promise<string | null> {
 
 function isLiveActivitiesEnabled(): boolean {
   return liveActivitiesOverride ?? readPreferences().liveActivitiesEnabled !== false;
-}
-
-function appUrlScheme(bundleId: string): string {
-  return bundleId.endsWith(".dev") ? "t3nitro-dev" : "t3nitro";
 }
 
 /** Resolves false only when the relay rejected this registration. */
