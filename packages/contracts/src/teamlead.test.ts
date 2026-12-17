@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { TeamleadCommand, TeamleadHistoryPage, TeamleadPlan, TeamleadUpdate } from "./index.ts";
 
+const decodeCommand = Schema.decodeUnknownSync(TeamleadCommand);
 const encodeCommand = Schema.encodeSync(TeamleadCommand);
 const encodeHistoryPage = Schema.encodeSync(TeamleadHistoryPage);
 const decodeHistoryPage = Schema.decodeUnknownSync(TeamleadHistoryPage);
@@ -40,14 +41,24 @@ const command = { scope, commandId: "command", expectedRevision: 3 };
 
 describe("Teamlead supervision", () => {
   it("keeps start approval separate from exact landing authority and discards caller authority", () => {
-    const decode = Schema.decodeUnknownSync(TeamleadCommand);
     const start = {
       ...command,
       action: { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
     };
-    expect(decode({ ...start, actor: "human" })).toEqual(start);
+    const actor = { kind: "user", id: "principal" };
+    expect(decodeCommand({ ...start, actor })).toEqual(start);
+    const change = { _tag: "command", commandId: start.commandId, actor, action: start.action };
+    const entry = { revision: 4, at: "2026-12-16T00:00:00Z", change };
+    const page = { scope, entries: [entry], nextBeforeRevision: null };
+    expect(encodeHistoryPage(decodeHistoryPage(page))).toEqual(page);
+    expect(() =>
+      decodeHistoryPage({
+        ...page,
+        entries: [{ ...entry, change: { ...change, actor: undefined } }],
+      }),
+    ).toThrow();
     const landing = { ...command, action: { _tag: "authorizeLanding", target } };
-    expect(encodeCommand(decode(landing))).toEqual(landing);
+    expect(encodeCommand(decodeCommand(landing))).toEqual(landing);
     for (const invalid of [
       { ...start, expectedRevision: -1 },
       { ...start, commandId: " " },
@@ -65,7 +76,7 @@ describe("Teamlead supervision", () => {
         action: { ...landing.action, target: invalidTarget },
       })),
     ]) {
-      expect(() => decode(invalid)).toThrow();
+      expect(() => decodeCommand(invalid)).toThrow();
     }
   });
 
@@ -85,6 +96,16 @@ describe("Teamlead supervision", () => {
 
   it("retains prior attempts, child ownership and delegate metadata across history and reconnect", () => {
     const child = { environmentId: "remote", threadId: "worker" };
+    const question = { child, requestId: "request", runId: "run" };
+    const attemptRef = { planVersion: 1, taskId: task.taskId, attemptId: result.attemptId };
+    const reservation = {
+      ...command,
+      action: { _tag: "reserveQuestion", attempt: attemptRef, question },
+    };
+    expect(encodeCommand(decodeCommand(reservation))).toEqual(reservation);
+    expect(() =>
+      decodeCommand({ ...command, action: { _tag: "reserveQuestion", question } }),
+    ).toThrow();
     const attempt = {
       ...result,
       delegationId: "delegate-2",
@@ -97,7 +118,24 @@ describe("Teamlead supervision", () => {
       status: "completed",
       workState: "waiting_for_children",
       hasPendingChildRuns: true,
-      questions: [{ child, requestId: "request", runId: "run" }],
+      pendingApproval: { requestId: "permission", runId: "run", kind: "permission" },
+      questions: [
+        { ...question, ownership: "human-reserved", blocking: true, status: "pending" },
+        {
+          ...question,
+          requestId: "followup",
+          ownership: "lead-answerable",
+          blocking: false,
+          status: "pending",
+        },
+        {
+          ...question,
+          requestId: "prior",
+          ownership: "human-reserved",
+          blocking: true,
+          status: "resolved",
+        },
+      ],
       branchProvenance: "from parent HEAD",
       setup: { status: "not-configured", actionName: "setup", next: "Configure setup" },
     };
@@ -113,6 +151,7 @@ describe("Teamlead supervision", () => {
       status: "failed",
       workState: "result_available",
       hasPendingChildRuns: false,
+      pendingApproval: null,
       questions: [],
     };
     const page = {
@@ -148,6 +187,20 @@ describe("Teamlead supervision", () => {
     expect(() =>
       decodeUpdate({ ...snapshot, scope: { ...scope, environmentId: "other" } }),
     ).toThrow();
-    expect(encodeUpdate(decodeUpdate(snapshot))).toEqual(snapshot);
+    const withPayload = {
+      ...attempt,
+      pendingApproval: { ...attempt.pendingApproval, payload: "private" },
+    };
+    expect(
+      encodeUpdate(
+        decodeUpdate({
+          ...snapshot,
+          session: {
+            ...snapshot.session,
+            tasks: [{ ...snapshot.session.tasks[0], currentAttempt: withPayload }],
+          },
+        }),
+      ),
+    ).toEqual(snapshot);
   });
 });

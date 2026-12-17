@@ -18,6 +18,7 @@ import {
   OrchestratorMcpDelegatedTaskStatus,
   OrchestratorMcpTaskRole,
 } from "./orchestratorMcp.ts";
+import { OrchestrationV2Actor } from "./orchestrationV2.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 export const TeamleadScope = Schema.Struct({
@@ -106,10 +107,18 @@ export const TeamleadResultRef = Schema.Struct({
 export type TeamleadResultRef = typeof TeamleadResultRef.Type;
 
 const Child = Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId });
-export const TeamleadQuestion = Schema.Struct({
+export const TeamleadQuestionRef = Schema.Struct({
   child: Child,
   requestId: RuntimeRequestId,
   runId: RunId,
+});
+export type TeamleadQuestionRef = typeof TeamleadQuestionRef.Type;
+
+export const TeamleadQuestion = Schema.Struct({
+  ...TeamleadQuestionRef.fields,
+  ownership: Schema.Literals(["lead-answerable", "human-reserved"]),
+  blocking: Schema.Boolean,
+  status: Schema.Literals(["pending", "resolved"]),
 });
 export type TeamleadQuestion = typeof TeamleadQuestion.Type;
 
@@ -129,6 +138,7 @@ export const TeamleadAttempt = Schema.Struct({
   status: OrchestratorMcpDelegatedTaskStatus,
   workState: delegate.workState,
   hasPendingChildRuns: Schema.Boolean,
+  pendingApproval: delegate.pendingApproval,
   questions: Schema.Array(TeamleadQuestion).check(Schema.isMaxLength(100)),
 });
 export type TeamleadAttempt = typeof TeamleadAttempt.Type;
@@ -211,6 +221,10 @@ export const TeamleadCommand = Schema.Struct({
     Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
     Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
     Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
+    Schema.TaggedStruct("reserveQuestion", {
+      attempt: TeamleadAttemptRef,
+      question: TeamleadQuestionRef,
+    }),
     Schema.TaggedStruct("review", { review: TeamleadReview }),
     Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
     Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
@@ -234,11 +248,21 @@ export const TeamleadHistoryInput = Schema.Struct({
 });
 export type TeamleadHistoryInput = typeof TeamleadHistoryInput.Type;
 
+export const TeamleadActor = Schema.Struct({
+  kind: OrchestrationV2Actor,
+  id: TrimmedNonEmptyString,
+});
+export type TeamleadActor = typeof TeamleadActor.Type;
+
 export const TeamleadHistoryEntry = Schema.Struct({
   revision: PositiveInt,
   at: IsoDateTime,
   change: Schema.Union([
-    Schema.TaggedStruct("command", { commandId: CommandId, action: TeamleadCommand.fields.action }),
+    Schema.TaggedStruct("command", {
+      commandId: CommandId,
+      actor: TeamleadActor,
+      action: TeamleadCommand.fields.action,
+    }),
     Schema.TaggedStruct("attempt", { attempt: TeamleadAttempt }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
   ]),
