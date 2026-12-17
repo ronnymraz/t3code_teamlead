@@ -74,7 +74,10 @@ async function renderIcons(source: string, mark: string, androidOnly: boolean) {
   // The farthest tip must fit inside Android's 66dp safe circle on the 108dp canvas.
   const foreground = svg(`<g transform="translate(25.6 25.6) scale(.6)">${chevrons}</g>`);
   const adaptive = await png(foreground, 432);
-  const mono = await png(foreground.replaceAll("#C4C8EF", "#FFFFFF"), 432);
+  const mono = await png(
+    foreground.replace('stroke="#C4C8EF"', 'stroke="#FFFFFF" stroke-opacity=".58"'),
+    432,
+  );
   files.set(`${mobile}/android-icon-foreground.png`, adaptive);
   files.set(`${mobile}/android-icon-mark.png`, mono);
   files.set(
