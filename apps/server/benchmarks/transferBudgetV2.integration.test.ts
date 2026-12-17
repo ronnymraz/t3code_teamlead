@@ -738,9 +738,13 @@ it.live("reports V2 thread HTTP and WebSocket transfer budgets", () =>
     const fs = yield* FileSystem.FileSystem;
     const report = formatTransferBudgetReport(runs);
     const outputPaths = yield* Config.all({
-      report: Config.String("T3CODE_TRANSFER_BUDGET_REPORT_PATH").pipe(Config.withDefault("")),
-      result: Config.String("T3CODE_TRANSFER_BUDGET_RESULT_PATH").pipe(Config.withDefault("")),
-      scenarios: Config.String("T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH").pipe(
+      report: Config.String("TEAMLEAD_APP_TRANSFER_BUDGET_REPORT_PATH").pipe(
+        Config.withDefault(""),
+      ),
+      result: Config.String("TEAMLEAD_APP_TRANSFER_BUDGET_RESULT_PATH").pipe(
+        Config.withDefault(""),
+      ),
+      scenarios: Config.String("TEAMLEAD_APP_TRANSFER_BUDGET_SCENARIOS_PATH").pipe(
         Config.withDefault(""),
       ),
     });
