@@ -7,6 +7,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type RunAttemptId,
+  type RunId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -769,20 +770,49 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationSource =
-        continueAfterRestart && (trigger === "startup" || target !== undefined)
+      const continuationRun =
+        continueAfterRestart && trigger === "startup"
           ? restartContinuationRun(
               { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
               now,
             )
           : undefined;
+      // prepareForShutdown queues a continuation while sessions are live. The session release
+      // that follows it hides the run from restartContinuationRun, so read what was queued.
+      const preparedContinuations = new Set<RunId>();
+      if (target && continueAfterRestart) {
+        for (const run of runs) {
+          const prepared = yield* outbox.get(`effect:restart-continuation:${run.id}`).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "reconcile",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          );
+          if (
+            Option.isSome(prepared) &&
+            (prepared.value.status === "pending" || prepared.value.status === "running") &&
+            prepared.value.request.type === "provider-runtime.continue" &&
+            prepared.value.request.sourceRunId === run.id
+          )
+            preparedContinuations.add(run.id);
+        }
+      }
       const cutReviews = reviewer ? resentRuns : [];
       for (const run of [...runs, ...cutReviews]) {
         const resending = cutReviews.includes(run);
         // The ordinary continuation path expects a cancelled source and provider turn.
         // Without a continuation, keep TeamLead's interruption visible for manual retry.
         const lostStatus =
-          target && !resending && continuationSource?.id !== run.id ? "interrupted" : "cancelled";
+          target &&
+          !resending &&
+          continuationRun?.id !== run.id &&
+          !preparedContinuations.has(run.id)
+            ? "interrupted"
+            : "cancelled";
         if (!resending)
           events.push({
             id: yield* allocateEventId(),
@@ -1101,7 +1131,6 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun = trigger === "startup" ? continuationSource : undefined;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (

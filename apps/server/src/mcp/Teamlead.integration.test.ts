@@ -57,6 +57,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  type OrchestrationV2ProviderSession,
   OrchestratorMcpDelegateTaskInput,
   ProjectId,
   ProviderDriverKind,
@@ -65,6 +66,7 @@ import {
   ProviderTurnId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -100,7 +102,9 @@ it.live.each([
   "review restart",
   "review control",
   "worker restart",
+  "graceful restart",
   "halt restart",
+  "takeover restart",
   "takeover resend",
   "takeover follow-up",
   "restart disabled",
@@ -110,7 +114,9 @@ it.live.each([
   (scenario) => {
     const restarting =
       scenario === "worker restart" ||
+      scenario === "graceful restart" ||
       scenario === "halt restart" ||
+      scenario === "takeover restart" ||
       scenario === "takeover resend" ||
       scenario === "restart disabled";
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
@@ -737,8 +743,14 @@ it.live.each([
         });
       });
       if (restarting) {
-        const held = scenario === "halt restart";
+        const halted = scenario === "halt restart";
+        const taken = scenario === "takeover restart" || scenario === "takeover resend";
         const resend = scenario === "takeover resend";
+        const graceful =
+          scenario === "graceful restart" ||
+          scenario === "halt restart" ||
+          scenario === "takeover restart";
+        const continued = scenario !== "restart disabled";
         const attempt = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
         const control = Effect.fn("Story.controlRestart")(function* (
           action: TeamleadCommand["action"],
@@ -750,13 +762,21 @@ it.live.each([
             action,
           });
         });
-        if (held) yield* control({ _tag: "halt", planVersion: 1 });
-        if (resend) yield* control({ _tag: "takeControl", attempt });
+        if (halted) yield* control({ _tag: "halt", planVersion: 1 });
+        if (taken) yield* control({ _tag: "takeControl", attempt });
         const lead = yield* orchestrator.getThreadProjection(threadId);
         const sources = resend ? [lead] : [lead, child];
+        const live: Array<OrchestrationV2ProviderSession & { threadId: ThreadId }> = [];
         for (const source of sources) {
           const run = source.runs[0]!;
           const sessionId = ProviderSessionId.make("session-" + run.id);
+          const session = makeProviderSession(sessionId, run.requestedAt, {
+            driver,
+            providerInstanceId: instanceId,
+            cwd: source.thread.worktreePath ?? workspaceRoot,
+            model,
+          });
+          live.push({ ...session, threadId: run.threadId });
           yield* events.write({
             events: [
               {
@@ -764,12 +784,7 @@ it.live.each([
                 threadId: run.threadId,
                 id: EventId.make("session-" + run.id),
                 occurredAt: run.requestedAt,
-                payload: makeProviderSession(sessionId, run.requestedAt, {
-                  driver,
-                  providerInstanceId: instanceId,
-                  cwd: source.thread.worktreePath ?? workspaceRoot,
-                  model,
-                }),
+                payload: session,
               },
               {
                 type: "provider-thread.updated",
@@ -787,7 +802,7 @@ it.live.each([
           });
           yield* startTurn(run);
         }
-        if (held) {
+        if (scenario === "halt restart") {
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("later"),
@@ -799,32 +814,63 @@ it.live.each([
             creationSource: "web",
             dispatchMode: { type: "queue_after_active" },
           });
-          yield* recovery.prepareForShutdown;
-          yield* recovery.reconcile("shutdown");
         }
+        // The server shutdown finalizer: prepare continuations while sessions are live, release
+        // every session as stopped (ProviderSessionManager.shutdown), then reconcile.
+        const shutdown = Effect.gen(function* () {
+          yield* recovery.prepareForShutdown;
+          const now = yield* DateTime.now;
+          yield* events.write({
+            events: live.splice(0).map(({ threadId: sessionThreadId, ...session }) => ({
+              type: "provider-session.updated" as const,
+              threadId: sessionThreadId,
+              id: EventId.make("released-" + session.id),
+              occurredAt: now,
+              payload: { ...session, status: "stopped" as const, updatedAt: now, lastError: null },
+            })),
+          });
+          yield* recovery.reconcile("shutdown");
+        });
+        if (graceful) yield* shutdown;
         yield* recovery.reconcile("startup");
+        // A second restart before the continuation runs must not add work.
         if (scenario === "worker restart") yield* recovery.reconcile("startup");
+        if (scenario === "graceful restart") {
+          yield* shutdown;
+          yield* recovery.reconcile("startup");
+        }
         yield* execution.recover;
+        for (const source of sources) {
+          const run = source.runs[0]!;
+          // A source that continues ends cancelled like an ordinary thread's, or the continuation skips it.
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(run.threadId)).runs.find(
+              (r) => r.id === run.id,
+            )?.status,
+            run.threadId === childThreadId && resend
+              ? "queued"
+              : continued
+                ? "cancelled"
+                : "interrupted",
+          );
+        }
         const sql = yield* SqlClient.SqlClient;
         const starts = sql`SELECT 1 FROM orchestration_v2_effect_outbox
           WHERE thread_id = ${childThreadId} AND effect_type = 'provider-turn.start'
           AND status IN ('pending', 'running')`;
-        if (scenario === "restart disabled") {
+        if (!continued) {
           assert.isEmpty(
             yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_type='provider-runtime.continue'`,
           );
           assert.equal((yield* readAttempt(0)).status, "interrupted");
           yield* control({ _tag: "retry", attempt });
-          assert.notEqual((yield* readAttempt(0)).attemptId, worker.attemptId);
+          const retried = yield* readAttempt(0);
+          assert.notEqual(retried.attemptId, worker.attemptId);
+          assert.equal(retried.status, "starting");
+          assert.isNotNull(retried.child);
           return;
         }
-        if (resend) {
-          assert.equal(
-            (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]?.status,
-            "queued",
-          );
-          assert.isEmpty(yield* starts);
-        }
+        if (resend) assert.isEmpty(yield* starts);
         yield* service.workers.validate(owner, plan, "admit");
         for (const source of sources) {
           const run = source.runs[0]!;
@@ -841,22 +887,25 @@ it.live.each([
             (r) => r.restartContinuationOfRunId === run.id,
           );
           assert.lengthOf(continuations, 1);
-          assert.equal(continuations[0]?.status, held ? "queued" : "starting");
+          assert.equal(
+            continuations[0]?.status,
+            halted || (taken && run.threadId === childThreadId) ? "queued" : "starting",
+          );
           assert.equal(continuations[0]?.providerThreadId, run.providerThreadId);
           if (run.threadId === childThreadId)
             assert.equal(continuations[0]?.delegatedTaskId, worker.delegationId);
         }
-        if (held || resend) {
+        if (halted || taken) {
           yield* recovery.reconcile("startup");
           yield* orchestrator.recoverDelegatedTasks;
           yield* execution.recover;
           yield* orchestrator.resumeQueuedRuns;
           assert.isEmpty(yield* starts);
-          const release = resend
-            ? control({ _tag: "releaseControl", attempt })
-            : control({ _tag: "resume", planVersion: 1 });
+          const release = halted
+            ? control({ _tag: "resume", planVersion: 1 })
+            : control({ _tag: "releaseControl", attempt });
           yield* release;
-          if (held)
+          if (halted)
             assert.equal(
               (yield* orchestrator.getThreadProjection(threadId)).runs[1]?.status,
               "starting",
@@ -864,8 +913,9 @@ it.live.each([
         }
         const after = yield* orchestrator.getThreadProjection(childThreadId);
         assert.equal(after.thread.worktreePath, cwd);
-        if (held) assert.isTrue(after.runs.find((r) => r.userMessageId === "later")?.queueHeld);
-        assert.lengthOf(after.runs, resend ? 1 : held ? 3 : 2);
+        if (scenario === "halt restart")
+          assert.isTrue(after.runs.find((r) => r.userMessageId === "later")?.queueHeld);
+        assert.lengthOf(after.runs, resend ? 1 : scenario === "halt restart" ? 3 : 2);
         const started = after.runs.filter((r) => r.status === "starting");
         assert.lengthOf(started, 1);
         if (resend) assert.equal(started[0]?.id, first.id);
