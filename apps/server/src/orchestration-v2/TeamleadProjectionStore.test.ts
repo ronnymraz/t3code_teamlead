@@ -133,7 +133,7 @@ it.effect(
         yield* sql`INSERT INTO orchestration_v2_projection_subagents
         (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json, completion_delivery_state)
         VALUES ('legacy','lead','parent','codex','child','app_owned','completed','2026-12-16T00:00:00Z','{}','delivered')`;
-        yield* runMigrations();
+        yield* runMigrations({ toMigrationInclusive: 151 });
         const store = yield* Store.TeamleadProjectionStore;
         assert.isNull(yield* store.getSession(scope));
         assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);
@@ -155,6 +155,24 @@ it.effect(
           { ...command(4, { _tag: "reserveQuestion", attempt: ref, question }), scope: blocked },
           actor,
         );
+        // Simulate a session committed before the control fields existed.
+        yield* sql`UPDATE teamlead_sessions SET state_json=json_remove(state_json,'$.halted')`;
+        assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 152 }), [
+          [152, "TeamleadControl"],
+        ]);
+        assert.deepEqual(
+          yield* sql`SELECT DISTINCT halted, user_controlled FROM teamlead_sessions
+            JOIN teamlead_attempts USING(environment_id, lead_id, plan_version)`,
+          [{ halted: 0, user_controlled: 0 }],
+        );
+        const decision = { taskId: ref.taskId, summary: "Keep the change", rationale: "Verified" };
+        for (const [revision, action] of [
+          [5, { _tag: "decide", decision }],
+          [6, { _tag: "takeControl", attempt: ref }],
+          [7, { _tag: "halt", planVersion: 1 }],
+        ] as const) {
+          yield* store.commitCommand({ ...command(revision, action), scope: blocked }, actor);
+        }
         yield* sql`INSERT INTO orchestration_events
           (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
           VALUES ('event','thread','lead',1,'thread.created','2026-12-16T00:00:00Z','user','{}','{}',2)`;
@@ -179,6 +197,27 @@ it.effect(
         assert.deepStrictEqual(
           restored._tag === "snapshot" && restored.session?.tasks[0]?.currentAttempt?.questions,
           [{ ...question, ownership: "human-reserved" }],
+        );
+        assert.isTrue(restored._tag === "snapshot" && restored.session?.halted);
+        assert.equal((yield* store.getAttempt(blocked, ref))?.control, "user");
+        const page = yield* store.history({ scope: blocked, limit: 3 });
+        assert.deepStrictEqual(
+          page.entries.map(({ change }) => change._tag === "command" && change.action._tag),
+          ["halt", "takeControl", "decide"],
+        );
+        const decision = page.entries[2]?.change;
+        assert.deepStrictEqual(decision?._tag === "command" && decision.action, {
+          _tag: "decide",
+          decision: { taskId: ref.taskId, summary: "Keep the change", rationale: "Verified" },
+        });
+        yield* store.commitCommand(
+          { ...command(8, { _tag: "releaseControl", attempt: ref }), scope: blocked },
+          actor,
+        );
+        assert.isTrue((yield* store.getSession(blocked))?.halted);
+        assert.equal(
+          (yield* store.getAttempt(blocked, ref))?.questions[0]?.ownership,
+          "human-reserved",
         );
         assert.deepStrictEqual((yield* store.getSession(scope))?.tasks[0]?.currentAttempt, queued);
         assert.deepStrictEqual(yield* store.getPlan({ scope, planVersion: 1 }), plan);

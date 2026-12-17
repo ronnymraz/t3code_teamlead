@@ -1,3 +1,5 @@
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { teamleadControlTarget } from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
@@ -469,6 +471,7 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
+    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1117,6 +1120,49 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      // A hold can land after the outbox committed a start or while its session opens.
+      // Put the same unstarted run back under queue control before releasing the dispatch lock.
+      const target = teamleadControlTarget(projection.thread);
+      const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
+        !target
+          ? effect
+          : dispatch.withLock(
+              threadId,
+              Effect.gen(function* () {
+                const control = yield* projectionStore.getTeamleadControl(
+                  target.leadId,
+                  target.workerId,
+                );
+                if (!control.holds(message.id, message)) return yield* effect;
+                yield* eventSink.writeIfRunCurrent({
+                  threadId,
+                  runId,
+                  activeAttemptId: attempt.id,
+                  expectedStatus: "starting",
+                  events: [
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId }),
+                      type: "run.updated",
+                      threadId,
+                      runId,
+                      nodeId: rootNode.id,
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: yield* DateTime.now,
+                      payload: { ...run, status: "queued", queuePosition: 1 },
+                    },
+                  ],
+                });
+              }),
+            );
+      const reviewer = isReviewer(threadId);
+      const authorized = yield* unlessHeld(
+        reviewer
+          ? projectionStore
+              .reviewerAuthorized(projection.thread, run, providerThread.driver)
+              .pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(true),
+      );
+      if (authorized === undefined) return;
       if (
         activeSideChatHandoffs.length > 0 &&
         run.freshContext === true &&
@@ -1309,16 +1355,13 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const reviewer = isReviewer(projection.thread.id);
       if (
         reviewer &&
         (run.ordinal !== 1 ||
           !run.outputSchema ||
           projection.thread.runtimeMode !== "approval-required" ||
           (providerThread.driver !== "codex" && providerThread.driver !== "claudeAgent") ||
-          !(yield* projectionStore
-            .reviewerAuthorized(projection.thread, run, providerThread.driver)
-            .pipe(Effect.orElseSucceed(() => false))))
+          !authorized)
       ) {
         yield* settleStartFailure({
           signal: "reviewer-identity",
@@ -3093,14 +3136,16 @@ export const layer: Layer.Layer<
           }
         }
       }
-      const runningWrite = yield* eventSink.writeIfRunCurrent({
-        threadId: projection.thread.id,
-        runId: run.id,
-        activeAttemptId: attempt.id,
-        expectedStatus: "starting",
-        events,
-      });
-      if (!runningWrite.committed) {
+      const runningWrite = yield* unlessHeld(
+        eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          events,
+        }),
+      );
+      if (!runningWrite?.committed) {
         return;
       }
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.
@@ -3628,4 +3673,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(ThreadCommandExecutor.layer));

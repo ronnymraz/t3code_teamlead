@@ -18,6 +18,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as WorkflowAgentThreads from "../workflows/WorkflowAgentThreads.ts";
 import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
 import { WorkflowForge, unavailable as unavailableForge } from "../workflows/WorkflowForge.ts";
+import { reservedWorker } from "./TeamleadExecution.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -4235,14 +4236,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["startup"] as const)(
-    "sends a delegated task's prompt again after a %s cut it before the provider accepted it",
-    (trigger) =>
+  it.effect.each(["ordinary", "supervised"] as const)(
+    "applies the %s delegate restart policy before the provider accepted its prompt",
+    (kind) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const parentThreadId = ThreadId.make(`delegate-resend-${trigger}`);
+        const parentThreadId = ThreadId.make(`delegate-resend-${kind}`);
         yield* orchestrator.dispatch({
           type: "thread.create",
           createdBy: "user",
@@ -4251,6 +4252,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId: parentThreadId,
           projectId: ProjectId.make(`${parentThreadId}:project`),
           title: "Delegating parent",
+          ...(kind === "supervised" ? { teamleadRole: "lead" as const } : {}),
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -4272,7 +4274,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
         yield* orchestrator.dispatch({
           type: "delegated_task.request",
-          commandId: CommandId.make(`${parentThreadId}:delegate`),
+          commandId: CommandId.make(
+            kind === "supervised" ? "teamlead:restart" : `${parentThreadId}:delegate`,
+          ),
+          ...(kind === "supervised" ? { [reservedWorker]: true } : {}),
           parentThreadId,
           parentRunId: parentRun.id,
           parentNodeId: parentRun.rootNodeId!,
@@ -4337,7 +4342,20 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             [{ type: "provider-turn.start", runId: run.id }],
           );
         });
-        yield* recovery.reconcile(trigger);
+        yield* recovery.reconcile("startup");
+        if (kind === "supervised") {
+          yield* recovery.reconcile("startup");
+          yield* orchestrator.recoverDelegatedTasks;
+          const child = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            child.runs.map((row) => row.status),
+            ["interrupted"],
+          );
+          assert.isEmpty(
+            yield* outbox.listByCommandId(CommandId.make(`command:restart-resend:${run.id}`)),
+          );
+          return;
+        }
         yield* expectResent;
         // The server stops again before the worker sent the prompt.
         yield* TestClock.adjust("1 second");

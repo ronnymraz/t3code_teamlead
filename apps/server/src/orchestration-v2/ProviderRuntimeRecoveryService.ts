@@ -517,9 +517,27 @@ export const make = Effect.gen(function* () {
           });
           continue;
         }
-        resentRuns.push(
-          run.status === "running" ? { ...run, status: "starting", startedAt: null } : run,
-        );
+        const restart =
+          run.status === "running" ? { ...run, status: "starting" as const, startedAt: null } : run;
+        const { lineage, forkedFrom } = projection.thread;
+        if (reviewer && lineage.parentThreadId && forkedFrom?.type === "node") {
+          const control = yield* projections.getTeamleadControl(lineage.parentThreadId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          );
+          if (control.halted || control.controlled.has(forkedFrom.nodeId)) {
+            // Preserve the original read-only assignment without issuing a start until release.
+            resentRuns.push({ ...restart, status: "queued", queuePosition: 1 });
+            continue;
+          }
+        }
+        resentRuns.push(restart);
         resends.push({
           id: `effect:restart-resend:${run.id}:${commandId}`,
           commandId: resendCommandId,
@@ -615,11 +633,33 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
+      const leadWakes = new Set(
+        projection.thread.teamleadRole === "lead"
+          ? queuedMessages
+              .filter(
+                (message) =>
+                  message.delegatedCompletion ||
+                  message.notification?.source.kind === "delegated_task",
+              )
+              .map((message) => message.id)
+          : [],
+      );
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
+        // Supervision gates these unstarted runs at dequeue. An ordinary recovery
+        // hold would survive release, leaving a verified worker or a lead wake stranded.
+        if (
+          run.status === "queued" &&
+          ((isReservedChild(projection.thread.id) &&
+            run.ordinal === 1 &&
+            run.workspacePreparation?.type === "worktree" &&
+            run.workspacePreparation.verifyBaseCommit) ||
+            leadWakes.has(run.userMessageId))
+        )
+          continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
@@ -722,9 +762,14 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      const interruptedStatus =
+        isReservedChild(projection.thread.id) || projection.thread.teamleadRole === "lead"
+          ? "interrupted"
+          : "cancelled";
       const cutReviews = reviewer ? resentRuns : [];
       for (const run of [...runs, ...cutReviews]) {
         const resending = cutReviews.includes(run);
+        const lostStatus = resending ? "cancelled" : interruptedStatus;
         if (!resending)
           events.push({
             id: yield* allocateEventId(),
@@ -733,7 +778,7 @@ export const make = Effect.gen(function* () {
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+            payload: { ...run, status: lostStatus, queuePosition: null, completedAt: now },
           });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -749,7 +794,7 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: now },
+            payload: { ...attempt, status: lostStatus, completedAt: now },
           });
         }
         for (const node of projection.nodes.filter(
@@ -770,7 +815,7 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
+            payload: { ...node, status: lostStatus, completedAt: now },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -789,7 +834,7 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: now },
+            payload: { ...providerTurn, status: lostStatus, completedAt: now },
           });
         }
         for (const message of projection.messages.filter(

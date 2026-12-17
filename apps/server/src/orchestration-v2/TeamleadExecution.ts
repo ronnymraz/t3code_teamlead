@@ -5,6 +5,7 @@ import * as NodeUtil from "node:util";
 import {
   CommandId,
   type EnvironmentId,
+  type OrchestrationV2AppThread,
   type ThreadId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -31,13 +32,16 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Schema from "effect/Schema";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   active,
   accepted,
+  controlError,
   occupied,
   reviewing,
   reviewBlockReason,
   reviewTarget,
+  userControlled,
 } from "./TeamleadProjection.ts";
 import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 
@@ -58,6 +62,7 @@ const boundary = <A>(
 
 export interface Workers {
   readonly environmentId: EnvironmentId;
+  readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadPlan,
@@ -111,6 +116,15 @@ const reservedChildPrefix = IdAllocator.derive.delegatedTaskThread({
 });
 export const isReservedChild = (threadId: ThreadId) => threadId.startsWith(reservedChildPrefix);
 
+export function teamleadControlTarget(thread: OrchestrationV2AppThread) {
+  if (isReservedChild(thread.id) && thread.lineage.parentThreadId)
+    return {
+      leadId: thread.lineage.parentThreadId,
+      workerId: thread.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : undefined,
+    };
+  if (thread.teamleadRole === "lead") return { leadId: thread.id };
+}
+
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(
   "t3/teamlead/answeringLead",
   {
@@ -127,6 +141,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const digest = yield* Digest.Digest;
   const workers = yield* WorkerRuntime;
+  const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const lock = yield* KeyedLock.make<ThreadId>();
   const owners = new Map<ThreadId, TeamleadScope>();
   const serverScope = yield* Effect.scope;
@@ -140,6 +155,7 @@ const make = Effect.gen(function* () {
     const session = yield* store.getSession(scope);
     if (
       !session ||
+      session.halted ||
       session.planVersion !== plan.version ||
       session.startApproval?.planVersion !== plan.version ||
       session.startApproval.confirmedBaseSha !== plan.baseSha
@@ -155,6 +171,8 @@ const make = Effect.gen(function* () {
         !task.dependsOn.every((id) => {
           const dependency = byId.get(id);
           return (
+            dependency &&
+            !userControlled(dependency) &&
             accepted(dependency) &&
             NodeUtil.isDeepStrictEqual(dependency?.acceptedResult, verified?.get(id))
           );
@@ -178,6 +196,7 @@ const make = Effect.gen(function* () {
         childRunId: null,
         providerInstanceId: task.worker.providerInstanceId,
         model: task.worker.model,
+        control: "lead",
         status: "queued",
         workState: "working",
         hasPendingChildRuns: false,
@@ -220,11 +239,12 @@ const make = Effect.gen(function* () {
       return next.resultSha;
     if (NodeUtil.isDeepStrictEqual(next, attempt)) return next.resultSha;
     const latest = yield* store.getSession(scope);
+    const prior = latest?.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt;
     if (
       !latest ||
       latest.planVersion !== plan.version ||
-      latest.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt?.attemptId !==
-        attempt.attemptId
+      prior?.attemptId !== attempt.attemptId ||
+      prior.control !== attempt.control
     )
       return;
     yield* store.recordAttempt(scope, latest.revision, next);
@@ -248,6 +268,8 @@ const make = Effect.gen(function* () {
       const spec = plan.tasks.find((t) => t.taskId === row.taskId);
       if (!gate || !implementation || spec?.worker.role !== "implementation") continue;
       if (deferred.has(row.taskId)) continue;
+      const stopping = gate.status === "revoked" || gate.status === "blocked";
+      if (!stopping && (initial.halted || userControlled(row))) continue;
       if (gate.status === "settled" || gate.status === "waived") {
         if (changedChild && implementation.child?.threadId === changedChild)
           yield* refreshResult(scope, plan, spec, implementation);
@@ -261,15 +283,21 @@ const make = Effect.gen(function* () {
         implementation.child?.threadId !== changedChild
       )
         continue;
-      const stopping = gate.status === "revoked" || gate.status === "blocked";
       if (stopping && !reviewing(row)) continue;
       if (!stopping && (active(implementation) || implementation.status !== "completed")) continue;
       const save = Effect.fn("TeamleadExecution.saveReview")(function* (next: TeamleadReviewGate) {
         const current = yield* store.getSession(scope);
         const task = current?.tasks.find((t) => t.taskId === row.taskId);
         if (!current || task?.currentAttempt?.attemptId !== implementation.attemptId) return;
+        if (!stopping && (current.halted || userControlled(task))) return;
+        if (stopping && task.reviewGate?.reviewer?.control && next.reviewer)
+          next = {
+            ...next,
+            reviewer: { ...next.reviewer, control: task.reviewGate.reviewer.control },
+          };
         const revision = yield* store.recordGate(scope, current.revision, row.taskId, next);
         if (revision !== current.revision) advanced = true;
+        return true;
       });
       const retry = (error: TeamleadError) => {
         if (exhausted || (error.code === "forbidden" && error.reviewReason !== "provider"))
@@ -285,6 +313,7 @@ const make = Effect.gen(function* () {
       const attempt = latest?.currentAttempt;
       if (!current || attempt?.attemptId !== implementation.attemptId || !latest?.reviewGate)
         continue;
+      if (!stopping && (current.halted || userControlled(latest))) continue;
       if (attempt.child && !stopping) owners.set(attempt.child.threadId, scope);
       if (!NodeUtil.isDeepStrictEqual(gate, latest.reviewGate)) {
         advanced = true;
@@ -332,6 +361,7 @@ const make = Effect.gen(function* () {
         childRunId: null,
         providerInstanceId: gate.policy.providerInstanceId,
         model: gate.policy.model,
+        control: "lead",
         status: "queued",
         workState: "working",
         hasPendingChildRuns: false,
@@ -339,7 +369,7 @@ const make = Effect.gen(function* () {
         questions: [],
       };
       const running = { ...gate, target, reviewer, status: "running" as const };
-      if (!gate.reviewer) yield* save(running);
+      if (!gate.reviewer && !(yield* save(running))) continue;
       const child = IdAllocator.derive.delegatedTaskThread({ commandId });
       owners.set(child, scope);
       const canLaunch = boundary(
@@ -347,7 +377,9 @@ const make = Effect.gen(function* () {
           Effect.map((session) => {
             const task = session?.tasks.find((t) => t.taskId === row.taskId);
             return (
+              !session?.halted &&
               task?.reviewGate?.status === "running" &&
+              !userControlled(task) &&
               task.reviewGate.reviewer?.attemptId === id &&
               !!task.currentAttempt &&
               NodeUtil.isDeepStrictEqual(reviewTarget(task.currentAttempt), target)
@@ -468,9 +500,11 @@ const make = Effect.gen(function* () {
       dependencies?: TeamleadTaskSpec["dependsOn"],
     ) {
       const current = yield* store.getSession(scope);
+      if (current?.halted) return;
       for (const task of current?.tasks ?? []) {
         if (
           !task.currentAttempt ||
+          userControlled(task) ||
           unavailable.has(task.taskId) ||
           (dependencies
             ? !dependencies.includes(task.taskId)
@@ -541,15 +575,26 @@ const make = Effect.gen(function* () {
         commandId: workerCommandId(attempt.attemptId),
       });
       owners.set(childId, scope);
+      const permission = sql<{ cancel_requested: number; held: number }>`
+        SELECT a.cancel_requested, s.halted OR a.user_controlled AS held
+        FROM teamlead_attempts a JOIN teamlead_sessions s USING(environment_id, lead_id)
+        WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId}
+          AND a.attempt_id=${attempt.attemptId} AND s.plan_version=a.plan_version
+          AND a.active=1 AND a.is_current=1`.pipe(Effect.map((rows) => rows[0]));
       const canLaunch = boundary(
-        sql`SELECT 1 FROM teamlead_attempts WHERE environment_id=${scope.environmentId}
-          AND lead_id=${scope.leadThreadId} AND attempt_id=${attempt.attemptId}
-          AND active=1 AND is_current=1 AND cancel_requested=0`.pipe(
-          Effect.map((rows) => rows.length > 0),
-        ),
+        permission.pipe(Effect.map((row) => !!row && !row.cancel_requested && !row.held)),
       );
-      let cancelled = !(yield* canLaunch);
-      if (!cancelled && !attempt.actualBaseSha && task.dependsOn.length) {
+      const state = yield* permission;
+      if (!state) continue;
+      let cancelled = !!state.cancel_requested;
+      if (!cancelled && state.held && !attempt.child) {
+        // Dispatch can commit before the worker's identity reaches the TeamLead projection.
+        const child = yield* sql`SELECT 1 FROM orchestration_v2_projection_subagents
+          WHERE thread_id=${scope.leadThreadId} AND subagent_id=${attempt.delegationId}
+            AND child_thread_id=${childId} AND origin='app_owned'`;
+        if (!child.length) continue;
+      }
+      if (!cancelled && !state.held && !attempt.actualBaseSha && task.dependsOn.length) {
         yield* refreshSignoffs(task.dependsOn);
         if (task.dependsOn.some((id) => unavailable.has(id))) continue;
         const latest = yield* store.getSession(scope);
@@ -588,12 +633,17 @@ const make = Effect.gen(function* () {
           const latest = yield* store.getSession(scope);
           const prior = latest?.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt;
           if (!latest || !prior || prior.attemptId !== attempt.attemptId || !active(prior)) return;
-          if (!cancelled && !active(next) && !(yield* canLaunch)) {
-            seen.delete(attempt.attemptId);
-            return;
+          if (!cancelled && !active(next)) {
+            const latestPermission = yield* permission;
+            if (latestPermission?.cancel_requested) {
+              seen.delete(attempt.attemptId);
+              return;
+            }
+            if (!next.child && latestPermission?.held) return;
           }
           yield* store.recordAttempt(scope, latest.revision, {
             ...next,
+            ...(prior.control && { control: prior.control }),
             questions: next.questions.map((q) => ({
               ...q,
               ownership:
@@ -662,6 +712,10 @@ const make = Effect.gen(function* () {
               ? human || lead
               : human &&
                 [
+                  "takeControl",
+                  "releaseControl",
+                  "halt",
+                  "resume",
                   "approveAndStart",
                   "acceptWithoutReview",
                   "attachReviewer",
@@ -675,6 +729,10 @@ const make = Effect.gen(function* () {
                 ].includes(action._tag);
       if (scope.environmentId !== workers.environmentId || !allowed)
         return yield* denied("This actor cannot perform that TeamLead action.");
+      const releases =
+        action._tag === "resume" ||
+        action._tag === "releaseControl" ||
+        action._tag === "releaseQuestion";
       const schedules =
         action._tag === "approveAndStart" ||
         action._tag === "retry" ||
@@ -690,12 +748,16 @@ const make = Effect.gen(function* () {
       }
       const session = yield* store.getSession(scope);
       if ((session?.revision ?? 0) !== input.expectedRevision) {
+        const raced = yield* store.getReceipt(input, actor);
+        if (raced) return raced;
         return yield* new TeamleadError({
           code: "stale-revision",
           message: "Refresh the TeamLead plan.",
           currentRevision: session?.revision ?? 0,
         });
       }
+      const blocked = controlError(session, action, actor);
+      if (blocked) return yield* blocked;
       if (action._tag === "checkLanding")
         return yield* landing.request(input, actor, action.target);
       if (action._tag === "authorizeLanding")
@@ -781,7 +843,7 @@ const make = Effect.gen(function* () {
             ? "accept"
             : undefined,
         );
-      const commit = sql.withTransaction(
+      let commit = sql.withTransaction(
         Effect.gen(function* () {
           if (action._tag === "reserveQuestion" || action._tag === "releaseQuestion") {
             const q = action.question;
@@ -796,6 +858,26 @@ const make = Effect.gen(function* () {
           return accepted;
         }),
       );
+      // The orchestrator takes the parent before the child. Control changes use the
+      // same locks so a wake or a prepared run cannot pass a check and then race a hold.
+      if (
+        action._tag === "halt" ||
+        action._tag === "resume" ||
+        action._tag === "takeControl" ||
+        action._tag === "releaseControl"
+      ) {
+        for (const task of session?.tasks ?? []) {
+          if ("attempt" in action && action.attempt.taskId !== task.taskId) continue;
+          for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer]) {
+            if (!attempt) continue;
+            const id = IdAllocator.derive.delegatedTaskThread({
+              commandId: workerCommandId(attempt.attemptId),
+            });
+            commit = dispatch.withLock(id, commit);
+          }
+        }
+      }
+      commit = dispatch.withLock(scope.leadThreadId, commit);
       const changesAssignment =
         action._tag === "acceptWithoutReview" ||
         action._tag === "revokeReviewer" ||
@@ -809,7 +891,31 @@ const make = Effect.gen(function* () {
           if (task.currentAttempt?.child) owners.delete(task.currentAttempt.child.threadId);
         }
       }
-      if (schedules) yield* reconcile(scope).pipe(Effect.ignore);
+      if (schedules || action._tag === "resume" || action._tag === "releaseControl")
+        yield* reconcile(scope).pipe(Effect.ignore);
+      if (releases) {
+        const latest = yield* store.getSession(scope);
+        if (latest && !latest.halted) {
+          for (const task of latest.tasks) {
+            if (
+              action._tag === "releaseQuestion" ||
+              (action._tag === "releaseControl" && action.attempt.taskId !== task.taskId)
+            )
+              continue;
+            const reviewer =
+              task.reviewGate?.status === "running" ? task.reviewGate.reviewer : undefined;
+            for (const attempt of [task.currentAttempt, reviewer]) {
+              if (attempt?.child && active(attempt) && attempt.control !== "user")
+                yield* workers
+                  .resumeQueue(attempt.child.threadId)
+                  .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+            }
+          }
+          yield* workers
+            .resumeQueue(scope.leadThreadId)
+            .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+        }
+      }
       return receipt;
     },
     (effect) => boundary(effect),
@@ -838,4 +944,6 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(TeamleadExecution, make).pipe(Layer.provide(Landing.layer));
+export const layer = Layer.effect(TeamleadExecution, make).pipe(
+  Layer.provide([Landing.layer, ThreadCommandExecutor.layer]),
+);

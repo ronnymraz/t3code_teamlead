@@ -7,6 +7,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { ChildProcessSpawner } from "effect/process";
 import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import * as Queue from "effect/Queue";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
@@ -19,11 +20,13 @@ import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as Exit from "effect/Exit";
 import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
+import * as QuestionReactor from "../orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as TeamleadRpc from "../orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionWorker.ts";
 import { ProviderRuntimeRecoveryService } from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
+import { OrchestrationEffectWorkerV2 } from "../orchestration-v2/EffectWorker.ts";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -45,6 +48,7 @@ import {
   TurnItemId,
   RuntimeRequestId,
   type TeamleadUpdate,
+  type TeamleadCommand,
   TeamleadAttemptId,
   TeamleadPlan,
   type TeamleadLandingTarget,
@@ -92,6 +96,7 @@ it.live.each([
   "review large diff",
   "review admission",
   "review restart",
+  "review control",
   "landing",
 ] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
@@ -494,7 +499,7 @@ it.live.each([
         const interrupted = WorkerRuntime.of({
           ...service.workers,
           environmentId: owner.environmentId,
-          reconcile: (scope, approved, task, attempt, canLaunch) =>
+          reconcile: (scope, approved, task, attempt, canLaunch, cancelRequested) =>
             Effect.gen(function* () {
               let checks = 0;
               const next = yield* service.workers.reconcile(
@@ -503,8 +508,30 @@ it.live.each([
                 task,
                 attempt,
                 canLaunch.pipe(
-                  Effect.map((ok) => ok && (task.taskId !== "preparing" || ++checks === 1)),
+                  Effect.tap(() =>
+                    Effect.gen(function* () {
+                      // Take over between the preparation permission read and the workspace release.
+                      checks++;
+                      if (task.taskId !== "sibling" || checks !== 2) return;
+                      const { taskId, attemptId, planVersion } = attempt;
+                      yield* execution.command(
+                        {
+                          ...approval,
+                          commandId: CommandId.make("take-preparing"),
+                          expectedRevision: (yield* store.getSession(owner).pipe(Effect.orDie))!
+                            .revision,
+                          action: {
+                            _tag: "takeControl",
+                            attempt: { taskId, attemptId, planVersion },
+                          },
+                        },
+                        { kind: "user", id: "human" },
+                      );
+                    }),
+                  ),
+                  Effect.map((ok) => ok && (task.taskId !== "preparing" || checks === 1)),
                 ),
+                cancelRequested,
               );
               if (task.taskId === "task") {
                 const current = (yield* store.getSession(owner).pipe(Effect.orDie))!;
@@ -566,6 +593,27 @@ it.live.each([
         assert.equal(
           (yield* store.getSession(owner))!.tasks[3]!.currentAttempt!.status,
           "cancelled",
+        );
+        const sibling = active.find((row) => row.attempt.taskId === "sibling")!.attempt;
+        assert.equal(sibling.control, "user");
+        const id = sibling.child!.threadId;
+        const queued = (yield* preparedChild(id)).runs[0]!;
+        assert.equal(queued.status, "queued");
+        yield* orchestrator.resumeQueuedRuns;
+        assert.equal((yield* orchestrator.getThreadProjection(id)).runs[0]?.status, "queued");
+        const { taskId, attemptId, planVersion } = sibling;
+        yield* execution.command(
+          {
+            ...approval,
+            commandId: CommandId.make("release-prepared"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: { _tag: "releaseControl", attempt: { taskId, attemptId, planVersion } },
+          },
+          human,
+        );
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(id)).runs.map((run) => [run.id, run.status]),
+          [[queued.id, "starting"]],
         );
         yield* execution.recover;
         assert.equal(
@@ -696,6 +744,17 @@ it.live.each([
           assert.isNull(finished.review);
           const result = { ...ref, resultSha: yield* head(cwd) };
           const humanAction = rpc("administrative-bootstrap");
+          const control = Effect.fn("Story.controlReview")(function* (
+            action: TeamleadCommand["action"],
+          ) {
+            const expectedRevision = (yield* session).revision;
+            return yield* humanAction({
+              scope: owner,
+              commandId: CommandId.make(action._tag + "-" + expectedRevision),
+              expectedRevision,
+              action,
+            });
+          });
           yield* humanAction({
             ...approval,
             commandId: CommandId.make("review-before-attachment"),
@@ -739,6 +798,39 @@ it.live.each([
               },
             });
           });
+          const recovery = yield* ProviderRuntimeRecoveryService;
+          const startTurn = Effect.fn("Story.startTurn")(function* (run: typeof first) {
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  id: EventId.make("running-" + run.id),
+                  threadId: run.threadId,
+                  runId: run.id,
+                  occurredAt: run.requestedAt,
+                  payload: { ...run, status: "running", startedAt: run.requestedAt },
+                },
+                {
+                  type: "provider-turn.updated",
+                  id: EventId.make("cut-" + run.id),
+                  threadId: run.threadId,
+                  occurredAt: run.requestedAt,
+                  payload: {
+                    id: ProviderTurnId.make("cut-" + run.id),
+                    providerThreadId: run.providerThreadId!,
+                    nodeId: run.rootNodeId!,
+                    runAttemptId: run.activeAttemptId,
+                    nativeTurnRef: null,
+                    ordinal: 1,
+                    status: "running",
+                    startedAt: run.requestedAt,
+                    completedAt: null,
+                    model: run.modelSelection.model,
+                  },
+                },
+              ],
+            });
+          });
           if (scenario === "cross-provider") {
             for (const id of [same.instanceId, alias.instanceId]) {
               yield* attach(id).pipe(Effect.flip);
@@ -748,7 +840,22 @@ it.live.each([
           if (scenario === "review moved HEAD")
             yield* run("commit", "--allow-empty", "-m", "advance lead");
           assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
+          if (scenario === "review control") {
+            yield* startTurn((yield* orchestrator.getThreadProjection(threadId)).runs[0]!);
+            yield* control({ _tag: "halt", planVersion: 1 });
+          }
           yield* attach(reviewer.instanceId);
+          if (scenario === "review control") {
+            yield* recovery.reconcile("startup");
+            yield* execution.recover;
+            const pending = (yield* session).tasks[0]!.reviewGate!;
+            assert.equal(pending.status, "pending");
+            assert.isUndefined(pending.reviewer);
+            const lead = yield* orchestrator.getThreadProjection(threadId);
+            assert.lengthOf(lead.subagents, 1);
+            assert.equal(lead.runs[0]?.status, "interrupted");
+            yield* control({ _tag: "resume", planVersion: 1 });
+          }
           const attached = (yield* session).tasks[0]!;
           assert.deepEqual(attached.currentAttempt, finished.currentAttempt);
           assert.equal(attached.rejectionCount, 1);
@@ -785,54 +892,41 @@ it.live.each([
             assert.include(prompt, "inspect");
             assert.isBelow(prompt.length, 96 * 1024);
           }
-          if (scenario === "review restart") {
-            yield* events.write({
-              events: [
-                {
-                  type: "run.updated",
-                  id: EventId.make("running-review"),
-                  threadId: reviewId,
-                  runId: reviewRun.id,
-                  occurredAt: reviewRun.requestedAt,
-                  payload: { ...reviewRun, status: "running", startedAt: reviewRun.requestedAt },
-                },
-                {
-                  type: "provider-turn.updated",
-                  id: EventId.make("cut-review"),
-                  threadId: reviewId,
-                  occurredAt: reviewRun.requestedAt,
-                  payload: {
-                    id: ProviderTurnId.make("cut-review"),
-                    providerThreadId: reviewRun.providerThreadId!,
-                    nodeId: reviewRun.rootNodeId!,
-                    runAttemptId: reviewRun.activeAttemptId,
-                    nativeTurnRef: null,
-                    ordinal: 1,
-                    status: "running",
-                    startedAt: reviewRun.requestedAt,
-                    completedAt: null,
-                    model: reviewer.model,
-                  },
-                },
-              ],
-            });
-            const recovery = yield* ProviderRuntimeRecoveryService;
+          if (scenario === "review restart" || scenario === "review control") {
+            yield* startTurn(reviewRun);
             const sql = yield* SqlClient.SqlClient;
+            const held = scenario === "review control";
+            const reviewerRef = { ...ref, attemptId: gate!.reviewer!.attemptId };
+            if (held) {
+              yield* control({ _tag: "halt", planVersion: 1 });
+              assert.isFalse(
+                yield* projection.reviewerAuthorized(
+                  reviewChild.thread,
+                  reviewRun,
+                  reviewer.driver,
+                ),
+              );
+              yield* control({ _tag: "takeControl", attempt: reviewerRef });
+            }
             for (const trigger of ["shutdown", "startup", "startup"] as const) {
               yield* recovery.reconcile(trigger);
               yield* execution.recover;
+              yield* orchestrator.resumeQueuedRuns;
               const restarted = yield* orchestrator.getThreadProjection(reviewId);
               assert.lengthOf(restarted.runs, 1);
               assert.equal(restarted.runs[0]!.id, reviewRun.id);
-              assert.equal(restarted.runs[0]!.status, "starting");
+              assert.equal(restarted.runs[0]!.status, held ? "queued" : "starting");
               assert.equal(restarted.providerTurns[0]?.status, "cancelled");
               const effects =
                 yield* sql`SELECT command_id, status FROM orchestration_v2_effect_outbox
                 WHERE thread_id = ${reviewId} AND effect_type = 'provider-turn.start'
                 AND status IN ('pending', 'running')`;
-              assert.deepEqual(effects, [
-                { command_id: "command:restart-resend:" + reviewRun.id, status: "pending" },
-              ]);
+              assert.deepEqual(
+                effects,
+                held
+                  ? []
+                  : [{ command_id: "command:restart-resend:" + reviewRun.id, status: "pending" }],
+              );
               assert.equal(restarted.runs[0]!.activeAttemptId, reviewRun.activeAttemptId);
               assert.equal(
                 (yield* session).tasks[0]?.reviewGate?.reviewer?.attemptId,
@@ -840,6 +934,38 @@ it.live.each([
               );
               assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
             }
+            if (held) {
+              yield* control({ _tag: "resume", planVersion: 1 });
+            } else {
+              // The resend was already committed, but the provider has not received it.
+              yield* control({ _tag: "takeControl", attempt: reviewerRef });
+              yield* (yield* OrchestrationEffectWorkerV2).drain();
+            }
+            const task = (yield* session).tasks[0]!;
+            assert.equal(task.reviewGate?.reviewer?.control, "user");
+            assert.deepEqual(task.currentAttempt, finished.currentAttempt);
+            assert.isFalse(
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+            );
+            assert.equal(
+              (yield* orchestrator.getThreadProjection(reviewId)).runs[0]?.status,
+              "queued",
+            );
+            yield* control({ _tag: "releaseControl", attempt: reviewerRef });
+            yield* execution.recover;
+            assert.deepEqual(
+              (yield* orchestrator.getThreadProjection(reviewId)).runs.map((r) => [r.id, r.status]),
+              [[reviewRun.id, "starting"]],
+            );
+            assert.isTrue(
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+            );
+            assert.lengthOf(
+              yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
+                WHERE thread_id = ${reviewId} AND effect_type = 'provider-turn.start'
+                AND status IN ('pending', 'running')`,
+              1,
+            );
           }
           const submit = (json: string) =>
             server.callTool({ name: "t3_submit_output", arguments: { json } }).pipe(
@@ -897,7 +1023,7 @@ it.live.each([
                   nodeId: submitted.rootNodeId!,
                   runAttemptId: submitted.activeAttemptId,
                   nativeTurnRef: null,
-                  ordinal: scenario === "review restart" ? 2 : 1,
+                  ordinal: scenario === "review restart" || scenario === "review control" ? 2 : 1,
                   status: "completed",
                   startedAt: submitted.requestedAt,
                   completedAt: submitted.requestedAt,
@@ -2011,6 +2137,58 @@ it.live.each([
           },
           human,
         );
+        const control = Effect.fn("Story.controlWorker")(function* (
+          tag: "takeControl" | "releaseControl" | "halt" | "resume",
+        ) {
+          return yield* execution.command(
+            {
+              ...reserve,
+              commandId: CommandId.make(tag),
+              expectedRevision: (yield* store.getSession(owner))!.revision,
+              action:
+                tag === "halt" || tag === "resume"
+                  ? { _tag: tag, planVersion: 1 }
+                  : { _tag: tag, attempt },
+            },
+            human,
+          );
+        });
+        yield* control("takeControl");
+        assert.isTrue((yield* answer).isError);
+        assert.equal((yield* readAttempt(0)).questions[0]?.ownership, "lead-answerable");
+        const ask = yield* events
+          .stream({
+            threadId: childThreadId,
+            afterSequence: 0,
+            eventType: "runtime-request.updated",
+          })
+          .pipe(
+            Stream.filter(({ event }) => event.id === "ask"),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+        const wake = QuestionReactor.DelegatedTaskQuestionReactor.pipe(
+          Effect.flatMap((reactor) => reactor.handle(ask.event)),
+          Effect.provide(QuestionReactor.layer),
+        );
+        yield* wake;
+        const runs = orchestrator
+          .getThreadProjection(threadId)
+          .pipe(Effect.map((projection) => projection.runs));
+        const queued = (yield* runs).at(-1)!;
+        assert.equal(queued.status, "queued");
+        yield* control("halt");
+        yield* control("releaseControl");
+        yield* orchestrator.resumeQueuedRuns;
+        assert.equal((yield* runs).at(-1)?.status, "queued");
+        assert.isTrue((yield* answer).isError);
+        yield* control("resume");
+        yield* wake;
+        assert.deepEqual(
+          (yield* runs).map((run) => run.status),
+          ["completed", "starting"],
+        );
+        assert.equal((yield* runs).at(-1)?.id, queued.id);
         const revision = (yield* store.getSession(owner))!.revision;
         const projections = yield* ProjectionStore.ProjectionStoreV2;
         const lead = (yield* orchestrator.getThreadProjection(threadId)).thread;

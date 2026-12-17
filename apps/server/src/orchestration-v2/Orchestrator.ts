@@ -1,5 +1,10 @@
 import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
-import { answeringLead, isReservedChild, reservedWorker } from "./TeamleadExecution.ts";
+import {
+  answeringLead,
+  isReservedChild,
+  reservedWorker,
+  teamleadControlTarget,
+} from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -498,6 +503,7 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface OrchestratorV2Shape {
+  readonly resumeTeamleadQueue: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
@@ -1196,9 +1202,11 @@ function worktreeSetupPending(
 
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  held?: (run: OrchestrationV2Run) => boolean,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).find(
-    (run) => run.queueHeld !== true && !pullRequestWatchWakeAwaitsRead(projection, run),
+    (run) =>
+      run.queueHeld !== true && !held?.(run) && !pullRequestWatchWakeAwaitsRead(projection, run),
   );
 }
 
@@ -2816,6 +2824,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  const teamleadHold = (thread: OrchestrationV2AppThread) => {
+    const target = teamleadControlTarget(thread);
+    if (!target) return Effect.undefined;
+    return projectionStore
+      .getTeamleadControl(target.leadId, target.workerId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: target.leadId, cause }),
+        ),
+      );
+  };
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -2849,11 +2869,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (yield* cancelStaleQuestionWakes(projection)) {
         projection = yield* readCommandProjection(threadId, recentRuns);
       }
+      const hold = yield* teamleadHold(projection.thread);
+      const held = (run: OrchestrationV2Run) => {
+        if (!hold) return false;
+        const message = projection.messages.find((m) => m.id === run.userMessageId);
+        return !message || hold.holds(message.id, message);
+      };
       let storedQueuedRun =
         options?.queuedRunId === undefined
-          ? nextQueuedRun(projection)
+          ? nextQueuedRun(projection, held)
           : projection.runs.find(
-              (run) => run.id === options.queuedRunId && run.status === "queued",
+              (run) => run.id === options.queuedRunId && run.status === "queued" && !held(run),
             );
       while (
         storedQueuedRun !== undefined &&
@@ -2863,7 +2889,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
         );
         projection = yield* readCommandProjection(threadId, recentRuns);
-        storedQueuedRun = nextQueuedRun(projection);
+        storedQueuedRun = nextQueuedRun(projection, held);
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -8523,6 +8549,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     // Ordinary steers follow their target. A delegated wake belongs to the task that
     // spawned the work, which delegatedTaskRuns traces through its delivery message.
+    const control = yield* teamleadHold(projection.thread);
     const taskSourceRunId =
       command.restartContinuationOfRunId ??
       (command.delegatedCompletion === undefined ? command.steerFollowUpOfRunId : undefined);
@@ -8532,7 +8559,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? command.senderThreadId === command.threadId && isActiveRun(run)
           : run.id === taskSourceRunId,
       )?.delegatedTaskId ??
-      ((answeringWorkerQuestion || command.restartContinuationOfRunId !== undefined) &&
+      ((answeringWorkerQuestion ||
+        (control?.heldWorker && command.createdBy === "user" && !command.scheduledTaskId) ||
+        command.restartContinuationOfRunId !== undefined) &&
       isReservedChild(command.threadId) &&
       projection.thread.forkedFrom?.type === "node"
         ? projection.thread.forkedFrom.nodeId
@@ -8930,6 +8959,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         dispatchMode = { type: "queue_after_active" };
       }
     }
+    const held = control?.holds(command.messageId, { ...command, delegatedCompletion });
+    if (held) dispatchMode = { type: "queue_after_active" };
     // Deliver background results to a running goal under the thread lock so it
     // can act on them before it ends. Never interrupt or restart a turn for one.
     const noticeKind = command.notification?.source.kind;
@@ -8939,6 +8970,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (command.notification?.source.kind === "monitor" &&
           command.notification.source.pullRequest !== undefined));
     if (
+      !held &&
       !freshContext &&
       // A steer follow-up was declined by the active turn; steering it again loses it.
       command.steerFollowUpOfRunId === undefined &&
@@ -9150,7 +9182,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.steerFollowUpOfRunId === undefined
         ? undefined
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource;
+    const queueBehindRun =
+      activeRun ??
+      worktreeMissingRun ??
+      steerFollowUpSource ??
+      (held ? (latestRun ?? undefined) : undefined);
+    if (held && !queueBehindRun)
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "TeamLead dispatch is suspended.",
+      });
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
@@ -11221,7 +11263,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         parentRun === undefined ||
         !(
-          (reserved && parentRun.status === "completed") ||
+          // A restart interrupts the lead, but its approved reservations survive. Stop still wins below.
+          (reserved && (parentRun.status === "completed" || parentRun.status === "interrupted")) ||
           isActiveRun(parentRun) ||
           (yield* backgroundSubagentOutlivesRun(parentRun))
         )
@@ -13745,7 +13788,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       queuedMessage.delegatedCompletion !== undefined ||
-      queuedMessage.notification !== undefined
+      queuedMessage.notification !== undefined ||
+      (yield* teamleadHold(projection.thread))?.holds(queuedMessage.id, queuedMessage)
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -14261,7 +14305,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       queuedMessage.delegatedCompletion !== undefined ||
-      queuedMessage.notification !== undefined
+      queuedMessage.notification !== undefined ||
+      (yield* teamleadHold(projection.thread))?.holds(queuedMessage.id, queuedMessage)
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -14608,6 +14653,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
         },
       });
+      // A hold can arrive during checkout. Keep the verified workspace and queue the original run.
+      const held =
+        isReservedChild(command.threadId) &&
+        (yield* teamleadHold(projection.thread))?.holds(state.run.userMessageId, {
+          createdBy: "agent",
+        });
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
@@ -14615,8 +14666,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: held
+          ? { ...state.run, status: "queued", queuePosition: 1 }
+          : { ...state.run, status: "starting" },
       });
+      if (held) return;
       yield* Ref.update(effects, (existing) => [
         ...existing,
         {
@@ -18972,6 +19026,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
 
+    if (command.type === "delegated_task.request" && reservedWorker in command) {
+      const threadId = command.parentThreadId;
+      const control = yield* projectionStore
+        .getTeamleadControl(threadId)
+        .pipe(mapDispatchError(command));
+      if (control.halted || control.controlled.has(idAllocator.derive.delegatedTaskNode(command))) {
+        // No receipt: release must be able to dispatch this exact reservation.
+        return {
+          sequence: yield* eventSink.latestSequence({ threadId }).pipe(mapDispatchError(command)),
+          storedEvents: [],
+        };
+      }
+    }
+
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
     if (limit !== undefined) {
@@ -20083,6 +20151,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
   return OrchestratorV2.of({
+    resumeTeamleadQueue: Effect.fn("OrchestratorV2.resumeTeamleadQueue")(function* (threadId) {
+      yield* threadDispatch
+        .withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true }))
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,

@@ -2793,10 +2793,11 @@ const make = Effect.gen(function* () {
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
     plan: TeamleadPlan,
-    reviewOnly = false,
+    { reviewOnly, reserved }: { reviewOnly: boolean; reserved: boolean },
   ) {
     const parent = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
-      latestRunLimit: 1,
+      runStatuses: [],
+      includeLatestExecutedRun: true,
     }).pipe(Effect.mapError(workerFailure));
     const run = parent.runs[0];
     if (
@@ -2805,7 +2806,8 @@ const make = Effect.gen(function* () {
       parent.thread.archivedAt !== null ||
       parent.thread.interactionMode === "plan" ||
       !run?.rootNodeId ||
-      !["running", "waiting", "completed", "starting"].includes(run.status)
+      (!["running", "waiting", "completed", "starting"].includes(run.status) &&
+        !(reserved && run.status === "interrupted"))
     ) {
       return yield* TeamleadExecution.denied(
         "An available TeamLead thread in default mode is required.",
@@ -2908,7 +2910,10 @@ const make = Effect.gen(function* () {
       return;
     }
     const attachment = typeof review === "object" ? review : undefined;
-    const { parent, cwd } = yield* leadCheckout(scope, plan, !!attachment);
+    const { parent, cwd } = yield* leadCheckout(scope, plan, {
+      reviewOnly: !!attachment,
+      reserved: false,
+    });
     const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
     for (const task of attachment ? [attachment.task] : plan.tasks) {
       if (!attachment) yield* workerTarget(parent, cwd, providers, task);
@@ -2985,7 +2990,10 @@ const make = Effect.gen(function* () {
           message: "Reserved delegation is missing.",
         });
       }
-      const checkout = yield* leadCheckout(scope, plan, !!review).pipe(Effect.result);
+      const checkout = yield* leadCheckout(scope, plan, {
+        reviewOnly: !!review,
+        reserved: true,
+      }).pipe(Effect.result);
       if (checkout._tag === "Failure") {
         if (review)
           return yield* new TeamleadError({
@@ -3082,8 +3090,7 @@ const make = Effect.gen(function* () {
           completionWake: "always",
         } as const;
       }).pipe(Effect.result);
-      if (!(yield* canLaunch))
-        return { ...attempt, status: "cancelled", workState: "result_available" };
+      if (!(yield* canLaunch)) return attempt;
       if (prepared._tag === "Failure") {
         if (review) return yield* prepared.failure;
         return { ...attempt, status: "failed", workState: "result_available" };
@@ -3093,6 +3100,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.tapError(Effect.logWarning), Effect.result);
       delegated = yield* lookup;
       if (!delegated) {
+        if (result._tag === "Success" && !result.success.storedEvents.length) return attempt;
         if (result._tag === "Failure") {
           if (review)
             return yield* new TeamleadError({
@@ -3353,7 +3361,14 @@ const make = Effect.gen(function* () {
   });
 
   return OrchestratorMcpService.of({
-    workers: { validate, reconcile },
+    workers: {
+      validate,
+      reconcile,
+      resumeQueue: (threadId) =>
+        threadManagement
+          .resumeTeamleadQueue(threadId)
+          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
+    },
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -4185,6 +4200,8 @@ const make = Effect.gen(function* () {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
       const current = yield* readTask(scope, input.taskId);
       const childThreadId = current.childThreadId;
+      if (childThreadId && TeamleadExecution.isReservedChild(childThreadId))
+        return yield* failure("invalid_request", "Only the user can cancel a supervised worker.");
       if (childThreadId === null) {
         // The task runs in a linked environment: its thread there is stopped through the link.
         const subagents = yield* loadTasks(scope.thread.threadId, [input.taskId]);
@@ -4996,6 +5013,11 @@ const make = Effect.gen(function* () {
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       const key = yield* requestKey(input.clientRequestId);
+      if (TeamleadExecution.isReservedChild(input.threadId))
+        return yield* failure(
+          "invalid_request",
+          "Only the user can interrupt a supervised worker.",
+        );
       // A peer from before `stop` drops it when decoding, so it interrupts
       // the run instead, as this call did then.
       if (input.stop === true) {

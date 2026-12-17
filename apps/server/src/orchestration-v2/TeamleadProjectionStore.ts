@@ -370,7 +370,7 @@ const make = Effect.gen(function* () {
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
     const plan = action._tag === "propose" ? action.plan : yield* requirePlan(previous);
-    const session = projectCommand(previous, command, plan);
+    const session = projectCommand(previous, command, plan, actor);
     if (isTeamleadError(session)) return yield* session;
     switch (action._tag) {
       case "propose": {
@@ -389,12 +389,14 @@ const make = Effect.gen(function* () {
       case "cancel":
         yield* sql`UPDATE teamlead_attempts SET cancel_requested=1 WHERE ${owned(scope)} AND attempt_id=${action.attempt.attemptId}`;
         break;
+      case "takeControl":
+      case "releaseControl":
       case "reserveQuestion":
       case "releaseQuestion": {
         const attempt = session.tasks.find(
           (t) => t.taskId === action.attempt.taskId,
         )?.currentAttempt;
-        if (attempt) yield* updateAttempt(scope, attempt);
+        if (attempt?.attemptId === action.attempt.attemptId) yield* updateAttempt(scope, attempt);
         break;
       }
     }

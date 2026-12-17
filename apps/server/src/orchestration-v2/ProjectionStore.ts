@@ -713,6 +713,31 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+function teamleadControl(
+  halted: boolean,
+  controlled: ReadonlySet<NodeId>,
+  reserved: ReadonlySet<MessageId>,
+  workerId?: NodeId,
+) {
+  const heldWorker = workerId !== undefined && controlled.has(workerId);
+  const holds = (
+    messageId: MessageId,
+    message: Pick<
+      OrchestrationV2ConversationMessage,
+      "createdBy" | "notification" | "delegatedCompletion" | "scheduledTaskId"
+    >,
+  ) => {
+    if (message.createdBy === "user" && !message.scheduledTaskId) return false;
+    if (halted || heldWorker || reserved.has(messageId)) return true;
+    const source = message.notification?.source;
+    const tasks =
+      message.delegatedCompletion?.taskIds ??
+      (source?.kind === "delegated_task" ? source.taskIds : []);
+    return tasks.some((id) => controlled.has(id));
+  };
+  return { halted, controlled, heldWorker, holds };
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -1106,6 +1131,10 @@ export interface ProjectionStoreV2Shape {
     },
     ProjectionStoreV2Error
   >;
+  readonly getTeamleadControl: (
+    leadId: ThreadId,
+    workerId?: NodeId,
+  ) => Effect.Effect<ReturnType<typeof teamleadControl>, ProjectionStoreV2Error>;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -7888,6 +7917,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
           AND a.plan_version=s.plan_version AND a.is_current=1 AND a.active=0
         WHERE s.lead_id=${parent}
+          AND s.halted=0 AND a.user_controlled=0
+          AND json_extract(t.value, '$.reviewGate.reviewer.control') IS NOT 'user'
           AND json_extract(t.value, '$.reviewGate.status')='running'
           AND json_extract(t.value, '$.reviewGate.reviewer.delegationId')=${thread.forkedFrom.nodeId}
           AND json_extract(t.value, '$.reviewGate.target.resultSha')=${preparation.baseRef}
@@ -8762,6 +8793,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           }),
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
+
+    const getTeamleadControl: ProjectionStoreV2Shape["getTeamleadControl"] = (leadId, workerId) =>
+      sql<{
+        halted: number;
+        user_controlled: number;
+        delegation_id: NodeId;
+        reserved: string | null;
+      }>`
+        SELECT s.halted, a.user_controlled, a.delegation_id, json_extract(q.value,'$.requestId') AS reserved
+        FROM teamlead_sessions s
+        LEFT JOIN teamlead_attempts a ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
+          AND s.plan_version=a.plan_version AND a.is_current=1
+        LEFT JOIN json_each(a.attempt_json,'$.questions') q ON json_extract(q.value,'$.ownership')='human-reserved'
+          AND json_extract(q.value,'$.status')='pending'
+        WHERE s.lead_id=${leadId}
+        UNION ALL
+        SELECT s.halted, 1, json_extract(t.value, '$.reviewGate.reviewer.delegationId'), NULL
+        FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+        JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
+          AND a.plan_version=s.plan_version AND a.is_current=1
+          AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
+        WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL
+          AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`.pipe(
+        Effect.map((rows) =>
+          teamleadControl(
+            rows.some((row) => row.halted === 1),
+            new Set(rows.flatMap((row) => (row.user_controlled ? [row.delegation_id] : []))),
+            new Set(
+              rows.flatMap((row) =>
+                row.reserved
+                  ? [MessageId.make(`message:delegated-task-question:${leadId}:${row.reserved}`)]
+                  : [],
+              ),
+            ),
+            workerId,
+          ),
+        ),
+        Effect.mapError(controlReadError(leadId)),
+      );
 
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
@@ -13224,6 +13294,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRunMessage: readOnReader(getRunMessage),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
+      getTeamleadControl: readOnReader(getTeamleadControl),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeRequests: readOnReader(getPendingNativeRequests),

@@ -1135,8 +1135,12 @@ const layerBase: Layer.Layer<
                 ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id AND s.plan_version=a.plan_version
               JOIN orchestration_v2_projection_runtime_requests r ON r.thread_id=a.child_thread_id
               JOIN orchestration_v2_projection_nodes n ON n.node_id=r.node_id AND n.thread_id=r.thread_id
+              JOIN orchestration_v2_projection_runs run ON run.thread_id=n.thread_id AND run.run_id=n.run_id
               JOIN json_each(a.attempt_json,'$.questions') q
               WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId} AND a.child_thread_id=${input.threadId} AND a.is_current=1
+                AND s.halted=0 AND a.user_controlled=0
+                AND run.status NOT IN ('failed','cancelled','interrupted','rolled_back')
+                AND json_extract(a.attempt_json,'$.status') NOT IN ('failed','cancelled','interrupted')
                 AND a.cancel_requested=0 AND a.active=1 AND a.child_environment_id=a.environment_id
                 AND r.runtime_request_id=${requestId} AND r.kind='user_input' AND r.status='pending'
                 AND json_extract(q.value,'$.requestId')=r.runtime_request_id
