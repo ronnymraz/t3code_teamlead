@@ -27,7 +27,7 @@ enum WidgetAppGroup {
   static var urlScheme: String {
     (Bundle.main.object(forInfoDictionaryKey: "APP_URL_SCHEME") as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
-      .nilIfEmpty ?? "teamlead-app"
+      .nilIfEmpty ?? "teamlead-nitro"
   }
 
   static func readJSON<T: Decodable>(_ type: T.Type, forKind kind: String) -> T? {

@@ -375,7 +375,7 @@ internal object T3AndroidAppShortcutsStore {
           ?: return@mapNotNull null
         launchIntent.action = Intent.ACTION_VIEW
         val cleanHref = if (item.href.startsWith("/")) item.href else "/${item.href}"
-        val scheme = if (appContext.packageName.endsWith(".dev")) "teamlead-app-dev" else "teamlead-app"
+        val scheme = if (appContext.packageName.endsWith(".dev")) "teamlead-nitro-dev" else "teamlead-nitro"
         launchIntent.data = Uri.parse("$scheme:/$cleanHref")
         launchIntent.putExtra(EXTRA_SHORTCUT_HREF, cleanHref)
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)

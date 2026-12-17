@@ -2,7 +2,7 @@ import Foundation
 
 /// Hands an intent to the app's JS runtime and waits for its answer.
 ///
-/// Intents never go through the public URL scheme: any web page can open `teamlead-app://`, and these
+/// Intents never go through the public URL scheme: any web page can open `teamlead-nitro://`, and these
 /// send prompts and run tasks. The app installs `handler` at launch; extensions leave it nil.
 nonisolated enum T3IntentDispatch {
   nonisolated(unsafe) static var handler: (@Sendable (String) async throws -> String)?

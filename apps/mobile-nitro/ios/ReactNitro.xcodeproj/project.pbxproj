@@ -359,7 +359,7 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				APP_DISPLAY_NAME = "TeamLead Dev";
 				APP_GROUP_ID = group.io.arcantus.teamlead.nitro.dev;
-				APP_URL_SCHEME = "teamlead-app-dev";
+				APP_URL_SCHEME = "teamlead-nitro-dev";
 				PRODUCT_BUNDLE_IDENTIFIER = io.arcantus.teamlead.nitro.dev;
 				MARKETING_VERSION = 1.0.0;
 				CURRENT_PROJECT_VERSION = 47;
@@ -395,7 +395,7 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				APP_DISPLAY_NAME = TeamLead;
 				APP_GROUP_ID = group.io.arcantus.teamlead.nitro;
-				APP_URL_SCHEME = "teamlead-app";
+				APP_URL_SCHEME = "teamlead-nitro";
 				PRODUCT_BUNDLE_IDENTIFIER = io.arcantus.teamlead.nitro;
 				MARKETING_VERSION = 1.0.0;
 				CURRENT_PROJECT_VERSION = 47;
@@ -427,7 +427,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				APP_DISPLAY_NAME = "TeamLead Dev Widgets";
 				APP_GROUP_ID = group.io.arcantus.teamlead.nitro.dev;
-				APP_URL_SCHEME = "teamlead-app-dev";
+				APP_URL_SCHEME = "teamlead-nitro-dev";
 				CODE_SIGN_ENTITLEMENTS = ReactNitroWidgets/ReactNitroWidgets.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 47;
@@ -455,7 +455,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				APP_DISPLAY_NAME = "TeamLead Widgets";
 				APP_GROUP_ID = group.io.arcantus.teamlead.nitro;
-				APP_URL_SCHEME = "teamlead-app";
+				APP_URL_SCHEME = "teamlead-nitro";
 				CODE_SIGN_ENTITLEMENTS = ReactNitroWidgets/ReactNitroWidgets.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 47;
@@ -483,7 +483,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				APP_DISPLAY_NAME = "TeamLead Dev";
 				APP_GROUP_ID = group.io.arcantus.teamlead.nitro.dev;
-				APP_URL_SCHEME = "teamlead-app-dev";
+				APP_URL_SCHEME = "teamlead-nitro-dev";
 				CODE_SIGN_ENTITLEMENTS = ReactNitroShare/ReactNitroShare.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 47;
@@ -511,7 +511,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				APP_DISPLAY_NAME = TeamLead;
 				APP_GROUP_ID = group.io.arcantus.teamlead.nitro;
-				APP_URL_SCHEME = "teamlead-app";
+				APP_URL_SCHEME = "teamlead-nitro";
 				CODE_SIGN_ENTITLEMENTS = ReactNitroShare/ReactNitroShare.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 47;

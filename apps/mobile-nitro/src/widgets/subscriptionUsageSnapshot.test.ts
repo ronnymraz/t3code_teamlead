@@ -62,7 +62,7 @@ describe("subscriptionUsageSnapshot", () => {
           }),
         ],
       ]) as never,
-      "teamlead-app://settings/usage?tab=limits",
+      "teamlead-nitro://settings/usage?tab=limits",
     );
 
     expect(snapshot.providers).toHaveLength(1);

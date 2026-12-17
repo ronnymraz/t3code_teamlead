@@ -118,11 +118,11 @@ export type SettingsLinkScreen =
     };
 
 export function appUrlScheme(bundleId: string): string {
-  return bundleId.endsWith(".dev") ? "teamlead-app-dev" : "teamlead-app";
+  return bundleId.endsWith(".dev") ? "teamlead-nitro-dev" : "teamlead-nitro";
 }
 
 /** TeamLead custom schemes and hosted universal links. */
-const APP_SCHEME = /^teamlead-app(?:-dev|-preview)?:\/*/i;
+const APP_SCHEME = /^teamlead-(?:nitro(?:-dev)?|app(?:-dev|-preview)?):\/*/i;
 const HOSTED_UNIVERSAL_LINK = /^https:\/\/app\.t3\.codes(?:\/|$|\?|#)/i;
 const IGNORED_LIFECYCLE_LINK =
   /:\/\/(?:expo-development-client|expo-sharing|incoming-share)(?:\/|$|\?|#)/i;
@@ -184,7 +184,7 @@ function withHost<A extends object>(link: A, host: string | null): A & { readonl
 }
 
 /**
- * The screen `href` opens: a `teamlead-app://` or `https://app.t3.codes/...` URL, or an
+ * The screen `href` opens: a `teamlead-nitro://` or `https://app.t3.codes/...` URL, or an
  * app path such as a notification's `/threads/<environmentId>/<threadId>`. `null` for unsupported URLs.
  */
 export function parseAppLink(href: string): AppLink | null {

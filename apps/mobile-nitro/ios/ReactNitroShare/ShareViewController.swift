@@ -73,7 +73,7 @@ final class ShareViewController: UIViewController {
   private func openHostApp() {
     let rawScheme = (Bundle.main.object(forInfoDictionaryKey: "APP_URL_SCHEME") as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let scheme = (rawScheme?.isEmpty == false) ? rawScheme! : "teamlead-app"
+    let scheme = (rawScheme?.isEmpty == false) ? rawScheme! : "teamlead-nitro"
     guard let url = URL(string: "\(scheme)://incoming-share") else { return }
 
     // Extension-safe host app launch via responder chain selector lookup (APPLICATION_EXTENSION_API_ONLY = YES).

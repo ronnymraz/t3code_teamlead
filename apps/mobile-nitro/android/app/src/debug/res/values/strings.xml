@@ -1,4 +1,4 @@
 <resources>
   <string name="app_name">TeamLead Dev</string>
-  <string name="app_scheme" translatable="false">teamlead-app-dev</string>
+  <string name="app_scheme" translatable="false">teamlead-nitro-dev</string>
 </resources>
