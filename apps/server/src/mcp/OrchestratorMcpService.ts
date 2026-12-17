@@ -13,7 +13,6 @@ import {
   reviewMinimum,
   independenceAllows,
   type TeamleadModelChoice,
-  type ProviderInstanceId,
   teamleadModelAllowed,
   type TeamleadReviewTarget,
   type TeamleadScope,
@@ -2983,50 +2982,52 @@ const make = Effect.gen(function* () {
       if (!independenceAllows(minimum, level)) return yield* unsuitable();
       return;
     }
-    const drivers = new Map<ProviderInstanceId, ProviderDriverKind>();
+    const drivers = new Map(providers.map(({ instanceId, driver }) => [instanceId, driver]));
+    const independent = (worker: TeamleadModelChoice, reviewer: TeamleadModelChoice) => {
+      const workerDriver = drivers.get(worker.providerInstanceId);
+      const reviewerDriver = drivers.get(reviewer.providerInstanceId);
+      return (
+        workerDriver !== undefined &&
+        reviewerDriver !== undefined &&
+        independenceAllows(
+          minimum,
+          teamleadIndependence(
+            { driver: workerDriver, model: worker.model },
+            { driver: reviewerDriver, model: reviewer.model },
+          ),
+        )
+      );
+    };
+    const workers: TeamleadModelChoice[] = [];
+    const reviewers: TeamleadModelChoice[] = [];
     const resolve = Effect.fn("Teamlead.resolveChoice")(function* (
       choice: TeamleadModelChoice,
       reviewer: boolean,
     ) {
-      const { driver } = yield* workerTarget(parent, cwd, providers, choice, reviewer);
-      drivers.set(choice.providerInstanceId, driver);
+      const resolved = reviewer ? reviewers : workers;
+      if (teamleadModelAllowed(resolved, choice)) return;
+      yield* workerTarget(parent, cwd, providers, choice, reviewer);
+      resolved.push(choice);
     });
-    const independent = (worker: TeamleadModelChoice, reviewer: TeamleadModelChoice) =>
-      independenceAllows(
-        minimum,
-        teamleadIndependence(
-          { driver: drivers.get(worker.providerInstanceId)!, model: worker.model },
-          { driver: drivers.get(reviewer.providerInstanceId)!, model: reviewer.model },
-        ),
-      );
     const limits = review === "admit" ? plan.limits : undefined;
-    if (limits && !prior) {
-      for (const pair of limits.workers) yield* resolve(pair, false);
-      for (const pair of limits.reviewers) yield* resolve(pair, true);
-      if (
-        limits.requireReview &&
-        limits.workers.some((worker) => !limits.reviewers.some((pair) => independent(worker, pair)))
-      )
-        return yield* unsuitable();
-    }
-    if (limits && prior) {
-      for (const pair of limits.workers)
-        if (
-          !teamleadModelAllowed(
-            prior.plan.limits?.workers ?? prior.plan.tasks.map((t) => t.worker),
-            pair,
-          )
-        )
-          yield* resolve(pair, false);
+    if (limits) {
+      const oldWorkers =
+        prior?.plan.limits?.workers ?? prior?.plan.tasks.map((task) => task.worker) ?? [];
+      const oldReviewers =
+        prior?.plan.limits?.reviewers ??
+        prior?.plan.tasks.flatMap((task) => (task.reviewer ? [task.reviewer] : [])) ??
+        [];
       for (const pair of limits.reviewers)
+        if (!teamleadModelAllowed(oldReviewers, pair)) yield* resolve(pair, true);
+      for (const pair of limits.workers) {
+        if (teamleadModelAllowed(oldWorkers, pair)) continue;
+        yield* resolve(pair, false);
         if (
-          !teamleadModelAllowed(
-            prior.plan.limits?.reviewers ??
-              prior.plan.tasks.flatMap((t) => (t.reviewer ? [t.reviewer] : [])),
-            pair,
-          )
+          limits.requireReview &&
+          !limits.reviewers.some((reviewer) => independent(pair, reviewer))
         )
-          yield* resolve(pair, true);
+          return yield* unsuitable();
+      }
     }
     const previous = new Map(prior?.plan.tasks.map((task) => [task.taskId, task]));
     for (const spec of plan.tasks) {
@@ -3039,9 +3040,9 @@ const make = Effect.gen(function* () {
       )
         continue;
       const { worker, reviewer } = spec;
-      if (!limits || prior) yield* resolve(worker, false);
+      yield* resolve(worker, false);
       if (review !== "admit" || !reviewer) continue;
-      if (!limits || prior) yield* resolve(reviewer, true);
+      yield* resolve(reviewer, true);
       if (!independent(worker, reviewer)) return yield* unsuitable();
     }
   });

@@ -522,6 +522,17 @@ it.live.each([
           ],
         });
         yield* service.workers.validate(owner, allowed, "admit");
+        const noIndependentReviewer = decodePlan({
+          ...allowed,
+          version: 2,
+          limits: { ...allowed.limits, workers: [pair, limits.reviewers[0]] },
+        });
+        yield* service.workers
+          .validate(owner, noIndependentReviewer, "admit", {
+            plan: allowed,
+            started: new Set([allowed.tasks[0]!.taskId]),
+          })
+          .pipe(Effect.flip);
         const gone = planAt(expectedBaseSha, ProviderInstanceId.make("removed-instance"));
         const prior = { plan: gone, started: new Set([gone.tasks[0]!.taskId]) };
         const expanded = decodePlan({
