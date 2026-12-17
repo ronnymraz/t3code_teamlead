@@ -1,0 +1,1814 @@
+import * as IssueTrackerRegistry from "../issue/IssueTrackerRegistry.ts";
+import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
+import * as WorkflowForge from "../workflows/WorkflowForge.ts";
+import * as IssueService from "../issue/IssueService.ts";
+import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import { ChildProcessSpawner } from "effect/process";
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
+import { SourceControlProviderKind } from "@t3tools/contracts";
+import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
+import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
+import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import * as Exit from "effect/Exit";
+import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as TeamleadRpc from "../orchestration-v2/TeamleadRpc.ts";
+import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionWorker.ts";
+import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
+import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
+import * as McpHttpServer from "./McpHttpServer.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { McpSchema, McpServer } from "effect/ai";
+import * as Store from "../orchestration-v2/TeamleadProjectionStore.ts";
+import {
+  answeringLead,
+  layer as executionLayer,
+  WorkerRuntime,
+  TeamleadExecution,
+} from "../orchestration-v2/TeamleadExecution.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
+
+import { assert, it } from "@effect/vitest";
+import {
+  CommandId,
+  TurnItemId,
+  RuntimeRequestId,
+  type TeamleadUpdate,
+  TeamleadAttemptId,
+  TeamleadPlan,
+  type TeamleadLandingTarget,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  NodeId,
+  OrchestratorMcpDelegateTaskInput,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+
+const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
+const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
+
+it.live.each(["implementation", "review", "ordinary review", "dependencies", "landing"] as const)(
+  "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
+  (scenario) => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const driver = ProviderDriverKind.make("codex");
+    const model = "test-model";
+    const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
+    let branchNumber = 0;
+    const layer = Layer.mergeAll(
+      OrchestratorMcpService.layer,
+      OrchestratorMcpService.layerTeamlead,
+      Store.layer,
+      Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      ),
+    ).pipe(
+      Layer.provideMerge(
+        Layer.fresh(ThreadLaunch.layer).pipe(
+          Layer.updateService(TextGeneration.TextGeneration, (service) => ({
+            ...service,
+            generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
+          })),
+        ),
+      ),
+      Layer.provideMerge(
+        McpToolkitSupport.makeMcpTestBaseLayer({
+          name: "teamlead-delegation",
+          adapterRegistry: ProviderAdapterRegistry.layerSingle({
+            instanceId,
+            driver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+            openSession: () => Effect.die("Provider execution is disabled in this test."),
+          }),
+          providerRegistry: ProviderRegistryMock.layer([
+            {
+              instanceId,
+              driver,
+              enabled: true,
+              installed: true,
+              version: "test",
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: "2026-06-17T00:00:00.000Z",
+              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+              slashCommands: [],
+              skills: [],
+            },
+          ]),
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const workspaceRoot = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-" }),
+      );
+      const run = (...args: string[]) =>
+        git.execute({ operation: "teamlead-test", cwd: workspaceRoot, args });
+      const head = (cwd: string) =>
+        git.resolveCommit({ cwd, revision: "HEAD" }).pipe(Effect.map((commit) => commit.commitSha));
+      yield* run("init", "-b", "main");
+      yield* run("config", "user.email", "worker@example.test");
+      yield* run("config", "user.name", "Worker");
+      if (scenario !== "ordinary review") {
+        yield* fs.writeFileString(
+          `${workspaceRoot}/teamlead.json`,
+          `{"scripts":[
+            {"name":"Dev server","command":"echo dev"},
+            {"name":"Setup Worktree","command":"touch setup-ran","runOnWorktreeCreate":true}
+          ]}`,
+        );
+        yield* run("add", "teamlead.json");
+      }
+      yield* run("commit", "--allow-empty", "-m", "proposed");
+      const proposed = yield* head(workspaceRoot);
+      if (scenario !== "implementation") yield* run("branch", "reviewed", proposed);
+      const projectId = ProjectId.make("project:teamlead");
+      const threadId = ThreadId.make("thread:lead");
+      yield* projects.create({
+        commandId: CommandId.make("project"),
+        projectId,
+        title: "Teamlead",
+        workspaceRoot,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-lead"),
+        threadId,
+        projectId,
+        title: "Lead",
+        ...(scenario === "ordinary review" ? {} : { teamleadRole: "lead" as const }),
+        modelSelection: { instanceId, model },
+        runtimeMode,
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("env-local"),
+        requestNamespace: "session:lead",
+        thread: { threadId, providerSessionId: "session:lead", providerInstanceId: instanceId },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const request = yield* decodeDelegateTask({
+        task:
+          scenario === "implementation"
+            ? "Implement the approved change."
+            : `Review branch reviewed at ${proposed}.`,
+        role: scenario === "implementation" ? "implementation" : "review",
+        mode: "async",
+        isolation: "worktree",
+        clientRequestId: "worker-1",
+        expectedBaseSha: proposed,
+      });
+      assert.equal(
+        (yield* service.delegateTask(scope, request).pipe(Effect.flip)).code,
+        "parent_not_active",
+      );
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-lead"),
+        threadId,
+        messageId: MessageId.make("lead-message"),
+        text: "Delegate the change",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const preparedChild = (id: ThreadId) =>
+        orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.andThen(orchestrator.getThreadProjection(id)),
+        );
+      yield* run("commit", "--allow-empty", "-m", "moved");
+      const expectedBaseSha = yield* head(workspaceRoot);
+      if (scenario === "ordinary review") {
+        const worker = yield* service.delegateTask(scope, {
+          ...request,
+          expectedBaseSha: undefined,
+        });
+        if (worker.childThreadId === null) return assert.fail("Missing ordinary worker");
+        assert.notProperty(worker, "branchProvenance");
+        const child = yield* preparedChild(worker.childThreadId);
+        assert.isUndefined(worker.setup);
+        assert.equal(child.runs[0]?.status, "starting");
+        assert.deepEqual(child.runs[0]?.workspacePreparation, {
+          type: "worktree",
+          baseRef: "main",
+          startFromOrigin: false,
+        });
+        assert.equal(
+          child.messages[0]?.text,
+          `Act as the review sub-agent for this task.\n\n${request.task}`,
+        );
+        return;
+      }
+      const owner = { environmentId: scope.environmentId, leadThreadId: threadId };
+      const planAt = (baseSha: string, providerInstanceId = instanceId) =>
+        decodePlan({
+          version: 1,
+          brief: "Team",
+          baseSha,
+          maxParallelism: 2,
+          tasks: [
+            {
+              taskId: "task",
+              title: "Worker",
+              brief: request.task,
+              dependsOn: [],
+              worker: {
+                environmentId: scope.environmentId,
+                providerInstanceId,
+                model,
+                role: request.role,
+              },
+            },
+          ],
+        });
+      const drift = yield* service.workers.validate(owner, planAt(proposed)).pipe(Effect.flip);
+      assert.equal(drift.code, "base-mismatch");
+      const bypass = yield* service
+        .delegateTask(scope, { ...request, expectedBaseSha })
+        .pipe(Effect.flip);
+      assert.include(bypass.message, "Approve and start");
+      const missing = yield* service.workers
+        .validate(owner, planAt(expectedBaseSha, ProviderInstanceId.make("missing-worker")))
+        .pipe(Effect.flip);
+      assert.include(missing.message, "missing-worker");
+      assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
+      const launch = Effect.fn("Story.launchReserved")(function* (base: string, id: string) {
+        const plan = planAt(base);
+        const task = plan.tasks[0]!;
+        const attemptId = TeamleadAttemptId.make(id);
+        const delegationId = IdAllocator.derive.delegatedTaskNode({
+          commandId: workerCommandId(attemptId),
+        });
+        const attempt = yield* service.workers.reconcile(
+          owner,
+          plan,
+          task,
+          {
+            taskId: task.taskId,
+            planVersion: 1,
+            attemptId,
+            delegationId,
+            child: null,
+            childRunId: null,
+            providerInstanceId: instanceId,
+            model,
+            status: "queued",
+            workState: "working",
+            hasPendingChildRuns: false,
+            pendingApproval: null,
+            questions: [],
+          },
+          Effect.succeed(true),
+        );
+        assert.isNotNull(attempt.childRunId);
+        return { ...attempt, childThreadId: attempt.child?.threadId ?? null };
+      });
+      yield* fs.writeFileString(`${workspaceRoot}/uncommitted`, "local edits");
+      const parentStatus = (yield* run("status", "--porcelain", "--branch")).stdout;
+      const execution = yield* TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const plan = planAt(expectedBaseSha);
+      if (scenario === "dependencies") {
+        const config = `${workspaceRoot}/.git/config`;
+        const original = yield* fs.readFileString(config);
+        yield* fs.writeFileString(config, "[broken");
+        yield* launch(expectedBaseSha, "unavailable-base").pipe(Effect.flip);
+        yield* fs.writeFileString(config, original);
+      }
+      const tasks =
+        scenario === "implementation"
+          ? [
+              ...plan.tasks,
+              { ...plan.tasks[0]!, taskId: "sibling" },
+              { ...plan.tasks[0]!, taskId: "cancelled" },
+              { ...plan.tasks[0]!, taskId: "preparing" },
+            ]
+          : scenario === "dependencies"
+            ? [...plan.tasks, { ...plan.tasks[0]!, taskId: "next", dependsOn: ["task"] }]
+            : plan.tasks;
+      const mcpClient = McpSchema.McpServerClient.of({
+        clientId: 1,
+        protocolVersion: "2025-06-18",
+        clientCapabilities: {},
+        clientInfo: { name: "teamlead", version: "1" },
+        initializePayload: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "teamlead", version: "1" },
+        },
+        getClient: Effect.die("unused"),
+      });
+
+      const server = yield* McpServer.McpServer;
+      const updates = yield* Queue.unbounded<TeamleadUpdate>();
+      if (scenario === "review") {
+        yield* store.subscribe(owner).pipe(
+          Stream.take(2),
+          Stream.runForEach((update) => Queue.offer(updates, update)),
+          Effect.forkScoped,
+        );
+        assert.deepEqual(yield* Queue.take(updates), {
+          _tag: "snapshot",
+          scope: owner,
+          session: null,
+        });
+      }
+      const proposal = yield* server
+        .callTool({
+          name: "teamlead_propose",
+          arguments: {
+            commandId: "propose",
+            expectedRevision: 0,
+            plan: { ...plan, tasks, maxParallelism: 4 },
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, mcpClient),
+        );
+      assert.isNotTrue(proposal.isError);
+      if (scenario === "review") {
+        assert.deepEqual(yield* Queue.take(updates), {
+          _tag: "changed",
+          scope: owner,
+          revision: 1,
+        });
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const completed = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* projections.apply({
+          type: "run.updated",
+          threadId,
+          runId: completed.id,
+          id: EventId.make("lead-completed"),
+          occurredAt: completed.requestedAt,
+          payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
+        });
+      }
+
+      const approval = {
+        commandId: CommandId.make("start"),
+        expectedRevision: 1,
+        scope: owner,
+        action: { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: expectedBaseSha },
+      } as const;
+      const startup = ServerRuntimeStartup.of({
+        awaitCommandReady: Effect.void,
+        markHttpListening: Effect.void,
+        enqueueCommand: (effect) => effect,
+      });
+      const rpc = (subject: string) =>
+        TeamleadRpc.handler(
+          {
+            sessionId: AuthSessionId.make("human"),
+            subject,
+            method: "browser-session-cookie",
+            scopes: [AuthOrchestrationOperateScope],
+          },
+          startup,
+          execution,
+        );
+      const approve = (subject: string) => rpc(subject)(approval);
+      for (const subject of ["mcp-client", "scheduled-task", "cli-issued-session"]) {
+        assert.equal((yield* approve(subject).pipe(Effect.flip)).code, "forbidden");
+      }
+      assert.isNull((yield* store.getSession(owner))?.startApproval);
+      if (scenario === "implementation") {
+        // Stop the first runtime after dispatch, before scheduling the last worker's preparation.
+        const interrupted = WorkerRuntime.of({
+          ...service.workers,
+          environmentId: owner.environmentId,
+          reconcile: (scope, approved, task, attempt, canLaunch) =>
+            Effect.gen(function* () {
+              let checks = 0;
+              const next = yield* service.workers.reconcile(
+                scope,
+                approved,
+                task,
+                attempt,
+                canLaunch.pipe(
+                  Effect.map((ok) => ok && (task.taskId !== "preparing" || ++checks === 1)),
+                ),
+              );
+              if (task.taskId === "task") {
+                const current = (yield* store.getSession(owner).pipe(Effect.orDie))!;
+                const { taskId, attemptId, planVersion } = current.tasks[2]!.currentAttempt!;
+                yield* store
+                  .commitCommand(
+                    {
+                      scope,
+                      commandId: CommandId.make("cancel"),
+                      expectedRevision: current.revision,
+                      action: { _tag: "cancel", attempt: { taskId, attemptId, planVersion } },
+                    },
+                    { kind: "user", id: "human" },
+                  )
+                  .pipe(Effect.orDie);
+              } else if (task.taskId === "preparing") {
+                return yield* Effect.interrupt;
+              }
+              return next;
+            }),
+        });
+        const error = yield* TeamleadExecution.pipe(
+          Effect.flatMap((first) => first.command(approval, { kind: "user", id: "human" })),
+          Effect.provide(
+            Layer.fresh(executionLayer).pipe(
+              Layer.provide(Layer.succeed(WorkerRuntime, interrupted)),
+            ),
+          ),
+          Effect.exit,
+        );
+        assert.isTrue(Exit.hasInterrupts(error));
+        const active = yield* store.listActive(owner.environmentId);
+        assert.lengthOf(active, 3);
+        const pending = active.find((row) => row.attempt.taskId === "preparing")!.attempt;
+        assert.isNull(pending.child);
+        const preparingId = IdAllocator.derive.delegatedTaskThread({
+          commandId: workerCommandId(pending.attemptId),
+        });
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(preparingId)).runs[0]?.status,
+          "preparing",
+        );
+        const cancel = {
+          ...approval,
+          commandId: CommandId.make("cancel-preparing"),
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: {
+            _tag: "cancel",
+            attempt: { taskId: pending.taskId, planVersion: 1, attemptId: pending.attemptId },
+          },
+        } as const;
+        const human = { kind: "user", id: "human" } as const;
+        yield* execution.command(cancel, human);
+        yield* execution.command(cancel, human);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(preparingId)).runs[0]?.status,
+          "interrupted",
+        );
+        assert.equal(
+          (yield* store.getSession(owner))!.tasks[3]!.currentAttempt!.status,
+          "cancelled",
+        );
+        yield* execution.recover;
+        assert.equal(
+          (yield* store.getSession(owner))!.tasks[2]!.currentAttempt!.status,
+          "cancelled",
+        );
+      }
+      const start = approve("administrative-bootstrap");
+      const receipt =
+        scenario === "review"
+          ? yield* Effect.all([start, start], { concurrency: 2 }).pipe(
+              Effect.map(([first, duplicate]) => {
+                assert.deepEqual(duplicate, first);
+                return first;
+              }),
+            )
+          : yield* start;
+      const readAttempt = Effect.fn("Story.attempt")(function* (index: number) {
+        const attempt = (yield* store.getSession(owner))!.tasks[index]!.currentAttempt!;
+        return { ...attempt, childThreadId: attempt.child?.threadId ?? null };
+      });
+      const worker = yield* readAttempt(0);
+      const childThreadId = worker.childThreadId;
+      if (childThreadId === null) return assert.fail("Missing local worker");
+      const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
+      assert.equal(yield* head(workspaceRoot), expectedBaseSha);
+      if (scenario !== "dependencies" && scenario !== "landing")
+        yield* run("commit", "--allow-empty", "-m", "after acceptance");
+      assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
+      const retry = yield* readAttempt(0);
+      assert.equal(retry.delegationId, worker.delegationId);
+      assert.equal(retry.childThreadId, childThreadId);
+      assert.equal(retry.childRunId, worker.childRunId);
+      assert.lengthOf(
+        (yield* orchestrator.getThreadProjection(threadId)).subagents,
+        sibling ? 3 : 1,
+      );
+      const child = yield* preparedChild(childThreadId);
+      assert.lengthOf(child.runs, 1);
+      const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const setupStage = (yield* setupTracker.get(childThreadId))?.stages.find(
+        (stage) => stage.id === "setup-script",
+      );
+      assert.equal(setupStage?.status, "skipped");
+      assert.isNull(setupStage?.detail);
+      assert.equal(child.runs[0]?.status, "starting");
+      assert.deepEqual(child.runs[0]?.workspacePreparation, {
+        type: "worktree",
+        baseRef: expectedBaseSha,
+        verifyBaseCommit: true,
+        startFromOrigin: false,
+      });
+      const cwd = child.thread.worktreePath;
+      assert.equal(
+        worker.branchProvenance,
+        "T3 creates the worker's initial branch and may rename it during setup. The worker does not create it.",
+      );
+      const detail = yield* service.readThread(scope, { threadId: childThreadId });
+      assert.equal(detail.thread.branch, child.thread.branch);
+      assert.equal(detail.thread.branchProvenance, worker.branchProvenance);
+      if (cwd === null) return assert.fail("Missing worker worktree");
+      assert.notEqual(cwd, workspaceRoot);
+      assert.equal(yield* head(cwd), expectedBaseSha);
+      yield* execution.recover;
+      assert.equal((yield* readAttempt(0)).actualBaseSha, expectedBaseSha);
+      assert.match(child.thread.branch ?? "", /^t3\/worker-\d+$/);
+      assert.equal(
+        (yield* run("-C", cwd, "branch", "--show-current")).stdout.trim(),
+        child.thread.branch,
+      );
+      assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
+      if (scenario === "dependencies" || scenario === "landing") {
+        const first = child.runs[0]!;
+        yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
+        const events = yield* EventSinkV2;
+        yield* events.write({
+          events: [
+            {
+              type: "run.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("completed"),
+              occurredAt: first.requestedAt,
+              payload: { ...first, status: "completed", completedAt: first.requestedAt },
+            },
+          ],
+        });
+        const gitFile = `${cwd}/.git`;
+        const checkout = yield* fs.readFileString(gitFile);
+        const failReads = fs.writeFileString(gitFile, "gitdir: unavailable");
+        const restore = fs.writeFileString(gitFile, checkout);
+        yield* failReads;
+        yield* execution.recover;
+        yield* restore;
+        yield* execution.recover;
+        const session = store.getSession(owner).pipe(Effect.map((s) => s!));
+        if (scenario === "dependencies") assert.isNull((yield* session).tasks[1]!.currentAttempt);
+        const actor = { kind: "agent", id: threadId } as const;
+        const ref = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
+        const review = Effect.fn("Story.review")(function* () {
+          const result = { ...ref, resultSha: yield* head(cwd) };
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("review-" + result.resultSha),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "review", review: { result, verdict: "approved" } },
+            },
+            actor,
+          );
+          return {
+            ...approval,
+            commandId: CommandId.make("accept-" + result.resultSha),
+            expectedRevision: (yield* session).revision,
+            action: { _tag: "accept", result },
+          } as const;
+        });
+        const finished = (yield* session).tasks[0]!;
+        assert.equal(finished.currentAttempt?.status, "completed");
+        assert.isNull(finished.acceptedResult);
+        const reviewed = yield* review();
+        assert.isNull((yield* session).tasks[0]!.acceptedResult);
+        if (scenario === "landing") {
+          yield* execution.command(reviewed, actor);
+          const result = reviewed.action.result;
+          const target = {
+            result,
+            operation: "cherry-pick",
+            repositoryId: "local:" + workspaceRoot + "/.git",
+            destinationRef: "refs/heads/main",
+            destinationTipSha: expectedBaseSha,
+          } as const;
+          const command = Effect.fn("Story.landing")(function* (
+            _tag: "checkLanding" | "authorizeLanding" | "revokeLanding",
+            destination: TeamleadLandingTarget = target,
+          ) {
+            const expectedRevision = (yield* session).revision;
+            return {
+              ...approval,
+              expectedRevision,
+              commandId: CommandId.make("landing-" + expectedRevision),
+              action: { _tag, target: destination },
+            };
+          });
+          const human = rpc("administrative-bootstrap");
+          const check = execution.landing.verify(owner, target);
+          const call = (name: string, args: Record<string, unknown>) =>
+            server
+              .callTool({ name, arguments: args })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+          const { scope: _, ...requestInput } = yield* command("checkLanding");
+          assert.isNotTrue((yield* call("teamlead_action", requestInput)).isError);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "ready");
+          yield* check.pipe(Effect.flip);
+          const sign = yield* command("authorizeLanding");
+          assert.equal((yield* execution.command(sign, actor).pipe(Effect.flip)).code, "forbidden");
+          assert.equal((yield* rpc("mcp-client")(sign).pipe(Effect.flip)).code, "forbidden");
+          yield* human(sign);
+          yield* execution.command(yield* command("checkLanding"), actor);
+          const signed = yield* session;
+          assert.isNotTrue((yield* call("teamlead_check_landing", { target })).isError);
+          yield* check;
+          yield* execution.landing
+            .verify(owner, { ...target, operation: "merge" })
+            .pipe(Effect.flip);
+          yield* failReads;
+          yield* check.pipe(Effect.flip);
+          yield* restore;
+          assert.deepEqual(yield* session, signed);
+          yield* human(yield* command("revokeLanding"));
+          yield* human(sign);
+          yield* check.pipe(Effect.flip);
+          yield* human(yield* command("authorizeLanding"));
+          yield* run("update-ref", "refs/heads/main", proposed);
+          yield* check.pipe(Effect.flip);
+          yield* run("update-ref", "refs/heads/main", expectedBaseSha);
+          yield* check.pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+
+          yield* run("remote", "add", "origin", workspaceRoot);
+          const push = {
+            ...target,
+            operation: "push",
+            repositoryId: "file:" + workspaceRoot,
+          } as const;
+          const guard = execution.landing.push();
+          assert.isUndefined(yield* guard(workspaceRoot, "origin", push.destinationRef));
+          yield* guard(cwd, "origin", push.destinationRef).pipe(Effect.flip);
+          yield* human(yield* command("checkLanding", push));
+          yield* human(yield* command("authorizeLanding", push));
+          assert.deepEqual(yield* guard(cwd, "origin", push.destinationRef), {
+            sha: result.resultSha,
+            tip: expectedBaseSha,
+            url: workspaceRoot,
+          });
+          yield* guard(cwd, "origin", "refs/heads/other").pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          const otherTip = (yield* run(
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "unrelated",
+          )).stdout.trim();
+          yield* run("update-ref", "refs/heads/diverged", otherTip);
+          const diverged = {
+            ...push,
+            destinationRef: "refs/heads/diverged",
+            destinationTipSha: otherTip,
+          };
+          yield* human(yield* command("checkLanding", diverged));
+          assert.include((yield* session).tasks[0]!.landingCheck?.reason ?? "", "fast-forward");
+          const bare = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-first-push-" }),
+          );
+          yield* run("init", "--bare", bare);
+          yield* run("--git-dir=" + bare, "fetch", workspaceRoot, "main:refs/heads/main");
+          yield* run("remote", "set-url", "origin", bare);
+          const firstPush = {
+            ...push,
+            repositoryId: "file:" + bare,
+            destinationRef: "refs/heads/" + child.thread.branch,
+            destinationTipSha: null,
+          };
+          const publish = git.pushCurrentBranch(cwd, null, { remoteName: "origin" });
+          const guarded = publish.pipe(Effect.provideService(beforePush, guard));
+          yield* guarded.pipe(Effect.flip);
+          const approveFirst = Effect.gen(function* () {
+            yield* human(yield* command("checkLanding", firstPush));
+            yield* human(yield* command("authorizeLanding", firstPush));
+          });
+          yield* approveFirst;
+          yield* execution.landing.verify(owner, firstPush);
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, firstPush);
+          const race = run(
+            "--git-dir=" + bare,
+            "update-ref",
+            firstPush.destinationRef,
+            expectedBaseSha,
+          );
+          yield* publish.pipe(
+            Effect.provideService(beforePush, (...args) =>
+              guard(...args).pipe(Effect.tap(() => race.pipe(Effect.orDie))),
+            ),
+            Effect.flip,
+          );
+          const published = run("--git-dir=" + bare, "rev-parse", firstPush.destinationRef).pipe(
+            Effect.map((r) => r.stdout.trim()),
+          );
+          assert.equal(yield* published, expectedBaseSha);
+          yield* guarded.pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* run("--git-dir=" + bare, "update-ref", "-d", firstPush.destinationRef);
+          yield* approveFirst;
+          const sameHead = run(
+            "--git-dir=" + bare,
+            "fetch",
+            workspaceRoot,
+            firstPush.destinationRef + ":" + firstPush.destinationRef,
+          );
+          yield* publish.pipe(
+            Effect.provideService(beforePush, (...args) =>
+              guard(...args).pipe(Effect.tap(() => sameHead.pipe(Effect.orDie))),
+            ),
+            Effect.flip,
+          );
+          assert.equal(yield* published, result.resultSha);
+          yield* guarded.pipe(Effect.flip);
+          yield* run("--git-dir=" + bare, "update-ref", "-d", firstPush.destinationRef);
+          yield* approveFirst;
+          yield* git
+            .pushCurrentBranch(cwd, null, { expectedBranch: child.thread.branch! })
+            .pipe(Effect.provideService(beforePush, guard));
+          assert.equal(yield* published, result.resultSha);
+          yield* run("--git-dir=" + bare, "update-ref", "-d", firstPush.destinationRef);
+          yield* guarded.pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* run("remote", "set-url", "origin", workspaceRoot);
+          const forge = {
+            projectId,
+            host: "github.com",
+            repository: "acme/app",
+            number: 42,
+            unattended: false,
+            read: Effect.succeed({
+              headBranch: child.thread.branch!,
+              headRepositoryNameWithOwner: "acme/app",
+              headSha: result.resultSha,
+              baseBranch: "main",
+            }),
+          };
+          const merge = execution.landing.merge();
+          assert.isUndefined(
+            yield* merge({
+              ...forge,
+              read: Effect.succeed({
+                headBranch: "ordinary",
+                headSha: proposed,
+                baseBranch: "main",
+              }),
+            }),
+          );
+
+          const destination = {
+            ...target,
+            operation: "merge",
+            repositoryId: "github.com/acme/app",
+          } as const;
+          let onLookup = Effect.void;
+          let pushRepository = "acme/app";
+          let alias = false;
+          let ancestryUnavailable = false;
+          let sshHost = "github.com";
+          const ssh = Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: () =>
+              Effect.succeed({
+                stdout: "hostname " + sshHost + "\n",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(sshHost ? 0 : 1),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+          });
+          const fakeGit = Layer.merge(
+            ssh,
+            Layer.succeed(GitVcsDriver.GitVcsDriver, {
+              ...git,
+              execute: (input) =>
+                ancestryUnavailable && input.operation === "TeamleadLanding.ancestry"
+                  ? git.execute({
+                      ...input,
+                      args: ["rev-parse", "--verify", "refs/heads/unavailable"],
+                    })
+                  : input.args[0] === "remote"
+                    ? git.execute(input).pipe(
+                        Effect.map((r) => ({
+                          ...r,
+                          stdout: alias
+                            ? "git@github.com-personal:acme/app.git"
+                            : input.args.includes("--push")
+                              ? "https://github.com/" + pushRepository + ".git"
+                              : "https://github.com/acme/app.git",
+                        })),
+                      )
+                    : input.args[0] === "ls-remote"
+                      ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
+                          Effect.tap(() => onLookup),
+                        )
+                      : git.execute(input),
+            }),
+          );
+          const fake = yield* TeamleadExecution.pipe(
+            Effect.provide(
+              Layer.fresh(executionLayer).pipe(
+                Layer.provide(
+                  Layer.succeed(WorkerRuntime, {
+                    ...service.workers,
+                    environmentId: owner.environmentId,
+                  }),
+                ),
+                Layer.provide(fakeGit),
+              ),
+            ),
+          );
+          const fakeHuman = { kind: "user", id: "session" } as const;
+          const remotePush = { ...push, repositoryId: destination.repositoryId };
+          yield* fake.command(yield* command("checkLanding", remotePush), actor);
+          yield* fake.command(yield* command("authorizeLanding", remotePush), fakeHuman);
+          ancestryUnavailable = true;
+          const unavailable = yield* fake.landing.verify(owner, remotePush).pipe(Effect.flip);
+          assert.include(unavailable.message, "Fetch the destination");
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, remotePush);
+          ancestryUnavailable = false;
+          yield* fake.landing.verify(owner, remotePush);
+          const signMerge = Effect.gen(function* () {
+            yield* fake.command(yield* command("checkLanding", destination), actor);
+            yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          });
+          yield* signMerge;
+          const enforce = fake.landing.merge();
+          assert.equal(yield* enforce(forge), result.resultSha);
+          let headBranch = child.thread.branch!;
+          let headSha = proposed;
+          let baseBranch = "main";
+          let headRepositoryNameWithOwner: string | null = "acme/app";
+          const writes: number[] = [];
+          const date = "2026-07-01T00:00:00Z";
+          const { service: prs } = yield* makePullRequestServiceHarness({
+            projects: [
+              {
+                id: projectId,
+                title: "Teamlead",
+                workspaceRoot,
+                repositoryIdentity: {
+                  canonicalKey: destination.repositoryId,
+                  locator: {
+                    source: "git-remote",
+                    remoteName: "origin",
+                    remoteUrl: "https://github.com/acme/app.git",
+                  },
+                  provider: SourceControlProviderKind.make("github"),
+                  displayName: "acme/app",
+                },
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: date,
+                updatedAt: date,
+              },
+            ],
+            providers: [
+              fakePullRequestProvider("github", {
+                getChangeRequest: ({ number }) =>
+                  Effect.succeed({
+                    number,
+                    title: "Work",
+                    body: "",
+                    url: "https://github.com/acme/app/pull/" + number,
+                    author: null,
+                    headBranch,
+                    headSha,
+                    headRepositoryNameWithOwner,
+                    baseBranch,
+                    state: "open",
+                    isDraft: false,
+                    mergeability: "mergeable",
+                    additions: 1,
+                    deletions: 0,
+                    createdAt: date,
+                    updatedAt: date,
+                    reviewRequestLogins: [],
+                    labels: [],
+                    changedFiles: 1,
+                    mergedAt: null,
+                    closedAt: null,
+                    reviewers: [],
+                    checks: [],
+                    mergeCapabilities: { merge: true, squash: true, rebase: true },
+                    viewerPermissions: {
+                      actions: ["merge"],
+                      comment: true,
+                      resolve: true,
+                      verdicts: [],
+                      requestReviewers: true,
+                    },
+                  }),
+                runAction: ({ number }) =>
+                  Effect.sync(() => {
+                    writes.push(number);
+                  }),
+              }),
+            ],
+          });
+          yield* run("remote", "set-url", "--push", "origin", "https://github.com/acme/app.git");
+          const prServer = yield* McpServer.McpServer.pipe(
+            Effect.provide(
+              McpHttpServer.layerPullRequestsToolkit.pipe(
+                Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+                Layer.provide([
+                  GitManager.layer,
+                  WorkspaceFolders.layer,
+                  PullRequestReviewGuideService.layer.pipe(
+                    Layer.provide(PullRequestReviewGuides.layer),
+                  ),
+                ]),
+                Layer.provide([Layer.succeed(PullRequestService.PullRequestService, prs), fakeGit]),
+              ),
+              { local: true },
+            ),
+          );
+          const leadMerge = (number: number) =>
+            prServer
+              .callTool({
+                name: "pull_request_merge",
+                arguments: { repository: "acme/app", number, expectedHeadSha: headSha },
+              })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  ...scope,
+                  capabilities: new Set(["orchestration", "pull-requests"] as const),
+                }),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+          const wsMerge = (number: number) =>
+            TeamleadRpc.pullRequestsRunAction(fake, prs, {
+              projectId,
+              number,
+              repository: "acme/app",
+              action: "merge",
+            });
+          const workflow = yield* WorkflowForge.WorkflowForge.pipe(
+            Effect.provide(
+              WorkflowForge.layer.pipe(
+                Layer.provide([
+                  Layer.succeed(Landing.TeamleadLanding, fake.landing),
+                  Layer.succeed(PullRequestService.PullRequestService, prs),
+                  IssueService.layer.pipe(
+                    Layer.provide([
+                      IssueTrackerBindings.layer,
+                      Layer.succeed(
+                        IssueTrackerRegistry.IssueTrackerRegistry,
+                        IssueTrackerRegistry.fromTrackers([]),
+                      ),
+                    ]),
+                  ),
+                  Layer.succeed(ProjectService.ProjectService, projects),
+                ]),
+              ),
+            ),
+          );
+          const workflowMerge = (number: number) =>
+            workflow.pullRequests.act(
+              { projectId, host: "github.com", repository: "acme/app", number },
+              "merge",
+            );
+          headSha = result.resultSha;
+          const workflowResult = yield* workflowMerge(49).pipe(Effect.result);
+          alias = true;
+          yield* human(yield* command("revokeLanding", destination));
+          const aliasLead = yield* leadMerge(47);
+          const aliasWs = yield* wsMerge(48).pipe(Effect.result);
+          assert.deepEqual(writes, [], "workflow or SSH alias bypass");
+          assert.isTrue(Result.isFailure(workflowResult));
+          assert.isTrue(aliasLead.isError);
+          assert.include(JSON.stringify(aliasLead), "No human landing authorization");
+          assert.isTrue(Result.isFailure(aliasWs));
+          yield* signMerge;
+          sshHost = "";
+          yield* wsMerge(42).pipe(Effect.flip);
+          sshHost = "github.com-personal";
+          yield* wsMerge(42).pipe(Effect.flip);
+          sshHost = "github.com\nhostname gitlab.com";
+          yield* wsMerge(42).pipe(Effect.flip);
+          sshHost = "github.com";
+          yield* wsMerge(42);
+          const authorizedAlias = yield* leadMerge(47);
+          assert.isNotTrue(authorizedAlias.isError, JSON.stringify(authorizedAlias));
+          assert.deepEqual(writes.splice(0), [42, 47]);
+          alias = false;
+          headSha = proposed;
+          pushRepository = "fork/app";
+          yield* wsMerge(42).pipe(Effect.flip);
+          pushRepository = "acme/app";
+          const leadDrift = yield* leadMerge(42);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* signMerge;
+          const wsDrift = yield* wsMerge(42).pipe(Effect.result);
+          assert.deepEqual(writes, [], "changed heads reached the forge");
+          assert.isTrue(leadDrift.isError, JSON.stringify(leadDrift));
+          assert.isTrue(Result.isFailure(wsDrift));
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          headSha = result.resultSha;
+          yield* signMerge;
+          yield* enforce({ ...forge, unattended: true }).pipe(Effect.flip);
+          yield* enforce({
+            ...forge,
+            unattended: true,
+            read: Effect.succeed({
+              headBranch: "top",
+              layerSource: () => Effect.succeed("acme/app"),
+              baseBranch: "main",
+              headSha: proposed,
+              layers: [
+                {
+                  number: 41,
+                  state: "open" as const,
+                  headBranch: child.thread.branch!,
+                  headSha: result.resultSha,
+                },
+              ],
+            }),
+          }).pipe(Effect.flip);
+          const linkToLead = (number: number) =>
+            orchestrator.dispatch({
+              type: "thread.pull-request.link",
+              commandId: CommandId.make("lead-pr-" + number),
+              threadId,
+              host: "github.com",
+              repository: "acme/app",
+              number,
+              url: "https://github.com/acme/app/pull/" + number,
+              source: "agent",
+            });
+          yield* linkToLead(42);
+          headRepositoryNameWithOwner = null;
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          headRepositoryNameWithOwner = "acme/app";
+          baseBranch = "other";
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* signMerge;
+          assert.isTrue((yield* leadMerge(42)).isError);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.deepEqual(writes, []);
+          baseBranch = "main";
+          const privatePr = yield* prServer
+            .callTool({
+              name: "pull_request_create",
+              arguments: {
+                title: "Private",
+                body: "Body",
+                head: child.thread.branch!,
+                private: true,
+              },
+            })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                ...scope,
+                capabilities: new Set(["orchestration", "pull-requests"] as const),
+              }),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+          assert.isTrue(privatePr.isError);
+          assert.include(JSON.stringify(privatePr), "companion repository");
+          yield* linkToLead(43);
+          headRepositoryNameWithOwner = "fork/app";
+          headBranch = "different-fork-branch";
+          const forkLead = yield* leadMerge(43);
+          const forkWs = yield* wsMerge(43).pipe(Effect.result);
+          assert.deepEqual(writes, [], "fork reached the forge");
+          assert.isTrue(forkLead.isError);
+          assert.include(JSON.stringify(forkLead), "fork PR");
+          assert.isTrue(Result.isFailure(forkWs));
+          headBranch = child.thread.branch!;
+          yield* wsMerge(43).pipe(Effect.flip);
+          headSha = expectedBaseSha;
+          assert.isNotTrue((yield* leadMerge(43)).isError);
+          yield* wsMerge(43);
+          headRepositoryNameWithOwner = "acme/app";
+          yield* linkToLead(44);
+          headBranch = "ordinary";
+          yield* workflowMerge(44);
+          yield* wsMerge(44);
+          assert.isNotTrue((yield* leadMerge(44)).isError);
+          assert.deepEqual(writes, [43, 43, 44, 44, 44]);
+          headSha = result.resultSha;
+          yield* wsMerge(44).pipe(Effect.flip);
+          headBranch = child.thread.branch!;
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* signMerge;
+          yield* wsMerge(42);
+          assert.deepEqual(writes, [43, 43, 44, 44, 44, 42]);
+          const revoke = yield* command("revokeLanding", destination);
+          onLookup = human(revoke).pipe(Effect.orDie, Effect.asVoid);
+          yield* enforce(forge).pipe(Effect.flip);
+          onLookup = Effect.void;
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          onLookup = run("-C", cwd, "commit", "--allow-empty", "-m", "drift").pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+          yield* enforce(forge).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          const completed = yield* readAttempt(0);
+          yield* store.recordAttempt(owner, (yield* session).revision, {
+            ...completed,
+            resultSha: expectedBaseSha,
+          });
+          headSha = expectedBaseSha;
+          headBranch = "ordinary";
+          yield* wsMerge(44);
+          yield* store.recordAttempt(owner, (yield* session).revision, completed);
+          headSha = result.resultSha;
+          headBranch = child.thread.branch!;
+          yield* store.commitCommand(
+            {
+              ...approval,
+              commandId: CommandId.make("new-plan"),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "propose", plan: { ...plan, version: 2 } },
+            },
+            actor,
+          );
+          yield* wsMerge(45);
+          assert.equal(writes.at(-1), 45, "A previous plan does not reserve the branch name.");
+          return;
+        }
+        // Simulate shutdown after the acceptance commit and before scheduling the dependent.
+        const beforeFailure = yield* session;
+        yield* failReads;
+        yield* execution.command(reviewed, actor).pipe(Effect.flip);
+        assert.deepEqual(yield* session, beforeFailure);
+        yield* restore;
+        yield* store.commitCommand(reviewed, actor);
+        const committed = yield* session;
+        yield* failReads;
+        yield* execution.recover;
+        assert.deepEqual(yield* session, committed);
+        yield* restore;
+        yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
+        assert.deepEqual(yield* execution.status(owner), committed);
+        assert.deepEqual(yield* session, committed);
+        yield* TeamleadExecution.pipe(
+          Effect.flatMap((runtime) => runtime.recover),
+          Effect.provide(
+            Layer.fresh(executionLayer).pipe(
+              Layer.provide(
+                Layer.succeed(WorkerRuntime, {
+                  ...service.workers,
+                  environmentId: owner.environmentId,
+                }),
+              ),
+            ),
+          ),
+        );
+        const after = yield* session;
+        assert.isNull(after.tasks[0]!.acceptedResult);
+        assert.isNull(after.tasks[0]!.review);
+        assert.isNull(after.tasks[1]!.currentAttempt);
+        const accept = yield* review();
+        const accepted = yield* execution.command(accept, actor);
+        assert.deepEqual(yield* execution.command(accept, actor), accepted);
+        yield* execution.recover;
+        const next = yield* readAttempt(1);
+        const dependent = yield* preparedChild(next.child!.threadId);
+        assert.equal(yield* head(dependent.thread.worktreePath!), expectedBaseSha);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+        yield* fs.rename(gitFile, gitFile + ".missing");
+        yield* execution.reconcile(owner);
+        yield* fs.rename(gitFile + ".missing", gitFile);
+        assert.isNull((yield* session).tasks[0]!.acceptedResult);
+        assert.isNull((yield* session).tasks[0]!.review);
+        return;
+      }
+      if (sibling) {
+        if (sibling.childThreadId === null) return assert.fail("Missing sibling worker");
+        const other = yield* preparedChild(sibling.childThreadId);
+        assert.equal(other.runs[0]?.status, "starting");
+        const otherCwd = other.thread.worktreePath;
+        if (otherCwd === null) return assert.fail("Missing sibling worktree");
+        assert.notEqual(otherCwd, cwd);
+        assert.notEqual(otherCwd, workspaceRoot);
+        assert.equal(yield* head(otherCwd), expectedBaseSha);
+        yield* run("-C", otherCwd, "commit", "--allow-empty", "-m", "worker result");
+        const resultSha = yield* head(otherCwd);
+        const events = yield* EventSinkV2;
+        const ready = yield* Deferred.make<void>();
+        const observedEvent = yield* Deferred.make<void>();
+        const waiting = yield* Deferred.make<void>();
+        yield* Layer.build(TeamleadExecutionWorker.layer).pipe(
+          Effect.provideService(ServerRuntimeStartup, startup),
+          Effect.provideService(TeamleadExecution, {
+            ...execution,
+            recover: execution.recover.pipe(Effect.tap(() => Deferred.succeed(ready, undefined))),
+            observe: (id) =>
+              execution.observe(id)?.pipe(
+                Effect.tap(() =>
+                  id === other.thread.id
+                    ? readAttempt(1).pipe(
+                        Effect.orDie,
+                        Effect.flatMap((a) =>
+                          Deferred.succeed(a.resultSha ? observedEvent : waiting, undefined),
+                        ),
+                      )
+                    : Effect.void,
+                ),
+              ),
+          }),
+        );
+        yield* Deferred.await(ready);
+        const completed = other.runs[0]!;
+        const native = {
+          type: "subagent.updated",
+          threadId: other.thread.id,
+          runId: completed.id,
+          id: EventId.make("native-start"),
+          occurredAt: completed.requestedAt,
+          payload: {
+            id: NodeId.make("native"),
+            threadId: other.thread.id,
+            runId: completed.id,
+            parentNodeId: completed.rootNodeId!,
+            origin: "provider_native",
+            createdBy: "agent",
+            driver,
+            providerInstanceId: instanceId,
+            providerThreadId: completed.providerThreadId,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Check",
+            title: null,
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: completed.requestedAt,
+            completedAt: null,
+            updatedAt: completed.requestedAt,
+          },
+        } as const;
+        yield* events.write({
+          events: [
+            native,
+            {
+              type: "run.updated",
+              threadId: other.thread.id,
+              runId: completed.id,
+              id: EventId.make("worker-completed"),
+              occurredAt: completed.requestedAt,
+              payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
+            },
+          ],
+        });
+        yield* Deferred.await(waiting);
+        assert.isTrue((yield* readAttempt(1)).hasPendingChildRuns);
+        assert.isUndefined((yield* readAttempt(1)).resultSha);
+        yield* events.write({
+          events: [
+            {
+              ...native,
+              id: EventId.make("native-done"),
+              payload: {
+                ...native.payload,
+                status: "completed",
+                completedAt: completed.requestedAt,
+              },
+            },
+          ],
+        });
+        yield* Deferred.await(observedEvent);
+        const observed = yield* readAttempt(1);
+        assert.equal(observed.actualBaseSha, expectedBaseSha);
+        assert.equal(observed.resultSha, resultSha);
+        assert.notEqual(observed.resultSha, expectedBaseSha);
+        const result = {
+          planVersion: 1,
+          taskId: observed.taskId,
+          attemptId: observed.attemptId,
+          resultSha,
+        };
+        const lead = { kind: "agent", id: threadId } as const;
+        const call = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+        const state = yield* call("teamlead_status", { taskId: observed.taskId });
+        assert.include(JSON.stringify(state), resultSha);
+        const args = {
+          commandId: "decision",
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: {
+            _tag: "decide",
+            decision: {
+              taskId: observed.taskId,
+              summary: "Review independently",
+              rationale: "Check evidence",
+            },
+          },
+        };
+        yield* call("teamlead_action", { ...args, actor: { kind: "user", id: "spoof" } }).pipe(
+          Effect.flip,
+        );
+        const decision = yield* call("teamlead_action", args);
+        assert.isNotTrue(decision.isError, JSON.stringify(decision));
+        const change = (yield* store.history({ scope: owner, limit: 1 })).entries[0]!.change;
+        assert.deepEqual(change._tag === "command" && change.actor, lead);
+        const review = yield* call("teamlead_action", {
+          commandId: "review",
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: { _tag: "review", review: { result, verdict: "approved" } },
+        });
+        assert.isNotTrue(review.isError, JSON.stringify(review));
+        const movedBase = yield* execution
+          .command(
+            {
+              ...approval,
+              commandId: CommandId.make("moved-base"),
+              expectedRevision: (yield* store.getSession(owner))!.revision,
+              action: { _tag: "accept", result },
+            },
+            lead,
+          )
+          .pipe(Effect.flip);
+        assert.equal(movedBase.code, "base-mismatch");
+        yield* run("-C", otherCwd, "commit", "--allow-empty", "-m", "changed result");
+        const stale = yield* execution
+          .command(
+            {
+              ...approval,
+              commandId: CommandId.make("accept"),
+              expectedRevision: (yield* store.getSession(owner))!.revision,
+              action: { _tag: "accept", result },
+            },
+            lead,
+          )
+          .pipe(Effect.flip);
+        assert.equal(stale.code, "stale-result");
+        assert.isNull((yield* store.getSession(owner))!.tasks[1]!.review);
+        assert.isFalse(yield* fs.exists(`${otherCwd}/uncommitted`));
+        assert.equal((yield* run("status", "--porcelain", "--branch")).stdout, parentStatus);
+        assert.equal(yield* fs.readFileString(`${workspaceRoot}/uncommitted`), "local edits");
+      }
+      assert.equal(child.thread.runtimeMode, runtimeMode);
+      assert.isUndefined(child.thread.teamleadRole);
+      const brief = child.messages[0]!.text;
+      assert.include(brief, request.task);
+      assert.include(brief, "structured question tool");
+      if (scenario === "review") {
+        const events = yield* EventSinkV2;
+        const first = child.runs[0]!;
+        const requestId = RuntimeRequestId.make("question");
+        const now = first.requestedAt;
+        yield* events.write({
+          events: [
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("ask"),
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId: first.rootNodeId!,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+            {
+              type: "turn-item.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("ask-item"),
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make("ask-item"),
+                threadId: childThreadId,
+                runId: first.id,
+                nodeId: first.rootNodeId!,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 10,
+                status: "waiting",
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                type: "user_input_request",
+                requestId,
+                questions: [
+                  {
+                    id: "choice",
+                    header: "Choice",
+                    question: "Proceed?",
+                    options: [],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        yield* execution.recover;
+        const question = { child: worker.child!, requestId, runId: first.id };
+        assert.deepEqual((yield* readAttempt(0)).questions, [
+          { ...question, blocking: false, status: "pending", ownership: "lead-answerable" },
+        ]);
+        const attempt = { planVersion: 1, taskId: worker.taskId, attemptId: worker.attemptId };
+        const human = { kind: "user", id: "human" } as const;
+        const reserve = {
+          ...approval,
+          commandId: CommandId.make("reserve"),
+          expectedRevision: (yield* store.getSession(owner))!.revision,
+          action: { _tag: "reserveQuestion", attempt, question },
+        } as const;
+        const reservations = yield* Effect.all(
+          [
+            execution.command(reserve, human).pipe(Effect.result),
+            execution
+              .command(
+                { ...reserve, commandId: CommandId.make("reserve-other") },
+                { kind: "user", id: "other" },
+              )
+              .pipe(Effect.result),
+          ],
+          { concurrency: 2 },
+        );
+        assert.lengthOf(
+          reservations.filter((r) => r._tag === "Success"),
+          1,
+        );
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).questions[0]?.ownership, "human-reserved");
+        const answer = server
+          .callTool({
+            name: "t3_pending_request",
+            arguments: {
+              action: "respond",
+              threadId: childThreadId,
+              requestId,
+              answers: { choice: "yes" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          );
+        assert.isTrue((yield* answer).isError);
+        yield* execution.command(
+          {
+            ...reserve,
+            commandId: CommandId.make("release"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: { ...reserve.action, _tag: "releaseQuestion" },
+          },
+          human,
+        );
+        const revision = (yield* store.getSession(owner))!.revision;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const lead = (yield* orchestrator.getThreadProjection(threadId)).thread;
+        yield* projections.apply({
+          type: "thread.archived",
+          threadId,
+          id: EventId.make("lead-archive"),
+          occurredAt: now,
+          payload: { ...lead, archivedAt: now },
+        });
+        assert.isTrue((yield* answer).isError);
+        yield* projections.apply({
+          type: "thread.unarchived",
+          threadId,
+          id: EventId.make("lead-restore"),
+          occurredAt: now,
+          payload: lead,
+        });
+        const answered = yield* answer;
+        assert.isNotTrue(answered.isError, JSON.stringify(answered));
+        yield* execution
+          .command(
+            { ...reserve, commandId: CommandId.make("late"), expectedRevision: revision },
+            human,
+          )
+          .pipe(Effect.flip);
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).questions[0]?.status, "resolved");
+        const resumed = yield* orchestrator.getThreadProjection(childThreadId);
+        const continuation = resumed.runs.at(-1)!;
+        assert.notEqual(continuation.id, first.id);
+        assert.equal(continuation.delegatedTaskId, worker.delegationId);
+        assert.equal(
+          resumed.messages.find((m) => m.id === continuation.userMessageId)?.createdBy,
+          "agent",
+        );
+        const sessionId = ProviderSessionId.make("question-session");
+        const liveId = RuntimeRequestId.make("live");
+        const nativeId = RuntimeRequestId.make("permission");
+        const live = {
+          id: liveId,
+          nodeId: continuation.rootNodeId!,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "live", providerSessionId: sessionId },
+          createdAt: now,
+          resolvedAt: null,
+        } as const;
+        yield* events.write({
+          events: [
+            {
+              type: "provider-session.attached",
+              threadId: childThreadId,
+              id: EventId.make("session"),
+              occurredAt: now,
+              payload: {
+                id: sessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "ready",
+                cwd,
+                model,
+                capabilities: CodexProviderCapabilities,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: continuation.id,
+              id: EventId.make("live"),
+              occurredAt: now,
+              payload: live,
+            },
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: continuation.id,
+              id: EventId.make("permission"),
+              occurredAt: now,
+              payload: { ...live, id: nativeId, kind: "command" },
+            },
+          ],
+        });
+        yield* execution.recover;
+        const current = yield* readAttempt(0);
+        assert.equal(current.childRunId, first.id);
+        const target = { child: worker.child!, runId: continuation.id, requestId: liveId };
+        assert.deepEqual(
+          current.questions.find((q) => q.status === "pending"),
+          { ...target, status: "pending", ownership: "lead-answerable", blocking: true },
+        );
+        assert.equal(current.pendingApproval?.requestId, nativeId);
+        const agent = {
+          type: "runtime-request.respond",
+          threadId: childThreadId,
+          requestId: nativeId,
+          commandId: CommandId.make("native"),
+          createdBy: "agent",
+          creationSource: "mcp",
+          decision: "accept",
+        } as const;
+        yield* orchestrator
+          .dispatch(agent)
+          .pipe(Effect.provideService(answeringLead, owner), Effect.flip);
+        const race = yield* Effect.all(
+          [
+            execution
+              .command(
+                {
+                  ...reserve,
+                  commandId: CommandId.make("reserve-live"),
+                  expectedRevision: (yield* store.getSession(owner))!.revision,
+                  action: { ...reserve.action, question: target },
+                },
+                human,
+              )
+              .pipe(Effect.result),
+            orchestrator
+              .dispatch({
+                ...agent,
+                commandId: CommandId.make("lead-live"),
+                requestId: liveId,
+                decision: undefined,
+                answers: { choice: "yes" },
+              })
+              .pipe(Effect.provideService(answeringLead, owner), Effect.result),
+          ],
+          { concurrency: 2 },
+        );
+        assert.lengthOf(
+          race.filter((r) => r._tag === "Success"),
+          1,
+        );
+        if (race[0]._tag === "Success") {
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            threadId: childThreadId,
+            requestId: liveId,
+            commandId: CommandId.make("human-live"),
+            createdBy: "user",
+            creationSource: "web",
+            answers: { choice: "no" },
+          });
+        }
+        yield* execution.recover;
+        assert.isTrue((yield* readAttempt(0)).questions.every((q) => q.status === "resolved"));
+        assert.equal((yield* readAttempt(0)).pendingApproval?.requestId, nativeId);
+        const blockedId = RuntimeRequestId.make("blocked-at-stop");
+        yield* events.write({
+          events: [
+            {
+              type: "runtime-request.updated",
+              threadId: childThreadId,
+              runId: first.id,
+              id: EventId.make("blocked-at-stop"),
+              occurredAt: now,
+              payload: { ...live, id: blockedId, nodeId: first.rootNodeId! },
+            },
+          ],
+        });
+        yield* execution.recover;
+        assert.isTrue(
+          (yield* readAttempt(0)).questions.some(
+            (q) => q.requestId === blockedId && q.blocking && q.status === "pending",
+          ),
+        );
+        yield* execution.command(
+          {
+            ...reserve,
+            commandId: CommandId.make("cancel-blocked"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: { _tag: "cancel", attempt },
+          },
+          human,
+        );
+        yield* execution.recover;
+        const cancelled = yield* readAttempt(0);
+        assert.equal(cancelled.status, "cancelled");
+        assert.isEmpty(yield* store.listActive(owner.environmentId));
+        assert.isTrue(cancelled.questions.every((q) => q.status === "resolved"));
+        assert.isNull(cancelled.pendingApproval);
+        const stopped = yield* orchestrator.getThreadProjection(childThreadId);
+        assert.equal(stopped.runtimeRequests.find((r) => r.id === blockedId)?.status, "cancelled");
+        assert.equal(stopped.runtimeRequests.find((r) => r.id === nativeId)?.status, "cancelled");
+        yield* orchestrator
+          .dispatch({ ...agent, commandId: CommandId.make("late-permission"), createdBy: "user" })
+          .pipe(Effect.flip);
+        assert.equal(worker.setup?.status, "not-configured");
+        assert.equal(worker.setup?.actionName, "Setup Worktree");
+        assert.include(worker.setup?.next, "teamlead.json");
+        assert.include(worker.setup?.next, "Settings > Projects > Actions");
+        assert.isFalse(yield* fs.exists(`${cwd}/setup-ran`));
+        const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });
+        assert.equal(reviewed.commitSha, proposed);
+        assert.include(brief, "read-only");
+        assert.include(brief, "no edits or commits");
+        assert.include(brief, "APPROVE or CHANGES REQUESTED");
+        assert.include(brief, "file:line");
+        assert.include(brief, "exit codes");
+        assert.notInclude(brief, "commit locally");
+
+        // A different saved setup action takes precedence even while the file action is importable.
+        yield* projects.update({
+          commandId: CommandId.make("save-setup"),
+          projectId,
+          scripts: [
+            {
+              id: "setup",
+              name: "Local setup",
+              command: "true",
+              icon: "configure",
+              runOnWorktreeCreate: true,
+            },
+          ],
+        });
+      } else {
+        assert.isUndefined(worker.setup);
+        assert.include(brief, "branch, commit SHA");
+        assert.include(brief, "Do not delegate, push, merge");
+        assert.notInclude(brief, "CHANGES REQUESTED");
+
+        yield* execution.command(
+          {
+            ...approval,
+            commandId: CommandId.make("cancel-running"),
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            action: {
+              _tag: "cancel",
+              attempt: { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId },
+            },
+          },
+          { kind: "user", id: "human" },
+        );
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).status, "cancelled");
+        assert.equal((yield* readAttempt(1)).status, "completed");
+        assert.isEmpty(yield* store.listActive(owner.environmentId));
+        const resume = yield* service
+          .sendToThread(scope, {
+            threadId: childThreadId,
+            message: "Resume the work.",
+          })
+          .pipe(Effect.flip);
+        assert.include(resume.message, "Teamlead retry");
+        const outside = yield* service.readThread(
+          {
+            ...scope,
+            thread: undefined,
+            client: { sessionId: "reader", label: "Reader", access: "read-only" },
+          },
+          { threadId: childThreadId },
+        );
+        assert.deepEqual(
+          outside.recentRuns.map((run) => run.ordinal),
+          [1],
+        );
+        assert.equal(outside.thread.branchProvenance, worker.branchProvenance);
+      }
+
+      // A post-checkout hook can move HEAD even when Git was given an immutable commit.
+      const hooks = `${workspaceRoot}/.git/hooks`;
+      yield* fs.makeDirectory(hooks, { recursive: true });
+      yield* run("config", "core.hooksPath", hooks);
+      const hook = `${hooks}/post-checkout`;
+      yield* fs.writeFileString(hook, "#!/bin/sh\ngit update-ref HEAD HEAD^\n");
+      yield* fs.chmod(hook, 0o755);
+      const latest = yield* head(workspaceRoot);
+      const moved = yield* launch(latest, "moved");
+      if (moved.childThreadId === null) return assert.fail("Missing second worker");
+      assert.isUndefined(moved.setup);
+      const failed = yield* preparedChild(moved.childThreadId);
+      assert.equal(failed.runs[0]?.status, "failed");
+      const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
+      yield* threadLaunch
+        .retryPreparation({
+          commandId: CommandId.make("bypass-retry"),
+          threadId: moved.childThreadId,
+          runId: failed.runs[0]!.id,
+        })
+        .pipe(Effect.flip);
+      assert.isNull(failed.thread.worktreePath, "Wrong checkout was recorded before verification");
+      const error = failed.turnItems.find((item) => item.type === "error");
+      assert.include(error?.failure.message, latest);
+      assert.include(error?.failure.message, expectedBaseSha);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);

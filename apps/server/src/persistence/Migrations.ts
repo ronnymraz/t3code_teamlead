@@ -439,6 +439,7 @@ const migrationEntries = [
     "HomeWidgetInlineWorkOutput",
     () => import("./Migrations/149_HomeWidgetInlineWorkOutput.ts"),
   ],
+  [150, "TeamleadProjections", () => import("./Migrations/150_TeamleadProjections.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

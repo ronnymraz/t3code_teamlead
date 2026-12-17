@@ -39,11 +39,36 @@ import {
   requiredScopeForRpcMethod,
   requiredScopeForDeviceList,
 } from "./RpcAuthorization.ts";
+import { canApproveTeamlead } from "./EnvironmentAuth.ts";
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
+  });
+
+  it("limits Teamlead approval to authenticated app sessions that operate threads", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.teamleadCommand)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    for (const subject of [
+      "one-time-token",
+      "desktop-bootstrap",
+      "cloud-connect",
+      "administrative-bootstrap",
+    ]) {
+      expect(canApproveTeamlead({ subject, scopes: [AuthOrchestrationOperateScope] })).toBe(true);
+      expect(canApproveTeamlead({ subject, scopes: [AuthOrchestrationReadScope] })).toBe(false);
+    }
+    for (const subject of [
+      "mcp-client",
+      "scheduled-task",
+      "reusable-dev-token-child",
+      "cli-issued-session",
+      "agent",
+    ]) {
+      expect(canApproveTeamlead({ subject, scopes: [AuthOrchestrationOperateScope] })).toBe(false);
+    }
   });
 
   it("keeps webhook delivery logs, which hold request bodies, behind operate scope", () => {

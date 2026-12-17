@@ -1,3 +1,4 @@
+import { isReservedChild } from "./TeamleadExecution.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -92,7 +93,14 @@ function nonterminalRuns(projection: ProjectionStore.ProjectionRuntimeRecoverySt
   return projection.runs.filter((run) => {
     const status: string = run.status;
     return (
-      status === "preparing" ||
+      // A durable Teamlead reservation resumes its verified checkout after activation.
+      (status === "preparing" &&
+        !(
+          run.ordinal === 1 &&
+          isReservedChild(projection.thread.id) &&
+          run.workspacePreparation?.type === "worktree" &&
+          run.workspacePreparation.verifyBaseCommit
+        )) ||
       run.status === "starting" ||
       run.status === "running" ||
       run.status === "waiting"

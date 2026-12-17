@@ -1,3 +1,5 @@
+import { TeamleadLanding } from "../orchestration-v2/TeamleadLanding.ts";
+import { beforeMerge } from "../orchestration-v2/TeamleadLandingHooks.ts";
 // Issues and pull requests for workflows: the same trackers and hosts the app's own Issues and
 // Pull requests pages read, through the project's credentials. A step names a project the way
 // an agent step does, by id or by folder.
@@ -361,6 +363,7 @@ export const unavailable = WorkflowForge.of({
 export const layer = Layer.effect(
   WorkflowForge,
   Effect.gen(function* () {
+    const merge = (yield* TeamleadLanding).merge();
     const issues = yield* IssueService.IssueService;
     const pullRequests = yield* PullRequestService.PullRequestService;
     const projects = yield* ProjectService.ProjectService;
@@ -610,6 +613,7 @@ export const layer = Layer.effect(
               ...(options?.mergeMethod === undefined ? {} : { mergeMethod: options.mergeMethod }),
             })
             .pipe(
+              Effect.provideService(beforeMerge, (input) => merge({ ...input, unattended: true })),
               Effect.mapError(
                 (cause) =>
                   new WorkflowForgeError({ reason: `Could not ${action} the pull request`, cause }),

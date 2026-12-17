@@ -1,4 +1,5 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { beforeMerge } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import { SourceControlProviderKind, TeamleadError } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
@@ -1036,7 +1037,22 @@ it.effect("refuses a merge or review whose head moved past expectedHeadSha and p
     assert.include(tooShort.message, head);
     yield* service.runAction({ ...reference, action: "merge", expectedHeadSha: head });
     yield* service.runAction({ ...reference, action: "merge", expectedHeadSha: "0A1B2C3D4" });
-    assert.deepStrictEqual(pinned, [head, head]);
+    for (const action of ["merge", "enable-auto-merge"] as const) {
+      yield* service.runAction({ ...reference, action }).pipe(
+        Effect.provideService(beforeMerge, () =>
+          Effect.fail(new TeamleadError({ code: "landing-blocked", message: "Revoked" })),
+        ),
+        Effect.flip,
+      );
+    }
+    yield* service
+      .runAction({ ...reference, action: "merge" })
+      .pipe(
+        Effect.provideService(beforeMerge, ({ read }) =>
+          read.pipe(Effect.map((pr) => pr.headSha ?? undefined)),
+        ),
+      );
+    assert.deepStrictEqual(pinned, [head, head, head]);
   }),
 );
 

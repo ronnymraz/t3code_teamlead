@@ -61,6 +61,7 @@ interface ChatHeaderProps {
   activeThreadTitle: string;
   activeThreadLinkOrigin?: string | null | undefined;
   /** The draft or saved thread has the lead role. */
+  onOpenTeam?: (() => void) | undefined;
   isTeamleadLead?: boolean | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -88,6 +89,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadId,
   activeThreadTitle,
   activeThreadLinkOrigin,
+  onOpenTeam,
   isTeamleadLead = false,
   isServerThread,
   activeProject,
@@ -451,7 +453,20 @@ export const ChatHeader = memo(function ChatHeader({
               </T>
             </SharedTooltipTrigger>
           ) : null}
-          {renamingTitle === null && isTeamleadLead ? <TeamleadLabel /> : null}
+          {renamingTitle === null && isTeamleadLead ? (
+            onOpenTeam ? (
+              <button
+                type="button"
+                aria-label={gt`Open Teamlead`}
+                className="inline-flex shrink-0 cursor-pointer rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                onClick={onOpenTeam}
+              >
+                <TeamleadLabel />
+              </button>
+            ) : (
+              <TeamleadLabel />
+            )
+          ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}

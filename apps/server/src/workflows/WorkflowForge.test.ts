@@ -1,3 +1,11 @@
+import * as ProcessRunner from "../processRunner.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as ServerConfig from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { EnvironmentId } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as TeamleadLanding from "../orchestration-v2/TeamleadLanding.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -170,6 +178,24 @@ const makeForge = (workspaceRoot: string) =>
         ),
       );
       return WorkflowForge.layer.pipe(
+        Layer.provide(
+          TeamleadLanding.layer.pipe(
+            Layer.provide([
+              SqlitePersistence.layerMemory,
+              ProcessRunner.layer,
+              GitVcsDriver.layer.pipe(
+                Layer.provide([
+                  ServerConfig.layerTest(workspaceRoot, { prefix: "workflow-forge-" }),
+                  VcsProcess.layer,
+                ]),
+              ),
+              Layer.succeed(ServerEnvironment, {
+                getEnvironmentId: Effect.succeed(EnvironmentId.make("workflow-test")),
+                getDescriptor: Effect.die("unused"),
+              }),
+            ]),
+          ),
+        ),
         Layer.provide(Layer.mergeAll(issueServiceLayer, prHarness.layer, projectServiceLayer)),
       );
     }),
@@ -231,5 +257,5 @@ it.effect("what a step does through the forge is kept against it, one key per th
         number: 7,
       });
     }).pipe(Effect.provide(makeForge(workspaceRoot)));
-  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  }).pipe(Effect.provide([NodeServices.layer, NodeCrypto.layer]), Effect.scoped),
 );

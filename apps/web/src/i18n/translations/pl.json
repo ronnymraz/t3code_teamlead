@@ -9279,7 +9279,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9288,7 +9292,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9297,7 +9305,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9306,7 +9318,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -10468,6 +10484,7 @@
   "5ccdfad88d67abce": "Ścieżka nawigacyjna wątku",
   "e250dd3ecc9f364a": ["Otwórz nadrzędny wątek: ", ["title"]],
   "8db02b98d4297404": ["Działania wątku dla ", ["title"]],
+  "29e4bbcd76aa6384": "Otwórz Teamlead",
   "6776c8c65bce6d94": [
     "Nowy wątek w ",
     {
@@ -11713,6 +11730,9 @@
   "1cbc8b5db51b4c77": "Scal",
   "9f6da3c4955bdd3a": "Nie rozpoczęto",
   "8e87a705b94895b2": "W toku",
+  "153dca26049e2574": "Zakończono",
+  "8bcb2174415df170": "Wynik",
+  "e2d822a16278d7de": "Otwórz agenta",
   "923f23c203c37117": "Zadania",
   "4cfac1a091aae90a": "Wszystko gotowe",
   "89ff0ce41685e2e8": ["Zwiń zadania, ukończono ", ["done"], " z ", ["total"]],
@@ -13224,6 +13244,11 @@
   "a7f7db481296601d": "Zainstalowane",
   "010a240f0d18e933": "Wersje nie zostały sprawdzone.",
   "ba30007427030d21": "Brak",
+  "b18e3e588eda37c4": "Zatwierdzono",
+  "91fdde424733dafd": "Zatwierdź i rozpocznij",
+  "fd0a7c2b18ce228b": "Nie rozpoczęto",
+  "6e7ae38b4db329ff": "Oczekiwanie na podagentów",
+  "5fd3e9d8430ef53c": "W kolejce",
   "4c34950054e6bfaf": "Skala szarości",
   "4616108b82f69568": "Czerwony / zielony (protanopia)",
   "1d1ad81fc523bcc6": "Zielony / czerwony (deuteranopia)",
@@ -13455,6 +13480,14 @@
   "b0e67819483ba238": "Nie udało się skopiować wzmianki",
   "95acc5776c80a51d": "Otwórz czat dla tego projektu i spróbuj ponownie.",
   "da538f16f19de0d3": "Wczytywanie…",
+  "bf1eaad21319e24e": "Zespół",
+  "297f415036fbc412": "Historia",
+  "855b6c45ebf3832f": "Nie udało się wczytać planu",
+  "02794d666b643986": "Działanie nie powiodło się. Sprawdź bieżący stan zespołu.",
+  "ec4e1ef67b0afd6c": "Teamlead",
+  "b4bcb4293ca19313": "Nie udało się zsynchronizować zespołu",
+  "8f761dd2e82d6d3d": "Synchronizacja…",
+  "8ae1de0ed96b6231": "Oczekiwanie na plan",
   "4a60f865b23293c1": ["Szukaj plików ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Kliknij, aby ponowić próbę."],
   "2610f6db57c5e312": ["Pliki ", ["projectName"]],
@@ -14731,7 +14764,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -15714,6 +15757,10 @@
   "2d1a5f9429b12bf0": "Ukryj wersje robocze",
   "76182af1ca82e194": "Zatwierdzone",
   "b2278352631abb42": "Zażądano zmian",
+  "fa9bd1a16bc85e25": "Odpowiedz w wątku",
+  "57760afbb4e4c303": "Anuluj próbę",
+  "c473aaf93dfb864c": "Sprawdź plan",
+  "cd510d9826cff631": "Pytanie",
   "b2ba395d5f642f3f": "Wymagany przegląd",
   "dc7b9a7105f8a050": "Brak przeglądów",
   "7b3f43b0c3409434": "Przechodzą",
@@ -15829,6 +15876,13 @@
   "f398801cdffd7c63": "Zatwierdzono przez Ciebie",
   "7a05b13179a956f4": "Bez uprawnień do zapisu Twoje zatwierdzenie jest widoczne, ale nie liczy się do wymaganych przeglądów.",
   "0521b5748d7f17ca": "Zażądaj zmian",
+  "13bda6fbcb955dc3": "Zatwierdź przegląd",
+  "87c9edbdb4945831": "Zaakceptuj wynik",
+  "606da4937ca8dd58": "Zapisz decyzję",
+  "e6a26e148e451b3e": "Decyzja",
+  "e861546c2df47d46": "Powód",
+  "554beb788809780d": "Zarezerwowane dla Ciebie",
+  "d810a89e253fce99": "Sprawdzono",
   "3b15f9504d621ef8": "Nie udało się przesłać przeglądu",
   "796008d45d7ae861": "Host odrzucił przegląd. Twoja wersja robocza jest nadal tutaj, aby spróbować ponownie.",
   "58b486c702e22919": "Podsumuj swój przegląd (opcjonalne)",
@@ -16577,7 +16631,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -16663,6 +16724,8 @@
     ", więc jego kod może się różnić. Lokalne commity albo nieprzesłane zmiany utrzymują checkout w miejscu."
   ],
   "c16daa997ef15f38": "Scal",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squash i scal",
   "04d5b11def8ab0fe": "Rebase i scal",
   "861dd46ff249853c": "Scalenie fast-forward",
@@ -17353,7 +17416,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -19615,6 +19683,11 @@
   "9cd256a649ccf009": "Dostęp do użycia",
   "8b47a54db7cec7b7": ["Dostęp do użycia dla ", ["provider"]],
   "35ec87449559ba42": "Konfiguracja",
+  "a97a2bca7216d622": "Otwórz prośbę o zgodę",
+  "5534e6a895e3f8bf": "Oddaj liderowi",
+  "6ee5645abf2ec4d0": "Zarezerwuj dla mnie",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Sprawdź cel",
   "7785b9c923092c58": "Runtime",
   "245c4473a9c5c88f": "Modele",
   "e141c49816ed7a1f": "Nadpisane dla tego projektu",
@@ -20228,6 +20301,19 @@
   "245d7f75e82193d6": "Każde uruchomienie kontynuuje tę rozmowę, w swoim workspace i z bieżącym modelem.",
   "a75a0689bcb3fae9": "Każde uruchomienie rozpoczyna nową sesję w tym wątku, bez kontekstu wcześniejszych uruchomień.",
   "1a1bbef01a4c2aaf": "Miejsce docelowe",
+  "9bd73de65d3cd07e": "Utwórz tę gałąź tylko wtedy, gdy nie istnieje.",
+  "b814695428f5f7f0": "Ostatni commit gałęzi docelowej",
+  "25d904d0f0f293dd": "Cel się zmienił",
+  "e2409a74e480d0c1": "Zablokowano",
+  "77b78b43a10e62cd": "Gotowe do autoryzacji",
+  "58d7fc72258b9450": "Autoryzowano",
+  "9476db5469d9ddd1": "Zgoda obejmuje jedną próbę, nawet jeśli się nie powiedzie. Tutaj nie są wykonywane operacje Git.",
+  "75d168df24cdd1d6": "Autoryzacja nie uruchamia operacji Git.",
+  "0e7b8376e5541450": "Zezwól raz",
+  "dd286e70a7d10daf": "Autoryzuj cel",
+  "9c7925256c2a1faf": "Cofnij zgodę",
+  "638f736034fd91fa": "Recenzent",
+  "0e489172c940a272": "Uwagi z przeglądu",
   "5c4e7c23312b0d86": "Wątek docelowy",
   "8b479a8cc85ec5d8": "Szukaj w wątkach",
   "93b04434101c9bf1": "Szukaj we wszystkich wątkach...",
@@ -22671,6 +22757,9 @@
   "a1b1741582304d10": "Ten projekt nie ma checkoutu w tym środowisku.",
   "0ece23c84a555473": "Środowisko tego checkoutu nie jest już dostępne.",
   "236a3358c0e50ed0": "Ogólne",
+  "a0739059cbd92da8": "Commit bazowy",
+  "93374513eec29740": "Równolegli agenci",
+  "931ceeb630e6fe9e": "Zależy od",
   "009cca2f3dd7fb4d": "Czat",
   "057b5e3a90013be0": "Diffy i pull requesty",
   "6cc80e231e32f6d3": "Skróty klawiszowe",
@@ -23135,6 +23224,9 @@
   "615d2fdc0a93bb24": "Obudzony",
   "3289313a9cc92802": "Gotowe",
   "915c92ecde05b381": "Oczekujące",
+  "8dcb6743dc763353": "Najnowsze",
+  "49907284853c4fab": "Starsze",
+  "89c7cc265eaaf404": "Nie udało się wczytać historii",
   "231c9f85d96ddef0": ["Zgłoszenie ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -25352,8 +25444,21 @@
   "a0a40e4f3b7652dd": [["label"], ": wpisy"],
   "6bfbb7478e35f0f6": "słownik",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" przez ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " przez ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "215ec8bfe5df602c": "Nadal trwa wstawianie instrukcji umiejętności do tej wiadomości.",
@@ -25365,7 +25470,18 @@
   ],
   "e91df8be1c0a1995": ["Nowy Teamlead w ", ["project"]],
   "82de812bbe15b076": "Lider, który planuje z tobą pracę i wykonuje zadania w wątkach workerów",
-  "3d01d3317e1b220e": ["Nowy Teamlead w", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
+  "3d01d3317e1b220e": [
+    "Nowy Teamlead w",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
   "5e0af112eed4d37f": "Nowy Teamlead",
   "0c77bc831cd8666e": "Ten serwer nie może uruchomić lidera Teamlead",
   "1deae99788d7b85c": [
@@ -25382,5 +25498,9 @@
   "2f563f7371656783": "Lider Teamlead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
   "3ae47b7dffcb32b8": "Lider Teamlead",
   "39d2c401782cb142": "Teamlead",
+  "4b155ec368397cd9": "Implementacja",
+  "c88e416e195a76ea": "Badania",
+  "80eea8bf570080ab": "Przegląd",
+  "32f47ed89434ad8f": "Projektowanie",
   "3f752012be31cd7d": "Żadna połączona maszyna z tym projektem nie może uruchomić leada Teamlead. Wybierz maszynę w edytorze lub usuń rolę Teamlead."
 }

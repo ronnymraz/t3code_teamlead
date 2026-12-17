@@ -1,3 +1,4 @@
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -595,6 +596,20 @@ export const make = Effect.gen(function* () {
 
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(
     function* (input: SourceControlPublishRepositoryInput) {
+      const guard = yield* beforePush;
+      if (guard)
+        yield* guard(input.cwd, undefined, undefined).pipe(
+          Effect.mapError(
+            (cause) =>
+              new SourceControlRepositoryError({
+                operation: "publishRepository",
+                provider: input.provider,
+                detail:
+                  "Teamlead cannot publish a new repository. Use an authorized push to an existing origin ref.",
+                cause,
+              }),
+          ),
+        );
       const providerKind = yield* ensureConcreteProvider({
         operation: "publishRepository",
         provider: input.provider,

@@ -8415,7 +8415,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitação de alteração", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "solicitação de alteração",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8424,7 +8428,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitações de alteração", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "solicitações de alteração",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -9528,6 +9536,7 @@
   "5ccdfad88d67abce": "Trilha da thread",
   "e250dd3ecc9f364a": ["Abrir a thread principal: ", ["title"]],
   "8db02b98d4297404": ["Ações da thread ", ["title"]],
+  "29e4bbcd76aa6384": "Abrir Teamlead",
   "6776c8c65bce6d94": [
     "Nova thread em ",
     {
@@ -10735,6 +10744,9 @@
   "1cbc8b5db51b4c77": "Mesclar",
   "9f6da3c4955bdd3a": "Não iniciada",
   "8e87a705b94895b2": "Em andamento",
+  "153dca26049e2574": "Concluído",
+  "8bcb2174415df170": "Resultado",
+  "e2d822a16278d7de": "Abrir agente",
   "923f23c203c37117": "Tarefas",
   "4cfac1a091aae90a": "Tudo concluído",
   "89ff0ce41685e2e8": ["Recolher tarefas, ", ["done"], " de ", ["total"], " concluídas"],
@@ -12189,6 +12201,11 @@
   "a7f7db481296601d": "Instaladas",
   "010a240f0d18e933": "As versões não foram verificadas.",
   "ba30007427030d21": "Nenhum",
+  "b18e3e588eda37c4": "Aprovado",
+  "91fdde424733dafd": "Aprovar e iniciar",
+  "fd0a7c2b18ce228b": "Não iniciado",
+  "6e7ae38b4db329ff": "Aguardando subagentes",
+  "5fd3e9d8430ef53c": "Na fila",
   "4c34950054e6bfaf": "Escala de cinza",
   "4616108b82f69568": "Vermelho / verde (protanopia)",
   "1d1ad81fc523bcc6": "Verde / vermelho (deuteranopia)",
@@ -12414,6 +12431,14 @@
   "b0e67819483ba238": "Falha ao copiar a menção",
   "95acc5776c80a51d": "Abra um chat deste projeto e tente novamente.",
   "da538f16f19de0d3": "Carregando…",
+  "bf1eaad21319e24e": "Equipe",
+  "297f415036fbc412": "Histórico",
+  "855b6c45ebf3832f": "Não foi possível carregar o plano",
+  "02794d666b643986": "Falha na ação. Confira o estado atual da equipe.",
+  "ec4e1ef67b0afd6c": "Teamlead",
+  "b4bcb4293ca19313": "Não foi possível sincronizar a equipe",
+  "8f761dd2e82d6d3d": "Sincronizando…",
+  "8ae1de0ed96b6231": "Aguardando um plano",
   "4a60f865b23293c1": ["Pesquisar arquivos de ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Clique para tentar novamente."],
   "2610f6db57c5e312": ["Arquivos de ", ["projectName"]],
@@ -13627,7 +13652,17 @@
   "ec4bf0bce12d6b9c": "Vinculando...",
   "3e42814d5a07cf27": "Vincular",
   "2fa87a620c5db1e0": "Vincular pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " quer mesclar em ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " quer mesclar em ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Não foi possível salvar o acesso dos mantenedores",
   "0132728080519974": [
     "Falha ao copiar o link ",
@@ -14547,6 +14582,10 @@
   "2d1a5f9429b12bf0": "Ocultar rascunhos",
   "76182af1ca82e194": "Aprovado",
   "b2278352631abb42": "Alterações solicitadas",
+  "fa9bd1a16bc85e25": "Responder na conversa",
+  "57760afbb4e4c303": "Cancelar tentativa",
+  "c473aaf93dfb864c": "Revisar plano",
+  "cd510d9826cff631": "Pergunta",
   "b2ba395d5f642f3f": "Revisão necessária",
   "dc7b9a7105f8a050": "Sem revisões",
   "7b3f43b0c3409434": "Passando",
@@ -14653,6 +14692,13 @@
   "f398801cdffd7c63": "Você aprovou",
   "7a05b13179a956f4": "Sem acesso de escrita, sua aprovação fica visível, mas não conta para as revisões obrigatórias.",
   "0521b5748d7f17ca": "Solicitar alterações",
+  "13bda6fbcb955dc3": "Aprovar revisão",
+  "87c9edbdb4945831": "Aceitar resultado",
+  "606da4937ca8dd58": "Registrar decisão",
+  "e6a26e148e451b3e": "Decisão",
+  "e861546c2df47d46": "Motivo",
+  "554beb788809780d": "Reservada para você",
+  "d810a89e253fce99": "Revisado",
   "3b15f9504d621ef8": "Não foi possível enviar a revisão",
   "796008d45d7ae861": "O host recusou a revisão. Seu rascunho continua aqui para tentar novamente.",
   "58b486c702e22919": "Resuma sua revisão (opcional)",
@@ -15279,7 +15325,14 @@
   "90084d8fffa782d8": "Vinculado por você",
   "d7ed527e069220cf": "Criado a partir desta thread",
   "8f6d43742110dd63": "Vinculado pelo agente",
-  "a3d03da7c8b9912e": ["vinculado", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "vinculado",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Encontrado na pilha",
   "edd5611a96a67013": "Dispensado",
   "3d6039f3e56f6448": "Aguardando o estado do host",
@@ -15312,10 +15365,24 @@
   "5f029a6440de2840": "Itens vinculados indisponíveis",
   "f4c3f09d10b451b3": "O ambiente da thread não está disponível.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " vinculado"], "other": [["count"], " vinculados"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " vinculado"],
+        "other": [["count"], " vinculados"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " aberto"], "other": [["count"], " abertos"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " aberto"],
+        "other": [["count"], " abertos"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Acompanhando: o agente é ativado quando as verificações terminam, alguém comenta ou o branch entra em conflito",
   "15a560968264b0ed": "Abrir",
@@ -15347,6 +15414,8 @@
     ", então o código pode ser diferente. Commits locais ou trabalho sem commit mantêm um checkout onde ele está."
   ],
   "c16daa997ef15f38": "Merge",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squash e merge",
   "04d5b11def8ab0fe": "Rebase e merge",
   "861dd46ff249853c": "Merge fast-forward",
@@ -16005,7 +16074,16 @@
   "e05df18a60c4310e": "Política compartilhada",
   "1a242d5421628927": "Controla se o trabalho em segundo plano pode rodar depois que um intervalo inscrito dispara.",
   "77fdf9a4e5c0285d": "Atualiza o status dos branches remotos em segundo plano.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de saúde dos provedores",
   "bae66b38e31db722": "Atualiza a disponibilidade, as versões e o estado de autenticação dos provedores. As atualizações do catálogo de modelos seguem as verificações de atualização dos provedores.",
   "4105164e21ea3baf": "Monitor de energia do host",
@@ -18185,6 +18263,11 @@
   "9cd256a649ccf009": "Acesso ao uso",
   "8b47a54db7cec7b7": ["Acesso ao uso de ", ["provider"]],
   "35ec87449559ba42": "Configuração",
+  "a97a2bca7216d622": "Abrir solicitação de aprovação",
+  "5534e6a895e3f8bf": "Devolver ao líder",
+  "6ee5645abf2ec4d0": "Reservar para mim",
+  "f1e1dc74eb233c16": "Plano",
+  "584713e3ebf56477": "Verificar destino",
   "7785b9c923092c58": "Runtime",
   "245c4473a9c5c88f": "Modelos",
   "e141c49816ed7a1f": "Substituído neste projeto",
@@ -18781,6 +18864,19 @@
   "245d7f75e82193d6": "Cada execução continua esta conversa, no workspace dela e com o modelo atual.",
   "a75a0689bcb3fae9": "Cada execução inicia uma sessão nova nesta thread, sem o contexto das execuções anteriores.",
   "1a1bbef01a4c2aaf": "Destino",
+  "9bd73de65d3cd07e": "Criar esta branch somente se ela não existir.",
+  "b814695428f5f7f0": "Último commit do destino",
+  "25d904d0f0f293dd": "Destino alterado",
+  "e2409a74e480d0c1": "Bloqueado",
+  "77b78b43a10e62cd": "Pronto para autorização",
+  "58d7fc72258b9450": "Autorizado",
+  "9476db5469d9ddd1": "A autorização vale para uma tentativa, mesmo se ela falhar. Nenhuma operação do Git é executada aqui.",
+  "75d168df24cdd1d6": "A autorização não executa a operação do Git.",
+  "0e7b8376e5541450": "Autorizar uma vez",
+  "dd286e70a7d10daf": "Autorizar destino",
+  "9c7925256c2a1faf": "Revogar autorização",
+  "638f736034fd91fa": "Revisor",
+  "0e489172c940a272": "Notas da revisão",
   "5c4e7c23312b0d86": "Thread de destino",
   "8b479a8cc85ec5d8": "Pesquisar threads",
   "93b04434101c9bf1": "Pesquisar em todas as threads...",
@@ -21149,6 +21245,9 @@
   "a1b1741582304d10": "Este projeto não tem checkout neste ambiente.",
   "0ece23c84a555473": "O ambiente deste checkout não está mais disponível.",
   "236a3358c0e50ed0": "Geral",
+  "a0739059cbd92da8": "Commit base",
+  "93374513eec29740": "Agentes em paralelo",
+  "931ceeb630e6fe9e": "Depende de",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs e pull requests",
   "6cc80e231e32f6d3": "Atalhos de teclado",
@@ -21545,6 +21644,9 @@
   "615d2fdc0a93bb24": "Despertou",
   "3289313a9cc92802": "Pronta",
   "915c92ecde05b381": "Pendente",
+  "8dcb6743dc763353": "Mais recentes",
+  "49907284853c4fab": "Anteriores",
+  "89c7cc265eaaf404": "Não foi possível carregar o histórico",
   "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23660,8 +23762,21 @@
   "a0a40e4f3b7652dd": ["Entradas do ", ["label"]],
   "6bfbb7478e35f0f6": "dicionário",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Não foi possível inserir as instruções da habilidade. Escolha um arquivo de habilidade local completo e legível.",
   "215ec8bfe5df602c": "Ainda inserindo as instruções da habilidade nesta mensagem.",
@@ -23673,7 +23788,18 @@
   ],
   "e91df8be1c0a1995": ["Novo Teamlead em ", ["project"]],
   "82de812bbe15b076": "Um lead que planeja o trabalho com você e executa tarefas em threads de workers",
-  "3d01d3317e1b220e": ["Novo Teamlead em", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
+  "3d01d3317e1b220e": [
+    "Novo Teamlead em",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
   "5e0af112eed4d37f": "Novo Teamlead",
   "0c77bc831cd8666e": "Este servidor não pode iniciar um lead do Teamlead",
   "1deae99788d7b85c": [
@@ -23690,5 +23816,9 @@
   "2f563f7371656783": "Lead do Teamlead: planeja o trabalho com você e executa tarefas em threads de workers.",
   "3ae47b7dffcb32b8": "Lead do Teamlead",
   "39d2c401782cb142": "Teamlead",
+  "4b155ec368397cd9": "Implementação",
+  "c88e416e195a76ea": "Pesquisa",
+  "80eea8bf570080ab": "Revisão",
+  "32f47ed89434ad8f": "Design",
   "3f752012be31cd7d": "Nenhuma máquina conectada com este projeto pode iniciar um líder do Teamlead. Escolha uma máquina no compositor ou remova a função de Teamlead."
 }
