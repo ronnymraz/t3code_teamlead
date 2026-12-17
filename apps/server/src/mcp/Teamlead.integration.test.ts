@@ -21,6 +21,8 @@ import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts
 import * as Deferred from "effect/Deferred";
 import * as TeamleadRpc from "../orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionWorker.ts";
+import { ProviderRuntimeRecoveryService } from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -85,10 +87,15 @@ it.live.each([
   "ordinary review",
   "dependencies",
   "cross-provider",
+  "review moved HEAD",
+  "review large diff",
+  "review admission",
+  "review restart",
   "landing",
 ] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
+    const gated = scenario === "cross-provider" || scenario.startsWith("review ");
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
     const model = "test-model";
@@ -98,6 +105,12 @@ it.live.each([
       model: "claude-opus-5-5",
     };
     const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
+    const unsupported = {
+      instanceId: ProviderInstanceId.make("other"),
+      driver: ProviderDriverKind.make("other"),
+      model,
+    };
+    const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
     let branchNumber = 0;
     const layer = Layer.mergeAll(
@@ -120,7 +133,7 @@ it.live.each([
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
           adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
-            [{ instanceId, driver }, reviewer, { ...alias, driver }].map(
+            [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
               ({ instanceId, driver }) => ({
                 instanceId,
                 driver,
@@ -131,7 +144,7 @@ it.live.each([
             ),
           ),
           providerRegistry: ProviderRegistryMock.layer(
-            [{ instanceId, driver, model }, reviewer, alias].map(
+            [{ instanceId, driver, model }, reviewer, alias, unsupported, same].map(
               ({ instanceId, driver, model }) => ({
                 instanceId,
                 driver,
@@ -215,10 +228,7 @@ it.live.each([
           scenario === "implementation"
             ? "Implement the approved change."
             : `Review branch reviewed at ${proposed}.`,
-        role:
-          scenario === "implementation" || scenario === "cross-provider"
-            ? "implementation"
-            : "review",
+        role: scenario === "implementation" || gated ? "implementation" : "review",
         mode: "async",
         isolation: "worktree",
         clientRequestId: "worker-1",
@@ -385,6 +395,40 @@ it.live.each([
           session: null,
         });
       }
+      if (scenario === "review admission") {
+        for (const [worker, providerInstanceId, model] of [
+          [unsupported.instanceId, reviewer.instanceId, reviewer.model],
+          [instanceId, same.instanceId, reviewer.model],
+          [instanceId, alias.instanceId, reviewer.model],
+          [instanceId, reviewer.instanceId, "gpt-6.3-astra"],
+        ] as const) {
+          const candidate = planAt(expectedBaseSha, worker).tasks[0]!;
+          const proposal = yield* server
+            .callTool({
+              name: "teamlead_propose",
+              arguments: {
+                commandId: "invalid",
+                expectedRevision: 0,
+                plan: {
+                  ...plan,
+                  tasks: [
+                    { ...candidate, reviewer: { providerInstanceId, model, autoAccept: true } },
+                  ],
+                },
+              },
+            })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.result,
+            );
+          if (proposal._tag === "Success")
+            assert.isTrue(proposal.success.isError, JSON.stringify(proposal.success));
+          else assert.include(proposal.failure.message, "opposite provider");
+          assert.isNull(yield* store.getSession(owner));
+        }
+        return;
+      }
       const proposal = yield* server
         .callTool({
           name: "teamlead_propose",
@@ -547,7 +591,7 @@ it.live.each([
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
-      if (scenario !== "cross-provider" && scenario !== "dependencies" && scenario !== "landing")
+      if (!gated && scenario !== "dependencies" && scenario !== "landing")
         yield* run("commit", "--allow-empty", "-m", "after acceptance");
       assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
       const retry = yield* readAttempt(0);
@@ -592,8 +636,12 @@ it.live.each([
         child.thread.branch,
       );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
-      if (scenario === "cross-provider" || scenario === "dependencies" || scenario === "landing") {
+      if (gated || scenario === "dependencies" || scenario === "landing") {
         const first = child.runs[0]!;
+        if (scenario === "review large diff") {
+          yield* fs.writeFileString(cwd + "/large.txt", "changed line\n".repeat(10000));
+          yield* run("-C", cwd, "add", "large.txt");
+        }
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
         const events = yield* EventSinkV2;
         yield* events.write({
@@ -641,7 +689,7 @@ it.live.each([
         const finished = (yield* session).tasks[0]!;
         assert.equal(finished.currentAttempt?.status, "completed");
         assert.isNull(finished.acceptedResult);
-        if (scenario === "cross-provider") {
+        if (gated) {
           assert.equal(finished.currentAttempt?.workState, "result_available");
           assert.equal(finished.currentAttempt?.resultSha, yield* head(cwd));
           assert.isNull(finished.review);
@@ -690,8 +738,14 @@ it.live.each([
               },
             });
           });
-          yield* attach(alias.instanceId);
-          assert.equal((yield* session).tasks[0]!.reviewGate?.status, "blocked");
+          if (scenario === "cross-provider") {
+            for (const id of [same.instanceId, alias.instanceId]) {
+              yield* attach(id).pipe(Effect.flip);
+              assert.isUndefined((yield* session).tasks[0]!.reviewGate);
+            }
+          }
+          if (scenario === "review moved HEAD")
+            yield* run("commit", "--allow-empty", "-m", "advance lead");
           assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
           yield* attach(reviewer.instanceId);
           const attached = (yield* session).tasks[0]!;
@@ -723,6 +777,69 @@ it.live.each([
             yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
           );
           assert.equal(branchNumber, 1);
+          if (scenario === "review large diff") {
+            const prompt = reviewChild.messages.find((m) => m.id === reviewRun.userMessageId)!.text;
+            assert.include(prompt, "large.txt");
+            assert.include(prompt, expectedBaseSha);
+            assert.include(prompt, "inspect");
+            assert.isBelow(prompt.length, 96 * 1024);
+          }
+          if (scenario === "review restart") {
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  id: EventId.make("running-review"),
+                  threadId: reviewId,
+                  runId: reviewRun.id,
+                  occurredAt: reviewRun.requestedAt,
+                  payload: { ...reviewRun, status: "running", startedAt: reviewRun.requestedAt },
+                },
+                {
+                  type: "provider-turn.updated",
+                  id: EventId.make("cut-review"),
+                  threadId: reviewId,
+                  occurredAt: reviewRun.requestedAt,
+                  payload: {
+                    id: ProviderTurnId.make("cut-review"),
+                    providerThreadId: reviewRun.providerThreadId!,
+                    nodeId: reviewRun.rootNodeId!,
+                    runAttemptId: reviewRun.activeAttemptId,
+                    nativeTurnRef: null,
+                    ordinal: 1,
+                    status: "running",
+                    startedAt: reviewRun.requestedAt,
+                    completedAt: null,
+                    model: reviewer.model,
+                  },
+                },
+              ],
+            });
+            const recovery = yield* ProviderRuntimeRecoveryService;
+            const sql = yield* SqlClient.SqlClient;
+            for (const trigger of ["shutdown", "startup", "startup"] as const) {
+              yield* recovery.reconcile(trigger);
+              yield* execution.recover;
+              const restarted = yield* orchestrator.getThreadProjection(reviewId);
+              assert.lengthOf(restarted.runs, 1);
+              assert.equal(restarted.runs[0]!.id, reviewRun.id);
+              assert.equal(restarted.runs[0]!.status, "starting");
+              assert.equal(restarted.providerTurns[0]?.status, "cancelled");
+              const effects =
+                yield* sql`SELECT command_id, status FROM orchestration_v2_effect_outbox
+                WHERE thread_id = ${reviewId} AND effect_type = 'provider-turn.start'
+                AND status IN ('pending', 'running')`;
+              assert.deepEqual(effects, [
+                { command_id: "command:restart-resend:" + reviewRun.id, status: "pending" },
+              ]);
+              assert.equal(restarted.runs[0]!.activeAttemptId, reviewRun.activeAttemptId);
+              assert.equal(
+                (yield* session).tasks[0]?.reviewGate?.reviewer?.attemptId,
+                gate!.reviewer!.attemptId,
+              );
+              assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+            }
+          }
           const submit = (json: string) =>
             server.callTool({ name: "t3_submit_output", arguments: { json } }).pipe(
               Effect.provideService(McpInvocationContext.McpInvocationContext, {
@@ -779,7 +896,7 @@ it.live.each([
                   nodeId: submitted.rootNodeId!,
                   runAttemptId: submitted.activeAttemptId,
                   nativeTurnRef: null,
-                  ordinal: 1,
+                  ordinal: scenario === "review restart" ? 2 : 1,
                   status: "completed",
                   startedAt: submitted.requestedAt,
                   completedAt: submitted.requestedAt,
@@ -805,8 +922,16 @@ it.live.each([
           );
           yield* execution.recover;
           assert.deepEqual((yield* session).tasks[0], settled);
+          if (scenario === "cross-provider") {
+            yield* fs.rename(cwd, cwd + "-landed");
+            yield* execution.reconcile(owner);
+            assert.deepEqual((yield* session).tasks[0], settled);
+            yield* fs.rename(cwd + "-landed", cwd);
+          }
           yield* fs.writeFileString(cwd + "/untracked.txt", "new unreviewed changes");
           yield* execution.recover;
+          assert.deepEqual((yield* session).tasks[0], settled);
+          yield* execution.reconcile(owner);
           const dirty = (yield* session).tasks[0]!;
           assert.isNull(dirty.acceptedResult);
           assert.isNull(dirty.review);

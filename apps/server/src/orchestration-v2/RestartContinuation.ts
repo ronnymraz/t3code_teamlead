@@ -51,9 +51,10 @@ function restartContinuationBlockReason(
   source: OrchestrationV2Run,
   now: DateTime.Utc,
   settled: boolean,
+  mode: "resend" | "continue" = "continue",
 ) {
   const { thread } = projection;
-  if (isReviewer(thread.id)) return "reviewer";
+  if (mode === "continue" && isReviewer(thread.id)) return "reviewer";
   if (thread.archivedAt !== null) return "archived";
   if (thread.deletedAt !== null) return "deleted";
   if (thread.settledOverride === "settled") return "settled";

@@ -54,7 +54,7 @@ export type TeamleadWorker = typeof TeamleadWorker.Type;
 
 export const TeamleadReviewerPolicy = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
-  model: Schema.Literals(["claude-opus-5-5", "gpt-6.3-astra"]),
+  model: TeamleadWorker.fields.model,
   autoAccept: Schema.Boolean,
 });
 export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
@@ -103,7 +103,7 @@ const validDependencies = Schema.makeFilter(
 );
 
 // The owning thread's plan version identifies the entire immutable proposal, including briefs.
-export const TeamleadPlan = Schema.Struct({
+export const TeamleadStoredPlan = Schema.Struct({
   version: PositiveInt,
   brief: Text,
   baseSha: TeamleadSha,
@@ -118,6 +118,21 @@ export const TeamleadPlan = Schema.Struct({
     expected: "a plan within the UTF-8 JSON byte budget",
   }),
 );
+
+// Restrict new proposals only. Saved plans must survive model changes. Custom instance
+// ids have no driver information, so the server resolves both adapters on admission.
+export const TeamleadPlan = TeamleadStoredPlan.check(
+  Schema.makeFilter(
+    ({ tasks }) =>
+      tasks.every(({ worker, reviewer }) => {
+        if (!reviewer) return true;
+        const required = teamleadReviewerFor(worker.providerInstanceId);
+        return !required || required.model === reviewer.model;
+      }),
+    { expected: "the opposite provider's reviewer for each implementation" },
+  ),
+);
+
 export type TeamleadPlan = typeof TeamleadPlan.Type;
 
 export const TeamleadPlanInput = Schema.Struct({ scope: TeamleadScope, planVersion: PositiveInt });
@@ -193,11 +208,27 @@ export const TeamleadReviewTarget = Schema.Struct({
 });
 export type TeamleadReviewTarget = typeof TeamleadReviewTarget.Type;
 
+const ReviewBlockReason = Schema.Literals([
+  "result-changed",
+  "unverified-result",
+  "provider",
+  "lead-unavailable",
+  "verification",
+  "dispatch",
+  "identity",
+  "review-failed",
+  "review-input",
+  "review-checkout",
+  "missing-verdict",
+]);
+
 export const TeamleadReviewGate = Schema.Struct({
   policy: TeamleadReviewerPolicy,
-  status: Schema.Literals(["pending", "running", "blocked", "revoked", "settled"]),
+  status: Schema.Literals(["pending", "running", "blocked", "revoked", "settled", "waived"]),
   target: Schema.optionalKey(TeamleadReviewTarget),
   reviewer: Schema.optionalKey(TeamleadAttempt),
+  reasonCode: Schema.optionalKey(ReviewBlockReason),
+  stopFailed: Schema.optionalKey(Schema.Literal(true)),
   reason: Schema.optionalKey(Text),
 });
 export type TeamleadReviewGate = typeof TeamleadReviewGate.Type;
@@ -291,6 +322,7 @@ const sharedActions = [
     result: TeamleadResultRef,
     policy: TeamleadReviewerPolicy,
   }),
+  Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
   Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
@@ -398,5 +430,6 @@ export class TeamleadError extends Schema.TaggedError<TeamleadError>()("Teamlead
     "landing-blocked",
   ]),
   message: Schema.String,
+  reviewReason: Schema.optionalKey(ReviewBlockReason),
   currentRevision: Schema.optionalKey(NonNegativeInt),
 }) {}

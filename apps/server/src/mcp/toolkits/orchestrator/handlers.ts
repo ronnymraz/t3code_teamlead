@@ -92,17 +92,7 @@ const handlers = {
       return { authorized: true } as const;
     }),
   ),
-  teamlead_action: McpToolAccess.actsAsCaller((input) =>
-    input.action._tag === "review" &&
-    (input.action.review.verdict === "approved" || input.action.review.reviewerDelegationId)
-      ? Effect.fail(
-          new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "Only a human or an assigned reviewer can approve a result.",
-          }),
-        )
-      : leadCommand(input),
-  ),
+  teamlead_action: McpToolAccess.actsAsCaller(leadCommand),
   teamlead_status: McpToolAccess.readsAsCaller(({ taskId }) =>
     Effect.gen(function* () {
       const { execution, scope } = yield* leadContext;

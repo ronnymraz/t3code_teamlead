@@ -11,7 +11,8 @@ import {
   TeamleadHistoryInput,
   type TeamleadHistoryPage,
   TeamleadLandingCheck,
-  TeamleadPlan,
+  type TeamleadPlan,
+  TeamleadStoredPlan,
   type TeamleadPlanInput,
   type TeamleadReceipt,
   type TeamleadScope,
@@ -41,7 +42,7 @@ import {
 } from "./TeamleadProjection.ts";
 
 const SessionJson = Schema.fromJsonString(TeamleadSession);
-const PlanJson = Schema.fromJsonString(TeamleadPlan);
+const PlanJson = Schema.fromJsonString(TeamleadStoredPlan);
 const AttemptJson = Schema.fromJsonString(TeamleadAttempt);
 const EntryJson = Schema.fromJsonString(TeamleadHistoryEntry);
 const RequestJson = Schema.fromJsonString(
@@ -211,7 +212,19 @@ const make = Effect.gen(function* () {
   ) {
     const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
       SELECT lead_id FROM teamlead_sessions WHERE environment_id = ${environmentId} AND launchable = 1`;
-    return rows.map((row) => ({ environmentId, leadThreadId: row.lead_id }));
+    const scopes: TeamleadScope[] = [];
+    for (const { lead_id: leadThreadId } of rows) {
+      const scope = { environmentId, leadThreadId };
+      const session = yield* getSession(scope);
+      const plan = session && (yield* getPlan(session));
+      if (!session || !plan) continue;
+      if (launchable(session, plan)) scopes.push(scope);
+      // Older servers indexed settled gates as launchable. Repair each stale entry
+      // once without refreshing its checkouts or racing a new revision.
+      else
+        yield* sql`UPDATE teamlead_sessions SET launchable=0 WHERE ${owned(scope)} AND revision=${session.revision}`;
+    }
+    return scopes;
   });
 
   const listActive = Effect.fn("TeamleadProjectionStore.listActive")(function* (
