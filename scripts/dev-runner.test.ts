@@ -225,6 +225,10 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         // An explicit ~/.teamlead-app would put state in the live userdata; leaving it implicit selects ~/.teamlead-app/dev.
         assert.equal(yield* homeFor("~/.teamlead-app"), undefined);
         assert.equal(yield* homeFor("/home/dev/.teamlead-app/"), undefined);
+        for (const stock of ["~/.t3", "~/.t3/userdata", "/home/dev/.t3/userdata/.."]) {
+          assert.equal((yield* Effect.flip(homeFor(stock)))._tag, "DevRunnerStockHomeError");
+        }
+        assert.equal(yield* homeFor("~/.t3/teamlead"), path.join("/home/dev", ".t3", "teamlead"));
       }),
     );
 

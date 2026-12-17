@@ -127,6 +127,15 @@ export class DevRunnerConfigurationError extends Schema.TaggedError<DevRunnerCon
   }
 }
 
+class DevRunnerStockHomeError extends Schema.TaggedError<DevRunnerStockHomeError>()(
+  "DevRunnerStockHomeError",
+  { directory: Schema.String },
+) {
+  override get message(): string {
+    return `Refusing to use ${this.directory} as a dev home because it belongs to the live T3 Code install. Choose a separate --home-dir such as ~/.t3/teamlead.`;
+  }
+}
+
 export class DevRunnerInvalidPortOffsetError extends Schema.TaggedError<DevRunnerInvalidPortOffsetError>()(
   "DevRunnerInvalidPortOffsetError",
   {
@@ -321,7 +330,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   host,
   port,
   devUrl,
-}: CreateDevRunnerEnvInput): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
+}: CreateDevRunnerEnvInput) {
   const serverPort = port ?? BASE_SERVER_PORT + serverOffset;
   const webPort = BASE_WEB_PORT + webOffset;
   const configuredBaseDir = t3Home?.trim() || undefined;
@@ -338,10 +347,27 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   };
 
   const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const home = yield* HostProcess.HomeDirectory;
+  const platform = yield* HostProcess.Platform;
+  const canonical = (directory: string) =>
+    fs.realPath(directory).pipe(
+      Effect.orElseSucceed(() => path.resolve(directory)),
+      Effect.map((resolved) => (platform === "linux" ? resolved : resolved.toLowerCase())),
+    );
+  const base = yield* canonical(resolvedBaseDir);
+  const stockHome = path.join(home, ".t3");
+  const stockData = yield* canonical(path.join(stockHome, "userdata"));
+  if (
+    base === (yield* canonical(stockHome)) ||
+    base === stockData ||
+    (yield* canonical(path.join(resolvedBaseDir, "userdata"))) === stockData
+  ) {
+    return yield* new DevRunnerStockHomeError({ directory: resolvedBaseDir });
+  }
   // The server stores an explicit home's state in userdata, which for ~/.teamlead-app is the live
   // install. Left implicit, dev state goes to ~/.teamlead-app/dev.
-  const isLiveHome =
-    resolvedBaseDir === path.join(yield* HostProcess.HomeDirectory, ".teamlead-app");
+  const isLiveHome = base === (yield* canonical(path.join(home, ".teamlead-app")));
   if (configuredBaseDir !== undefined && !isLiveHome) {
     output.TEAMLEAD_APP_HOME = resolvedBaseDir;
   } else {
