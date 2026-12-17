@@ -65,6 +65,8 @@ Add `"$schema": "https://t3.codes/schema/t3.json"` for editor autocomplete and v
 
 Import `t3.json` scripts or define local actions in **Settings → Projects → Actions** (run them from the thread details panel, command palette, or [keybindings](./keybindings.md) via `script.<id>.run`).
 
+Actions receive the project root in `T3CODE_PROJECT_ROOT`. When an action runs in a worktree, `T3CODE_WORKTREE_PATH` points to that checkout.
+
 | Field                 | Description                                                                                                                                                                                   |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`                | Display name in the actions menu.                                                                                                                                                             |
