@@ -1785,7 +1785,6 @@ const make = Effect.gen(function* () {
     providerThreads: ProjectionRecords<"providerThreads">["providerThreads"],
     throughRunOrdinal: number,
     detail: string,
-    wait: boolean,
   ) {
     const sessionIds = new Set(
       providerThreads.flatMap((providerThread) =>
@@ -1822,17 +1821,14 @@ const make = Effect.gen(function* () {
           }),
           Effect.orElseSucceed(() => true),
         );
-    const detach = (providerSessionId: ProviderSessionId) => {
-      const op = sessions.detach({ providerSessionId, threadId, detail });
-      if (wait) return op;
-      return op.pipe(
+    const detach = (providerSessionId: ProviderSessionId) =>
+      sessions.detach({ providerSessionId, threadId, detail }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("orchestration-v2.force-stop-detach-failed", { threadId, cause }),
         ),
         Effect.forkIn(layerScope),
         Effect.asVoid,
       );
-    };
     let shared = false;
     const sharedWith = new Set<ThreadId>();
     const releases: Array<{
@@ -1870,10 +1866,10 @@ const make = Effect.gen(function* () {
     // Teardown waits on the provider's own exit paths; past this bound it keeps going on its own.
     let releasing = false;
     for (const release of releases) {
-      const joined = Fiber.join(release.fiber);
-      const released = yield* wait
-        ? Effect.asSome(joined)
-        : Effect.timeoutOption(joined, FORCE_STOP_RELEASE_WAIT);
+      const released = yield* Effect.timeoutOption(
+        Fiber.join(release.fiber),
+        FORCE_STOP_RELEASE_WAIT,
+      );
       if (Option.isNone(released)) {
         releasing = true;
       } else if (!released.value && !(yield* laterRunActive(release.providerSessionId))) {
@@ -1899,7 +1895,6 @@ const make = Effect.gen(function* () {
         providerThreads,
         ordinal,
         "Superseded by a new TeamLead attempt",
-        true,
       );
     },
     (effect, input) =>
@@ -1999,7 +1994,6 @@ const make = Effect.gen(function* () {
         providerThreads,
         target?.ordinal ?? 0,
         FORCE_STOP_REASON,
-        false,
       );
       return {
         outcome: killed ? "killed" : shared ? "shared" : releasing ? "releasing" : "released",
