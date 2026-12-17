@@ -1,3 +1,5 @@
+import { TeamleadError } from "@t3tools/contracts";
+import * as TeamleadExecution from "./orchestration-v2/TeamleadExecution.ts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -3744,6 +3746,30 @@ const layerWsRpc = (
                   }),
               ),
             ),
+          [ORCHESTRATION_V2_WS_METHODS.teamleadCommand]: Effect.fn("TeamleadExecution.approve")(
+            function* (input) {
+              const execution = yield* Effect.serviceOption(TeamleadExecution.TeamleadExecution);
+              if (Option.isNone(execution) || !EnvironmentAuth.canApproveTeamlead(currentSession)) {
+                return yield* TeamleadExecution.denied("Approve from an authenticated T3 client.");
+              }
+              return yield* startup
+                .enqueueCommand(
+                  execution.value.command(input, { kind: "user", id: currentSessionId }),
+                )
+                .pipe(
+                  Effect.tapError(Effect.logWarning),
+                  Effect.catchTags({
+                    ServerRuntimeStartupError: () =>
+                      Effect.fail(
+                        new TeamleadError({
+                          code: "invalid-transition",
+                          message: "Server is starting.",
+                        }),
+                      ),
+                  }),
+                );
+            },
+          ),
           [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
             Effect.annotateCurrentSpan({
               "orchestration_v2.command_id": input.commandId,

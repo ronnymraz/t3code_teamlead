@@ -1,3 +1,4 @@
+import { reservedWorker } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -11168,9 +11169,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = parentProjection.runs.find(
         (candidate) => candidate.id === command.parentRunId,
       );
+      const reserved = reservedWorker in command && command[reservedWorker] === true;
+      if ((parentProjection.thread.teamleadRole === "lead") !== reserved) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Teamlead requires a reserved worker.",
+        });
+      }
       if (
         parentRun === undefined ||
-        !(isActiveRun(parentRun) || (yield* backgroundSubagentOutlivesRun(parentRun)))
+        !(
+          (reserved && parentRun.status === "completed") ||
+          isActiveRun(parentRun) ||
+          (yield* backgroundSubagentOutlivesRun(parentRun))
+        )
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,

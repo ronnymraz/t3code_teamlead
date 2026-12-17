@@ -1703,10 +1703,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         ],
         [{ role: "review", isolation: "shared" }, "isolation"],
         [{ role: "review", mode: "wait" }, "mode"],
-        [{ role: "review" }, "expectedBaseSha"],
+        [{ role: "review" }, "Approve and start"],
         [{ mode: "wait" }, "mode"],
         [{ mode: undefined }, "mode"],
-        [{}, "expectedBaseSha"],
+        [{}, "Approve and start"],
+        [{ expectedBaseSha: "a".repeat(40) }, "Approve and start"],
       ] as const) {
         const error = yield* service
           .delegateTask(scope, { ...request, ...change })

@@ -201,8 +201,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   expectedBaseSha: Schema.optional(
     Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/)),
   ).annotate({
-    description:
-      "Required for Teamlead workers only. Full parent HEAD commit SHA from the proposed plan.",
+    description: "Legacy Teamlead replay only. New workers require Approve and start.",
   }),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
@@ -908,6 +907,7 @@ export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  environmentId: Schema.optionalKey(EnvironmentId),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),

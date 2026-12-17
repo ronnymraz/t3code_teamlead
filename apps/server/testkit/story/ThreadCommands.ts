@@ -1,3 +1,4 @@
+import { reservedWorker } from "../../src/orchestration-v2/TeamleadExecution.ts";
 import {
   type ChatAttachment,
   type CommandId,
@@ -497,7 +498,8 @@ export const Thread = {
       label: `delegated_task.request (${clip(task, 28)})`,
       threadId: parentThreadId,
       build: Effect.fn("Story.Thread.delegate")(function* (ctx, tid) {
-        const parentRun = (yield* projectionOf(ctx.orchestrator, tid)).runs.at(-1);
+        const parent = yield* projectionOf(ctx.orchestrator, tid);
+        const parentRun = parent.runs.at(-1);
         if (parentRun === undefined || parentRun.rootNodeId === null) {
           return yield* new StepFailed({
             message: `Thread.delegate: ${tid} has no run with a root node`,
@@ -505,6 +507,7 @@ export const Thread = {
         }
         return {
           type: "delegated_task.request" as const,
+          ...(parent.thread.teamleadRole === "lead" ? { [reservedWorker]: true } : {}),
           commandId: ctx.nextCommandId("delegate"),
           parentThreadId: tid,
           parentRunId: parentRun.id,

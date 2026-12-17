@@ -1,4 +1,7 @@
 import {
+  TeamleadPlan,
+  TeamleadCommand,
+  TeamleadReceipt,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestrationV2StopWorkflowInput,
@@ -91,9 +94,26 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const TeamleadProposeTool = Tool.make("teamlead_propose", {
+  description:
+    "Teamlead only. Submit a local plan for human Approve and start. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
+  parameters: Schema.Struct({
+    commandId: TeamleadCommand.fields.commandId,
+    expectedRevision: TeamleadCommand.fields.expectedRevision,
+    plan: TeamleadPlan,
+  }),
+  success: TeamleadReceipt,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Propose Teamlead plan")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Unavailable to Teamlead leads. Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -398,6 +418,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
+  TeamleadProposeTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,

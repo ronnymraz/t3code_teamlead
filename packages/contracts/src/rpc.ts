@@ -1,3 +1,4 @@
+import { TeamleadCommand, TeamleadError, TeamleadReceipt } from "./teamlead.ts";
 import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
@@ -3021,6 +3022,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
+  Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadCommand, {
+    payload: TeamleadCommand,
+    success: TeamleadReceipt,
+    error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
+  }),
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

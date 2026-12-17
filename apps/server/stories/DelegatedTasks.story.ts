@@ -1,8 +1,13 @@
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { workerCommandId } from "../src/orchestration-v2/TeamleadExecution.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  TeamleadAttemptId,
+  TeamleadPlan,
   EnvironmentId,
+  EventId,
   MessageId,
   OrchestratorMcpDelegateTaskInput,
   ProjectId,
@@ -30,6 +35,7 @@ import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
+const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
 it.live.each(["implementation", "review", "ordinary review"] as const)(
@@ -195,48 +201,89 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         );
         return;
       }
-      const drift = yield* service.delegateTask(scope, request).pipe(Effect.flip);
-      assert.equal(drift.code, "invalid_request");
-      assert.include(drift.message, proposed);
-      assert.include(drift.message, expectedBaseSha);
+      const owner = { environmentId: scope.environmentId, leadThreadId: threadId };
+      const planAt = (baseSha: string, providerInstanceId = instanceId) =>
+        decodePlan({
+          version: 1,
+          brief: "Team",
+          baseSha,
+          maxParallelism: 2,
+          tasks: [
+            {
+              taskId: "task",
+              title: "Worker",
+              brief: request.task,
+              dependsOn: [],
+              worker: {
+                environmentId: scope.environmentId,
+                providerInstanceId,
+                model,
+                role: request.role,
+              },
+            },
+          ],
+        });
+      const drift = yield* service.workers.validate(owner, planAt(proposed)).pipe(Effect.flip);
+      assert.equal(drift.code, "base-mismatch");
+      const bypass = yield* service
+        .delegateTask(scope, { ...request, expectedBaseSha })
+        .pipe(Effect.flip);
+      assert.include(bypass.message, "Approve and start");
+      const missing = yield* service.workers
+        .validate(owner, planAt(expectedBaseSha, ProviderInstanceId.make("missing-worker")))
+        .pipe(Effect.flip);
+      assert.include(missing.message, "missing-worker");
       assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
-
-      const refreshed = { ...request, expectedBaseSha: expectedBaseSha.toUpperCase() };
-      if (scenario === "implementation") {
-        const escalation = yield* service
-          .delegateTask(scope, { ...refreshed, runtimeMode: "full-access" })
-          .pipe(Effect.flip);
-        assert.equal(escalation.code, "runtime_mode_escalation_denied");
-        const missing = yield* service
-          .delegateTask(scope, {
-            ...refreshed,
-            target: { providerInstanceId: ProviderInstanceId.make("missing-worker") },
-          })
-          .pipe(Effect.flip);
-        assert.equal(missing.code, "provider_unavailable");
-        assert.include(missing.message, "missing-worker is not registered");
-        assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).subagents);
+      if (scenario === "review") {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const completed = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* projections.apply({
+          type: "run.updated",
+          threadId,
+          runId: completed.id,
+          id: EventId.make("lead-completed"),
+          occurredAt: completed.requestedAt,
+          payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
+        });
       }
+      const launch = Effect.fn("Story.launchReserved")(function* (base: string, id: string) {
+        const plan = planAt(base);
+        const task = plan.tasks[0]!;
+        const attemptId = TeamleadAttemptId.make(id);
+        const delegationId = IdAllocator.derive.delegatedTaskNode({
+          commandId: workerCommandId(attemptId),
+        });
+        const attempt = yield* service.workers.reconcile(owner, plan, task, {
+          taskId: task.taskId,
+          planVersion: 1,
+          attemptId,
+          delegationId,
+          child: null,
+          childRunId: null,
+          providerInstanceId: instanceId,
+          model,
+          status: "queued",
+          workState: "working",
+          hasPendingChildRuns: false,
+          pendingApproval: null,
+          questions: [],
+        });
+        assert.isNotNull(attempt.childRunId);
+        return { ...attempt, childThreadId: attempt.child?.threadId ?? null };
+      });
       yield* fs.writeFileString(`${workspaceRoot}/uncommitted`, "local edits");
       const parentStatus = (yield* run("status", "--porcelain", "--branch")).stdout;
-      const worker = yield* service.delegateTask(scope, refreshed);
+      const worker = yield* launch(expectedBaseSha, "worker");
       const childThreadId = worker.childThreadId;
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling =
-        scenario === "implementation"
-          ? yield* service.delegateTask(scope, {
-              ...refreshed,
-              task: "Implement the second approved change.",
-              clientRequestId: "sibling",
-            })
-          : undefined;
+        scenario === "implementation" ? yield* launch(expectedBaseSha, "sibling") : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
       yield* run("commit", "--allow-empty", "-m", "after acceptance");
-      const retry = yield* service.delegateTask(scope, refreshed);
-      assert.equal(retry.taskId, worker.taskId);
+      const retry = yield* launch(expectedBaseSha, "worker");
+      assert.equal(retry.delegationId, worker.delegationId);
       assert.equal(retry.childThreadId, childThreadId);
-      const replay = yield* service.delegateTask(scope, { ...request, expectedBaseSha: undefined });
-      assert.equal(replay.taskId, worker.taskId);
+      assert.equal(retry.childRunId, worker.childRunId);
       assert.lengthOf(
         (yield* orchestrator.getThreadProjection(threadId)).subagents,
         sibling ? 2 : 1,
@@ -266,6 +313,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       if (cwd === null) return assert.fail("Missing worker worktree");
       assert.notEqual(cwd, workspaceRoot);
       assert.equal(yield* head(cwd), expectedBaseSha);
+      assert.equal((yield* launch(expectedBaseSha, "worker")).actualBaseSha, expectedBaseSha);
       assert.match(child.thread.branch ?? "", /^t3\/worker-\d+$/);
       assert.equal(
         (yield* run("-C", cwd, "branch", "--show-current")).stdout.trim(),
@@ -281,6 +329,22 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         assert.notEqual(otherCwd, cwd);
         assert.notEqual(otherCwd, workspaceRoot);
         assert.equal(yield* head(otherCwd), expectedBaseSha);
+        yield* run("-C", otherCwd, "commit", "--allow-empty", "-m", "worker result");
+        const resultSha = yield* head(otherCwd);
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const completed = other.runs[0]!;
+        yield* projections.apply({
+          type: "run.updated",
+          threadId: other.thread.id,
+          runId: completed.id,
+          id: EventId.make("worker-completed"),
+          occurredAt: completed.requestedAt,
+          payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
+        });
+        const observed = yield* launch(expectedBaseSha, "sibling");
+        assert.equal(observed.actualBaseSha, expectedBaseSha);
+        assert.equal(observed.resultSha, resultSha);
+        assert.notEqual(observed.resultSha, expectedBaseSha);
         assert.isFalse(yield* fs.exists(`${otherCwd}/uncommitted`));
         assert.equal((yield* run("status", "--porcelain", "--branch")).stdout, parentStatus);
         assert.equal(yield* fs.readFileString(`${workspaceRoot}/uncommitted`), "local edits");
@@ -330,10 +394,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
           threadId: childThreadId,
           runId: child.runs[0]!.id,
         });
-        yield* service.sendToThread(scope, {
-          threadId: childThreadId,
-          message: "Resume the work.",
-        });
+        const resume = yield* service
+          .sendToThread(scope, {
+            threadId: childThreadId,
+            message: "Resume the work.",
+          })
+          .pipe(Effect.flip);
+        assert.include(resume.message, "Teamlead retry");
         const outside = yield* service.readThread(
           {
             ...scope,
@@ -344,7 +411,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
         );
         assert.deepEqual(
           outside.recentRuns.map((run) => run.ordinal),
-          [2],
+          [1],
         );
         assert.equal(outside.thread.branchProvenance, worker.branchProvenance);
       }
@@ -357,11 +424,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       yield* fs.writeFileString(hook, "#!/bin/sh\ngit update-ref HEAD HEAD^\n");
       yield* fs.chmod(hook, 0o755);
       const latest = yield* head(workspaceRoot);
-      const moved = yield* service.delegateTask(scope, {
-        ...request,
-        clientRequestId: "worker-2",
-        expectedBaseSha: latest,
-      });
+      const moved = yield* launch(latest, "moved");
       if (moved.childThreadId === null) return assert.fail("Missing second worker");
       assert.isUndefined(moved.setup);
       const failed = yield* preparedChild(moved.childThreadId);

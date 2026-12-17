@@ -1,7 +1,14 @@
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import {
   CommandId,
+  TeamleadError,
+  type TeamleadScope,
+  type TeamleadAttempt,
+  type TeamleadTaskSpec,
+  type TeamleadPlan,
   ProviderDriverKind,
   type RunId,
   idleCompactionOf,
@@ -219,6 +226,7 @@ type TerminalTaskStatus = Extract<
 >;
 
 export interface OrchestratorMcpServiceShape {
+  readonly workers: Omit<TeamleadExecution.Workers, "environmentId">;
   readonly capabilities: (
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
@@ -2173,43 +2181,27 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
-    scope: McpThreadInvocationScope,
-    taskId: NodeId,
-    waitTimedOut = false,
-    acknowledgeTerminal = false,
-    acknowledgementOperation = "task-status-acknowledge",
-  ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
-    yield* requireCapability(scope);
-    const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
-      (candidate) =>
-        candidate.id === taskId &&
-        candidate.origin === "app_owned" &&
-        candidate.threadId === scope.thread.threadId,
+  const readLocalTask = Effect.fn("OrchestratorMcpService.readLocalTask")(function* (
+    scope: TeamleadScope,
+    task: OrchestrationV2Subagent,
+    childThreadId: ThreadId,
+    waitTimedOut: boolean,
+  ) {
+    const childControls = yield* threadManagement.getThreadRecords(
+      childThreadId,
+      [
+        "runs",
+        "messages",
+        "contextTransfers",
+        "subagents",
+        "providerThreads",
+        "providerTurns",
+        "runtimeRequests",
+        "nodes",
+      ],
+      // Progress reads only active or undelivered tasks under the child.
+      { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
     );
-    if (task === undefined || (task.childThreadId === null && task.remoteChild === undefined)) {
-      return yield* taskNotFound(scope, taskId);
-    }
-    if (task.childThreadId === null) {
-      return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal);
-    }
-    const childControls = yield* threadManagement
-      .getThreadRecords(
-        task.childThreadId,
-        [
-          "runs",
-          "messages",
-          "contextTransfers",
-          "subagents",
-          "providerThreads",
-          "providerTurns",
-          "runtimeRequests",
-          "nodes",
-        ],
-        // Progress reads only active or undelivered tasks under the child.
-        { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
-      )
-      .pipe(Effect.mapError(threadManagementFailure));
     const childRun = delegatedTaskRun(childControls, task);
     const progress = delegatedTaskProgress(childControls, {
       unsettled: task.result === null && task.cancelledRunId === undefined,
@@ -2229,9 +2221,10 @@ const make = Effect.gen(function* () {
     const heldForRestart =
       task.result === null &&
       taskWorkState === "result_available" &&
-      (yield* threadManagement
-        .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
-        .pipe(Effect.mapError(threadManagementFailure)));
+      (yield* threadManagement.delegatedTaskResultPending(
+        childThreadId,
+        childRun?.delegatedTaskId,
+      ));
     const terminalRun = latestTerminalResultRun(
       childControls,
       childRun,
@@ -2281,14 +2274,12 @@ const make = Effect.gen(function* () {
     const resultRecords =
       resultRunIds.length === 0
         ? { messages: [], turnItems: [] }
-        : yield* threadManagement
-            .getThreadRecords(task.childThreadId, ["messages", "turnItems"], {
-              messageRoles: ["assistant"],
-              messageRunIds: resultRunIds,
-              turnItemRunIds: resultRunIds,
-              turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
-            })
-            .pipe(Effect.mapError(threadManagementFailure));
+        : yield* threadManagement.getThreadRecords(childThreadId, ["messages", "turnItems"], {
+            messageRoles: ["assistant"],
+            messageRunIds: resultRunIds,
+            turnItemRunIds: resultRunIds,
+            turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
+          });
     const resultText = (run: OrchestrationV2Run) =>
       subagentResultForRun(
         {
@@ -2305,8 +2296,8 @@ const make = Effect.gen(function* () {
     const resultTransfers = childControls.contextTransfers.filter(
       (transfer) =>
         transfer.type === "subagent_result" &&
-        transfer.sourceThreadId === task.childThreadId &&
-        transfer.targetThreadId === scope.thread.threadId,
+        transfer.sourceThreadId === childThreadId &&
+        transfer.targetThreadId === scope.leadThreadId,
     );
     const resultTransferForRun = (run: OrchestrationV2Run | undefined) =>
       !canExposeTaskRunResult(run)
@@ -2316,7 +2307,7 @@ const make = Effect.gen(function* () {
             ? resultTransfers.find((transfer) => transfer.sourcePoint.runId === undefined)
             : undefined) ??
           null);
-    const resultTransfer = taskResultTransfer(scope.thread.threadId, childControls, task) ?? null;
+    const resultTransfer = taskResultTransfer(scope.leadThreadId, childControls, task) ?? null;
     const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
     const resultContextTransferId = resultTransfer?.id ?? null;
     const latestTerminalResultContextTransferId = resultTransferForRun(terminalRun)?.id ?? null;
@@ -2332,9 +2323,9 @@ const make = Effect.gen(function* () {
       };
     const result = {
       taskId: task.id,
-      childThreadId: task.childThreadId,
+      childThreadId: childThreadId,
       link: formatThreadLink(
-        { environmentId: scope.environmentId, threadId: task.childThreadId },
+        { environmentId: scope.environmentId, threadId: childThreadId },
         childControls.thread.title,
       ),
       childRunId: childRun?.id ?? null,
@@ -2375,6 +2366,37 @@ const make = Effect.gen(function* () {
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
         ? result
         : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
+    if (resultRunIds.length > 0) observe?.("taskResultLookup", resultRecords.turnItems);
+    return response;
+  }, Effect.mapError(threadManagementFailure));
+
+  const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
+    scope: McpThreadInvocationScope,
+    taskId: NodeId,
+    waitTimedOut = false,
+    acknowledgeTerminal = false,
+    acknowledgementOperation = "task-status-acknowledge",
+  ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    yield* requireCapability(scope);
+    const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
+      (candidate) =>
+        candidate.id === taskId &&
+        candidate.origin === "app_owned" &&
+        candidate.threadId === scope.thread.threadId,
+    );
+    if (task === undefined || (task.childThreadId === null && task.remoteChild === undefined)) {
+      return yield* taskNotFound(scope, taskId);
+    }
+    if (task.childThreadId === null) {
+      return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal);
+    }
+    const response = yield* readLocalTask(
+      { leadThreadId: scope.thread.threadId, environmentId: scope.environmentId },
+      task,
+      task.childThreadId,
+      waitTimedOut,
+    );
+    const status = response.status;
     if (
       acknowledgeTerminal &&
       isTerminalTaskStatus(status) &&
@@ -2409,7 +2431,6 @@ const make = Effect.gen(function* () {
           ),
         );
     }
-    if (resultRunIds.length > 0) observe?.("taskResultLookup", resultRecords.turnItems);
     return response;
   });
 
@@ -2755,7 +2776,231 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  const workerFailure = (error: OrchestratorMcpFailure) =>
+    new TeamleadError({ code: "invalid-transition", message: error.message });
+  const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadPlan,
+  ) {
+    const parent = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
+      latestRunLimit: 1,
+    }).pipe(Effect.mapError(workerFailure));
+    const run = parent.runs[0];
+    if (
+      parent.thread.teamleadRole !== "lead" ||
+      parent.thread.deletedAt !== null ||
+      parent.thread.archivedAt !== null ||
+      parent.thread.interactionMode === "plan" ||
+      !run?.rootNodeId ||
+      !["running", "waiting", "completed", "starting"].includes(run.status)
+    ) {
+      return yield* TeamleadExecution.denied(
+        "An available Teamlead thread in default mode is required.",
+      );
+    }
+    const project = yield* requireProject(parent.thread.projectId).pipe(
+      Effect.mapError(workerFailure),
+    );
+    const cwd = parent.thread.worktreePath ?? project.workspaceRoot;
+    const mismatch = () =>
+      new TeamleadError({
+        code: "base-mismatch",
+        message: "Refresh the plan at the current committed parent HEAD.",
+      });
+    if (yield* threadLaunch.isNonGitProject(parent.thread.projectId)) return yield* mismatch();
+    const head = yield* gitDriver
+      .resolveCommit({ cwd, revision: "HEAD" })
+      .pipe(Effect.mapError(mismatch));
+    const base = head.commitSha.toLowerCase();
+    if (base !== plan.baseSha) return yield* mismatch();
+    if (cwd !== project.workspaceRoot)
+      yield* gitDriver
+        .resolveCommit({ cwd: project.workspaceRoot, revision: base })
+        .pipe(Effect.mapError(mismatch));
+    return { parent, project, cwd, base, run, parentNodeId: run.rootNodeId };
+  });
+
+  const workerTarget = Effect.fn("OrchestratorMcpService.workerTarget")(function* (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread">,
+    cwd: string,
+    providers: readonly ServerProvider[],
+    task: TeamleadTaskSpec,
+  ) {
+    const { providerInstanceId, model } = task.worker;
+    if (
+      !(yield* threadManagement.isProviderInstanceEnabledForProject({
+        projectId: parent.thread.projectId,
+        instanceId: providerInstanceId,
+      }))
+    ) {
+      return yield* TeamleadExecution.denied(
+        `Worker provider ${providerInstanceId} is unavailable for this project.`,
+      );
+    }
+    const target = yield* resolveTargetRechecking({
+      parent,
+      cwd,
+      providers,
+      target: { providerInstanceId, model },
+    }).pipe(Effect.mapError(workerFailure));
+    const runtimeMode = yield* resolveRuntimeMode(
+      parent.thread.runtimeMode,
+      undefined,
+      target,
+    ).pipe(Effect.mapError(workerFailure));
+    return { runtimeMode, modelSelection: target.modelSelection };
+  });
+
+  const validate = Effect.fn("OrchestratorMcpService.validateTeamlead")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadPlan,
+  ) {
+    const { parent, cwd } = yield* leadCheckout(scope, plan);
+    const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
+    for (const task of plan.tasks) yield* workerTarget(parent, cwd, providers, task);
+  });
+
+  const reconcile = Effect.fn("OrchestratorMcpService.reconcileTeamlead")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadPlan,
+    task: TeamleadTaskSpec,
+    attempt: TeamleadAttempt,
+  ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
+    const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
+    const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+    const lookup = loadTasks(scope.leadThreadId, [attempt.delegationId]).pipe(
+      Effect.map((tasks) =>
+        tasks.find(
+          (t) =>
+            t.id === attempt.delegationId &&
+            t.origin === "app_owned" &&
+            t.childThreadId === childThreadId,
+        ),
+      ),
+      Effect.mapError(workerFailure),
+    );
+    let delegated = yield* lookup;
+    let setup = attempt.setup;
+    if (!delegated) {
+      if (attempt.child) {
+        return yield* new TeamleadError({
+          code: "not-found",
+          message: "Reserved delegation is missing.",
+        });
+      }
+      const launch = Effect.gen(function* () {
+        const { parent, cwd, project, base, run, parentNodeId } = yield* leadCheckout(scope, plan);
+        const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
+        const target = yield* workerTarget(parent, cwd, providers, task);
+        setup = yield* missingWorktreeSetup(project, parent.thread);
+        const command = {
+          [TeamleadExecution.reservedWorker]: true,
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId,
+          parentThreadId: scope.leadThreadId,
+          parentRunId: run.id,
+          parentNodeId,
+          task: taskPrompt({ task: task.brief, role: task.worker.role }, "lead"),
+          title: task.title,
+          ...target,
+          interactionMode: parent.thread.interactionMode,
+          workspaceStrategy: {
+            type: "worktree",
+            baseRef: base,
+            verifyBaseCommit: true,
+            startFromOrigin: false,
+          },
+          completionWake: "always",
+        } as const;
+        yield* threadManagement.dispatch(command).pipe(
+          Effect.tapError(Effect.logWarning),
+          Effect.mapError(
+            () =>
+              new TeamleadError({
+                code: "invalid-transition",
+                message: "Worker dispatch failed.",
+              }),
+          ),
+        );
+      });
+      const result = yield* launch.pipe(Effect.result);
+      delegated = yield* lookup;
+      if (!delegated) {
+        if (result._tag === "Failure") {
+          return { ...attempt, status: "failed", workState: "result_available" };
+        }
+        return yield* new TeamleadError({
+          code: "not-found",
+          message: "Worker dispatch has no matching projection.",
+        });
+      }
+    }
+    const child = yield* loadThreadRecords(childThreadId, ["runs"], {
+      latestRunLimit: 1,
+      includeFirstRun: true,
+    }).pipe(Effect.mapError(workerFailure));
+    const run = child.runs[0];
+    if (!run || run.ordinal !== 1)
+      return yield* new TeamleadError({ code: "not-found", message: "Missing worker run." });
+    const cwd = child.thread.worktreePath;
+    const preparation = run.workspacePreparation;
+    if (
+      preparation?.type !== "worktree" ||
+      !preparation.verifyBaseCommit ||
+      preparation.baseRef?.toLowerCase() !== plan.baseSha ||
+      child.thread.lineage.parentThreadId !== scope.leadThreadId ||
+      child.thread.forkedFrom?.type !== "node" ||
+      child.thread.forkedFrom.nodeId !== attempt.delegationId ||
+      (attempt.childRunId && attempt.childRunId !== run.id)
+    ) {
+      return yield* TeamleadExecution.denied(
+        "Worker identity or pinned worktree does not match its reservation.",
+      );
+    }
+    if (run.status === "preparing")
+      yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
+    const result = yield* readLocalTask(scope, delegated, childThreadId, false).pipe(
+      Effect.mapError(workerFailure),
+    );
+    const resultSha =
+      cwd &&
+      result.status === "completed" &&
+      result.workState === "result_available" &&
+      !result.hasPendingChildRuns
+        ? yield* gitDriver.resolveCommit({ cwd, revision: "HEAD" }).pipe(
+            Effect.map((r) => r.commitSha.toLowerCase()),
+            Effect.tapError(Effect.logWarning),
+            Effect.mapError(
+              () =>
+                new TeamleadError({
+                  code: "stale-result",
+                  message: "Unable to verify worker HEAD.",
+                }),
+            ),
+          )
+        : undefined;
+    return {
+      ...attempt,
+      child: { environmentId: scope.environmentId, threadId: childThreadId },
+      childRunId: run.id,
+      status: run.status === "preparing" || result.status === "queued" ? "starting" : result.status,
+      workState: result.workState,
+      hasPendingChildRuns: result.hasPendingChildRuns,
+      pendingApproval: result.pendingApproval,
+      ...(result.executedModel ? { executedModel: result.executedModel } : {}),
+      ...(result.branchProvenance ? { branchProvenance: result.branchProvenance } : {}),
+      ...(setup ? { setup } : {}),
+      ...(cwd && run.status !== "preparing"
+        ? { actualBaseSha: preparation.baseRef.toLowerCase() }
+        : {}),
+      ...(resultSha ? { resultSha } : {}),
+    };
+  });
+
   return OrchestratorMcpService.of({
+    workers: { validate, reconcile },
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -3250,6 +3495,7 @@ const make = Effect.gen(function* () {
       const searchTerms =
         input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
+        ...(parent?.thread.teamleadRole === "lead" ? { environmentId: scope.environmentId } : {}),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
@@ -3335,6 +3581,12 @@ const make = Effect.gen(function* () {
             : error,
         ),
       );
+      if (TeamleadExecution.isReservedChild(parent.thread.id)) {
+        return yield* failure(
+          "invalid_request",
+          "A supervised worker cannot delegate another task.",
+        );
+      }
       const isLead = parent.thread.teamleadRole === "lead";
       if (isLead) {
         if (environmentId !== undefined) {
@@ -3402,10 +3654,14 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      if (isLead && !isRetryOfAcceptedDelegation && input.expectedBaseSha === undefined) {
+      if (isLead) {
+        if (isRetryOfAcceptedDelegation) {
+          const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+          return yield* readTask(scope, taskId, false, true);
+        }
         return yield* failure(
           "invalid_request",
-          "Teamlead workers require expectedBaseSha with the proposed parent HEAD commit SHA.",
+          "Teamlead workers require Approve and start. Use teamlead_propose.",
         );
       }
       const target = yield* resolveTargetRechecking({
@@ -3431,12 +3687,6 @@ const make = Effect.gen(function* () {
           ? yield* requireProject(parent.thread.projectId)
           : undefined;
       if (project !== undefined && (yield* threadLaunch.isNonGitProject(parent.thread.projectId))) {
-        if (isLead) {
-          return yield* failure(
-            "invalid_request",
-            "Teamlead workers require a Git project with a committed HEAD.",
-          );
-        }
         const repositories = yield* threadLaunch
           .childWorktreeRepositories({
             projectId: parent.thread.projectId,
@@ -3468,12 +3718,6 @@ const make = Effect.gen(function* () {
               failure("invalid_request", "Unable to resolve the parent checkout commit."),
             ),
           );
-        if (isLead && input.expectedBaseSha?.toLowerCase() !== base.commitSha) {
-          return yield* failure(
-            "invalid_request",
-            `Teamlead expectedBaseSha ${input.expectedBaseSha} differs from parent HEAD ${base.commitSha}. Refresh the plan before delegating.`,
-          );
-        }
         // Launch preparation creates the worktree from the project root, so a
         // parent checkout in another repository (such as a Git folder inside
         // Scratch) would hand it a commit it cannot find.
@@ -3484,9 +3728,7 @@ const make = Effect.gen(function* () {
               Effect.mapError(() =>
                 failure(
                   "invalid_request",
-                  isLead
-                    ? `Teamlead project does not contain the parent checkout's commit ${base.commitSha}.`
-                    : `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
                 ),
               ),
             );
@@ -3495,7 +3737,6 @@ const make = Effect.gen(function* () {
         // parent's branch when it still points at the parent's commit.
         const branch = parent.thread.branch;
         const branchAtBase =
-          !isLead &&
           branch !== null &&
           (yield* gitDriver
             .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
@@ -3506,7 +3747,6 @@ const make = Effect.gen(function* () {
         workspaceStrategy = {
           type: "worktree",
           baseRef: branchAtBase ? branch : base.commitSha,
-          ...(isLead ? { verifyBaseCommit: true } : {}),
           startFromOrigin: false,
         };
       }
@@ -4268,6 +4508,15 @@ const make = Effect.gen(function* () {
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       yield* assertSendableThread(target.thread, parent?.thread.id);
+      if (
+        TeamleadExecution.isReservedChild(target.thread.id) &&
+        parent?.thread.id !== target.thread.id
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Use the typed Teamlead retry action for a supervised worker.",
+        );
+      }
 
       const mode = input.mode ?? "auto";
       const key = yield* requestKey(input.clientRequestId);

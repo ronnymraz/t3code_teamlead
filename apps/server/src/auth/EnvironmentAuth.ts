@@ -123,6 +123,10 @@ export interface AuthenticatedSession {
   readonly expiresAt?: DateTime.DateTime;
 }
 
+export const canApproveTeamlead = (session: Pick<AuthenticatedSession, "subject" | "scopes">) =>
+  session.scopes.includes(AuthOrchestrationOperateScope) &&
+  [PAIRING_LINK_SUBJECT, CLOUD_CONNECT_SUBJECT, "desktop-bootstrap"].includes(session.subject);
+
 const serverAuthInternalErrorContext = {
   cause: Schema.Defect(),
 };

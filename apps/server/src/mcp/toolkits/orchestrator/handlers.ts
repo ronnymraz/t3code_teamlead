@@ -1,3 +1,5 @@
+import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.ts";
+import * as Option from "effect/Option";
 import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
@@ -32,6 +34,47 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.capabilities(scope, input);
+    }),
+  ),
+  teamlead_propose: McpToolAccess.actsAsCaller(({ commandId, expectedRevision, plan }) =>
+    Effect.gen(function* () {
+      const { scope: callerScope, caller } = yield* readCaller();
+      const scope = yield* McpInvocationContext.requireThreadScope(callerScope, "teamlead_propose");
+      const execution = yield* Effect.serviceOption(TeamleadExecution.TeamleadExecution);
+      if (
+        Option.isNone(execution) ||
+        caller?.teamleadRole !== "lead" ||
+        scope.client ||
+        scope.thread.subagent
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "A Teamlead lead is required.",
+        });
+      }
+      return yield* execution.value
+        .command(
+          {
+            commandId,
+            expectedRevision,
+            scope: { environmentId: scope.environmentId, leadThreadId: scope.thread.threadId },
+            action: { _tag: "propose", plan },
+          },
+          { kind: "agent", id: scope.thread.threadId },
+        )
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message:
+                  error.message +
+                  (error.currentRevision === undefined
+                    ? ""
+                    : " Current revision " + error.currentRevision),
+              }),
+          ),
+        );
     }),
   ),
   delegate_task: McpToolAccess.actsAsCaller((input) =>
