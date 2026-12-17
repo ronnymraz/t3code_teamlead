@@ -344,7 +344,11 @@ export function createTeamleadAtoms<E>(boundary: TeamleadBoundary<E>) {
   const attention = Atom.family((key: string) =>
     Atom.make((get) => {
       const session = get(sessions(key));
-      return session ? selectTeamlead(session).needsYou : [];
+      if (!session) return [];
+      const plan = session.tasks.some((task) => task.failureCount || task.rejectionCount)
+        ? AsyncResult.getOrElse(get(planAtoms(key)(session.planVersion)), () => undefined)
+        : undefined;
+      return selectTeamlead(session, plan).needsYou;
     }).pipe(Atom.setIdleTTL(0)),
   );
   const teams = Atom.family((key: string) =>

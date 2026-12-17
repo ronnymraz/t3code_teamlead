@@ -475,3 +475,129 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   await screen.unmount();
   registry.dispose();
 });
+
+it("opens a correction limit from Needs you, sends retry notes and keeps the superseded worker accessible", async () => {
+  const { atoms, calls } = setup();
+  const registry = AtomRegistry.make();
+  const pair = { providerInstanceId: "codex", model: "model" };
+  const policy = { ...pair, autoAccept: false };
+  const approved = decodePlan({
+    ...plan,
+    limits: {
+      workers: [pair],
+      reviewers: [pair],
+      maxTasks: 4,
+      correctionCycles: 1,
+      requireReview: true,
+      reviewIndependence: "same-model",
+      autoAccept: false,
+    },
+    tasks: [{ ...plan.tasks[0]!, reviewer: policy }],
+  });
+  const from = { planVersion: 3, taskId: "web", attemptId: "original" };
+  const result = { ...from, attemptId: "correction", resultSha: "b".repeat(40) };
+  const worker = {
+    ...pair,
+    childRunId: "run",
+    status: "completed" as const,
+    workState: "result_available" as const,
+    hasPendingChildRuns: false,
+    pendingApproval: null,
+    questions: [],
+  };
+  const task = decodeTask({
+    taskId: "web",
+    failureCount: 1,
+    rejectionCount: 2,
+    currentAttempt: {
+      ...worker,
+      ...result,
+      delegationId: "second",
+      child: null,
+      correction: { from, resultSha: baseSha, by: "lead" },
+    },
+    review: { result, verdict: "changes-requested", summary: "Missing coverage." },
+    reviewGate: { policy, status: "settled", independence: "same-model" },
+    acceptedResult: null,
+    landingCheck: null,
+    landingAuthorization: null,
+  });
+  const predecessor = decodeTask({
+    ...task,
+    currentAttempt: {
+      ...worker,
+      ...from,
+      delegationId: "first",
+      child: { environmentId: "owner", threadId: "prior" },
+      resultSha: baseSha,
+      supersededBy: "correction",
+    },
+  });
+  registry.set(readerAtom, {
+    snapshot: () => Effect.never,
+    plan: () => Effect.succeed(approved),
+    history: () =>
+      Effect.succeed({
+        scope,
+        entries: [
+          {
+            revision: 11,
+            at: "2026-06-17T00:00:00.000Z",
+            change: { _tag: "attempt", attempt: predecessor.currentAttempt! },
+          },
+        ],
+        nextBeforeRevision: null,
+      }),
+    subscribe: () =>
+      Stream.concat(
+        Stream.succeed<TeamleadUpdate>({
+          _tag: "snapshot",
+          scope,
+          session: {
+            scope,
+            revision: 13,
+            planVersion: 3,
+            startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+            tasks: [task],
+          },
+        }),
+        Stream.never,
+      ),
+  });
+  const container = document.createElement("div");
+  container.style.width = "260px";
+  const openChild = vi.fn();
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={scope} openChild={openChild} />
+    </RegistryContext>,
+    { container },
+  );
+  registry.set(permission, true);
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  await button("Build UI · Correction limit reached").click();
+  await expect.element(button("Build UI · Changes requested")).not.toBeInTheDocument();
+  for (const label of ["Correction of attempt original", "Failures 1 of 1", "Rejections 2 of 1"])
+    await expect.element(screen.getByText(label)).toBeVisible();
+  await screen
+    .getByRole("textbox", { name: "Notes for the next attempt" })
+    .fill("  Add keyboard coverage.  ");
+  await screen.getByText("History", { exact: true }).click();
+  await expect.element(screen.getByText("Superseded by attempt correction")).toBeVisible();
+  await button("Open worker").click();
+  expect(openChild).toHaveBeenCalledWith("prior");
+  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  await button("Request correction").click();
+  expect(calls).toMatchObject([
+    {
+      expectedRevision: 13,
+      action: {
+        _tag: "retry",
+        attempt: { ...from, attemptId: "correction" },
+        notes: "Add keyboard coverage.",
+      },
+    },
+  ]);
+  await screen.unmount();
+  registry.dispose();
+});

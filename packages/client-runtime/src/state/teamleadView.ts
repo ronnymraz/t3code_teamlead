@@ -96,7 +96,7 @@ type Attention =
       question: TeamleadQuestion;
       ownershipAction: ReturnType<typeof ownershipAction>;
     }
-  | { kind: "failure" | "setup" | "review-blocked"; attempt: TeamleadAttempt }
+  | { kind: "failure" | "limit" | "setup" | "review-blocked"; attempt: TeamleadAttempt }
   | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
   | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget };
 
@@ -133,12 +133,20 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
   if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
   if (proposal && !proposal.stale)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
-  for (const { task, attempt, settled, result, review, accepted, signoff } of tasks) {
+  const limit = current?.limits?.correctionCycles;
+  for (const { task, attempt, settled, result, review, accepted, signoff, spec } of tasks) {
+    if (spec?.cancelled) continue;
     if (attempt && attempt.taskId === task.taskId) {
       const id = [task.taskId, attempt.attemptId];
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
-      if (attempt.status === "failed" || attempt.status === "interrupted")
-        add({ kind: "failure", attempt }, ...id);
+      const failed = attempt.status === "failed" || attempt.status === "interrupted";
+      if (
+        limit !== undefined &&
+        (task.failureCount ?? 0) > limit &&
+        (failed || attempt.status === "cancelled")
+      )
+        add({ kind: "limit", attempt }, ...id);
+      else if (failed) add({ kind: "failure", attempt }, ...id);
       const approval = attempt.pendingApproval;
       if (approval)
         add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
@@ -172,7 +180,13 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
             : review?.verdict === "changes-requested"
               ? "changes-requested"
               : "review";
-        add({ kind, result }, ...id, result.resultSha);
+        if (
+          kind === "changes-requested" &&
+          limit !== undefined &&
+          (task.rejectionCount ?? 0) > limit
+        )
+          add({ kind: "limit", attempt }, ...id, result.resultSha);
+        else add({ kind, result }, ...id, result.resultSha);
       }
     }
     const target = task.landingCheck?.target ?? task.landingAuthorization;
