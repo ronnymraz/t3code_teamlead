@@ -1,6 +1,6 @@
 {
   "$schema": "./schema/teamlead.json",
-  "iconPath": "assets/dev/blueprint-web-apple-touch-180.png",
+  "iconPath": "assets/dev/teamlead-web-apple-touch-180.png",
   "scripts": [
     {
       "name": "Dev",

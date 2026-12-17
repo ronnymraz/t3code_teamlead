@@ -1,46 +1,24 @@
 {
   "fill": {
-    "solid": "display-p3:0.00000,0.00000,0.00000,1.00000"
+    "solid": "srgb:0.26275,0.21176,0.47451,1.00000"
   },
   "groups": [
     {
       "layers": [
         {
-          "image-name": "nitro-badge.svg",
-          "name": "Nitro badge",
-          "position": {
-            "scale": 2.3,
-            "translation-in-points": [318, 318]
-          }
+          "glass": false,
+          "image-name": "chevrons.svg",
+          "name": "TeamLead"
+        },
+        {
+          "glass": false,
+          "image-name": "background.svg",
+          "name": "Gradient"
         }
       ],
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.5
-      },
       "translucency": {
         "enabled": false,
-        "value": 0.5
-      }
-    },
-    {
-      "layers": [
-        {
-          "image-name": "text.svg",
-          "name": "Text",
-          "position": {
-            "scale": 8.5,
-            "translation-in-points": [0, -40]
-          }
-        }
-      ],
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.5
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.5
+        "value": 0
       }
     }
   ],

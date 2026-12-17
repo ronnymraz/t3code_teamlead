@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/ronnymraz/t3code_teamlead">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="TeamLead logo" />
+    <img src="./assets/prod/teamlead-web-icon-192x192.png" width="80" height="80" alt="TeamLead logo" />
   </a>
 </p>
 

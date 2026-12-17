@@ -19,13 +19,6 @@ const APP_BUNDLE_ID = isDevelopment
   : "io.arcantus.teamlead";
 const APP_PROTOCOL_SCHEMES = isDevelopment ? ["teamlead-app-dev"] : ["teamlead-app"];
 const LAUNCHER_VERSION = 22;
-const developmentMacIconPngPath = NodePath.join(
-  repoRoot,
-  "assets",
-  "dev",
-  "blueprint-macos-1024.png",
-);
-const productionMacIconPngPath = NodePath.join(repoRoot, "assets", "prod", "black-macos-1024.png");
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
@@ -203,7 +196,12 @@ function registerMacLauncherBundle(appBundlePath) {
 // Bundle-internal paths are macOS paths whatever host builds them.
 function resolveMacLauncherIconPaths(runtimeDir, development = isDevelopment) {
   return {
-    sourceIconPath: development ? developmentMacIconPngPath : productionMacIconPngPath,
+    sourceIconPath: NodePath.join(
+      repoRoot,
+      "assets",
+      development ? "dev" : "prod",
+      "teamlead-macos-1024.png",
+    ),
     generatedIconPath: NodePath.posix.join(
       runtimeDir,
       development ? "icon-dev.icns" : "icon-prod.icns",

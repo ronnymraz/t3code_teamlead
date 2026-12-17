@@ -11,8 +11,8 @@ import { useTheme } from "../../ui/theme.ts";
 
 // Backgrounds match the edges of the welcome artwork.
 const palettes = {
-  dark: { background: "#000000", foreground: "#ffffff", muted: "#aaa9b2", underline: "#626168" },
-  light: { background: "#ffffff", foreground: "#000000", muted: "#6c6b74", underline: "#b4b3ba" },
+  dark: { background: "#0D2145", foreground: "#ffffff", muted: "#aaa9b2", underline: "#626168" },
+  light: { background: "#F5F6FB", foreground: "#000000", muted: "#6c6b74", underline: "#b4b3ba" },
 } as const;
 
 const buttonLayout = {
@@ -68,7 +68,7 @@ export function WelcomeScreen(props: {
             numberOfLines={0}
             textAlign="center"
           >
-            {m(msg`Welcome to ${{ product: "T3 Code" }}`)}
+            {m(msg`Welcome to ${{ product: "TeamLead" }}`)}
           </Text>
           <Text
             fontSize={17}

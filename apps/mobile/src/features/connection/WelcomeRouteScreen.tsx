@@ -23,14 +23,14 @@ import { accountSheetPresentedAtom, openAccount } from "../layout/account-presen
 // Backgrounds match the native splash and the edges of the welcome artwork.
 const palettes = {
   dark: {
-    background: "#000000",
+    background: "#0D2145",
     foreground: "#ffffff",
     muted: "#aaa9b2",
     underline: "#626168",
     statusBar: "light-content",
   },
   light: {
-    background: "#ffffff",
+    background: "#F5F6FB",
     foreground: "#000000",
     muted: "#6c6b74",
     underline: "#b4b3ba",
@@ -117,7 +117,7 @@ export function WelcomeRouteScreen() {
             className="text-center font-t3-bold"
             style={{ fontSize: 32, lineHeight: 39, letterSpacing: -1.25, color: colors.foreground }}
           >
-            {gt`Welcome to ${{ product: "T3 Code" }}`}
+            {gt`Welcome to ${{ product: "TeamLead" }}`}
           </Text>
           <Text
             className="mt-3 max-w-[246px] text-center"

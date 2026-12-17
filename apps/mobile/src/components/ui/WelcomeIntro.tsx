@@ -17,104 +17,20 @@ import Animated, {
   withTiming,
   type SharedValue,
 } from "react-native-reanimated";
-import {
-  contentOpacity,
-  duration,
-  layers,
-  maxLoadWait,
-  motion,
-  splashLift,
-} from "@t3tools/client-runtime/welcome-motion";
 
 import { useLaunchSplashHidden } from "../../lib/launch-splash";
 import { useControlTheme } from "./useControlTheme";
 
-type Scheme = "light" | "dark";
-type LayerName = (typeof layers)[number]["name"];
 const sources = {
-  dark: {
-    horizon: require("../../../assets/welcome-motion/horizon.jpg"),
-    orbits: require("../../../assets/welcome-motion/orbits.png"),
-    mark: require("../../../assets/welcome-motion/mark.png"),
-    light: require("../../../assets/welcome-motion/light.png"),
-    trail: require("../../../assets/welcome-motion/trail.png"),
-    spark: require("../../../assets/welcome-motion/spark.png"),
-  },
-  light: {
-    horizon: require("../../../assets/welcome-motion/light/horizon.jpg"),
-    orbits: require("../../../assets/welcome-motion/light/orbits.png"),
-    mark: require("../../../assets/welcome-motion/light/mark.png"),
-    light: require("../../../assets/welcome-motion/light/light.png"),
-    trail: require("../../../assets/welcome-motion/light/trail.png"),
-    spark: require("../../../assets/welcome-motion/light/spark.png"),
-  },
-} satisfies Record<Scheme, Record<LayerName, number>>;
+  dark: require("../../../assets/splash/welcome-dark.png"),
+  light: require("../../../assets/splash/welcome-light.png"),
+};
 
-const decoded: Partial<Record<Scheme, Record<LayerName, ImageRef>>> = {};
+type Scheme = keyof typeof sources;
+const decoded: Partial<Record<Scheme, ImageRef>> = {};
 
-/**
- * Decodes the artwork before Welcome opens over the launch splash. A decoded image draws in the
- * frame its view mounts; a source loads a few frames later, which shows as a blank flash.
- */
 export async function preloadWelcomeArt(scheme: Scheme) {
-  if (decoded[scheme]) return;
-  const names = Object.keys(sources[scheme]) as LayerName[];
-  const refs = await Promise.all(names.map((name) => Image.loadAsync(sources[scheme][name])));
-  decoded[scheme] = Object.fromEntries(names.map((name, i) => [name, refs[i]])) as Record<
-    LayerName,
-    ImageRef
-  >;
-}
-
-const AnimatedImage = Animated.createAnimatedComponent(Image);
-
-function LayerImage({
-  layer,
-  scheme,
-  clock,
-  unit,
-  ready,
-}: {
-  layer: (typeof layers)[number];
-  scheme: Scheme;
-  clock: SharedValue<number>;
-  unit: number;
-  ready: () => void;
-}) {
-  const style = useAnimatedStyle(() => {
-    const frame = motion(layer, clock.get());
-    return {
-      opacity: frame.opacity,
-      transform: [
-        { translateX: frame.x * unit },
-        { translateY: frame.y * unit },
-        { rotate: frame.rotation + "rad" },
-        { scaleX: frame.scaleX },
-        { scaleY: frame.scaleY },
-      ],
-    };
-  });
-  return (
-    <AnimatedImage
-      accessible={false}
-      source={decoded[scheme]?.[layer.name] ?? sources[scheme][layer.name]}
-      contentFit="fill"
-      // Frame 0 scales the art up to the splash; a source decoded at slot size would blur.
-      allowDownscaling={false}
-      transition={null}
-      onLoadEnd={ready}
-      style={[
-        {
-          position: "absolute",
-          left: 0,
-          top: 0,
-          width: layer.width * unit,
-          height: layer.height * unit,
-        },
-        style,
-      ]}
-    />
-  );
+  decoded[scheme] ??= await Image.loadAsync(sources[scheme]);
 }
 
 type Placement = { y: number; scale: number };
@@ -134,7 +50,7 @@ function SplashLift({
   children: ReactNode;
 }) {
   const style = useAnimatedStyle(() => {
-    const lift = splashLift(clock.get());
+    const lift = 1 - clock.get();
     return {
       transform: [{ translateY: from.y * lift }, { scale: 1 + (from.scale - 1) * lift }],
     };
@@ -151,14 +67,13 @@ export function WelcomeIntro({ children }: { children: ReactNode }) {
     Math.min(window.width, 600, (Math.max(140, availableHeight - 322) * 640) / 380),
   );
   const reduced = useReducedMotion();
-  const clock = useSharedValue(reduced ? duration : 0);
+  const clock = useSharedValue(reduced ? 1 : 0);
   const { colorScheme } = useControlTheme();
-  const waiting = useRef(layers.length);
   const [ready, setReady] = useState(() => decoded[colorScheme] !== undefined);
   const art = useRef<ComponentRef<typeof View>>(null);
   // Where the iOS launch splash drew frame 0: full window width, centred in the window.
   const [fromSplash, setFromSplash] = useState<Placement | null>(null);
-  const contentStyle = useAnimatedStyle(() => ({ opacity: contentOpacity(clock.get()) }));
+  const contentStyle = useAnimatedStyle(() => ({ opacity: clock.get() }));
   const splashHidden = useLaunchSplashHidden();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Measure the slot before the first paint so Welcome's first frame sits exactly on the launch splash.
@@ -178,38 +93,35 @@ export function WelcomeIntro({ children }: { children: ReactNode }) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Start the native clock once frame 0 is drawn and the splash is gone; the timer keeps missing artwork from holding sign-in.
   useEffect(() => {
     if (!ready) {
-      const timeout = setTimeout(() => setReady(true), maxLoadWait);
+      const timeout = setTimeout(() => setReady(true), 1000);
       return () => clearTimeout(timeout);
     }
     if (fromSplash && splashHidden && !reduced) {
-      clock.set(withTiming(duration, { duration, easing: Easing.linear }));
+      clock.set(withTiming(1, { duration: 800, easing: Easing.inOut(Easing.ease) }));
     }
   }, [clock, fromSplash, ready, reduced, splashHidden]);
 
-  function onLayerLoaded() {
-    if (--waiting.current === 0) setReady(true);
-  }
-
-  const artLayers = layers.map((layer) => (
-    <LayerImage
-      key={"index" in layer ? `${layer.name}-${layer.index}` : layer.name}
-      layer={layer}
-      scheme={colorScheme}
-      clock={clock}
-      unit={width / 640}
-      ready={onLayerLoaded}
+  const artwork = (
+    <Image
+      accessible={false}
+      source={decoded[colorScheme] ?? sources[colorScheme]}
+      contentFit="contain"
+      allowDownscaling={false}
+      transition={null}
+      onLoadEnd={() => setReady(true)}
+      style={{ flex: 1 }}
     />
-  ));
+  );
   return (
     <>
       {/* Measured untransformed: measureInWindow reports transformed bounds. */}
       <View ref={art} pointerEvents="none" style={{ width, height: (width * 380) / 640 }}>
         {reduced ? (
-          <View style={{ flex: 1, overflow: "hidden" }}>{artLayers}</View>
+          <View style={{ flex: 1, overflow: "hidden" }}>{artwork}</View>
         ) : fromSplash ? (
           // A new placement remounts the lift so its first style is that placement.
           <SplashLift key={`${fromSplash.y}:${fromSplash.scale}`} from={fromSplash} clock={clock}>
-            {artLayers}
+            {artwork}
           </SplashLift>
         ) : null}
       </View>

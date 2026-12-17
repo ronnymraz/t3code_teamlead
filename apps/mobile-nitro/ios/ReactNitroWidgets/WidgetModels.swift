@@ -236,16 +236,16 @@ extension Color {
   }
 }
 
-struct T3MarkLogo: View {
+struct TeamLeadMarkLogo: View {
   let height: CGFloat
   let color: Color
 
   var body: some View {
-    Image("T3Mark")
+    Image("TeamLeadMark")
       .renderingMode(.template)
       .resizable()
       .aspectRatio(contentMode: .fit)
-      .frame(width: height * 1.5, height: height)
+      .frame(width: height, height: height)
       .foregroundStyle(color)
   }
 }
