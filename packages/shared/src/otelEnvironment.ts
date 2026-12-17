@@ -253,10 +253,10 @@ const endpointSignal = (name: OtlpSignalName, own: Settings, generic: Settings):
 
 const sdkFlags = {
   t3: flag(
-    "T3CODE_OTEL_SDK_DISABLED",
+    "TEAMLEAD_APP_OTEL_SDK_DISABLED",
     T3CODE_TRUE,
     T3CODE_FALSE,
-    (value) => `T3CODE_OTEL_SDK_DISABLED=${value} is not a yes or a no and was ignored`,
+    (value) => `TEAMLEAD_APP_OTEL_SDK_DISABLED=${value} is not a yes or a no and was ignored`,
   ),
   // OTEL booleans are true only for case-insensitive true; warn on unrecognized values.
   spec: flag(
@@ -264,7 +264,7 @@ const sdkFlags = {
     ["true"],
     ["false"],
     (value) =>
-      `OTEL_SDK_DISABLED=${value} was read as false; the OpenTelemetry specification recognizes only the string true, so use OTEL_SDK_DISABLED=true or T3CODE_OTEL_SDK_DISABLED to say it any other way`,
+      `OTEL_SDK_DISABLED=${value} was read as false; the OpenTelemetry specification recognizes only the string true, so use OTEL_SDK_DISABLED=true or TEAMLEAD_APP_OTEL_SDK_DISABLED to say it any other way`,
   ),
 };
 
@@ -302,8 +302,8 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
     if (disabled) {
       warnings.push(
         t3.value
-          ? "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
-          : "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set T3CODE_OTEL_SDK_DISABLED=false to export anyway",
+          ? "TEAMLEAD_APP_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
+          : "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set TEAMLEAD_APP_OTEL_SDK_DISABLED=false to export anyway",
       );
     }
     return {
@@ -327,7 +327,7 @@ export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>
 export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
   Config.all({
     ...sdkFlags,
-    telemetry: flag("T3CODE_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
+    telemetry: flag("TEAMLEAD_APP_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
   }).pipe(
     Effect.map(
       ({ telemetry, t3, spec }) =>
@@ -365,7 +365,7 @@ export const resolveSignalEndpoint = (
       url: t3Url,
       export: t3.export,
       source: "environment",
-      variable: `T3CODE_OTLP_${signal.toUpperCase()}_URL`,
+      variable: `TEAMLEAD_APP_OTLP_${signal.toUpperCase()}_URL`,
     };
   }
   return OtelSignal.$match(otel[signal], {
@@ -383,7 +383,7 @@ export const resolveSignalEndpoint = (
       const url = blankAsUnset(fallback.bootstrapUrl) ?? settingsUrl;
       if (url === undefined) return undefined;
       if (url !== settingsUrl) return { url, export: t3.export, source: "bootstrap" };
-      // A saved endpoint is not the operator's, so it does not get their T3CODE_OTLP_HEADERS.
+      // A saved endpoint is not the operator's, so it does not get their TEAMLEAD_APP_OTLP_HEADERS.
       return { url, export: { ...t3.export, headers: undefined }, source: "settings" };
     },
   });

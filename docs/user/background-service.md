@@ -4,43 +4,43 @@ Run T3 Code as a background user service on Linux, macOS, or Windows so your hos
 
 ## Manage the service
 
-Install the `t3` CLI first ([Command line](./install.md#command-line)), then run these commands on the host machine:
+Install the [`teamlead-app` CLI](./install.md#command-line) on the host machine to manage its background service.
 
-| Task                                    | Command                                                   |
-| --------------------------------------- | --------------------------------------------------------- |
-| Set up access from other devices        | `t3 up`                                                   |
-| Check how other devices reach it        | `t3 status`                                               |
-| Install and start (or repair)           | `t3 service install`                                      |
-| Check status and log path               | `t3 service status`                                       |
-| Update to a newer release               | `t3 update`                                               |
-| Restart                                 | `t3 service restart`                                      |
-| Stop and remove from startup            | `t3 service uninstall`                                    |
-| Remove service, launcher, and downloads | `t3 uninstall` (keeps `~/.t3/userdata` and `service.env`) |
+| Task                                    | Command                                                                       |
+| --------------------------------------- | ----------------------------------------------------------------------------- |
+| Set up access from other devices        | `teamlead-app up`                                                             |
+| Check how other devices reach it        | `teamlead-app status`                                                         |
+| Install and start (or repair)           | `teamlead-app service install`                                                |
+| Check status and log path               | `teamlead-app service status`                                                 |
+| Update to a newer release               | `teamlead-app update`                                                         |
+| Restart                                 | `teamlead-app service restart`                                                |
+| Stop and remove from startup            | `teamlead-app service uninstall`                                              |
+| Remove service, launcher, and downloads | `teamlead-app uninstall` (keeps `~/.teamlead-app/userdata` and `service.env`) |
 
-- Pairing codes are never written to logs; run `t3 pair` or `t3 up` on the host to connect a device.
-- `t3 update` asks before restarting (pass `--yes` in scripts). Pin a version with `t3 update 0.0.42`, switch tracks with `--channel nightly`, or downgrade with `--allow-downgrade`.
+- Pairing codes are never written to logs. Run `teamlead-app pair` or `teamlead-app up` on the host to connect a device.
+- `teamlead-app update` asks before restarting (pass `--yes` in scripts). Pin a version with `teamlead-app update 0.0.42`, switch tracks with `--channel nightly`, or downgrade with `--allow-downgrade`.
 
 ## Local network access
 
-New services bind to localhost only. Run `t3 up --lan` (sets `T3CODE_LAN=true` in `service.env`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `t3 up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `T3CODE_HOST` overrides `T3CODE_LAN`.
+New services bind to localhost only. Run `teamlead-app up --lan` (sets `TEAMLEAD_APP_LAN=true` in `service.env`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `teamlead-app up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `TEAMLEAD_APP_HOST` overrides `TEAMLEAD_APP_LAN`.
 
 ## Configure the service environment
 
-Add `KEY=VALUE` entries to `service.env` in your T3 home directory (`~/.t3/service.env` by default). Values are literal (quote spaces or `#`; no shell expansion) and survive installs and updates.
+Add `KEY=VALUE` entries to `service.env` in your TeamLead home directory (`~/.teamlead-app/service.env` by default). Values are literal (quote spaces or `#`, with no shell expansion) and survive installs and updates.
 
 ```dotenv
-T3CODE_PORT=3773
-T3CODE_HOST=127.0.0.1
+TEAMLEAD_APP_PORT=4773
+TEAMLEAD_APP_HOST=127.0.0.1
 ```
 
-- `PATH`, `T3CODE_HOME`, `T3_BOOT_SERVICE_UNIT`, and `T3_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
-- Run `t3 service restart` after editing (and `chmod 600 ~/.t3/service.env` if it holds secrets).
+- `PATH`, `TEAMLEAD_APP_HOME`, `T3_BOOT_SERVICE_UNIT`, and `T3_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
+- Run `teamlead-app service restart` after editing (and `chmod 600 ~/.teamlead-app/service.env` if it holds secrets).
 
 ## Platform support
 
 - **Linux**: Requires systemd user services with lingering enabled so T3 Code starts at boot and survives logout.
-- **macOS**: Starts at login, stops at logout. Keep the Mac logged in and awake for unattended access. If agents can't read Desktop/Documents/Downloads, grant Full Disk Access to the `t3` path in `~/Library/LaunchAgents/com.t3tools.t3code.service.plist`. That path stays the same across updates, so the grant carries over; a service installed by an older version moves to it on its next update and needs the grant once more.
-- **Windows**: Runs windowless via Task Scheduler (`t3code-<domain>-<user>`) while signed in and auto-restarts on exit. Lock the screen instead of signing out for unattended access.
+- **macOS**: Starts at login, stops at logout. Keep the Mac logged in and awake for unattended access. If agents can't read Desktop/Documents/Downloads, grant Full Disk Access to the `teamlead-app` path in `~/Library/LaunchAgents/io.arcantus.teamlead.service.plist`. That path stays the same across updates, so the grant carries over. A service installed by an older version moves to it on its next update and needs the grant once more.
+- **Windows**: Runs windowless via Task Scheduler (`teamlead-app-<domain>-<user>`) while signed in and auto-restarts on exit. Lock the screen instead of signing out for unattended access.
 
 > Note: Signing out of T3 Connect does not stop or uninstall the background service.
 
@@ -49,10 +49,10 @@ T3CODE_HOST=127.0.0.1
 On Linux, agents run at lower priority than the server, but heavy memory use can still trigger the OOM killer. Run as your normal user:
 
 ```sh
-t3 service protect
+teamlead-app service protect
 ```
 
-It previews system changes, asks for confirmation and `sudo`, and optionally protects Tailscale and SSH too. Run `t3 service restart` for OOM-killer protection to take effect, or `t3 service protect --undo` to remove it.
+It previews system changes, asks for confirmation and `sudo`, and optionally protects Tailscale and SSH too. Run `teamlead-app service restart` for OOM-killer protection to take effect, or `teamlead-app service protect --undo` to remove it.
 
 When the host is in trouble, the sidebar (or a pill at the bottom of the thread
 list on mobile) says so: **Low on memory** (this can happen before
@@ -74,15 +74,15 @@ offered and a swipe hides the pill for an hour.
 
 ## Troubleshooting
 
-Run `t3 service status` on the host to see the log path and health checks:
+Run `teamlead-app service status` on the host to see the log path and health checks:
 
 | Status                                 | Fix                                                                                                                                             |
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `linger-disabled`                      | Run `sudo loginctl enable-linger "$(id -un)"` (or `ssh -t your-server '...'`), then retry setup as your normal user. Never run T3 Code as root. |
 | `linger-unavailable`                   | Check `loginctl show-user "$(id -un)" --property=Linger` and verify `systemd-logind`.                                                           |
 | `user-manager-unavailable`             | Run `systemctl --user status` in a login session to verify systemd user support.                                                                |
-| `service-disabled` / `service-stopped` | Check the log and `systemctl --user status t3code.service`, then run `t3 service install`.                                                      |
-| `restart-pending`                      | Run `t3 service restart` to switch to the newly installed version.                                                                              |
+| `service-disabled` / `service-stopped` | Check the log and `systemctl --user status teamlead-app.service`, then run `teamlead-app service install`.                                      |
+| `restart-pending`                      | Run `teamlead-app service restart` to switch to the newly installed version.                                                                    |
 
 For T3 Connect issues, see [T3 Connect troubleshooting](./t3-connect-troubleshooting.md).
 
@@ -93,10 +93,10 @@ T3 Code automatically prunes old internal history while keeping conversations. O
 For manually started servers (or CLI use), stop any hand-started server or desktop app and run:
 
 ```sh
-t3 doctor          # Interactive repair (auto-stops/restarts a background service)
-t3 doctor --dry-run
-t3 doctor --fix    # Non-interactive recommended repairs
+teamlead-app doctor          # Interactive repair (auto-stops/restarts a background service)
+teamlead-app doctor --dry-run
+teamlead-app doctor --fix    # Non-interactive recommended repairs
 ```
 
 - Needs free disk space of ~2× active data size (in `TMPDIR`/`/var/tmp` and beside the database). Large databases can take over an hour.
-- `t3 doctor` optionally offers to remove the legacy pre-0.1.0 `state.sqlite` backup only when all active projects and threads exist in the current database (`--fix` never deletes it automatically).
+- `teamlead-app doctor` optionally offers to remove the legacy pre-0.1.0 `state.sqlite` backup only when all active projects and threads exist in the current database (`--fix` never deletes it automatically).

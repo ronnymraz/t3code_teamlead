@@ -8,6 +8,7 @@ import { Platform } from "nitro-ui-core";
 
 import { useLocale, useMessages, type MessageResolver } from "../i18n/messages.ts";
 import { currentAppState, onAppStateChange } from "../platform/deviceSignals.ts";
+import { appUrlScheme } from "../navigation/appLinks.ts";
 import { t3Platform } from "../platform/native.ts";
 import {
   environmentCatalog,
@@ -51,7 +52,7 @@ function makeSnapshotAtom(resolve: MessageResolver) {
   return Atom.make((get) =>
     buildSubscriptionUsageSnapshot(
       get(settledPresentationsAtom),
-      "t3nitro://settings/usage?tab=limits",
+      `${appUrlScheme(t3Platform().getAppBuild().bundleId)}://settings/usage?tab=limits`,
       Platform.OS === "android" ? Infinity : 6,
       resolve,
     ),

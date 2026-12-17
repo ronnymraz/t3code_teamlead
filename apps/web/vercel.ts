@@ -1,10 +1,10 @@
 import { matchers, routes, type Transform, type VercelConfig } from "@vercel/config/v1";
 
-const routerUrl = process.env.T3CODE_WEB_ROUTER_URL;
+const routerUrl = process.env.TEAMLEAD_APP_WEB_ROUTER_URL;
 const ROUTER_HOST = routerUrl ? new URL(routerUrl).hostname : undefined;
 const HOSTED_WEB_CHANNEL_COOKIE = "t3code_web_channel";
-const latestDomain = process.env.T3CODE_WEB_LATEST_DOMAIN;
-const nightlyDomain = process.env.T3CODE_WEB_NIGHTLY_DOMAIN;
+const latestDomain = process.env.TEAMLEAD_APP_WEB_LATEST_DOMAIN;
+const nightlyDomain = process.env.TEAMLEAD_APP_WEB_NIGHTLY_DOMAIN;
 const CLEAN_CHANNEL_QUERY_TRANSFORMS = [
   {
     type: "request.query",

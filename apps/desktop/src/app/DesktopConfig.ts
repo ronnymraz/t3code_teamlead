@@ -37,29 +37,31 @@ export const DesktopConfig = Config.all({
   appDataDirectory: trimmedString("APPDATA"),
   xdgConfigHome: trimmedString("XDG_CONFIG_HOME"),
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
-  t3Home: trimmedString("T3CODE_HOME"),
+  t3Home: trimmedString("TEAMLEAD_APP_HOME"),
   devServerUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option),
-  appUserModelIdOverride: trimmedString("T3CODE_DESKTOP_APP_USER_MODEL_ID"),
-  devRemoteT3ServerEntryPath: trimmedString("T3CODE_DEV_REMOTE_T3_SERVER_ENTRY_PATH"),
-  configuredBackendPort: Config.Port("T3CODE_PORT").pipe(Config.option),
-  commitHashOverride: trimmedString("T3CODE_COMMIT_HASH"),
-  desktopLanHostOverride: trimmedString("T3CODE_DESKTOP_LAN_HOST"),
-  desktopHttpsEndpointUrls: commaSeparatedStrings("T3CODE_DESKTOP_HTTPS_ENDPOINTS"),
-  otlpTracesUrl: trimmedString("T3CODE_OTLP_TRACES_URL"),
-  otlpMetricsUrl: trimmedString("T3CODE_OTLP_METRICS_URL"),
-  otlpLogsUrl: trimmedString("T3CODE_OTLP_LOGS_URL"),
-  otlpExportIntervalMs: Config.Int("T3CODE_OTLP_EXPORT_INTERVAL_MS").pipe(
+  appUserModelIdOverride: trimmedString("TEAMLEAD_APP_DESKTOP_APP_USER_MODEL_ID"),
+  devRemoteT3ServerEntryPath: trimmedString("TEAMLEAD_APP_DEV_REMOTE_T3_SERVER_ENTRY_PATH"),
+  configuredBackendPort: Config.Port("TEAMLEAD_APP_PORT").pipe(Config.option),
+  commitHashOverride: trimmedString("TEAMLEAD_APP_COMMIT_HASH"),
+  desktopLanHostOverride: trimmedString("TEAMLEAD_APP_DESKTOP_LAN_HOST"),
+  desktopHttpsEndpointUrls: commaSeparatedStrings("TEAMLEAD_APP_DESKTOP_HTTPS_ENDPOINTS"),
+  otlpTracesUrl: trimmedString("TEAMLEAD_APP_OTLP_TRACES_URL"),
+  otlpMetricsUrl: trimmedString("TEAMLEAD_APP_OTLP_METRICS_URL"),
+  otlpLogsUrl: trimmedString("TEAMLEAD_APP_OTLP_LOGS_URL"),
+  otlpExportIntervalMs: Config.Int("TEAMLEAD_APP_OTLP_EXPORT_INTERVAL_MS").pipe(
     Config.withDefault(10_000),
   ),
-  otlpHeaders: Config.schema(OtlpHeadersFromString, "T3CODE_OTLP_HEADERS").pipe(Config.option),
-  otlpProtocol: Config.schema(OtlpProtocol, "T3CODE_OTLP_PROTOCOL").pipe(
+  otlpHeaders: Config.schema(OtlpHeadersFromString, "TEAMLEAD_APP_OTLP_HEADERS").pipe(
+    Config.option,
+  ),
+  otlpProtocol: Config.schema(OtlpProtocol, "TEAMLEAD_APP_OTLP_PROTOCOL").pipe(
     Config.withDefault("http/json"),
   ),
-  desktopLauncherPath: trimmedString("T3CODE_DESKTOP_LAUNCHER_PATH"),
+  desktopLauncherPath: trimmedString("TEAMLEAD_APP_DESKTOP_LAUNCHER_PATH"),
   appImagePath: trimmedString("APPIMAGE"),
-  disableAutoUpdate: Config.Boolean("T3CODE_DISABLE_AUTO_UPDATE").pipe(Config.option),
-  mockUpdates: optionalBoolean("T3CODE_DESKTOP_MOCK_UPDATES"),
-  mockUpdateServerPort: Config.Port("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(
+  disableAutoUpdate: Config.Boolean("TEAMLEAD_APP_DISABLE_AUTO_UPDATE").pipe(Config.option),
+  mockUpdates: optionalBoolean("TEAMLEAD_APP_DESKTOP_MOCK_UPDATES"),
+  mockUpdateServerPort: Config.Port("TEAMLEAD_APP_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(
     Config.withDefault(3000),
   ),
 });

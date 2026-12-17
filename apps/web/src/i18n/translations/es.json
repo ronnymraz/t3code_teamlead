@@ -7822,7 +7822,7 @@
   "ec8df24926ead85a": ["Falló la actualización de ", ["serverLabel"]],
   "29a18fcd5f9d57b0": [["serverLabel"], " actualizado"],
   "4b827101f8a6eebf": ["La app de escritorio se reinició con la versión ", ["version"], "."],
-  "a3bb3a0a88263cca": ["Reconectado con t3@", ["version"], "."],
+  "3d87e7ac6578ff54": ["Reconectado con teamlead-app@", ["version"], "."],
   "90d7f42565532a9d": "La API del portapapeles no está disponible al copiar el comando de actualización.",
   "a44c52a5872e5f6a": "No se pudo copiar el comando de actualización al portapapeles.",
   "d301890d58e8e79d": "La API del portapapeles no está disponible al copiar el comando de reinicio.",
@@ -7835,19 +7835,19 @@
   "4b615738deb70c94": "Actualizar todo",
   "fcd997c4fbc229c5": "Comando de actualización copiado",
   "8b21f11b7c0996f8": "Comando de reinicio copiado",
-  "9aebed060b7e8b35": [
+  "1d6be59713ab1885": [
     "Ejecuta `",
     ["command"],
     "` en ",
     ["serverLabel"],
-    " y reinicia t3 con tus opciones habituales."
+    " y reinicia teamlead-app con tus opciones habituales."
   ],
-  "966bdcf0e0beaf09": [
-    "Detén t3 en ",
+  "8fefef9b0127bbf0": [
+    "Detén teamlead-app en ",
     ["serverLabel"],
     " y vuelve a iniciarlo con `",
     ["command"],
-    "` usando el mismo subcomando y las mismas opciones. Esto no actualiza un comando t3 instalado."
+    "` usando el mismo subcomando y las mismas opciones. Esto no actualiza un comando teamlead-app instalado."
   ],
   "bb3c0629dd10fa7b": "No se pudo copiar el comando de actualización",
   "1b9a7ec8537ef018": [
@@ -9170,8 +9170,8 @@
   "1b97c33e42a717f1": "El entorno del borrador no está disponible para limpiar la transcripción.",
   "1db011556ef33d67": "Se añadió la transcripción original.",
   "6efe47ed9a984825": "Falló la limpieza de la transcripción",
-  "148bdf408bc16284": "El comando t3 no está disponible.",
-  "1fd1fd941607f813": "No se pudo cargar el estado del comando t3.",
+  "11e937dc5c282974": "El comando teamlead-app no está disponible.",
+  "0f6b4637e033c0f7": "No se pudo cargar el estado del comando teamlead-app.",
   "9b0bc9933df21dd0": "El acceso a la red del escritorio no está disponible.",
   "cd762e21e23327b2": "No se pudo cargar el estado de exposición del servidor de escritorio.",
   "fdc822182cb2f080": "No se pudieron cargar los endpoints anunciados del escritorio.",
@@ -11871,7 +11871,7 @@
   "c246e33dafd359cc": "Añadir",
   "6e9c8c936d00accd": "Solicitud de autorización",
   "574d77de110f6229": "Este enlace de conexión está incompleto",
-  "44a4ac4b96c80f53": "Al enlace le falta su solicitud de autorización. Vuelve a ejecutar `t3 connect` en tu terminal y abre la URL que se acaba de imprimir.",
+  "69504d795bded40d": "Al enlace le falta su solicitud de autorización. Vuelve a ejecutar `teamlead-app connect` en tu terminal y abre la URL que se acaba de imprimir.",
   "07f8d431b51259fc": "Autorización del navegador",
   "4875506ed308b0d1": "Conectando tu terminal",
   "1bde34f41322fad2": "Redirigiendo para autorizar T3 Connect para tu CLI…",
@@ -16213,15 +16213,15 @@
       "v": "v"
     }
   ],
-  "e2965944edd98775": "No se pudo instalar t3",
-  "53d25c6a8148e181": "No se pudo quitar t3",
-  "c5e4d388ae5d901d": "No se pudo añadir t3 al PATH",
-  "c194e14b8355cfd1": [
-    "Otro t3 en ",
+  "764ccc10d5c164be": "No se pudo instalar teamlead-app",
+  "c948dc13baf9a13a": "No se pudo quitar teamlead-app",
+  "08a03aaae5ce4476": "No se pudo añadir teamlead-app al PATH",
+  "155a04fb522d4b83": [
+    "Otro teamlead-app en ",
     ["path"],
-    " se ejecuta primero en una terminal nueva. Quítalo para usar el de T3 Code."
+    " se ejecuta primero en una terminal nueva. Quítalo para usar el de TeamLead."
   ],
-  "003d296d65c98d09": "Ejecuta la CLI de T3 Code como `t3` desde cualquier terminal.",
+  "fdaa3d7e52c70d42": "Ejecuta la CLI de TeamLead como `teamlead-app` desde cualquier terminal.",
   "497204e7b2dfae2d": ["Instalado en ", ["path"], ". Abre una terminal nueva para usarlo."],
   "08a21c563e58a6e1": [
     "Instalado en ",
@@ -16231,13 +16231,13 @@
     ". Abre una terminal nueva para usarlo."
   ],
   "0f4950bf5da43e32": ["Instalado en ", ["path"], ", que aún no está en tu PATH."],
-  "06d1d1d6663b2bf2": [
+  "9d6674476c81d7c7": [
     "Instalado en ",
     ["path"],
-    ", que aún no está en tu PATH. Añade su carpeta a tu PATH para ejecutar `t3`."
+    ", que aún no está en tu PATH. Añade su carpeta a tu PATH para ejecutar `teamlead-app`."
   ],
-  "9fcba6ab75be131d": "Quitar",
-  "5a7141d30e272792": "Instalar",
+  "aad889546201a0d0": "Quitar",
+  "5cc6de54d2be1ce4": "Instalar",
   "73076e4b1abe7154": "Modelo de OpenRouter",
   "3dd684fce2f7fd48": "Buscar modelos de transcripción",
   "d6a83a50104ff552": "No se pudo guardar este cambio. Comprueba tu conexión y vuelve a intentarlo.",
@@ -17661,7 +17661,7 @@
     ["target"],
     " con acceso total, así que obtiene el código de emparejamiento. No hay que pegar ningún código."
   ],
-  "d7417ba9f3a49bf5": "Desde Compartir y acceso allí, o t3 pair",
+  "c09ecf5e5c3c2627": "Desde Compartir y acceso allí, o teamlead-app pair",
   "6cb06b0b48367329": ["Vincular también ", ["target"], " de vuelta a ", ["source"]],
   "0af6c0790a164197": [
     "Los agentes de ",
@@ -18639,8 +18639,8 @@
   "ab9e1df2e5b6ad0b": "T3 Connect está activado, pero otros dispositivos no pueden llegar a este entorno.",
   "62af7bbbac72b205": "T3 Connect está activado. Aún no se ha comprobado la accesibilidad.",
   "fecead165d17a845": "T3 Connect no está sincronizado. Este entorno solo está vinculado para publicar la actividad de agentes, así que otros dispositivos no pueden conectarse. Activa T3 Connect para repararlo.",
-  "96c9afd98d0a44c0": "Este entorno se quitó de T3 Connect. Ejecuta `t3 connect link` en el host para volver a vincularlo.",
-  "a34cfac991ecd766": "Ejecuta `t3 connect link` en el host y después reinicia T3 Code allí.",
+  "41aa37b911ab1dc3": "Este entorno se quitó de T3 Connect. Ejecuta `teamlead-app connect link` en el host para volver a vincularlo.",
+  "f1b93af6251913d2": "Ejecuta `teamlead-app connect link` en el host y después reinicia T3 Code allí.",
   "6e2e0ba1e1976ebf": "Inicia sesión para enviar la actividad a las notificaciones móviles y a las Actividades en directo.",
   "ca17332d83eb1bd3": "Envía la actividad a las notificaciones móviles y a las Actividades en directo sin T3 Connect.",
   "d7034d415686736e": "Publicar la actividad de agentes en los clientes móviles",
@@ -21249,7 +21249,7 @@
   "d503b7b5c884e329": "títulos de hilos generados prompt estilo personalizado nombres renombrar regenerar",
   "4a586e2689f2d497": "acerca de buscar actualizaciones descargar instalar actualizar versión",
   "44d8a71d6a8af6ff": "canal de versiones estable latest nightly preliminar",
-  "57e546f4a6e5972e": "Comando t3",
+  "6c9a663263843514": "Comando teamlead-app",
   "53950e7deed2d40e": "cli terminal shell ruta instalar línea de comandos",
   "91b2507cf21becbe": "App móvil",
   "9fd00997254ee3c0": "teléfono tableta iPhone iPad iOS Android App Store Google Play QR",

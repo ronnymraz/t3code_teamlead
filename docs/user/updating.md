@@ -1,6 +1,6 @@
 # Updating TeamLead
 
-Desktop updates are off by default. Check [TeamLead releases](https://github.com/ronnymraz/t3code_teamlead/releases) for published builds. To opt in, quit the packaged desktop app and start it with the environment variable `T3CODE_DISABLE_AUTO_UPDATE=false`. Keep the variable set for future launches. To turn updates off again, remove it and restart the app. Managed update restrictions still apply.
+Desktop updates are off by default. Check [TeamLead releases](https://github.com/ronnymraz/t3code_teamlead/releases) for published builds. To opt in, quit the packaged desktop app and start it with the environment variable `TEAMLEAD_APP_DISABLE_AUTO_UPDATE=false`. Keep the variable set for future launches. To turn updates off again, remove it and restart the app. Managed update restrictions still apply.
 
 T3 Code clients and servers can run on different machines and must share a compatible orchestration protocol. When a server or provider is behind, the sidebar update button and **Settings → Environments** handle updates.
 

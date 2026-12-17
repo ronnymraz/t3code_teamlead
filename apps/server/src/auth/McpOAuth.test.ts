@@ -64,7 +64,7 @@ const makeLayerRoutes = (
           Layer.provide(
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
-                env: { T3CODE_HOSTED_APP_URL: "https://hosted.example.test" },
+                env: { TEAMLEAD_APP_HOSTED_APP_URL: "https://hosted.example.test" },
               }),
             ),
           ),

@@ -103,10 +103,10 @@ const analyticsLayerWith = (
   client: HttpClient.HttpClient,
   policy?: ManagedPolicyDocument,
   telemetryEnv: {
-    readonly T3CODE_TELEMETRY_ENABLED?: boolean;
-    readonly T3CODE_TELEMETRY_HOST?: string;
+    readonly TEAMLEAD_APP_TELEMETRY_ENABLED?: boolean;
+    readonly TEAMLEAD_APP_TELEMETRY_HOST?: string;
   } = {
-    T3CODE_TELEMETRY_ENABLED: true,
+    TEAMLEAD_APP_TELEMETRY_ENABLED: true,
   },
 ) =>
   AnalyticsService.layer.pipe(
@@ -116,8 +116,8 @@ const analyticsLayerWith = (
     Layer.provide(
       ConfigProvider.layer(
         ConfigProvider.fromUnknown({
-          T3CODE_TELEMETRY_KEY: "phc_test_key",
-          T3CODE_TELEMETRY_HOST: "http://localhost",
+          TEAMLEAD_APP_TELEMETRY_KEY: "phc_test_key",
+          TEAMLEAD_APP_TELEMETRY_HOST: "http://localhost",
           ...telemetryEnv,
         }),
       ),
@@ -175,7 +175,7 @@ const sendFor = (
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService test", (it) => {
   it.effect("waits for desktop shell consent and honors a late telemetry opt-out", () =>
     Effect.gen(function* () {
-      const env: NodeJS.ProcessEnv = { T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1" };
+      const env: NodeJS.ProcessEnv = { TEAMLEAD_APP_DESKTOP_SHELL_DISCOVERY_PENDING: "1" };
       const batches = yield* sendFor(
         0,
         respondWithStatus(204),
@@ -183,11 +183,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           const analytics = yield* AnalyticsService.AnalyticsService;
           yield* analytics.record("test.before-discovery");
           yield* analytics.flush;
-          env.T3CODE_TELEMETRY_ENABLED = "false";
-          delete env.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING;
+          env.TEAMLEAD_APP_TELEMETRY_ENABLED = "false";
+          delete env.TEAMLEAD_APP_DESKTOP_SHELL_DISCOVERY_PENDING;
           yield* analytics.record("test.opted-out");
           yield* analytics.flush;
-          env.T3CODE_TELEMETRY_ENABLED = "true";
+          env.TEAMLEAD_APP_TELEMETRY_ENABLED = "true";
           yield* analytics.record("test.allowed");
           yield* analytics.flush;
         }),
@@ -209,8 +209,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
   it.effect("ignores an upstream collector inherited from an older configuration", () =>
     Effect.gen(function* () {
       const batches = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, {
-        T3CODE_TELEMETRY_ENABLED: true,
-        T3CODE_TELEMETRY_HOST: "https://ingest.t3.codes",
+        TEAMLEAD_APP_TELEMETRY_ENABLED: true,
+        TEAMLEAD_APP_TELEMETRY_HOST: "https://ingest.t3.codes",
       });
       assert.deepEqual(batches, []);
     }),
@@ -305,10 +305,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       const layerTelemetry = AnalyticsService.layer.pipe(Layer.provideMerge(layerServerConfig));
       const layerConfig = ConfigProvider.layer(
         ConfigProvider.fromUnknown({
-          T3CODE_TELEMETRY_ENABLED: true,
-          T3CODE_TELEMETRY_KEY: "phc_test_key",
-          T3CODE_TELEMETRY_HOST: "http://localhost",
-          T3CODE_TELEMETRY_FLUSH_BATCH_SIZE: 20,
+          TEAMLEAD_APP_TELEMETRY_ENABLED: true,
+          TEAMLEAD_APP_TELEMETRY_KEY: "phc_test_key",
+          TEAMLEAD_APP_TELEMETRY_HOST: "http://localhost",
+          TEAMLEAD_APP_TELEMETRY_FLUSH_BATCH_SIZE: 20,
           // A name its user chose; only the family may leave the machine.
           WSL_DISTRO_NAME: "Acme-Client-Secret-Ubuntu",
         }),
@@ -412,9 +412,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       const layerTelemetry = AnalyticsService.layer.pipe(Layer.provideMerge(layerServerConfig));
       const layerConfig = ConfigProvider.layer(
         ConfigProvider.fromUnknown({
-          T3CODE_TELEMETRY_ENABLED: false,
-          T3CODE_TELEMETRY_KEY: "phc_test_key",
-          T3CODE_TELEMETRY_HOST: "http://localhost",
+          TEAMLEAD_APP_TELEMETRY_ENABLED: false,
+          TEAMLEAD_APP_TELEMETRY_KEY: "phc_test_key",
+          TEAMLEAD_APP_TELEMETRY_HOST: "http://localhost",
         }),
       );
       const layerBatchServer = HttpServer.serve(

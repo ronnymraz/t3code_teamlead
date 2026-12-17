@@ -71,7 +71,7 @@ test(
             threadId,
             terminalId: DEFAULT_TERMINAL_ID,
             cwd,
-            env: { T3CODE_TERMINAL_SHELL: shell },
+            env: { TEAMLEAD_APP_TERMINAL_SHELL: shell },
           }),
         ),
         Effect.scoped,

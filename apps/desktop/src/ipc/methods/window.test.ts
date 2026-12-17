@@ -307,18 +307,18 @@ describe("installRelayTelemetryEnabled", () => {
 
   it.effect("reads the desktop host opt-out before returning the renderer policy", () =>
     Effect.gen(function* () {
-      assert.deepEqual(yield* relayTelemetryEnabled({ T3CODE_TELEMETRY_ENABLED: "false" }), {
+      assert.deepEqual(yield* relayTelemetryEnabled({ TEAMLEAD_APP_TELEMETRY_ENABLED: "false" }), {
         beforeDiscovery: false,
         afterDiscovery: false,
       });
       // Undecided until the login shell is read, so the renderer asks again instead of opting out.
-      assert.deepEqual(yield* relayTelemetryEnabled({ T3CODE_TELEMETRY_ENABLED: "true" }), {
+      assert.deepEqual(yield* relayTelemetryEnabled({ TEAMLEAD_APP_TELEMETRY_ENABLED: "true" }), {
         beforeDiscovery: null,
         afterDiscovery: true,
       });
       assert.deepEqual(
-        yield* relayTelemetryEnabled({ T3CODE_TELEMETRY_ENABLED: "true" }, undefined, {
-          T3CODE_TELEMETRY_ENABLED: "false",
+        yield* relayTelemetryEnabled({ TEAMLEAD_APP_TELEMETRY_ENABLED: "true" }, undefined, {
+          TEAMLEAD_APP_TELEMETRY_ENABLED: "false",
         }),
         { beforeDiscovery: null, afterDiscovery: false },
       );
@@ -336,15 +336,15 @@ describe("installRelayTelemetryEnabled", () => {
         return (yield* relayTelemetryEnabled(...args)).afterDiscovery;
       };
       assert.isFalse(
-        yield* after({ T3CODE_TELEMETRY_ENABLED: "true" }, policy({ telemetry: false })),
+        yield* after({ TEAMLEAD_APP_TELEMETRY_ENABLED: "true" }, policy({ telemetry: false })),
       );
       assert.isTrue(
-        yield* after({ T3CODE_TELEMETRY_ENABLED: "true" }, policy({ webhookTasks: false })),
+        yield* after({ TEAMLEAD_APP_TELEMETRY_ENABLED: "true" }, policy({ webhookTasks: false })),
       );
       // A policy that cannot be read fails closed.
       assert.isFalse(
         yield* after(
-          { T3CODE_TELEMETRY_ENABLED: "true" },
+          { TEAMLEAD_APP_TELEMETRY_ENABLED: "true" },
           new ManagedPolicyFileError({ path: "/test", reason: "bad JSON" }),
         ),
       );

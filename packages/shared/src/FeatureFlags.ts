@@ -10,7 +10,7 @@ import * as HostProcess from "./HostProcess.ts";
  * One comma-separated list, such as `secret_providers,github_app_client_id=Iv23…`. A bare name
  * turns a flag on. Read once when the server starts; changing it takes a restart.
  */
-const VARIABLE = "T3CODE_FEATURE_FLAGS";
+const VARIABLE = "TEAMLEAD_APP_FEATURE_FLAGS";
 
 const config = Config.all({
   secretProviders: Config.Boolean("secret_providers").pipe(Config.withDefault(false)),

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.arcantus.teamlead</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>TeamLead</name>
+  <summary>Desktop GUI for coding agents</summary>
+  <developer id="io.arcantus">
+    <name>Arcantus</name>
+  </developer>
+  <description>
+    <p>
+      TeamLead is an open-source desktop app for coding agents. Work with your
+      existing agent subscriptions, review code changes, and run commands in
+      your projects.
+    </p>
+    <p>
+      Connect from desktop, web, or mobile to continue working remotely.
+    </p>
+  </description>
+  <launchable type="desktop-id">teamlead-desktop.desktop</launchable>
+  <icon type="stock">teamlead-desktop</icon>
+  <provides>
+    <binary>teamlead-desktop</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <url type="homepage">https://github.com/ronnymraz/t3code_teamlead</url>
+  <url type="bugtracker">https://github.com/ronnymraz/t3code_teamlead/issues</url>
+  <url type="vcs-browser">https://github.com/ronnymraz/t3code_teamlead</url>
+</component>

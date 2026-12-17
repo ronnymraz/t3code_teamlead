@@ -90,9 +90,9 @@ try {
         ...process.env,
         XDG_CONFIG_HOME: NodePath.join(home, ".config"),
         XDG_DATA_HOME: NodePath.join(home, ".local/share"),
-        T3CODE_HOME: t3Home,
-        T3CODE_TELEMETRY_ENABLED: "false",
-        T3CODE_DISABLE_AUTO_UPDATE: "true",
+        TEAMLEAD_APP_HOME: t3Home,
+        TEAMLEAD_APP_TELEMETRY_ENABLED: "false",
+        TEAMLEAD_APP_DISABLE_AUTO_UPDATE: "true",
       },
     },
   );

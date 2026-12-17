@@ -574,7 +574,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       const cli = fakeClaudeCli(
         [
           'dir=$(dirname "$0")',
-          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'sleep 600 > "$1/alive" & echo $! > "$1/leftover.pid"' sh "$dir"`,
+          // macOS hides the environment of /bin/sleep from ps -E. Open the FIFO after exec so the marker is visible.
+          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'node -e "$2" "$1/alive" & echo $! > "$1/leftover.pid"' sh "$dir" 'const fs = require("node:fs"); fs.watch("."); fs.openSync(process.argv[1], "w")'`,
           "cat > /dev/null",
         ].join("\n"),
       );
@@ -679,7 +680,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
 
   it.effect("spares LaunchServices .app bundles but still stops other marked macOS jobs", () =>
     Effect.gen(function* () {
-      const marker = "T3CODE_CLAUDE_CLI=cli-test-id";
+      const marker = "TEAMLEAD_APP_CLAUDE_CLI=cli-test-id";
       const rows = [
         processRow(4728, 1, 10),
         processRow(4729, 4728, 11),

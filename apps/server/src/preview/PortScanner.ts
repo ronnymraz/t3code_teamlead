@@ -90,14 +90,14 @@ export class PortDiscovery extends Context.Service<
  * Agents launch with this set to their thread, and every job they start inherits it, so a
  * server stays attributed after its launching shell exits or the agent settles.
  */
-export const AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
+export const AGENT_THREAD_ENV = "TEAMLEAD_APP_THREAD_ID";
 
 /**
  * Set next to the thread on a stdio MCP server an agent CLI starts outside its own process group.
  * Whatever the server launches inherits it, in its group or not, so only a group leader the CLI
  * started is the server itself. Windows has no groups: there it is what an unmarked CLI started.
  */
-export const AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
+export const AGENT_MCP_SERVER_ENV = "TEAMLEAD_APP_MCP_SERVER";
 
 export interface AgentCommandStopWatcher {
   /** The variable the CLI sets on each command it starts, naming that command. */
@@ -108,7 +108,7 @@ export interface AgentCommandStopWatcher {
 }
 
 /** `0` turns off listener discovery; configured preview URLs are still probed. */
-const PORT_DISCOVERY_ENV = "T3CODE_PORT_DISCOVERY";
+const PORT_DISCOVERY_ENV = "TEAMLEAD_APP_PORT_DISCOVERY";
 
 const POLL_INTERVAL = Duration.seconds(3);
 const LSOF_TIMEOUT_MS = 5_000;

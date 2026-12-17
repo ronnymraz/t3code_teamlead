@@ -12,7 +12,7 @@ export const REPO = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
   "../../../..",
 );
-const BASE_WEB_PORT = 5733; // dev-runner.ts BASE_WEB_PORT
+const BASE_WEB_PORT = 6733; // dev-runner.ts BASE_WEB_PORT
 const REAL_PROVIDERS = [
   "codex",
   "claudeAgent",
@@ -43,7 +43,7 @@ const identityEnv = (home) => {
   const { label, machine } = JSON.parse(
     NodeFS.readFileSync(NodePath.join(home, "identity.json"), "utf8"),
   );
-  return { T3CODE_ENVIRONMENT_LABEL: label, T3CODE_ENVIRONMENT_MACHINE_KIND: machine };
+  return { TEAMLEAD_APP_ENVIRONMENT_LABEL: label, TEAMLEAD_APP_ENVIRONMENT_MACHINE_KIND: machine };
 };
 
 /**
@@ -103,8 +103,7 @@ function spawn(args, env, log) {
   const handle = {
     kill: (s) => {
       try {
-        // oxlint-disable-next-line typescript/no-unsafe-unary-minus -- a negative pid signals the whole process group; a child that never spawned has no pid, and the catch swallows that kill failing
-        process.kill(-child.pid, s);
+        if (child.pid !== undefined) process.kill(-child.pid, s);
       } catch {}
     },
   };
@@ -142,8 +141,8 @@ export async function startEnvironment(
           FAKE_CLAUDE_LOG: NodePath.join(home, "fake-claude.log"),
         }
       : {}),
-    T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    T3CODE_PORT_OFFSET: String(webPort - BASE_WEB_PORT),
+    TEAMLEAD_APP_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
+    TEAMLEAD_APP_PORT_OFFSET: String(webPort - BASE_WEB_PORT),
     ...env,
   };
   const runner = (mode, extra) => [
@@ -163,8 +162,8 @@ export async function startEnvironment(
     runner("dev:server", ["--host", host]),
     {
       ...baseEnv,
-      T3CODE_DEV_ALLOWED_ORIGINS: [webOrigin, ...allowedOrigins].join(","),
-      T3CODE_DEV_AUTH_TOKEN: token,
+      TEAMLEAD_APP_DEV_ALLOWED_ORIGINS: [webOrigin, ...allowedOrigins].join(","),
+      TEAMLEAD_APP_DEV_AUTH_TOKEN: token,
     },
     log,
   );

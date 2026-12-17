@@ -49,14 +49,14 @@
   "1f0546c43b56fda7": "T3 Code verwendet für diesen Start das Windows-Backend und versucht es beim nächsten App-Start erneut mit WSL.",
   "1d2cdba7f33a334f": "Das WSL-Backend konnte nicht starten",
   "c3833e8fb4e7d79b": "Es wird auf das Windows-Backend ausgewichen, damit T3 Code sich öffnen kann. Aktiviere das WSL-Backend unter Einstellungen > Freigabe & Zugriff wieder, sobald die WSL-Distribution repariert ist.",
-  "f2fcf18e12c0e62e": "Ein anderer T3-Code-Server, etwa der Hintergrunddienst, verwendet dieses Datenverzeichnis, oder ein älterer Hintergrunddienst ist dafür eingerichtet. Stoppe diesen Server oder versuche `t3 update`. Wenn der ältere Launcher sich nicht aktualisieren kann, führe `t3 service uninstall` aus und installiere ihn optional mit `t3 service install` aus einer aktuellen CLI neu. Verwende `npx t3@latest`, wenn `t3` fehlt oder veraltet ist, und übergib jedem Befehl `--base-dir` mit dem T3-Home des Dienstes. Öffne T3 Code dann erneut. Du kannst auch ein separates T3CODE_HOME setzen und mit dem laufenden Server koppeln.",
-  "f0c0472d40ded9c8": [
-    "Ein anderer T3-Code-Server, etwa der Hintergrunddienst, verwendet dieses Datenverzeichnis, oder ein älterer Hintergrunddienst ist dafür eingerichtet. Stoppe diesen Server oder versuche `t3 update`. Wenn der ältere Launcher sich nicht aktualisieren kann, führe `t3 service uninstall` aus und installiere ihn optional mit `t3 service install` aus einer aktuellen CLI neu. Verwende `npx t3@latest`, wenn `t3` fehlt oder veraltet ist, und übergib jedem Befehl `",
+  "7d0a2a25482d8aaa": "Ein anderer TeamLead-Server, etwa der Hintergrunddienst, verwendet dieses Datenverzeichnis, oder ein älterer Hintergrunddienst ist dafür eingerichtet. Stoppe diesen Server oder versuche `teamlead-app update`. Wenn der ältere Launcher sich nicht aktualisieren kann, führe `teamlead-app service uninstall` aus und installiere ihn optional mit `teamlead-app service install` aus einer aktuellen CLI neu. Verwende `npx teamlead-app@latest`, wenn `teamlead-app` fehlt oder veraltet ist, und übergib jedem Befehl `--base-dir` mit dem TeamLead-Home des Dienstes. Öffne TeamLead dann erneut. Du kannst auch ein separates TEAMLEAD_APP_HOME setzen und mit dem laufenden Server koppeln.",
+  "066ca7944b0a0a3a": [
+    "Ein anderer TeamLead-Server, etwa der Hintergrunddienst, verwendet dieses Datenverzeichnis, oder ein älterer Hintergrunddienst ist dafür eingerichtet. Stoppe diesen Server oder versuche `teamlead-app update`. Wenn der ältere Launcher sich nicht aktualisieren kann, führe `teamlead-app service uninstall` aus und installiere ihn optional mit `teamlead-app service install` aus einer aktuellen CLI neu. Verwende `npx teamlead-app@latest`, wenn `teamlead-app` fehlt oder veraltet ist, und übergib jedem Befehl `",
     ["flag"],
-    "`. Öffne T3 Code dann erneut. Du kannst auch ein separates T3CODE_HOME setzen und mit dem laufenden Server koppeln."
+    "`. Öffne TeamLead dann erneut. Du kannst auch ein separates TEAMLEAD_APP_HOME setzen und mit dem laufenden Server koppeln."
   ],
-  "da633553704329ef": [
-    "Der T3-Code-Hintergrunddienst verwendet dieses T3-Home (PID ",
+  "02b780ab5d6fdc17": [
+    "Der TeamLead-Hintergrunddienst verwendet dieses TeamLead-Home (PID ",
     ["pid"],
     ", Port ",
     ["port"],
@@ -64,32 +64,32 @@
     ["version"],
     "). Stoppe ihn mit `",
     ["command"],
-    "` und öffne T3 Code dann erneut. Du kannst auch ein separates T3CODE_HOME setzen und mit dem laufenden Server koppeln."
+    "` und öffne TeamLead dann erneut. Du kannst auch ein separates TEAMLEAD_APP_HOME setzen und mit dem laufenden Server koppeln."
   ],
-  "8d2a42527fff502b": [
-    "Der T3-Code-Hintergrunddienst verwendet dieses T3-Home (PID ",
+  "871d3d31fcea8ed9": [
+    "Der TeamLead-Hintergrunddienst verwendet dieses TeamLead-Home (PID ",
     ["pid"],
     ", Port ",
     ["port"],
     "). Stoppe ihn mit `",
     ["command"],
-    "` und öffne T3 Code dann erneut. Du kannst auch ein separates T3CODE_HOME setzen und mit dem laufenden Server koppeln."
+    "` und öffne TeamLead dann erneut. Du kannst auch ein separates TEAMLEAD_APP_HOME setzen und mit dem laufenden Server koppeln."
   ],
-  "57a607f86f2e172e": [
-    "Ein anderer T3-Code-Server (zum Beispiel `t3 serve` oder einer, der über SSH gestartet wurde) verwendet dieses T3-Home (PID ",
+  "d45b255ea9ef1596": [
+    "Ein anderer TeamLead-Server (zum Beispiel `teamlead-app serve` oder einer, der über SSH gestartet wurde) verwendet dieses TeamLead-Home (PID ",
     ["pid"],
     ", Port ",
     ["port"],
     ", Version ",
     ["version"],
-    "). Wenn eine T3-Code-App auf einem anderen Rechner ihn über SSH gestartet hat, startet diese App ihn neu: Entferne oder trenne dort diese SSH-Umgebung oder beende diese App. Stoppe dann den Server und öffne T3 Code erneut. Du kannst auch ein separates T3CODE_HOME setzen und mit dem laufenden Server koppeln."
+    "). Wenn eine TeamLead-App auf einem anderen Rechner ihn über SSH gestartet hat, startet diese App ihn neu: Entferne oder trenne dort diese SSH-Umgebung oder beende diese App. Stoppe dann den Server und öffne TeamLead erneut. Du kannst auch ein separates TEAMLEAD_APP_HOME setzen und mit dem laufenden Server koppeln."
   ],
-  "ced465c680b76749": [
-    "Ein anderer T3-Code-Server (zum Beispiel `t3 serve` oder einer, der über SSH gestartet wurde) verwendet dieses T3-Home (PID ",
+  "1a6109979b79bacb": [
+    "Ein anderer TeamLead-Server (zum Beispiel `teamlead-app serve` oder einer, der über SSH gestartet wurde) verwendet dieses TeamLead-Home (PID ",
     ["pid"],
     ", Port ",
     ["port"],
-    "). Wenn eine T3-Code-App auf einem anderen Rechner ihn über SSH gestartet hat, startet diese App ihn neu: Entferne oder trenne dort diese SSH-Umgebung oder beende diese App. Stoppe dann den Server und öffne T3 Code erneut. Du kannst auch ein separates T3CODE_HOME setzen und mit dem laufenden Server koppeln."
+    "). Wenn eine TeamLead-App auf einem anderen Rechner ihn über SSH gestartet hat, startet diese App ihn neu: Entferne oder trenne dort diese SSH-Umgebung oder beende diese App. Stoppe dann den Server und öffne TeamLead erneut. Du kannst auch ein separates TEAMLEAD_APP_HOME setzen und mit dem laufenden Server koppeln."
   ],
   "8d0e24a49eef1cd1": "Prüfe den Entwicklungsserver und versuche es erneut.",
   "84da4a267b180590": "Baue die Web-App in diesen Ordner. Das Fenster lädt neu, sobald index.html erscheint.",

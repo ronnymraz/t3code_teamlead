@@ -48,13 +48,15 @@ const terminalId = "setup-setup";
 
 class FakePtyProcess implements PtyAdapter.PtyProcess {
   readonly pid: number;
+  readonly env: NodeJS.ProcessEnv;
   private readonly writes: Queue.Queue<string>;
   private readonly dataListeners = new Set<(data: string) => void>();
   private readonly exitListeners = new Set<(event: PtyAdapter.PtyExitEvent) => void>();
   killed = false;
 
-  constructor(pid: number, writes: Queue.Queue<string>) {
+  constructor(pid: number, writes: Queue.Queue<string>, env: NodeJS.ProcessEnv) {
     this.pid = pid;
+    this.env = env;
     this.writes = writes;
   }
 
@@ -130,9 +132,9 @@ const makeHarness = Effect.fn(function* (options: {
   const writes = yield* Queue.unbounded<string>();
   const outputLines = yield* Queue.unbounded<string>();
   const ptyAdapter: PtyAdapter.PtyAdapter["Service"] = {
-    spawn: () =>
+    spawn: ({ env }) =>
       Effect.sync(() => {
-        const proc = new FakePtyProcess(nextPid++, writes);
+        const proc = new FakePtyProcess(nextPid++, writes, env);
         processes.push(proc);
         return proc;
       }),
@@ -344,6 +346,8 @@ const makeHarness = Effect.fn(function* (options: {
   const emitClosed = () => realManager.close({ threadId, terminalId }).pipe(Effect.asVoid);
   return {
     start,
+    projectRoot,
+    worktreePath,
     listeners,
     writes,
     outputLines,
@@ -390,6 +394,8 @@ describe("ProjectSetupScriptRunner", () => {
         completion,
         openedSessions,
         processes,
+        projectRoot,
+        worktreePath,
         writes,
         outputLines,
         emitOutput,
@@ -400,6 +406,10 @@ describe("ProjectSetupScriptRunner", () => {
       expect(result).toMatchObject({ status: "started", terminalId });
       expect(processes).toHaveLength(2);
       expect(processes[0]?.killed).toBe(true);
+      expect(processes[1]?.env).toMatchObject({
+        T3CODE_PROJECT_ROOT: projectRoot,
+        T3CODE_WORKTREE_PATH: worktreePath,
+      });
       expect(openedSessions).toHaveLength(1);
       expect(openedSessions[0]).toMatchObject({
         threadId,
