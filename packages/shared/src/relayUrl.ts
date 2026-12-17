@@ -3,6 +3,7 @@ export function normalizeSecureRelayUrl(value: string): string | null {
     const url = new URL(value.trim());
     if (
       url.protocol !== "https:" ||
+      /(^|\.)t3\.codes\.?$/i.test(url.hostname) ||
       url.username.length > 0 ||
       url.password.length > 0 ||
       url.search.length > 0 ||
