@@ -196,6 +196,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
     }),
   );
 
+  it.effect("does not send to a configured collector without explicit consent", () =>
+    Effect.gen(function* () {
+      const batches = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, {});
+      assert.deepEqual(batches, []);
+    }),
+  );
+
   it.effect("sends nothing while DO_NOT_TRACK is set", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { DO_NOT_TRACK: "1" };
