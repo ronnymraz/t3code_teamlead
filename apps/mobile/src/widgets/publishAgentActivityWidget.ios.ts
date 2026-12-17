@@ -1,7 +1,6 @@
 import { requireOptionalNativeModule } from "expo";
 
 import { getMessages } from "gt-react-native";
-import { appScheme } from "../lib/appScheme";
 import type { MessageResolver } from "../i18n/messages";
 import {
   agentActivityWidgetTimeline,
@@ -32,11 +31,7 @@ async function updateTimeline(
 ) {
   if (!requireOptionalNativeModule("ExpoWidgets")) return;
   const { default: widget } = await import("./AgentActivityWidget");
-  const scheme = appScheme();
-  const timeline = agentActivityWidgetTimeline(
-    source,
-    publishedAt,
-    resolve ?? (await getMessages()),
+  widget.updateTimeline(
+    agentActivityWidgetTimeline(source, publishedAt, resolve ?? (await getMessages())),
   );
-  widget.updateTimeline(timeline.map(({ date, props }) => ({ date, props: { ...props, scheme } })));
 }
