@@ -611,9 +611,9 @@ class HybridT3Platform : HybridT3PlatformSpec() {
     val manager = AppWidgetManager.getInstance(context)
     if (!manager.isRequestPinAppWidgetSupported) return false
     // The app module owns the provider and receiver; this module only knows their names.
-    val provider = ComponentName(context.packageName, "com.t3tools.nitrotrial.HomeWidgetProvider")
+    val provider = ComponentName(context.packageName, "${T3AndroidWidgetStore.APP_NAMESPACE}.HomeWidgetProvider")
     val pinned = Intent()
-      .setClassName(context, "com.t3tools.nitrotrial.HomeWidgetPinnedReceiver")
+      .setClassName(context, "${T3AndroidWidgetStore.APP_NAMESPACE}.HomeWidgetPinnedReceiver")
       .putExtra(EXTRA_PINNED_WIDGET_KEY, key)
     // Mutable so the launcher can add the new widget's id; explicit, so only our receiver gets it.
     val callback = PendingIntent.getBroadcast(
@@ -857,8 +857,8 @@ private object AndroidStartupPrefetch {
 
 private object AndroidSecureStore {
   private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-  private const val KEY_ALIAS = "com.t3tools.nitrotrial.secure-store.v1"
-  private const val PREFS_NAME = "com.t3tools.nitrotrial.secure-store"
+  private const val KEY_ALIAS = "io.arcantus.teamlead.secure-store.v1"
+  private const val PREFS_NAME = "io.arcantus.teamlead.secure-store"
   private const val AES_GCM = "AES/GCM/NoPadding"
   private const val IV_BYTES = 12
   private const val TAG_BITS = 128
