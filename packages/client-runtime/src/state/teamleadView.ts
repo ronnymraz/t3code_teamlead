@@ -1,3 +1,4 @@
+import { OrchestratorMcpTerminalDelegatedTaskStatus } from "@t3tools/contracts";
 import type {
   TeamleadAttempt,
   TeamleadCommand,
@@ -8,6 +9,9 @@ import type {
   TeamleadSession,
   TeamleadTask,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+
+const isTerminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
 
 function sameResult(a: TeamleadResultRef, b: TeamleadResultRef) {
   return (
@@ -120,7 +124,7 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadPlan) {
   for (const { task, attempt, settled, result, review, accepted, signoff } of tasks) {
     if (attempt && attempt.planVersion === planVersion && attempt.taskId === task.taskId) {
       const id = [task.taskId, attempt.attemptId];
-      if (attempt.setup) add({ kind: "setup", attempt }, ...id);
+      if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
       if (attempt.status === "failed" || attempt.status === "interrupted")
         add({ kind: "failure", attempt }, ...id);
       const approval = attempt.pendingApproval;

@@ -72,6 +72,7 @@ const fixture = Effect.fn("fixture")(function* () {
     Effect.sync(() => registry.dispose()),
   );
   const updates = yield* Queue.unbounded<TeamleadUpdate>();
+  const closed = yield* Deferred.make<void>();
   const reads = yield* Queue.unbounded<Deferred.Deferred<TeamleadSnapshot>>();
   const started = yield* Deferred.make<void>();
   const finish = yield* Deferred.make<void>();
@@ -79,7 +80,8 @@ const fixture = Effect.fn("fixture")(function* () {
   const plans: string[] = [];
   const pages: TeamleadHistoryInput[] = [];
   const reader: TeamleadReader<never> = {
-    subscribe: () => Stream.fromQueue(updates),
+    subscribe: () =>
+      Stream.fromQueue(updates).pipe(Stream.ensuring(Deferred.succeed(closed, undefined))),
     snapshot: () =>
       Effect.gen(function* () {
         const reply = yield* Deferred.make<TeamleadSnapshot>();
@@ -122,13 +124,15 @@ const fixture = Effect.fn("fixture")(function* () {
     },
   });
   const state = atoms.stateAtom(scope);
-  yield* AtomRegistry.mount(registry, state);
+  const unmount = registry.mount(state);
   const until = (predicate: (s: TeamleadState) => boolean) =>
     AtomRegistry.toStream(registry, state).pipe(Stream.filter(predicate), Stream.runHead);
   const live = (revision: number) =>
     until((s) => s.status === "live" && s.requiredRevision === revision);
   return {
     registry,
+    unmount,
+    closed,
     atoms,
     updates,
     reads,
@@ -148,6 +152,23 @@ const fixture = Effect.fn("fixture")(function* () {
 });
 
 describe("Teamlead projection", () => {
+  it.effect("requires a fresh snapshot before a remounted lead can send commands", () =>
+    Effect.gen(function* () {
+      const { registry, atoms, updates, live, unmount, closed, calls, read, finish } =
+        yield* fixture();
+      yield* Queue.offer(updates, snapshot(1));
+      yield* live(1);
+      unmount();
+      yield* Deferred.await(closed);
+      yield* Deferred.succeed(finish, undefined);
+      expect(yield* Effect.flip(atoms.command.run(registry, command))).toBe("unavailable");
+      yield* AtomRegistry.mount(registry, atoms.stateAtom(scope));
+      expect(read()).toMatchObject({ status: "syncing", snapshot: snapshot(1) });
+      expect(calls).toEqual([]);
+      yield* Queue.offer(updates, snapshot(2));
+      yield* live(2);
+    }),
+  );
   it.effect("coalesces invalidations without publishing stale or foreign snapshots", () =>
     Effect.gen(function* () {
       const { updates, reads, live, read } = yield* fixture();
@@ -374,6 +395,7 @@ const attempt = {
   childRunId: "run",
   providerInstanceId: "codex",
   model: null,
+  setup: { status: "not-configured", actionName: "setup", next: "configure" },
   status: "completed",
   workState: "result_available",
   hasPendingChildRuns: false,
@@ -410,7 +432,6 @@ describe("Teamlead attention", () => {
       status: "waiting",
       workState: "working",
       branchProvenance: "base",
-      setup: { status: "not-configured", actionName: "setup", next: "configure" },
       pendingApproval: { requestId: "ask", runId: "run", kind: "permission" },
       questions: [
         question,
@@ -447,24 +468,28 @@ describe("Teamlead attention", () => {
     expect(reserved.needsYou.find((item) => item.kind === "question")?.key).toBe(
       first.needsYou.find((item) => item.kind === "question")?.key,
     );
-    expect(
-      view({
-        currentAttempt: {
-          ...attempt,
-          status: "failed",
-          questions: [{ ...question, status: "resolved" }],
-        },
-      }).needsYou.map((item) => item.kind),
-    ).toEqual(["failure"]);
+    for (const status of ["failed", "interrupted", "cancelled"]) {
+      const terminal = view({
+        currentAttempt: { ...attempt, status, questions: [{ ...question, status: "resolved" }] },
+      });
+      expect(terminal.needsYou.map((item) => item.kind)).toEqual(
+        status === "cancelled" ? [] : ["failure"],
+      );
+    }
   });
   it("requires settled descendants, review and acceptance of this attempt and a fresh exact landing target", () => {
+    const review = { result, verdict: "approved" };
+    const ready = { review, acceptedResult: result, landingCheck: check };
+    const authorized = view({ ...ready, landingAuthorization: target });
+    expect(authorized.tasks[0]?.signoff).toBe("authorized");
+    expect(authorized.tasks[0]?.attempt?.setup).toEqual(attempt.setup);
+    expect(authorized.needsYou).toEqual([]);
     const kinds = (changes: Parameters<typeof view>[0]) =>
       view(changes).needsYou.map((item) => item.kind);
     expect(kinds({ currentAttempt: { ...attempt, hasPendingChildRuns: true } })).toEqual([]);
     expect(kinds({ currentAttempt: { ...attempt, workState: "waiting_for_children" } })).toEqual(
       [],
     );
-    const review = { result, verdict: "approved" };
     expect(kinds({ review: { ...review, result: { ...result, attemptId: "old" } } })).toEqual([
       "review",
     ]);
@@ -472,14 +497,12 @@ describe("Teamlead attention", () => {
       "changes-requested",
     ]);
     expect(kinds({ review })).toEqual(["accept"]);
-    const ready = { review, acceptedResult: result, landingCheck: check };
     expect(kinds(ready)).toEqual(["requested"]);
     expect(view(ready).tasks[0]?.authorize).toEqual({ _tag: "authorizeLanding", target });
-    expect(view({ ...ready, landingAuthorization: target }).tasks[0]?.revoke).toEqual({
+    expect(authorized.tasks[0]?.revoke).toEqual({
       _tag: "revokeLanding",
       target,
     });
-    expect(view({ ...ready, landingAuthorization: target }).tasks[0]?.signoff).toBe("authorized");
     expect(
       kinds({
         ...ready,
