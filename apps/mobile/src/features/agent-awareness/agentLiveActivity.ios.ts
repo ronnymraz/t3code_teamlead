@@ -1,3 +1,4 @@
+import { appScheme } from "../../lib/appScheme";
 import AgentActivity, { type AgentActivityProps } from "../../widgets/AgentActivity";
 
 export function dismissEndedAgentLiveActivities() {
@@ -9,5 +10,5 @@ export function getAgentLiveActivities() {
 }
 
 export function startAgentLiveActivity(props: AgentActivityProps, staleDate?: Date) {
-  return AgentActivity.start(props, undefined, staleDate);
+  return AgentActivity.start({ ...props, scheme: appScheme() }, undefined, staleDate);
 }
