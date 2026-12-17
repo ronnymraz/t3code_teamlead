@@ -40,6 +40,7 @@ import {
   occupied,
   permits,
   reviewing,
+  reviewAssignment,
   reviewAssessment,
   reviewTarget,
   userControlled,
@@ -329,7 +330,7 @@ const make = Effect.gen(function* () {
           gate.policy.autoAccept === plan.limits.autoAccept);
       if (checked?._tag === "Failure") {
         if (!retry(checked.failure))
-          yield* save({ ...gate, status: "blocked", reasonCode: "verification" });
+          yield* save({ ...reviewAssignment(gate), status: "blocked", reasonCode: "verification" });
         continue;
       }
       if (
@@ -341,7 +342,7 @@ const make = Effect.gen(function* () {
         if (stopping) yield* save({ ...gate, stopFailed: true });
         else
           yield* save({
-            ...gate,
+            ...reviewAssignment(gate),
             status: "blocked",
             reasonCode:
               !target || checked?.success?.resultSha !== target.resultSha
@@ -374,7 +375,7 @@ const make = Effect.gen(function* () {
         pendingApproval: null,
         questions: [],
       };
-      const running = { ...gate, target, reviewer, status: "running" as const };
+      const running = { policy: gate.policy, target, reviewer, status: "running" as const };
       if (!gate.reviewer && !(yield* save(running))) continue;
       const child = IdAllocator.derive.delegatedTaskThread({ commandId });
       owners.set(child, scope);

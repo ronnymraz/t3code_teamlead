@@ -948,6 +948,8 @@ it.effect.each([
     const stale = yield* read;
     assert.isTrue(stale.tasks.every((t) => !t.acceptedResult));
     assert.isNull(stale.tasks[0]!.review);
+    assert.equal(stale.tasks[0]!.reviewGate?.reasonCode, "result-changed");
+    assert.isUndefined(stale.tasks[0]!.reviewGate?.independence);
     assert.isNull(stale.tasks[1]!.review);
     assert.equal(stale.tasks[3]!.reviewGate?.status, "revoked");
     yield* execution.command(

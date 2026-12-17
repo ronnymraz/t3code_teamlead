@@ -22,6 +22,7 @@ import {
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 const isTeamleadError = Schema.is(TeamleadError);
 
@@ -40,6 +41,10 @@ export function active(attempt: TeamleadAttempt) {
 export function reviewing(task: TeamleadTask) {
   const reviewer = task.reviewGate?.reviewer;
   return !!reviewer && !task.reviewGate?.stopFailed && active(reviewer);
+}
+
+export function reviewAssignment(gate: TeamleadReviewGate) {
+  return Struct.omit(gate, ["status", "independence", "reasonCode", "reason"]);
 }
 
 export function occupied(task: TeamleadTask) {
@@ -343,7 +348,7 @@ export function projectCommand(
       return replace(session, {
         ...task,
         review: null,
-        reviewGate: { ...task.reviewGate, status: "revoked" },
+        reviewGate: { ...reviewAssignment(task.reviewGate), status: "revoked" },
       });
     }
     case "decide":
@@ -655,7 +660,7 @@ export function projectAttempt(
         reviewGate:
           changed && (gate.target || old?.resultSha) && gate.status !== "revoked"
             ? {
-                ...gate,
+                ...reviewAssignment(gate),
                 status: "blocked" as const,
                 reasonCode: "result-changed" as const,
               }
