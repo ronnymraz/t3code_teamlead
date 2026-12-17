@@ -222,11 +222,25 @@ export const make = Effect.gen(function* () {
       );
       if (runIdByAttempt.size === 0) return projection;
       const unaccepted = new Set(runIdByAttempt.values());
-      const accept = (turns: ReadonlyArray<{ readonly runAttemptId: RunAttemptId | null }>) => {
+      const deliveredAt = new Map(
+        projection.attempts.map((attempt) => [attempt.id, attempt.startedAt]),
+      );
+      const accept = (
+        turns: ReadonlyArray<{
+          readonly runAttemptId: RunAttemptId | null;
+          readonly startedAt: DateTime.Utc | null;
+        }>,
+      ) => {
         for (const turn of turns) {
           const runId =
             turn.runAttemptId === null ? undefined : runIdByAttempt.get(turn.runAttemptId);
-          if (runId !== undefined) unaccepted.delete(runId);
+          // A reviewer resend reuses its attempt; a turn from an earlier delivery proves nothing.
+          const delivery = turn.runAttemptId === null ? null : deliveredAt.get(turn.runAttemptId);
+          if (
+            runId !== undefined &&
+            !(delivery && turn.startedAt && DateTime.isLessThan(turn.startedAt, delivery))
+          )
+            unaccepted.delete(runId);
         }
       };
       accept(projection.providerTurns);
