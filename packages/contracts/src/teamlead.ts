@@ -435,7 +435,11 @@ export const TeamleadSession = Schema.Struct({
 export type TeamleadSession = typeof TeamleadSession.Type;
 
 const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
-const revise = Schema.TaggedStruct("revise", { edits });
+const revise = Schema.TaggedStruct("revise", { edits }).check(
+  Schema.makeFilter((revision) => jsonBytes(revision) <= TEAMLEAD_PLAN_MAX_BYTES, {
+    expected: "a revision within the UTF-8 JSON byte budget",
+  }),
+);
 const leadActions = [
   Schema.TaggedStruct("attachReviewer", {
     result: TeamleadResultRef,

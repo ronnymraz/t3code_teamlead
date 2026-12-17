@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import {
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadPlanInput,
+  TeamleadLeadAction,
   TeamleadCommand,
   TeamleadHistoryPage,
   TeamleadPlan,
@@ -18,6 +19,7 @@ const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeStoredPlan = Schema.decodeUnknownSync(TeamleadStoredPlan);
 const decodePlanInput = Schema.decodeUnknownSync(TeamleadPlanInput);
 const decodeCommand = Schema.decodeUnknownSync(TeamleadCommand);
+const decodeLeadAction = Schema.decodeUnknownSync(TeamleadLeadAction);
 const encodeCommand = Schema.encodeSync(TeamleadCommand);
 const encodeHistoryPage = Schema.encodeSync(TeamleadHistoryPage);
 const decodeHistoryPage = Schema.decodeUnknownSync(TeamleadHistoryPage);
@@ -261,6 +263,21 @@ describe("Teamlead supervision", () => {
     expect(() => decodeHistoryPage(page(small.action))).toThrow();
     const compact = { _tag: "propose", planVersion: plan.version };
     expect(encodeHistoryPage(decodeHistoryPage(page({ ...compact, plan })))).toEqual(page(compact));
+  });
+
+  it("bounds the aggregate UTF-8 bytes of repeated revisions even when the last edit is small", () => {
+    const revise = (text: string) => ({
+      _tag: "revise",
+      edits: [
+        ...Array.from({ length: 4 }, () => ({ _tag: "update", taskId: task.taskId, brief: text })),
+        { _tag: "update", taskId: task.taskId, brief: "Final" },
+      ],
+    });
+    const small = revise("a".repeat(12_000));
+    expect(decodeCommand({ ...command, action: small }).action).toEqual(small);
+    const large = revise("界".repeat(12_000));
+    expect(() => decodeCommand({ ...command, action: large })).toThrow();
+    expect(() => decodeLeadAction(large)).toThrow();
   });
 
   it("retains prior attempts, child ownership and delegate metadata across history and reconnect", () => {
