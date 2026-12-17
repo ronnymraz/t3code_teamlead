@@ -1,0 +1,169 @@
+import "~/index.css";
+import { RegistryContext } from "@effect/atom-react";
+import { createTeamleadAtoms, type TeamleadReader } from "@t3tools/client-runtime/state/teamlead";
+import {
+  TeamleadPlan,
+  TeamleadScope,
+  TeamleadTask,
+  type TeamleadCommand,
+  type TeamleadSession,
+  type TeamleadUpdate,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { expect, it, vi } from "vite-plus/test";
+
+import { render } from "../../../test/render";
+import { TeamleadPanel } from "./TeamleadPanel";
+
+const decodeTask = Schema.decodeSync(TeamleadTask);
+const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
+const baseSha = "a".repeat(40);
+const plan = Schema.decodeSync(TeamleadPlan)({
+  version: 3,
+  baseSha,
+  brief: "Build the app",
+  maxParallelism: 2,
+  tasks: [
+    {
+      taskId: "web",
+      title: "Build UI",
+      brief: "Add keyboard support",
+      dependsOn: [],
+      worker: {
+        environmentId: "owner",
+        model: "model",
+        providerInstanceId: "codex",
+        role: "implementation",
+      },
+    },
+  ],
+});
+const readerAtom = Atom.make<TeamleadReader<never> | null>(null);
+const registration = Atom.make({ readerAtom });
+const permission = Atom.make(false);
+const calls: TeamleadCommand[] = [];
+const atoms = createTeamleadAtoms({
+  registrationAtom: () => registration,
+  command: {
+    label: "teamlead",
+    permissionAtom: () => permission,
+    run: Effect.fn("test.command")(function* (_, { input }) {
+      calls.push(input);
+      return yield* Effect.succeed({
+        scope,
+        commandId: input.commandId,
+        revision: input.expectedRevision + 1,
+      });
+    }),
+  },
+});
+
+it("gates a versioned start and exact landing target on live owner state", async () => {
+  const registry = AtomRegistry.make();
+  const publish = (revision: number, tasks: TeamleadSession["tasks"]) =>
+    registry.set(readerAtom, {
+      snapshot: () => Effect.never,
+      plan: () => Effect.succeed(plan),
+      history: () => Effect.succeed({ scope, entries: [], nextBeforeRevision: null }),
+      subscribe: () =>
+        Stream.concat(
+          Stream.succeed<TeamleadUpdate>({
+            _tag: "snapshot",
+            scope,
+            session: {
+              scope,
+              revision,
+              planVersion: 3,
+              tasks,
+              startApproval: tasks.length ? { planVersion: 3, confirmedBaseSha: baseSha } : null,
+            },
+          }),
+          Stream.never,
+        ),
+    });
+  publish(1, []);
+  const container = document.createElement("div");
+  container.style.width = "260px";
+  const openChild = vi.fn();
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={scope} openChild={openChild} />
+    </RegistryContext>,
+    { container },
+  );
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  const start = button("Approve and start");
+  await expect.element(start).toBeDisabled();
+  await expect.element(screen.getByText(baseSha)).toBeVisible();
+  await expect.element(screen.getByText("Add keyboard support")).toBeVisible();
+  registry.set(permission, true);
+  await expect.element(start).toBeEnabled();
+  await start.click();
+  await expect.element(start).toBeDisabled();
+  expect(calls[0]).toMatchObject({
+    scope,
+    expectedRevision: 1,
+    action: { _tag: "approveAndStart", planVersion: 3, confirmedBaseSha: baseSha },
+  });
+  const result = { planVersion: 3, taskId: "web", attemptId: "a1", resultSha: "b".repeat(40) };
+  const target = {
+    result,
+    operation: "merge" as const,
+    repositoryId: "repo",
+    destinationRef: "refs/heads/main",
+    destinationTipSha: "c".repeat(40),
+  };
+  const task = decodeTask({
+    taskId: "web",
+    currentAttempt: {
+      ...result,
+      delegationId: "worker",
+      child: { environmentId: "owner", threadId: "child" },
+      childRunId: "run",
+      providerInstanceId: "codex",
+      model: "model",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      pendingApproval: null,
+      questions: [],
+    },
+    review: { result, verdict: "approved" },
+    acceptedResult: result,
+    landingAuthorization: null,
+    landingCheck: { target, status: "ready", checkedAt: "2026-10-01T00:00:00.000Z" },
+  });
+  publish(2, [task]);
+  await button("web · Ready for authorization").click();
+  await expect.element(screen.getByText(target.destinationTipSha)).toBeVisible();
+  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  await button("Open worker").click();
+  expect(openChild).toHaveBeenCalledWith("child");
+  const authorize = button("Authorize once");
+  await authorize.click();
+  await expect.element(authorize).toBeDisabled();
+  expect(calls[1]).toMatchObject({
+    scope,
+    expectedRevision: 2,
+    action: { _tag: "authorizeLanding", target },
+  });
+  publish(3, [
+    {
+      ...task,
+      landingAuthorization: task.landingCheck!.target,
+      landingCheck: { ...task.landingCheck!, status: "stale" },
+    },
+  ]);
+  await expect.element(authorize).not.toBeInTheDocument();
+  const revoke = button("Revoke authorization");
+  await expect.element(revoke).toBeEnabled();
+  registry.set(readerAtom, null);
+  await expect.element(revoke).toBeDisabled();
+  expect(calls).toHaveLength(2);
+  await screen.unmount();
+  registry.dispose();
+});

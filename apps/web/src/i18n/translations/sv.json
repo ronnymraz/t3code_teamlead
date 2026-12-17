@@ -8322,7 +8322,11 @@
           [
             "term",
             "select",
-            { "cr": "ändringsbegäran", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "ändringsbegäran",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8331,7 +8335,11 @@
           [
             "term",
             "select",
-            { "cr": "ändringsbegäranden", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "ändringsbegäranden",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -9452,6 +9460,7 @@
   "5ccdfad88d67abce": "Trådens sökväg",
   "e250dd3ecc9f364a": ["Öppna överordnad tråd: ", ["title"]],
   "8db02b98d4297404": ["Trådåtgärder för ", ["title"]],
+  "29e4bbcd76aa6384": "Öppna Teamlead",
   "6776c8c65bce6d94": [
     "Ny tråd i ",
     {
@@ -10668,6 +10677,9 @@
   "1cbc8b5db51b4c77": "Merga",
   "9f6da3c4955bdd3a": "Inte påbörjad",
   "8e87a705b94895b2": "Pågår",
+  "153dca26049e2574": "Klar",
+  "8bcb2174415df170": "Resultat",
+  "e2d822a16278d7de": "Öppna arbetare",
   "923f23c203c37117": "Uppgifter",
   "4cfac1a091aae90a": "Allt klart",
   "89ff0ce41685e2e8": ["Fäll ihop uppgifter, ", ["done"], " av ", ["total"], " slutförda"],
@@ -12109,6 +12121,11 @@
   "a7f7db481296601d": "Installerade",
   "010a240f0d18e933": "Versionerna har inte kontrollerats.",
   "ba30007427030d21": "Ingen",
+  "b18e3e588eda37c4": "Godkänd",
+  "91fdde424733dafd": "Godkänn och starta",
+  "fd0a7c2b18ce228b": "Inte startad",
+  "6e7ae38b4db329ff": "Väntar på underagenter",
+  "5fd3e9d8430ef53c": "I kö",
   "4c34950054e6bfaf": "Gråskala",
   "4616108b82f69568": "Röd/grön (protanopi)",
   "1d1ad81fc523bcc6": "Grön/röd (deuteranopi)",
@@ -12334,6 +12351,14 @@
   "b0e67819483ba238": "Det gick inte att kopiera omnämnandet",
   "95acc5776c80a51d": "Öppna en chatt för det här projektet och försök igen.",
   "da538f16f19de0d3": "Läser in…",
+  "bf1eaad21319e24e": "Team",
+  "297f415036fbc412": "Historik",
+  "855b6c45ebf3832f": "Kunde inte läsa in planen",
+  "02794d666b643986": "Åtgärden misslyckades. Kontrollera teamets aktuella status.",
+  "ec4e1ef67b0afd6c": "Teamlead",
+  "b4bcb4293ca19313": "Kunde inte synkronisera teamet",
+  "8f761dd2e82d6d3d": "Synkroniserar…",
+  "8ae1de0ed96b6231": "Väntar på en plan",
   "4a60f865b23293c1": ["Sök filer i ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Klicka för att försöka igen."],
   "2610f6db57c5e312": ["Filer i ", ["projectName"]],
@@ -13533,7 +13558,17 @@
   "ec4bf0bce12d6b9c": "Länkar...",
   "3e42814d5a07cf27": "Länka",
   "2fa87a620c5db1e0": "Länka pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " vill merga in i ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " vill merga in i ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Kunde inte spara underhållaråtkomst",
   "0132728080519974": [
     "Kunde inte kopiera länken till ",
@@ -14449,6 +14484,10 @@
   "2d1a5f9429b12bf0": "Dölj utkast",
   "76182af1ca82e194": "Godkänd",
   "b2278352631abb42": "Ändringar begärda",
+  "fa9bd1a16bc85e25": "Svara i tråden",
+  "57760afbb4e4c303": "Avbryt försök",
+  "c473aaf93dfb864c": "Granska plan",
+  "cd510d9826cff631": "Fråga",
   "b2ba395d5f642f3f": "Granskning krävs",
   "dc7b9a7105f8a050": "Inga granskningar",
   "7b3f43b0c3409434": "Godkända",
@@ -14555,6 +14594,12 @@
   "f398801cdffd7c63": "Du godkände",
   "7a05b13179a956f4": "Utan skrivbehörighet syns ditt godkännande, men det räknas inte till de obligatoriska granskningarna.",
   "0521b5748d7f17ca": "Begär ändringar",
+  "13bda6fbcb955dc3": "Godkänn granskning",
+  "87c9edbdb4945831": "Acceptera resultat",
+  "606da4937ca8dd58": "Dokumentera beslut",
+  "e6a26e148e451b3e": "Beslut",
+  "e861546c2df47d46": "Orsak",
+  "d810a89e253fce99": "Granskad",
   "3b15f9504d621ef8": "Granskningen kunde inte skickas",
   "796008d45d7ae861": "Värden nekade granskningen. Ditt utkast finns kvar så att du kan försöka igen.",
   "58b486c702e22919": "Sammanfatta din granskning (valfritt)",
@@ -15184,7 +15229,14 @@
   "90084d8fffa782d8": "Länkad av dig",
   "d7ed527e069220cf": "Skapad från den här tråden",
   "8f6d43742110dd63": "Länkad av agenten",
-  "a3d03da7c8b9912e": ["länkad", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "länkad",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Hittad i stacken",
   "edd5611a96a67013": "Avfärdad",
   "3d6039f3e56f6448": "Väntar på värdens status",
@@ -15216,10 +15268,24 @@
   "5f029a6440de2840": "Länkade objekt är inte tillgängliga",
   "f4c3f09d10b451b3": "Trådens miljö är inte tillgänglig.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " länkad"], "other": [["count"], " länkade"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " länkad"],
+        "other": [["count"], " länkade"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " öppen"], "other": [["count"], " öppna"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " öppen"],
+        "other": [["count"], " öppna"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Bevakar: agenten vaknar när kontrollerna är klara, någon kommenterar eller grenen får konflikter",
   "15a560968264b0ed": "Öppna",
@@ -15251,6 +15317,8 @@
     ", så koden kan skilja sig. Lokala commits eller ocommittat arbete håller kvar en utcheckning där den är."
   ],
   "c16daa997ef15f38": "Merga",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squasha och merga",
   "04d5b11def8ab0fe": "Rebasa och merga",
   "861dd46ff249853c": "Fast-forward-merge",
@@ -15898,7 +15966,16 @@
   "e05df18a60c4310e": "Delad policy",
   "1a242d5421628927": "Styr om bakgrundsarbete får köras efter att ett prenumererat intervall har utlösts.",
   "77fdf9a4e5c0285d": "Uppdatera status för fjärrgrenar i bakgrunden.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "sekund", "other": "sekunder" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "sekund",
+        "other": "sekunder"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall för leverantörshälsa",
   "bae66b38e31db722": "Uppdatera leverantörernas tillgänglighet, versioner och autentiseringsstatus. Uppdateringar av modellkatalogen följer leverantörens uppdateringskontroller.",
   "4105164e21ea3baf": "Strömövervakning av värd",
@@ -18058,6 +18135,11 @@
   "9cd256a649ccf009": "Användningsåtkomst",
   "8b47a54db7cec7b7": ["Användningsåtkomst för ", ["provider"]],
   "35ec87449559ba42": "Konfiguration",
+  "a97a2bca7216d622": "Öppna begäran om godkännande",
+  "5534e6a895e3f8bf": "Lämna tillbaka till ledaren",
+  "6ee5645abf2ec4d0": "Reservera åt mig",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Kontrollera mål",
   "7785b9c923092c58": "Körmiljö",
   "245c4473a9c5c88f": "Modeller",
   "e141c49816ed7a1f": "Åsidosatt för det här projektet",
@@ -18653,6 +18735,16 @@
   "245d7f75e82193d6": "Varje körning fortsätter den här konversationen, i dess arbetsyta och med dess aktuella modell.",
   "a75a0689bcb3fae9": "Varje körning startar en ny session i den här tråden, utan kontext från tidigare körningar.",
   "1a1bbef01a4c2aaf": "Mål",
+  "b814695428f5f7f0": "Målgrenens senaste commit",
+  "25d904d0f0f293dd": "Målet har ändrats",
+  "e2409a74e480d0c1": "Blockerad",
+  "77b78b43a10e62cd": "Redo för tillstånd",
+  "58d7fc72258b9450": "Tillåtet",
+  "9476db5469d9ddd1": "Tillståndet gäller ett försök även om det misslyckas. Ingen Git-åtgärd körs här.",
+  "0e7b8376e5541450": "Tillåt en gång",
+  "9c7925256c2a1faf": "Återkalla tillstånd",
+  "638f736034fd91fa": "Granskare",
+  "0e489172c940a272": "Granskningsanteckningar",
   "5c4e7c23312b0d86": "Måltråd",
   "8b479a8cc85ec5d8": "Sök trådar",
   "93b04434101c9bf1": "Sök bland alla trådar...",
@@ -21023,6 +21115,9 @@
   "a1b1741582304d10": "Projektet har ingen utcheckning i den här miljön.",
   "0ece23c84a555473": "Utcheckningens miljö är inte längre tillgänglig.",
   "236a3358c0e50ed0": "Allmänt",
+  "a0739059cbd92da8": "Bascommit",
+  "93374513eec29740": "Parallella arbetare",
+  "931ceeb630e6fe9e": "Beror på",
   "009cca2f3dd7fb4d": "Chatt",
   "057b5e3a90013be0": "Diffar och pull requests",
   "6cc80e231e32f6d3": "Kortkommandon",
@@ -21420,6 +21515,9 @@
   "615d2fdc0a93bb24": "Väckt",
   "3289313a9cc92802": "Klar",
   "915c92ecde05b381": "Väntar",
+  "8dcb6743dc763353": "Senaste",
+  "49907284853c4fab": "Äldre",
+  "89c7cc265eaaf404": "Kunde inte läsa in historiken",
   "231c9f85d96ddef0": ["Ärende ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23496,8 +23594,21 @@
   "a0a40e4f3b7652dd": ["Poster i ", ["label"]],
   "6bfbb7478e35f0f6": "ordlistan",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Det gick inte att infoga färdighetens instruktioner. Välj en fullständig, läsbar lokal färdighetsfil.",
   "215ec8bfe5df602c": "Infogar fortfarande färdighetens instruktioner i det här meddelandet.",
@@ -23509,7 +23620,18 @@
   ],
   "e91df8be1c0a1995": ["Ny Teamlead i ", ["project"]],
   "82de812bbe15b076": "En lead som planerar arbetet med dig och kör uppgifter i worker-trådar",
-  "3d01d3317e1b220e": ["Ny Teamlead i", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
+  "3d01d3317e1b220e": [
+    "Ny Teamlead i",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
   "5e0af112eed4d37f": "Ny Teamlead",
   "0c77bc831cd8666e": "Den här servern kan inte starta en Teamlead-lead",
   "1deae99788d7b85c": [
@@ -23526,5 +23648,9 @@
   "2f563f7371656783": "Teamlead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
   "3ae47b7dffcb32b8": "Teamlead-lead",
   "39d2c401782cb142": "Teamlead",
+  "4b155ec368397cd9": "Implementering",
+  "c88e416e195a76ea": "Efterforskning",
+  "80eea8bf570080ab": "Granskning",
+  "32f47ed89434ad8f": "Design",
   "3f752012be31cd7d": "Ingen ansluten maskin med det här projektet kan starta en Teamlead-lead. Välj en maskin i redigeraren eller ta bort Teamlead-rollen."
 }
