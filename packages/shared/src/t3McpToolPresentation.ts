@@ -230,6 +230,7 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Get", "Getting", "Got", "orchestration capabilities"],
     "capabilities",
   ),
+  teamlead_propose: tool(["Propose", "Proposing", "Proposed", "a Teamlead plan"], "delegate"),
   delegate_task: tool(["Delegate", "Delegating", "Delegated", "a child task"], "delegate"),
   task_status: tool(["Get", "Getting", "Got", "delegated task status"], "task-status"),
   task_cancel: tool(

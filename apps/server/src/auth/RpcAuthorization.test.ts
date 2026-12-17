@@ -51,7 +51,12 @@ describe("RPC authorization scopes", () => {
     expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.teamleadCommand)).toBe(
       AuthOrchestrationOperateScope,
     );
-    for (const subject of ["one-time-token", "desktop-bootstrap", "cloud-connect"]) {
+    for (const subject of [
+      "one-time-token",
+      "desktop-bootstrap",
+      "cloud-connect",
+      "administrative-bootstrap",
+    ]) {
       expect(canApproveTeamlead({ subject, scopes: [AuthOrchestrationOperateScope] })).toBe(true);
       expect(canApproveTeamlead({ subject, scopes: [AuthOrchestrationReadScope] })).toBe(false);
     }

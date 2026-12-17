@@ -1,4 +1,4 @@
-import { reservedWorker } from "./TeamleadExecution.ts";
+import { isReservedChild, reservedWorker } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -11170,7 +11170,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === command.parentRunId,
       );
       const reserved = reservedWorker in command && command[reservedWorker] === true;
-      if ((parentProjection.thread.teamleadRole === "lead") !== reserved) {
+      if (
+        isReservedChild(parentProjection.thread.id) ||
+        (parentProjection.thread.teamleadRole === "lead") !== reserved
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -14675,6 +14678,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "prepared-run.retry" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
+    if (isReservedChild(command.threadId)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Retry the Teamlead attempt from its approved plan.",
+      });
+    }
     const retryStopped = yield* WorktreeSetupTracker.WorkspaceRetryStopped;
     if (yield* retryStopped) {
       return yield* new OrchestratorDispatchError({

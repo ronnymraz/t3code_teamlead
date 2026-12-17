@@ -11,10 +11,8 @@ import {
   type TeamleadCommand,
   TeamleadError,
   type TeamleadPlan,
-  type TeamleadPlanInput,
   type TeamleadReceipt,
   type TeamleadScope,
-  type TeamleadSession,
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -23,39 +21,26 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
-type Operation<A> = Effect.Effect<A, TeamleadError>;
-type WriteAttempt = (
-  scope: TeamleadScope,
-  expectedRevision: number,
-  attempt: TeamleadAttempt,
-) => Operation<number>;
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+import type * as Schema from "effect/Schema";
+import { active } from "./TeamleadProjection.ts";
+import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 
-export class Store extends Context.Service<
-  Store,
-  {
-    readonly transaction: <A>(effect: Operation<A>) => Operation<A>;
-    readonly getSession: (scope: TeamleadScope) => Operation<TeamleadSession | null>;
-    readonly getPlan: (input: TeamleadPlanInput) => Operation<TeamleadPlan | null>;
-    readonly getReceipt: (
-      command: TeamleadCommand,
-      actor: TeamleadActor,
-    ) => Operation<TeamleadReceipt | null>;
-    readonly commitCommand: (
-      command: TeamleadCommand,
-      actor: TeamleadActor,
-    ) => Operation<TeamleadReceipt>;
-    readonly reserveLaunch: WriteAttempt;
-    readonly recordAttempt: WriteAttempt;
-    readonly listLaunchable: (environmentId: EnvironmentId) => Operation<readonly TeamleadScope[]>;
-    readonly listActive: (environmentId: EnvironmentId) => Operation<
-      ReadonlyArray<{
-        readonly scope: TeamleadScope;
-        readonly attempt: TeamleadAttempt;
-        readonly cancelRequested: boolean;
-      }>
-    >;
-  }
->()("t3/orchestration-v2/TeamleadExecution/Store") {}
+type Operation<A> = Effect.Effect<A, TeamleadError>;
+
+const boundary = <A>(
+  op: Effect.Effect<A, TeamleadError | SqlError.SqlError | Schema.SchemaError>,
+): Operation<A> =>
+  op.pipe(
+    Effect.catchIf(
+      (e) => e._tag !== "TeamleadError",
+      (e) =>
+        Effect.logError(e).pipe(
+          Effect.andThen(Effect.fail(invalid("Teamlead storage unavailable."))),
+        ),
+    ),
+  );
 
 export interface Workers {
   readonly environmentId: EnvironmentId;
@@ -65,6 +50,7 @@ export interface Workers {
     plan: TeamleadPlan,
     task: TeamleadTaskSpec,
     attempt: TeamleadAttempt,
+    canLaunch: Operation<boolean>,
   ) => Operation<TeamleadAttempt>;
 }
 
@@ -99,13 +85,9 @@ export const isReservedChild = (threadId: ThreadId) => threadId.startsWith(reser
 // Only server-created commands can carry this property. A wire command cannot opt into idle dispatch.
 export const reservedWorker = Symbol("reserved Teamlead worker");
 
-const active = (attempt: TeamleadAttempt) =>
-  attempt.hasPendingChildRuns ||
-  attempt.workState !== "result_available" ||
-  !["completed", "failed", "cancelled", "interrupted"].includes(attempt.status);
-
 const make = Effect.gen(function* () {
-  const store = yield* Store;
+  const store = yield* TeamleadProjectionStore;
+  const sql = yield* SqlClient.SqlClient;
   const digest = yield* Digest.Digest;
   const workers = yield* WorkerRuntime;
   const lock = yield* KeyedLock.make<ThreadId>();
@@ -189,8 +171,9 @@ const make = Effect.gen(function* () {
       plan.baseSha !== session.startApproval.confirmedBaseSha
     )
       return;
-    if (!changedChild) yield* store.transaction(reserve(scope, plan));
+    if (!changedChild) yield* sql.withTransaction(reserve(scope, plan));
     const seen = new Set<TeamleadAttemptId>();
+    let failure: TeamleadError | undefined;
     while (true) {
       const current = yield* store.getSession(scope);
       if (!current || current.planVersion !== plan.version || !current.startApproval) return;
@@ -203,7 +186,10 @@ const make = Effect.gen(function* () {
             !seen.has(a.attemptId) &&
             (!changedChild || !a.child || a.child.threadId === changedChild),
         );
-      if (!attempt) return;
+      if (!attempt) {
+        if (failure) return yield* failure;
+        return;
+      }
       seen.add(attempt.attemptId);
       const task = plan.tasks.find((t) => t.taskId === attempt.taskId);
       if (!task || task.worker.environmentId !== scope.environmentId)
@@ -212,11 +198,40 @@ const make = Effect.gen(function* () {
         commandId: workerCommandId(attempt.attemptId),
       });
       owners.set(childId, scope);
-      const next = yield* workers.reconcile(scope, plan, task, attempt);
+      const canLaunch = boundary(
+        store
+          .listActive(scope.environmentId)
+          .pipe(
+            Effect.map((rows) =>
+              rows.some(
+                (row) =>
+                  row.scope.leadThreadId === scope.leadThreadId &&
+                  row.attempt.attemptId === attempt.attemptId &&
+                  !row.cancelRequested,
+              ),
+            ),
+          ),
+      );
+      const result = yield* workers
+        .reconcile(scope, plan, task, attempt, canLaunch)
+        .pipe(Effect.result);
+      if (result._tag === "Failure") {
+        // A missing checkout must not prevent recovery of its siblings.
+        failure ??= result.failure;
+        continue;
+      }
+      const next = result.success;
       if (NodeUtil.isDeepStrictEqual(attempt, next)) continue;
-      yield* store.transaction(
+      yield* sql.withTransaction(
         Effect.gen(function* () {
-          yield* store.recordAttempt(scope, current.revision, next);
+          // Cancellation and question ownership can change while Git or a provider is running.
+          const latest = yield* store.getSession(scope);
+          const prior = latest?.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt;
+          if (!latest || !prior || prior.attemptId !== attempt.attemptId || !active(prior)) return;
+          yield* store.recordAttempt(scope, latest.revision, {
+            ...next,
+            questions: prior.questions,
+          });
           if (!active(next)) yield* reserve(scope, plan);
         }),
       );
@@ -225,10 +240,12 @@ const make = Effect.gen(function* () {
   });
   const observe = (childThreadId: ThreadId) => {
     const scope = owners.get(childThreadId);
-    return scope && lock.withLock(scope.leadThreadId, reconcileUnlocked(scope, childThreadId));
+    return (
+      scope && lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, childThreadId)))
+    );
   };
   const reconcile = (scope: TeamleadScope) =>
-    lock.withLock(scope.leadThreadId, reconcileUnlocked(scope));
+    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)));
 
   const command = Effect.fn("TeamleadExecution.command")(
     function* (input: TeamleadCommand, actor: TeamleadActor) {
@@ -285,7 +302,7 @@ const make = Effect.gen(function* () {
       )
         return yield* denied("Only local implementation and review workers are supported.");
       yield* workers.validate(scope, plan);
-      const receipt = yield* store.transaction(
+      const receipt = yield* sql.withTransaction(
         Effect.gen(function* () {
           const accepted = yield* store.commitCommand(input, actor);
           if (action._tag !== "propose") yield* reserve(scope, plan);
@@ -295,14 +312,12 @@ const make = Effect.gen(function* () {
       if (action._tag !== "propose") yield* reconcileUnlocked(scope);
       return receipt;
     },
-    (effect, input) => lock.withLock(input.scope.leadThreadId, effect),
+    (effect, input) => lock.withLock(input.scope.leadThreadId, boundary(effect)),
   );
 
   const recover = Effect.gen(function* () {
     const rows = yield* store.listActive(workers.environmentId);
-    const scopes = new Map(
-      rows.filter((row) => !row.cancelRequested).map((row) => [row.scope.leadThreadId, row.scope]),
-    );
+    const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
     for (const scope of yield* store.listLaunchable(workers.environmentId))
       scopes.set(scope.leadThreadId, scope);
     yield* Effect.forEach(
@@ -311,7 +326,7 @@ const make = Effect.gen(function* () {
       { discard: true },
     );
   });
-  return TeamleadExecution.of({ command, recover, reconcile, observe });
+  return TeamleadExecution.of({ command, recover: boundary(recover), reconcile, observe });
 });
 
 export const layer = Layer.effect(TeamleadExecution, make);

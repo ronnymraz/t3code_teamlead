@@ -1,3 +1,6 @@
+import * as Store from "./TeamleadProjectionStore.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
@@ -8,8 +11,6 @@ import {
   TeamleadError,
   TeamleadPlan,
   ThreadId,
-  type TeamleadSession,
-  type TeamleadReceipt,
   type TeamleadAttempt,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -49,91 +50,13 @@ const start = {
 it.effect(
   "binds approval to the revision, recovers the same reservation and fills only eligible slots",
   () => {
-    let session: TeamleadSession = {
-      scope,
-      revision: 1,
-      planVersion: 1,
-      startApproval: null,
-      tasks: plan.tasks.map(({ taskId }) => ({
-        taskId,
-        currentAttempt: null,
-        acceptedResult: null,
-        review: null,
-        landingCheck: null,
-        landingAuthorization: null,
-      })),
-    };
-    let proposed = false;
-    const receipts = new Map<CommandId, TeamleadReceipt>();
-    let inTransaction = false;
-    const write: Execution.Store["Service"]["recordAttempt"] = (_, revision, attempt) =>
-      Effect.sync(() => {
-        assert.isTrue(inTransaction);
-        assert.equal(session.revision, revision);
-        session = {
-          ...session,
-          revision: revision + 1,
-          tasks: session.tasks.map((t) =>
-            t.taskId === attempt.taskId ? { ...t, currentAttempt: attempt } : t,
-          ),
-        };
-        return session.revision;
-      });
-    const store = Execution.Store.of({
-      transaction: (effect) =>
-        Effect.acquireUseRelease(
-          Effect.sync(() => {
-            inTransaction = true;
-          }),
-          () => effect,
-          () =>
-            Effect.sync(() => {
-              inTransaction = false;
-            }),
-        ),
-      getSession: () => Effect.sync(() => (proposed ? session : null)),
-      getPlan: () => Effect.succeed(plan),
-      getReceipt: (input) => Effect.sync(() => receipts.get(input.commandId) ?? null),
-      commitCommand: (input) =>
-        Effect.sync(() => {
-          assert.isTrue(inTransaction);
-          const { action } = input;
-          if (action._tag === "propose") proposed = true;
-          else if (action._tag === "retry")
-            session = {
-              ...session,
-              revision: session.revision + 1,
-              tasks: session.tasks.map((t) =>
-                t.taskId === action.attempt.taskId ? { ...t, currentAttempt: null } : t,
-              ),
-            };
-          else
-            session = { ...session, revision: session.revision + 1, startApproval: start.action };
-          const receipt = { scope, revision: session.revision, commandId: input.commandId };
-          receipts.set(input.commandId, receipt);
-          return receipt;
-        }),
-      reserveLaunch: write,
-      recordAttempt: write,
-      listLaunchable: () =>
-        Effect.succeed(session.tasks.some((t) => t.acceptedResult) ? [scope] : []),
-      listActive: () =>
-        Effect.sync(() =>
-          session.tasks.flatMap((t) =>
-            t.currentAttempt && t.currentAttempt.status !== "completed"
-              ? [{ scope, attempt: t.currentAttempt, cancelRequested: false }]
-              : [],
-          ),
-        ),
-    });
     const calls: TeamleadAttempt[] = [];
     let done = false;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
-      validate: () => Effect.sync(() => assert.isFalse(inTransaction)),
+      validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
         Effect.suspend(() => {
-          assert.isFalse(inTransaction);
           calls.push(attempt);
           if (calls.length === 1)
             return Effect.fail(new TeamleadError({ code: "not-found", message: "lost reply" }));
@@ -148,8 +71,10 @@ it.effect(
             childRunId: RunId.make(task.taskId),
             ...(done
               ? {
-                  status: "completed" as const,
+                  status:
+                    task.taskId === "dependent" ? ("failed" as const) : ("completed" as const),
                   workState: "result_available" as const,
+                  actualBaseSha: baseSha,
                   resultSha: baseSha,
                 }
               : { status: "running" as const }),
@@ -158,6 +83,9 @@ it.effect(
     });
     return Effect.gen(function* () {
       const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
       const proposal = {
         scope,
         commandId: CommandId.make("propose"),
@@ -166,6 +94,7 @@ it.effect(
       } as const;
       yield* execution.command(proposal, human).pipe(Effect.flip);
       yield* execution.command(proposal, lead);
+      let session = yield* read;
       assert.equal(session.revision, 1);
       assert.isNull(session.startApproval);
       for (const actor of [lead, { kind: "system", id: "schedule" } as const]) {
@@ -179,11 +108,21 @@ it.effect(
         yield* execution.command({ ...start, ...change }, human).pipe(Effect.flip);
       }
       assert.isEmpty(calls);
+      yield* sql`CREATE TEMP TRIGGER fail_launch BEFORE INSERT ON teamlead_attempts BEGIN SELECT RAISE(ABORT, 'launch fault'); END`;
       yield* execution.command(start, human).pipe(Effect.flip);
+      assert.isNull(yield* store.getReceipt(start, human));
+      assert.isNull((yield* read).startApproval);
+      yield* sql`DROP TRIGGER fail_launch`;
+      yield* execution.command(start, human).pipe(Effect.flip);
+      session = yield* read;
       assert.equal(session.revision, 3);
       yield* execution.recover;
       assert.deepEqual(calls[0], calls[1]);
-      assert.deepEqual(yield* execution.command(start, human), receipts.get(start.commandId));
+      assert.deepEqual(
+        yield* execution.command(start, human),
+        yield* store.getReceipt(start, human),
+      );
+      session = yield* read;
       yield* execution
         .command(
           { ...start, expectedRevision: session.revision, commandId: CommandId.make("duplicate") },
@@ -197,37 +136,31 @@ it.effect(
       yield* execution.observe(child)!;
       assert.isUndefined(execution.observe(child));
       assert.deepEqual([...new Set(calls.map((a) => a.taskId))], ["first", "other"]);
+      session = yield* read;
       const first = session.tasks[0]!.currentAttempt!;
-      session = {
-        ...session,
-        revision: session.revision + 1,
-        tasks: session.tasks.map((t) =>
-          t.taskId === first.taskId
-            ? {
-                ...t,
-                acceptedResult: {
-                  planVersion: 1,
-                  taskId: first.taskId,
-                  attemptId: first.attemptId,
-                  resultSha: baseSha,
-                },
-              }
-            : t,
-        ),
-      };
+      yield* store.commitCommand(
+        {
+          scope,
+          commandId: CommandId.make("accept"),
+          expectedRevision: session.revision,
+          action: {
+            _tag: "accept",
+            result: {
+              planVersion: 1,
+              taskId: first.taskId,
+              attemptId: first.attemptId,
+              resultSha: baseSha,
+            },
+          },
+        },
+        human,
+      );
+      assert.deepEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       yield* execution.recover;
       assert.equal(calls.at(-1)?.taskId, "dependent");
       assert.equal(new Set(calls.map((a) => a.delegationId)).size, 3);
+      session = yield* read;
       const failed = session.tasks[1]!.currentAttempt!;
-      session = {
-        ...session,
-        revision: session.revision + 1,
-        tasks: session.tasks.map((t) =>
-          t.taskId === failed.taskId
-            ? { ...t, currentAttempt: { ...failed, status: "failed" } }
-            : t,
-        ),
-      };
       const retry = {
         scope,
         commandId: CommandId.make("retry"),
@@ -245,15 +178,15 @@ it.effect(
       yield* execution.command(retry, human);
       yield* execution.command(retry, human);
       assert.equal(new Set(calls.map((a) => a.delegationId)).size, 4);
-      const replacement = session.tasks[1]!.currentAttempt!;
+      const replacement = (yield* read).tasks[1]!.currentAttempt!;
       assert.notEqual(replacement.attemptId, failed.attemptId);
       assert.equal(replacement.providerInstanceId, failed.providerInstanceId);
       assert.equal(replacement.model, failed.model);
     }).pipe(
       Effect.provide(
         Execution.layer.pipe(
-          Layer.provide([
-            Layer.succeed(Execution.Store, store),
+          Layer.provideMerge([
+            Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             Layer.succeed(Execution.WorkerRuntime, workers),
             NodeCrypto.layer,
           ]),

@@ -1,3 +1,5 @@
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -2865,6 +2867,7 @@ const make = Effect.gen(function* () {
     plan: TeamleadPlan,
     task: TeamleadTaskSpec,
     attempt: TeamleadAttempt,
+    canLaunch: Effect.Effect<boolean, TeamleadError>,
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
     const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
@@ -2888,12 +2891,12 @@ const make = Effect.gen(function* () {
           message: "Reserved delegation is missing.",
         });
       }
-      const launch = Effect.gen(function* () {
+      const prepared = yield* Effect.gen(function* () {
         const { parent, cwd, project, base, run, parentNodeId } = yield* leadCheckout(scope, plan);
         const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
         const target = yield* workerTarget(parent, cwd, providers, task);
         setup = yield* missingWorktreeSetup(project, parent.thread);
-        const command = {
+        return {
           [TeamleadExecution.reservedWorker]: true,
           type: "delegated_task.request",
           createdBy: "agent",
@@ -2914,18 +2917,14 @@ const make = Effect.gen(function* () {
           },
           completionWake: "always",
         } as const;
-        yield* threadManagement.dispatch(command).pipe(
-          Effect.tapError(Effect.logWarning),
-          Effect.mapError(
-            () =>
-              new TeamleadError({
-                code: "invalid-transition",
-                message: "Worker dispatch failed.",
-              }),
-          ),
-        );
-      });
-      const result = yield* launch.pipe(Effect.result);
+      }).pipe(Effect.result);
+      if (!(yield* canLaunch))
+        return { ...attempt, status: "cancelled", workState: "result_available" };
+      if (prepared._tag === "Failure")
+        return { ...attempt, status: "failed", workState: "result_available" };
+      const result = yield* threadManagement
+        .dispatch(prepared.success)
+        .pipe(Effect.tapError(Effect.logWarning), Effect.result);
       delegated = yield* lookup;
       if (!delegated) {
         if (result._tag === "Failure") {
@@ -2959,7 +2958,7 @@ const make = Effect.gen(function* () {
         "Worker identity or pinned worktree does not match its reservation.",
       );
     }
-    if (run.status === "preparing")
+    if (run.status === "preparing" && (yield* canLaunch))
       yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
     const result = yield* readLocalTask(scope, delegated, childThreadId, false).pipe(
       Effect.mapError(workerFailure),
@@ -4795,3 +4794,21 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
 > = Layer.effect(OrchestratorMcpService, make).pipe(Layer.provide(T3ProjectFileLoader.layer));
+
+export const layerTeamlead = TeamleadExecution.layer.pipe(
+  Layer.provide(
+    Layer.effect(
+      TeamleadExecution.WorkerRuntime,
+      Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService;
+        const environment = yield* ServerEnvironment.ServerEnvironment;
+        return TeamleadExecution.WorkerRuntime.of({
+          ...service.workers,
+          environmentId: yield* environment.getEnvironmentId,
+        });
+      }),
+    ),
+  ),
+  Layer.provide(TeamleadProjectionStore.layer),
+  Layer.provide(layer),
+);

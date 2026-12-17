@@ -1,5 +1,4 @@
 import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.ts";
-import * as Option from "effect/Option";
 import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
@@ -40,19 +39,14 @@ const handlers = {
     Effect.gen(function* () {
       const { scope: callerScope, caller } = yield* readCaller();
       const scope = yield* McpInvocationContext.requireThreadScope(callerScope, "teamlead_propose");
-      const execution = yield* Effect.serviceOption(TeamleadExecution.TeamleadExecution);
-      if (
-        Option.isNone(execution) ||
-        caller?.teamleadRole !== "lead" ||
-        scope.client ||
-        scope.thread.subagent
-      ) {
+      const execution = yield* TeamleadExecution.TeamleadExecution;
+      if (caller?.teamleadRole !== "lead" || scope.client || scope.thread.subagent) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "A Teamlead lead is required.",
         });
       }
-      return yield* execution.value
+      return yield* execution
         .command(
           {
             commandId,

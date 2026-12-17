@@ -125,7 +125,12 @@ export interface AuthenticatedSession {
 
 export const canApproveTeamlead = (session: Pick<AuthenticatedSession, "subject" | "scopes">) =>
   session.scopes.includes(AuthOrchestrationOperateScope) &&
-  [PAIRING_LINK_SUBJECT, CLOUD_CONNECT_SUBJECT, "desktop-bootstrap"].includes(session.subject);
+  [
+    PAIRING_LINK_SUBJECT,
+    CLOUD_CONNECT_SUBJECT,
+    "desktop-bootstrap",
+    INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
+  ].includes(session.subject);
 
 const serverAuthInternalErrorContext = {
   cause: Schema.Defect(),

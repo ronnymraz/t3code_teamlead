@@ -1,3 +1,4 @@
+import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.ts";
 import {
   TeamleadPlan,
   TeamleadCommand,
@@ -105,7 +106,7 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
   success: TeamleadReceipt,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies,
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
 })
   .annotate(Tool.Title, "Propose Teamlead plan")
   .annotate(Tool.Destructive, false)

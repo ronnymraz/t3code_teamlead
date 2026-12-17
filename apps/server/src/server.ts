@@ -1,3 +1,5 @@
+import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
+import * as TeamleadExecutionWorker from "./orchestration-v2/TeamleadExecutionWorker.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -1006,7 +1008,13 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer,
+    Layer.merge(
+      Ws.layer,
+      TeamleadExecutionWorker.layer.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
+    ).pipe(
+      Layer.provide(OrchestratorMcpService.layerTeamlead),
+      Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+    ),
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),

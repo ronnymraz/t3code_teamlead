@@ -1,4 +1,4 @@
-import { TeamleadError } from "@t3tools/contracts";
+import * as TeamleadRpc from "./orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecution from "./orchestration-v2/TeamleadExecution.ts";
 import {
   AgentToolsListError,
@@ -3435,6 +3435,7 @@ const layerWsRpc = (
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
         const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
         const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+        const execution = yield* TeamleadExecution.TeamleadExecution;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
@@ -3746,29 +3747,10 @@ const layerWsRpc = (
                   }),
               ),
             ),
-          [ORCHESTRATION_V2_WS_METHODS.teamleadCommand]: Effect.fn("TeamleadExecution.approve")(
-            function* (input) {
-              const execution = yield* Effect.serviceOption(TeamleadExecution.TeamleadExecution);
-              if (Option.isNone(execution) || !EnvironmentAuth.canApproveTeamlead(currentSession)) {
-                return yield* TeamleadExecution.denied("Approve from an authenticated T3 client.");
-              }
-              return yield* startup
-                .enqueueCommand(
-                  execution.value.command(input, { kind: "user", id: currentSessionId }),
-                )
-                .pipe(
-                  Effect.tapError(Effect.logWarning),
-                  Effect.catchTags({
-                    ServerRuntimeStartupError: () =>
-                      Effect.fail(
-                        new TeamleadError({
-                          code: "invalid-transition",
-                          message: "Server is starting.",
-                        }),
-                      ),
-                  }),
-                );
-            },
+          [ORCHESTRATION_V2_WS_METHODS.teamleadCommand]: TeamleadRpc.handler(
+            currentSession,
+            startup,
+            execution,
           ),
           [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
             Effect.annotateCurrentSpan({
@@ -5177,6 +5159,7 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const execution = yield* TeamleadExecution.TeamleadExecution;
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5199,6 +5182,7 @@ export const layer = Layer.unwrap(
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(Layer.succeed(TeamleadExecution.TeamleadExecution, execution)),
               // Installs outlive the connection that started them and lock across clients.
               Layer.provide(
                 Layer.succeed(
