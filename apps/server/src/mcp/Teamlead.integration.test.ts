@@ -1186,6 +1186,22 @@ it.live.each([
             },
             actor,
           );
+          const leadAction = Effect.fn("Story.leadAction")(function* ({
+            commandId,
+            expectedRevision,
+            action,
+          }: TeamleadCommand) {
+            const response = yield* server
+              .callTool({
+                name: "teamlead_action",
+                arguments: { commandId, expectedRevision, action },
+              })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+            assert.isNotTrue(response.isError, JSON.stringify(response));
+          });
           const attach = Effect.fn("Story.attachReviewer")(function* (
             providerInstanceId: ProviderInstanceId,
           ) {
@@ -1203,23 +1219,7 @@ it.live.each([
                 },
               },
             } as const;
-            if (scenario === "review correction") {
-              const response = yield* server
-                .callTool({
-                  name: "teamlead_action",
-                  arguments: {
-                    commandId: command.commandId,
-                    expectedRevision: command.expectedRevision,
-                    action: command.action,
-                  },
-                })
-                .pipe(
-                  Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-                  Effect.provideService(McpSchema.McpServerClient, mcpClient),
-                );
-              assert.isNotTrue(response.isError, JSON.stringify(response));
-              return;
-            }
+            if (scenario === "review correction") return yield* leadAction(command);
             yield* humanAction(command);
           });
           if (scenario === "cross-provider") {
@@ -1480,17 +1480,17 @@ it.live.each([
             assert.isTrue(yield* sessions.isLive(sessionId));
             const correct = Effect.fn("Story.correct")(function* (
               attempt: typeof ref,
-              notes: string,
+              notes?: string,
+              by: "lead" | "user" = "lead",
             ) {
-              yield* execution.command(
-                {
-                  ...approval,
-                  commandId: CommandId.make("correct-" + attempt.attemptId),
-                  expectedRevision: (yield* session).revision,
-                  action: { _tag: "retry", attempt, notes },
-                },
-                { kind: "user", id: "human" },
-              );
+              const command = {
+                ...approval,
+                commandId: CommandId.make("correct-" + attempt.attemptId),
+                expectedRevision: (yield* session).revision,
+                action: { _tag: "retry", attempt, ...(notes && { notes }) },
+              } as const;
+              if (by === "lead") yield* leadAction(command);
+              else yield* humanAction(command);
               const next = yield* readAttempt(0);
               assert.isNotNull(next.childThreadId, JSON.stringify(next));
               const replacement = yield* preparedChild(next.childThreadId!);
@@ -1501,9 +1501,9 @@ it.live.each([
             const successor = yield* readAttempt(0);
             assert.equal(successor.actualBaseSha, result.resultSha);
             assert.equal(successor.baseSha, expectedBaseSha);
-            const worktree = replacement.thread.worktreePath!;
-            assert.notEqual(worktree, cwd);
-            assert.equal(yield* head(worktree), result.resultSha);
+            const initialTree = replacement.thread.worktreePath!;
+            assert.notEqual(initialTree, cwd);
+            assert.equal(yield* head(initialTree), result.resultSha);
             assert.include(replacement.messages[0]!.text, request.task);
             assert.include(replacement.messages[0]!.text, "Fix the missing test.");
             assert.include(replacement.messages[0]!.text, "Cover both cases.");
@@ -1523,9 +1523,43 @@ it.live.each([
               (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]?.status,
               "completed",
             );
+            const crashed = replacement.runs[0]!;
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  threadId: crashed.threadId,
+                  runId: crashed.id,
+                  id: EventId.make("correction-crash"),
+                  occurredAt: crashed.requestedAt,
+                  payload: { ...crashed, status: "failed", completedAt: crashed.requestedAt },
+                },
+              ],
+            });
+            yield* execution.observe(crashed.threadId)!;
+            assert.equal((yield* session).tasks[0]?.failureCount, 1);
+            const failedRef = { ...ref, attemptId: successor.attemptId };
+            const resumed = yield* correct(failedRef);
+            const retried = yield* readAttempt(0);
+            const worktree = resumed.thread.worktreePath!;
+            assert.equal(yield* head(worktree), result.resultSha);
+            const context = (yield* session).tasks[0]!.currentAttempt!.correction!;
+            assert.deepEqual(context.from, failedRef);
+            assert.equal(context.by, "lead");
+            assert.equal(context.branch, child.thread.branch);
+            assert.equal(context.findings, "Fix the missing test.");
+            assert.equal(context.notes, "Cover both cases.");
+            assert.include(resumed.messages[0]!.text, "Fix the missing test.");
+            assert.include(resumed.messages[0]!.text, "Cover both cases.");
+            assert.include(resumed.messages[0]!.text, "Retry of attempt " + successor.attemptId);
+            assert.equal(
+              (yield* store.getAttempt(owner, failedRef))?.supersededBy,
+              retried.attemptId,
+            );
+            assert.equal((yield* session).tasks[0]?.reviewGate?.status, "pending");
             yield* run("-C", worktree, "commit", "--allow-empty", "-m", "correction");
             yield* run("-C", worktree, "merge-base", "--is-ancestor", result.resultSha, "HEAD");
-            const corrected = replacement.runs[0]!;
+            const corrected = resumed.runs[0]!;
             yield* events.write({
               events: [
                 {
@@ -1543,7 +1577,7 @@ it.live.each([
               ],
             });
             yield* execution.observe(corrected.threadId)!;
-            const correctedRef = { ...ref, attemptId: successor.attemptId };
+            const correctedRef = { ...ref, attemptId: retried.attemptId };
             const fresh = (yield* session).tasks[0]!.reviewGate!.reviewer!;
             assert.notEqual(fresh.attemptId, gate!.reviewer!.attemptId);
             const reviewerId = fresh.child!.threadId;
@@ -1559,9 +1593,10 @@ it.live.each([
               )).isError,
             );
             yield* finishReview(reviewerId);
-            const second = yield* correct(correctedRef, "Add an edge case.");
+            const second = yield* correct(correctedRef, "Add an edge case.", "user");
             assert.include(second.messages[0]!.text, "Cover both cases.");
-            assert.include(second.messages[0]!.text, "Fix the missing test.");
+            assert.include(second.messages[0]!.text, ref.attemptId + " · Fix the missing test.");
+            assert.lengthOf(second.messages[0]!.text.match(/Fix the missing test\./g) ?? [], 1);
             assert.include(second.messages[0]!.text, "One more case.");
             return;
           }

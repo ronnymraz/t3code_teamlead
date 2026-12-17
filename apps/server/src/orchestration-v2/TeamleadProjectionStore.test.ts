@@ -917,6 +917,43 @@ it.effect(
     }).pipe(Effect.provide(memory)),
 );
 
+it.effect("replaces only the notes when retrying a launched correction after a failure", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const session = (yield* store.getSession(scope))!;
+    const correction = {
+      from: { ...ref, attemptId: TeamleadAttemptId.make("rejected") },
+      by: "user" as const,
+      resultSha: result.resultSha,
+      branch: "work",
+      findings: "Missing test.",
+      notes: "Initial notes",
+    };
+    const attempt = {
+      ...running,
+      status: "failed" as const,
+      workState: "result_available" as const,
+      actualBaseSha: result.resultSha,
+      correction,
+    };
+    const task = { ...session.tasks[0]!, currentAttempt: attempt, failureCount: 1 };
+    const retried = projectCommand(
+      { ...session, tasks: [task] },
+      command(session.revision, { _tag: "retry", attempt: ref, notes: "New notes" }),
+      plan,
+      { kind: "agent", id: scope.leadThreadId },
+      plan,
+    );
+    if (isTeamleadError(retried)) return assert.fail(retried.message);
+    assert.deepEqual(retried.tasks[0]!.correction, {
+      ...correction,
+      from: ref,
+      by: "lead",
+      notes: "New notes",
+    });
+  }).pipe(Effect.provide(memory)),
+);
+
 it.effect("preserves approval but prevents acceptance of a cancelled task until restore", () =>
   Effect.gen(function* () {
     const store = yield* ready;

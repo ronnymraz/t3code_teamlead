@@ -559,10 +559,12 @@ export function projectCommand(
         }
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
         const notes = action.notes ? { notes: action.notes } : {};
+        const prior = failed(attempt) ? attempt.correction : undefined;
         const context: TeamleadCorrection =
-          failed(attempt) && attempt.correction && !launchConfirmed(attempt)
-            ? { ...attempt.correction, ...notes }
+          prior && !launchConfirmed(attempt)
+            ? { ...prior, ...notes }
             : {
+                ...(prior?.resultSha && prior),
                 from: action.attempt,
                 by,
                 ...notes,

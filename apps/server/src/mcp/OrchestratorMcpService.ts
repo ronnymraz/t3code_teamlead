@@ -751,8 +751,13 @@ function retryBrief(
   const { from, resultSha, branch, findings, notes } = correction;
   const lines = [brief, ""];
   if (resultSha) {
+    const previous = predecessors[0];
+    const reason =
+      previous && previous.status !== "completed"
+        ? `Retry of attempt ${from.attemptId}, which ended ${previous.status} during correction.`
+        : `Correction of attempt ${from.attemptId}.`;
     lines.push(
-      `Correction of attempt ${from.attemptId}. Your worktree starts at its rejected commit ${resultSha}${branch ? ` (branch ${branch})` : ""}. Keep the work the findings do not mention, fix every finding, commit on top and report as the brief asks.`,
+      `${reason} Your worktree starts at the rejected commit ${resultSha}${branch ? ` (branch ${branch})` : ""}. Keep the work the findings do not mention, fix every finding, commit on top and report as the brief asks.`,
     );
     if (findings) lines.push("Findings", findings);
   } else
@@ -761,12 +766,16 @@ function retryBrief(
     );
   if (notes) lines.push("Notes", notes);
   if (resultSha) {
-    const earlier = predecessors.flatMap((attempt) => {
+    const earlier = predecessors.flatMap((attempt, index) => {
       const prior = attempt.correction;
       if (!prior || (!prior.findings && !prior.notes)) return [];
-      return [
-        `${attempt.attemptId} · ${[prior.findings, prior.notes].filter(Boolean).join(" / ")}`,
-      ];
+      // Retries of a crashed correction carry the same findings as the failed attempt.
+      if (prior.resultSha && attempt.status !== "completed") return [];
+      const rejected = prior.resultSha
+        ? predecessors.slice(index + 1).find((entry) => entry.status === "completed")
+        : undefined;
+      const id = rejected?.attemptId ?? prior.from.attemptId;
+      return [`${id} · ${[prior.findings, prior.notes].filter(Boolean).join(" / ")}`];
     });
     if (earlier.length) lines.push("Earlier corrections of this task, newest first", ...earlier);
   }
