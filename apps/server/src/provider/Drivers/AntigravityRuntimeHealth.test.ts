@@ -55,7 +55,6 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const node = yield* HostProcess.ExecutablePath;
-  const environment = yield* HostProcess.Environment;
   const agent = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
   );
@@ -63,19 +62,23 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
   const executable = path.join(root, "agy");
   const target = path.join(root, "runtime");
   const versionFile = path.join(root, "version");
+  const writeVersion = (version: string) => fs.writeFileString(versionFile, `${version}\n`);
   const writeRuntime = (file: string, version: string) =>
     fs
       .writeFileString(
         file,
         [
           "#!/bin/sh",
+          version === "variable"
+            ? `read -r T3_ACP_AGENT_VERSION < ${shellQuote(versionFile)}`
+            : `T3_ACP_AGENT_VERSION=${shellQuote(version)}`,
+          "export T3_ACP_AGENT_VERSION",
           ...(source === "path"
             ? [
-                `if [ "$1" = "--version" ]; then printf '%s\\n' ${version === "variable" ? `"$(cat ${shellQuote(versionFile)})"` : shellQuote(version)}; exit 0; fi`,
+                `if [ "$1" = "--version" ]; then printf '%s\\n' "$T3_ACP_AGENT_VERSION"; exit 0; fi`,
                 'if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then exit 0; fi',
               ]
             : []),
-          `export T3_ACP_AGENT_VERSION=${version === "variable" ? `$(cat ${shellQuote(versionFile)})` : shellQuote(version)}`,
           `exec ${shellQuote(node)} ${shellQuote(agent)} "$@"`,
           "",
         ].join("\n"),
@@ -83,14 +86,14 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
       .pipe(Effect.andThen(fs.chmod(file, 0o755)));
   const initialTarget = symlink ? path.join(root, "original-runtime") : executable;
   yield* writeRuntime(initialTarget, "variable");
-  yield* fs.writeFileString(versionFile, "1.5.12");
+  yield* writeVersion("1.5.12");
   if (symlink) yield* fs.symlink(initialTarget, executable);
 
   const installation = yield* AntigravityInstallation.makeAntigravityInstallation({
     baseDir: root,
     releaseAsset: null,
     updateChecksEnabled: Effect.succeed(false),
-  });
+  }).pipe(Effect.provideService(HostProcess.Environment, { HOME: root, PATH: root }));
   const instance = yield* AntigravityDriver.create({
     instanceId: ProviderInstanceId.make(path.basename(root)),
     displayName: "Antigravity",
@@ -100,7 +103,9 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
       ...(source === "override" ? { binaryPath: executable } : {}),
     },
     environment: [
-      { name: "PATH", value: `${root}:${environment.PATH ?? ""}`, sensitive: false },
+      // The driver appends $HOME/.local/bin even when PATH is explicitly configured.
+      { name: "HOME", value: root, sensitive: false },
+      { name: "PATH", value: root, sensitive: false },
       { name: "T3_ACP_ANTIGRAVITY", value: "1", sensitive: false },
     ],
   }).pipe(Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation));
@@ -109,7 +114,7 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
     fs,
     executable,
     target,
-    versionFile,
+    writeVersion,
     writeRuntime,
     refresh: instance.refreshModels,
     check: instance.snapshot.refresh,
@@ -130,7 +135,7 @@ it.layer(layerTest)("external Antigravity runtime health", (it) => {
         Effect.gen(function* () {
           const h = yield* makeHarness("override", upgrade === "symlink retarget");
           yield* h.refresh();
-          yield* h.fs.writeFileString(h.versionFile, "1.5.0");
+          yield* h.writeVersion("1.5.0");
           const refused = yield* h.refresh().pipe(Effect.flip);
           expect(yield* h.check).toMatchObject({
             status: "error",
@@ -143,12 +148,9 @@ it.layer(layerTest)("external Antigravity runtime health", (it) => {
             yield* h.writeRuntime(h.target, "variable");
             yield* h.fs.remove(h.executable);
             yield* h.fs.symlink(h.target, h.executable);
-            yield* h.fs.writeFileString(h.versionFile, "1.5.12");
+            yield* h.writeVersion("1.5.12");
           } else {
-            yield* h.fs.writeFileString(
-              h.versionFile,
-              upgrade === "compatible handshake" ? "1.5.12" : "",
-            );
+            yield* h.writeVersion(upgrade === "compatible handshake" ? "1.5.12" : "");
             yield* h.refresh();
           }
           const snapshot = yield* h.check;
