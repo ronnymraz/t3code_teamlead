@@ -7458,7 +7458,7 @@
   "6e30afb274560bad": [["action"], " (", ["shortcut"], ")"],
   "f1dbe77128fab63a": ["No se pudo importar ", ["name"], "."],
   "4cd9e3c9e76dcc21": "No se pudo importar la acción.",
-  "3988622e7c9694b3": "Importar",
+  "bdb76ab0daae870a": "Importar",
   "3245c3d5a462059a": ["Editar ", ["name"]],
   "4c40c9be772c27e6": "Añadir script del proyecto",
   "f551cf1d56d50a62": "Añadir acción",
@@ -8446,17 +8446,10 @@
   "f49a87f1d9610d58": "Se ejecuta cuando empieza un hilo en un worktree y cuando se restaura su carpeta",
   "98afc858aabb8604": "Se ejecuta cuando se elimina el worktree de un hilo",
   "7e8476e7306acabe": "¿Permitir que este proyecto ejecute sus comandos de worktree?",
-  "eb50e9faa38ad9eb": [
-    {
-      "i": 1,
-      "v": "v"
-    },
+  "fb0d5b59b6ff8d23": [
+    { "i": 1, "v": "v" },
     " prepara los hilos en worktrees con sus propios comandos de ",
-    {
-      "t": "code",
-      "i": 2,
-      "c": "t3.json"
-    },
+    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
     ". Se ejecutan en la máquina de este entorno con tus permisos, fuera de cualquier sandbox de agente. Se te volverá a preguntar cada vez que cambie su texto."
   ],
   "46807acd02a4ff72": "Aprobar y continuar",
@@ -17850,17 +17843,21 @@
   "cb07d6a2663a0d1d": "No hay acciones configuradas.",
   "b6153d9339da71e2": "al resolver",
   "bb6cd3da051f9de8": "vista previa · solo escritorio",
+  "736ff23d202ab0ec": ["Importar de ", ["fileName"]],
   "53504c3ce6a2d7d3": "Acciones predeterminadas",
   "863dde9b86f04626": "Las heredan todos los proyectos de este entorno, salvo que las sobrescriban.",
   "eafd7a8385a152ce": "Se ejecuta en el checkout o el worktree de cada proyecto, con un atajo opcional.",
   "fc15ae821dce55c3": "Se ejecuta en este checkout o en su worktree, con un atajo opcional.",
   "35d8256c1b3e02ba": "Añadir",
+  "cae14548be4f5095": [["fileName"], " no es válido"],
+  "f11a5483db78159d": [
+    "Existe un ",
+    ["fileName"],
+    " en este checkout, pero no se puede analizar, así que se ignoran todas las acciones e iconos que declara. Revisa la sintaxis JSON y los valores de los iconos."
+  ],
   "ad1f1aefc728e522": "Acciones distintas entre checkouts",
   "05cca2c86b13b183": "Limita la selección de arriba a un checkout para editar su lista. Añadir una acción aquí la añade a todos los checkouts seleccionados.",
-  "90e03ca401b2b7cc": "t3.json no es válido",
-  "29095c755b4a1320": "Existe un t3.json en este checkout, pero no se puede analizar, así que se ignoran todas las acciones e iconos que declara. Revisa la sintaxis JSON y los valores de los iconos.",
   "df4cf566c6d08a4b": "Importar scripts",
-  "2aaeffe4fe3d29d7": "Importar de t3.json",
   "84f1752d64c3152e": "Añade las acciones que declara este checkout sin editarlas antes.",
   "7802c1a28d81ded4": "Este proveedor no está disponible en este entorno.",
   "ac497701853768ee": [["provider"], " está desactivado."],
@@ -17876,7 +17873,7 @@
   "0f9de8001f153304": "Automático (mixto)",
   "3ce0179b0a9e5c69": "No hay proveedores disponibles",
   "aee9e20e0eff89be": "Dónde empiezan los nuevos hilos de este proyecto.",
-  "fe36b9c792852ca1": "Dónde empiezan los nuevos hilos. Los proyectos y su t3.json pueden anularlo.",
+  "3d7395fe55b1dc55": "Dónde empiezan los nuevos hilos. Los proyectos y su teamlead.json pueden anularlo.",
   "7e8a1d4610743a59": "Restablecer el espacio de trabajo predeterminado al valor predeterminado",
   "8a0d63098b57730b": "Espacio de trabajo predeterminado",
   "8c7ad7f810c97e18": "No disponible",
@@ -17907,7 +17904,7 @@
   "2d16a9e7dc76fa4f": "Método de merge predeterminado de las pull requests",
   "6654edf7c3238f59": "Última selección",
   "79f4de2e5f7f5a95": "Cómo rellenan los submódulos de git los nuevos worktrees de este proyecto.",
-  "f57d3bd76279358a": "Cómo rellenan los submódulos de git los nuevos worktrees. Los proyectos y su t3.json pueden anularlo.",
+  "88d72f4c00cb6684": "Cómo rellenan los submódulos de git los nuevos worktrees. Los proyectos y su teamlead.json pueden anularlo.",
   "cd0d6666e9f8a577": "Restablecer los submódulos del worktree al valor predeterminado",
   "c6cf90f7bf8cd51f": "Submódulos de worktrees",
   "2c2b437431e4cd1d": "No hay proveedores disponibles",
@@ -18020,13 +18017,9 @@
   "010aab97503c9cb2": "No se pudo revocar la aprobación",
   "4a9a62174b3b0632": ["Revocar la aprobación del comando ", ["kind"]],
   "6bf1a44aeca7a170": ["Aprobar el comando ", ["kind"]],
-  "f206891e124c77b0": [
+  "abd17e2b01d8e8db": [
     "El ",
-    {
-      "t": "code",
-      "i": 1,
-      "c": "t3.json"
-    },
+    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
     " de este proyecto prepara los hilos en worktrees con sus propios comandos. Se ejecutan en la máquina de este entorno con tus permisos y solo tal como se aprobaron aquí: un comando cuyo texto cambia necesita aprobación de nuevo."
   ],
   "8e73b883d41d4102": "Desactivado",
@@ -21106,7 +21099,7 @@
   "ef28651b439c7ef2": "Guardado en este dispositivo. Selecciona Todos los proyectos para cambiarlo.",
   "4bec371d2bc40155": "Varía entre los entornos seleccionados",
   "3e5dfaef8d5cc08a": "Anulado para este proyecto",
-  "d8e7674da43f3186": "Heredado del t3.json del repositorio",
+  "edcf062052c2981f": ["Heredado del ", ["fileName"], " del repositorio"],
   "c4477849dc0359c1": "Heredado del entorno",
   "84fa83b8efce4497": ["Heredado de ", ["environment"]],
   "c57cf74f4032f4ac": "Definido en el entorno",
@@ -21236,7 +21229,7 @@
   "97da9f198299a802": "equilibrado rendimiento ahorro de batería avanzado git fetch proveedor estado actualizar host energía monitor inactivo política",
   "2daed4667c7dad3b": "espacio de trabajo predeterminado modo borrador local worktree",
   "bc2c491bd598d957": "Submódulos",
-  "8eebb69fcd317398": "git submódulo init recursivo nivel superior ninguno worktree t3.json",
+  "73e170750b5095a7": "git submódulo init recursivo nivel superior ninguno worktree teamlead.json",
   "1e665270ce85b8a5": "Iniciar desde el remoto",
   "67470327cb21eb7f": "worktrees nuevos empiezan remoto origin última rama obtenida local",
   "00c6864b8b2efc98": "Añadir proyecto empieza en",
@@ -21310,7 +21303,7 @@
   "6dcb9d27a381bc78": "pull request pr revisión guiada guía recorrido beta experimental",
   "e8e2f9a0ecbe0493": "pull request pr revisión guiada guía resumen mantenedor",
   "2188f8c4a49df39f": "pull request pr revisión guiada guía preferencias gusto prompt personalizado",
-  "461a015c5a76d153": "comandos scripts configuración ejecutar servidor de desarrollo checkout worktree t3.json importar",
+  "28eeab068060f4da": "comandos scripts configuración ejecutar servidor de desarrollo checkout worktree teamlead.json importar",
   "fa837fdbe5649031": "carpetas seguidas multi repo espacio de trabajo code-workspace volver a escanear añadir carpeta",
   "56530cce23d87a06": "Icono del entorno",
   "1101a5eddb2993e3": "máquina glifo barra lateral mac mini studio portátil escritorio servidor nube vm",

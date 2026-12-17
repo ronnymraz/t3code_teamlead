@@ -842,7 +842,7 @@ it.effect("a launch into a new worktree creates nothing when its base ref has no
 it.effect("a launch that omits its workspace follows the new-threads-in-a-worktree default", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    for (const source of ["setting", "t3.json"] as const) {
+    for (const source of ["setting", "teamlead.json", "t3.json"] as const) {
       const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-env-mode-" });
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const { projectId, built, call } = yield* clientLaunchHarness({
@@ -858,9 +858,9 @@ it.effect("a launch that omits its workspace follows the new-threads-in-a-worktr
       ]) {
         yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
       }
-      if (source === "t3.json")
+      if (source !== "setting")
         yield* fileSystem.writeFileString(
-          `${repo}/t3.json`,
+          `${repo}/${source}`,
           JSON.stringify({ defaultThreadEnvMode: "worktree" }),
         );
       for (const workspaceStrategy of [undefined, { type: "root" as const }]) {

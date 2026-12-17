@@ -1,6 +1,10 @@
 import { SettingsGroup } from "./SettingsGroup";
 import { textDirection } from "../../textDirection";
-import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import {
+  AuthSettingsWriteScope,
+  LEGACY_T3_PROJECT_FILE_NAME,
+  T3_PROJECT_FILE_NAME,
+} from "@t3tools/contracts";
 import { usePrimaryEnvironmentId, usePrimaryEnvironment } from "../../state/environments";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useServerConfigs } from "../../state/entities";
@@ -467,8 +471,11 @@ export function SettingsRow({
     ? { state: "mixed", summary: gt`Mixed across selected environments` }
     : source === "project"
       ? { state: "overridden", summary: gt`Overridden for this project` }
-      : source === "t3.json"
-        ? { state: "inherited", summary: gt`Inherited from the repository's t3.json` }
+      : source === T3_PROJECT_FILE_NAME || source === LEGACY_T3_PROJECT_FILE_NAME
+        ? {
+            state: "inherited",
+            summary: gt`Inherited from the repository's ${{ fileName: source }}`,
+          }
         : source === "environment" && scopedKeys.length > 0
           ? {
               state: "inherited",

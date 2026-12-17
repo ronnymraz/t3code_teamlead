@@ -95,13 +95,13 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       yield* run("config", "user.name", "Worker");
       if (scenario !== "ordinary review") {
         yield* fs.writeFileString(
-          `${workspaceRoot}/t3.json`,
+          `${workspaceRoot}/teamlead.json`,
           `{"scripts":[
             {"name":"Dev server","command":"echo dev"},
             {"name":"Setup Worktree","command":"touch setup-ran","runOnWorktreeCreate":true}
           ]}`,
         );
-        yield* run("add", "t3.json");
+        yield* run("add", "teamlead.json");
       }
       yield* run("commit", "--allow-empty", "-m", "proposed");
       const proposed = yield* head(workspaceRoot);
@@ -293,6 +293,7 @@ it.live.each(["implementation", "review", "ordinary review"] as const)(
       if (scenario === "review") {
         assert.equal(worker.setup?.status, "not-configured");
         assert.equal(worker.setup?.actionName, "Setup Worktree");
+        assert.include(worker.setup?.next, "teamlead.json");
         assert.include(worker.setup?.next, "Settings > Projects > Actions");
         assert.isFalse(yield* fs.exists(`${cwd}/setup-ran`));
         const reviewed = yield* git.resolveCommit({ cwd, revision: "refs/heads/reviewed" });

@@ -6,7 +6,7 @@ import {
   type ProjectListEntriesResult,
   ProjectReadFileError,
   type ProjectReadFileResult,
-  T3_PROJECT_FILE_NAME,
+  T3_PROJECT_FILE_NAMES,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -68,6 +68,8 @@ function getProjectEntriesQueryAtom(
   });
 }
 
+export const getProjectConfigQueryAtom = projectEnvironment.readProjectConfig;
+
 export function getProjectFileQueryAtom(
   environmentId: EnvironmentId,
   cwd: string,
@@ -78,7 +80,9 @@ export function getProjectFileQueryAtom(
     input: {
       cwd,
       relativePath: relativePath ?? EMPTY_PROJECT_FILE_PATH,
-      ...(relativePath === T3_PROJECT_FILE_NAME ? { allowMissing: true } : {}),
+      ...(T3_PROJECT_FILE_NAMES.some((name) => name === relativePath)
+        ? { allowMissing: true }
+        : {}),
     },
   });
 }

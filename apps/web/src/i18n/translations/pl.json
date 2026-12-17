@@ -8217,7 +8217,7 @@
   "6e30afb274560bad": [["action"], " (", ["shortcut"], ")"],
   "f1dbe77128fab63a": ["Nie udało się zaimportować ", ["name"], "."],
   "4cd9e3c9e76dcc21": "Nie udało się zaimportować działania.",
-  "3988622e7c9694b3": "Importuj",
+  "bdb76ab0daae870a": "Importuj",
   "3245c3d5a462059a": ["Edytuj ", ["name"]],
   "4c40c9be772c27e6": "Dodaj skrypt projektu",
   "f551cf1d56d50a62": "Dodaj działanie",
@@ -9360,17 +9360,10 @@
   "f49a87f1d9610d58": "Uruchamia się podczas uruchamiania wątku worktree i przy przywracaniu jego folderu",
   "98afc858aabb8604": "Uruchamia się podczas usuwania worktree wątku",
   "7e8476e7306acabe": "Pozwolić temu projektowi uruchamiać jego własne polecenia worktree?",
-  "eb50e9faa38ad9eb": [
-    {
-      "i": 1,
-      "v": "v"
-    },
+  "fb0d5b59b6ff8d23": [
+    { "i": 1, "v": "v" },
     " konfiguruje wątki worktree własnymi poleceniami z ",
-    {
-      "t": "code",
-      "i": 2,
-      "c": "t3.json"
-    },
+    { "t": "code", "i": 2, "c": { "i": 3, "v": "v" } },
     ". Działają one na maszynie tego środowiska z Twoimi uprawnieniami, poza piaskownicą agenta. O każdej zmianie ich tekstu zostaniesz zapytany ponownie."
   ],
   "46807acd02a4ff72": "Zatwierdź i kontynuuj",
@@ -19320,17 +19313,21 @@
   "cb07d6a2663a0d1d": "Brak skonfigurowanych akcji.",
   "b6153d9339da71e2": "po zakończeniu",
   "bb6cd3da051f9de8": "podgląd · tylko na pulpicie",
+  "736ff23d202ab0ec": ["Zaimportuj z ", ["fileName"]],
   "53504c3ce6a2d7d3": "Domyślne akcje",
   "863dde9b86f04626": "Dziedziczy je każdy projekt w tym środowisku, chyba że je nadpisze.",
   "eafd7a8385a152ce": "Działa w checkoucie lub worktree każdego projektu, z opcjonalnym skrótem.",
   "fc15ae821dce55c3": "Działa w tym checkoucie lub jego worktree, z opcjonalnym skrótem.",
   "35d8256c1b3e02ba": "Dodaj",
+  "cae14548be4f5095": [["fileName"], " jest nieprawidłowy"],
+  "f11a5483db78159d": [
+    "W tym checkoucie istnieje ",
+    ["fileName"],
+    ", ale nie daje się sparsować, więc każda zadeklarowana w nim akcja i ikona jest ignorowana. Sprawdź składnię JSON i wartości ikon."
+  ],
   "ad1f1aefc728e522": "Różne akcje między checkoutami",
   "05cca2c86b13b183": "Zawęż powyższy wybór do jednego checkoutu, aby edytować jego listę. Dodanie akcji tutaj dodaje ją do każdego wybranego checkoutu.",
-  "90e03ca401b2b7cc": "t3.json jest nieprawidłowy",
-  "29095c755b4a1320": "W tym checkoucie istnieje t3.json, ale nie daje się sparsować, więc każda zadeklarowana w nim akcja i ikona jest ignorowana. Sprawdź składnię JSON i wartości ikon.",
   "df4cf566c6d08a4b": "Zaimportuj skrypty",
-  "2aaeffe4fe3d29d7": "Zaimportuj z t3.json",
   "84f1752d64c3152e": "Dodaj akcje zadeklarowane przez ten checkout bez ich wcześniejszej edycji.",
   "7802c1a28d81ded4": "Ten dostawca nie jest dostępny w tym środowisku.",
   "ac497701853768ee": [["provider"], " jest wyłączony."],
@@ -19346,7 +19343,7 @@
   "0f9de8001f153304": "Automatycznie (mieszane)",
   "3ce0179b0a9e5c69": "Brak dostępnych dostawców",
   "aee9e20e0eff89be": "Gdzie zaczynają się nowe wątki w tym projekcie.",
-  "fe36b9c792852ca1": "Gdzie zaczynają się nowe wątki. Projekty i ich t3.json mogą to nadpisać.",
+  "3d7395fe55b1dc55": "Gdzie zaczynają się nowe wątki. Projekty i ich teamlead.json mogą to nadpisać.",
   "7e8a1d4610743a59": "Resetuj domyślny workspace do wartości domyślnej",
   "8a0d63098b57730b": "Domyślny workspace",
   "8c7ad7f810c97e18": "Niedostępny",
@@ -19377,7 +19374,7 @@
   "2d16a9e7dc76fa4f": "Domyślna metoda scalania pull requestów",
   "6654edf7c3238f59": "Ostatnio wybrane",
   "79f4de2e5f7f5a95": "Jak nowe worktree w tym projekcie wypełniają submoduły gita.",
-  "f57d3bd76279358a": "Jak nowe worktree wypełniają submoduły gita. Projekty i ich t3.json mogą to nadpisać.",
+  "88d72f4c00cb6684": "Jak nowe worktree wypełniają submoduły gita. Projekty i ich teamlead.json mogą to nadpisać.",
   "cd0d6666e9f8a577": "Resetuj submoduły worktree do wartości domyślnej",
   "c6cf90f7bf8cd51f": "Submoduły worktree",
   "2c2b437431e4cd1d": "Brak dostępnych dostawców",
@@ -19489,13 +19486,9 @@
   "010aab97503c9cb2": "Nie udało się cofnąć zatwierdzenia",
   "4a9a62174b3b0632": ["Cofnij zatwierdzenie polecenia ", ["kind"]],
   "6bf1a44aeca7a170": ["Zatwierdź polecenie ", ["kind"]],
-  "f206891e124c77b0": [
+  "abd17e2b01d8e8db": [
     "Projekt konfiguruje wątki worktree w pliku ",
-    {
-      "t": "code",
-      "i": 1,
-      "c": "t3.json"
-    },
+    { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } },
     " własnymi poleceniami. Działają one na maszynie tego środowiska z Twoimi uprawnieniami i wyłącznie po zatwierdzeniu tutaj: polecenie, którego tekst się zmieni, wymaga ponownego zatwierdzenia."
   ],
   "8e73b883d41d4102": "Wył.",
@@ -22667,7 +22660,7 @@
   "ef28651b439c7ef2": "Zapisane na tym urządzeniu. Wybierz Wszystkie projekty, aby to zmienić.",
   "4bec371d2bc40155": "Mieszane na wybranych środowiskach",
   "3e5dfaef8d5cc08a": "Nadpisane dla tego projektu",
-  "d8e7674da43f3186": "Dziedziczone z pliku t3.json repozytorium",
+  "edcf062052c2981f": ["Dziedziczone z pliku ", ["fileName"], " repozytorium"],
   "c4477849dc0359c1": "Dziedziczone ze środowiska",
   "84fa83b8efce4497": ["Dziedziczone z ", ["environment"]],
   "c57cf74f4032f4ac": "Ustawione w środowisku",
@@ -22797,7 +22790,7 @@
   "97da9f198299a802": "zrównoważony wydajność oszczędzanie baterii zaawansowane git fetch dostawca zdrowie odśwież host zasilanie monitor bezczynność zasady",
   "2daed4667c7dad3b": "domyślny obszar roboczy tryb szkic lokalny worktree",
   "bc2c491bd598d957": "Submoduły",
-  "8eebb69fcd317398": "git submoduł init rekurencyjny najwyższy poziom brak worktree t3.json",
+  "73e170750b5095a7": "git submoduł init rekurencyjny najwyższy poziom brak worktree teamlead.json",
   "1e665270ce85b8a5": "Zaczynaj od zdalnego",
   "67470327cb21eb7f": "nowe worktree start zdalne origin najnowsze pobrane gałąź lokalna",
   "00c6864b8b2efc98": "Nowe projekty zaczynają się w",
@@ -22871,7 +22864,7 @@
   "6dcb9d27a381bc78": "pull request pr prowadzony przegląd przewodnik oprowadzanie beta eksperymentalne",
   "e8e2f9a0ecbe0493": "pull request pr prowadzony przegląd przewodnik skrót opiekun",
   "2188f8c4a49df39f": "pull request pr prowadzony przegląd przewodnik preferencje gust prompt własne",
-  "461a015c5a76d153": "komendy skrypty konfiguracja uruchom serwer dev checkout worktree t3.json import",
+  "28eeab068060f4da": "komendy skrypty konfiguracja uruchom serwer dev checkout worktree teamlead.json import",
   "fa837fdbe5649031": "śledzone foldery multi repo obszar roboczy code-workspace przeskanuj ponownie dodaj folder",
   "56530cce23d87a06": "Ikona środowiska",
   "1101a5eddb2993e3": "maszyna glif panel boczny mac mini studio laptop pulpit serwer chmura vm",

@@ -1,6 +1,8 @@
 import { idleCompactionModeLabel } from "@t3tools/client-runtime/contract-labels";
 import {
   DEFAULT_SERVER_SETTINGS,
+  T3_PROJECT_FILE_NAME,
+  LEGACY_T3_PROJECT_FILE_NAME,
   globalIdleCompaction,
   IdleCompactionMode,
   PROJECT_FILE_BACKED_SETTINGS,
@@ -33,7 +35,7 @@ import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 interface InheritanceLayer {
-  readonly key: "project" | "environment" | "t3.json" | "built-in";
+  readonly key: "project" | "environment" | "file" | "built-in";
   readonly label: string;
   readonly value: string;
   readonly effective: boolean;
@@ -215,15 +217,15 @@ export function settingInheritanceLayers(
     set: environmentSet,
   });
   if (fileBacked && target.projectId !== null) {
+    const fromFile = source === T3_PROJECT_FILE_NAME || source === LEGACY_T3_PROJECT_FILE_NAME;
     layers.push({
-      key: "t3.json",
-      label: "t3.json",
-      value:
-        source === "t3.json"
-          ? formatValue(key, pick(target.settings[key]), resolve)
-          : resolve(msg("Inherits")),
-      effective: source === "t3.json",
-      set: source === "t3.json",
+      key: "file",
+      label: fromFile ? source : T3_PROJECT_FILE_NAME,
+      value: fromFile
+        ? formatValue(key, pick(target.settings[key]), resolve)
+        : resolve(msg("Inherits")),
+      effective: fromFile,
+      set: fromFile,
     });
   }
   // File-backed defaults come from the resolver, not the schema's decoded null.

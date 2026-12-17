@@ -30,6 +30,8 @@ unchanged. Resolve the remaining conflicts manually. For a generated English cat
 conflict, use the incoming `en.json` as the input to regeneration. Preserve edits
 in the other locales.
 
+Port upstream changes to the root `t3.json` by hand into `teamlead.json`. Keep the local schema reference and leave only `teamlead.json` at the root.
+
 ## Preview, apply and verify
 
 New files and one-sided edits can bypass the driver. Repeat the scan after merging.
