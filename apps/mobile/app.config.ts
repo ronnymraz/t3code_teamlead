@@ -26,7 +26,6 @@ const observeEndpointUrl = repoEnv.TEAMLEAD_APP_RELAY_URL?.trim()
   : "https://observe.invalid";
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
-const androidAdaptiveForeground = "./assets/android-icon-foreground.png";
 
 if (
   isIosPersonalTeamBuild &&
@@ -39,34 +38,34 @@ if (
 }
 
 const DEVELOPMENT_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIconComposerProject),
-  androidAdaptiveForeground,
-  androidAdaptiveBackgroundColor: "#347FF8",
-  androidAdaptiveBackgroundImage: "./assets/android-icon-background-dev.png",
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.development.ios),
+  favicon: fromRepoRoot(BRAND_ASSET_PATHS.development.web["favicon-32x32.png"]),
+  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.development.androidForeground),
+  androidAdaptiveBackgroundColor: "#127B82",
+  androidAdaptiveBackgroundImage: fromRepoRoot(BRAND_ASSET_PATHS.development.androidBackground),
+  androidMonochromeIcon: fromRepoRoot(BRAND_ASSET_PATHS.development.androidMonochrome),
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#00639B",
 } as const;
 
 const PREVIEW_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIconComposerProject),
-  androidAdaptiveForeground,
-  androidAdaptiveBackgroundColor: "#111533",
-  androidAdaptiveBackgroundImage: "./assets/android-icon-background-nightly.png",
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightly.ios),
+  favicon: fromRepoRoot(BRAND_ASSET_PATHS.nightly.web["favicon-32x32.png"]),
+  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.nightly.androidForeground),
+  androidAdaptiveBackgroundColor: "#48205E",
+  androidAdaptiveBackgroundImage: fromRepoRoot(BRAND_ASSET_PATHS.nightly.androidBackground),
+  androidMonochromeIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightly.androidMonochrome),
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#7565C7",
 } as const;
 
 const RELEASE_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIconComposerProject),
-  androidAdaptiveForeground,
-  androidAdaptiveBackgroundColor: "#000000",
-  androidAdaptiveBackgroundImage: undefined,
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.production.ios),
+  favicon: fromRepoRoot(BRAND_ASSET_PATHS.production.web["favicon-32x32.png"]),
+  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.production.androidForeground),
+  androidAdaptiveBackgroundColor: "#433679",
+  androidAdaptiveBackgroundImage: fromRepoRoot(BRAND_ASSET_PATHS.production.androidBackground),
+  androidMonochromeIcon: fromRepoRoot(BRAND_ASSET_PATHS.production.androidMonochrome),
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#FFFFFF",
 } as const;
@@ -246,7 +245,7 @@ const config: ExpoConfig = {
   userInterfaceStyle: "automatic",
   updates: { enabled: false },
   ios: {
-    icon: variant.assets.iosIcon,
+    icon: variant.assets.appIcon,
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
@@ -292,9 +291,7 @@ const config: ExpoConfig = {
       : {}),
     adaptiveIcon: {
       backgroundColor: variant.assets.androidAdaptiveBackgroundColor,
-      ...(variant.assets.androidAdaptiveBackgroundImage
-        ? { backgroundImage: variant.assets.androidAdaptiveBackgroundImage }
-        : {}),
+      backgroundImage: variant.assets.androidAdaptiveBackgroundImage,
       foregroundImage: variant.assets.androidAdaptiveForeground,
       monochromeImage: variant.assets.androidMonochromeIcon,
     },
@@ -304,7 +301,7 @@ const config: ExpoConfig = {
     blockedPermissions: ["android.permission.ACTIVITY_RECOGNITION"],
   },
   web: {
-    favicon: variant.assets.appIcon,
+    favicon: variant.assets.favicon,
   },
   plugins: [
     "expo-asset",
@@ -374,9 +371,7 @@ const config: ExpoConfig = {
           shortcut_icon: {
             foregroundImage: variant.assets.androidAdaptiveForeground,
             backgroundColor: variant.assets.androidAdaptiveBackgroundColor,
-            ...(variant.assets.androidAdaptiveBackgroundImage
-              ? { backgroundImage: variant.assets.androidAdaptiveBackgroundImage }
-              : {}),
+            backgroundImage: variant.assets.androidAdaptiveBackgroundImage,
           },
         },
       },
@@ -411,20 +406,13 @@ const config: ExpoConfig = {
     [
       "expo-splash-screen",
       {
-        backgroundColor: "#ffffff",
-        dark: {
-          backgroundColor: "#0a0a0a",
-        },
-        // The welcome animation starts from this exact frame (WelcomeIntro). The legacy
-        // full-screen mode is the only way to fit it to the screen width.
+        backgroundColor: "#F5F6FB",
+        dark: { backgroundColor: "#0D2145" },
         ios: {
           image: "./assets/splash/welcome-light.png",
+          dark: { image: "./assets/splash/welcome-dark.png" },
           resizeMode: "contain",
           enableFullScreenImage_legacy: true,
-          dark: {
-            image: "./assets/splash/welcome-dark.png",
-            backgroundColor: "#000000",
-          },
         },
       },
     ],

@@ -353,7 +353,7 @@ private struct HomeWidgetView: View {
 
   private func message(_ text: String, colors: HomeWidgetColors) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      T3MarkLogo(height: 12, color: colors.secondary)
+      TeamLeadMarkLogo(height: 12, color: colors.secondary)
       Spacer(minLength: 0)
       Text(text)
         .font(.footnote)

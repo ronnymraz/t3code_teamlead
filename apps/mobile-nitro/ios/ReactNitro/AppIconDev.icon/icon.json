@@ -1,0 +1,29 @@
+{
+  "fill": {
+    "solid": "srgb:0.06667,0.31765,0.42353,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "chevrons.svg",
+          "name": "TeamLead"
+        },
+        {
+          "glass": false,
+          "image-name": "background.svg",
+          "name": "Gradient"
+        }
+      ],
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": ["watchOS"],
+    "squares": "shared"
+  }
+}
