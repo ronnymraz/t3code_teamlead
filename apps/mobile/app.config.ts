@@ -405,14 +405,10 @@ const config: ExpoConfig = {
       "expo-splash-screen",
       {
         backgroundColor: "#F5F6FB",
-        image: "./assets/splash/welcome-light.png",
-        dark: {
-          image: "./assets/splash/welcome-dark.png",
-          backgroundColor: "#0D2145",
-        },
-        // The lockup spans 60% of the artwork, inside Android's circular mask.
-        android: { imageWidth: 288 },
+        dark: { backgroundColor: "#0D2145" },
         ios: {
+          image: "./assets/splash/welcome-light.png",
+          dark: { image: "./assets/splash/welcome-dark.png" },
           resizeMode: "contain",
           enableFullScreenImage_legacy: true,
         },
