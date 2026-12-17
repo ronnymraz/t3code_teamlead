@@ -39,6 +39,7 @@ import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  RunId,
   TurnItemId,
   RuntimeRequestId,
   type TeamleadUpdate,
@@ -644,6 +645,23 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           });
           const human = rpc("administrative-bootstrap");
           const check = execution.landing.verify(owner, target);
+          yield* run("-C", cwd, "config", "status.showUntrackedFiles", "no");
+          yield* fs.writeFileString(`${cwd}/unreviewed`, "local work");
+          yield* human(yield* command("checkLanding"));
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+          yield* run("-C", cwd, "add", "unreviewed");
+          yield* human(yield* command("checkLanding"));
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+          yield* run("-C", cwd, "rm", "-f", "unreviewed");
+          yield* run("-C", cwd, "config", "--unset", "status.showUntrackedFiles");
+          yield* human(yield* command("checkLanding"));
+          yield* run("-C", cwd, "switch", "-c", "other");
+          yield* human(yield* command("authorizeLanding")).pipe(Effect.flip);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+          yield* run("-C", cwd, "switch", "--detach");
+          yield* human(yield* command("checkLanding"));
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+          yield* run("-C", cwd, "switch", child.thread.branch!);
           const call = (name: string, args: Record<string, unknown>) =>
             server
               .callTool({ name, arguments: args })
@@ -699,6 +717,17 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           });
           yield* guard(cwd, "origin", "refs/heads/other").pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          // A clone can have the same origin, branch, HEAD and destination tip as the worker.
+          yield* human(yield* command("checkLanding", push));
+          yield* human(yield* command("authorizeLanding", push));
+          const copy = yield* fs.makeTempDirectoryScoped({ prefix: "t3-copy-" });
+          yield* run("clone", "--local", "--branch", child.thread.branch!, workspaceRoot, copy);
+          yield* fs.rename(gitFile, `${copy}/original`);
+          yield* fs.rename(`${copy}/.git`, gitFile);
+          yield* guard(cwd, "origin", push.destinationRef).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* fs.rename(gitFile, `${copy}/.git`);
+          yield* fs.rename(`${copy}/original`, gitFile);
           const otherTip = (yield* run(
             "commit-tree",
             "HEAD^{tree}",
@@ -735,6 +764,11 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           yield* approveFirst;
           yield* execution.landing.verify(owner, firstPush);
           assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, firstPush);
+          const claim = guard(cwd, "origin", firstPush.destinationRef).pipe(Effect.result);
+          const claims = yield* Effect.all([claim, claim], { concurrency: 2 });
+          assert.lengthOf(claims.filter(Result.isSuccess), 1);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* approveFirst;
           const race = run(
             "--git-dir=" + bare,
             "update-ref",
@@ -811,6 +845,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           } as const;
           let onLookup = Effect.void;
           let pushRepository = "acme/app";
+          let fetchRepository = "acme/app";
           let alias = false;
           let ancestryUnavailable = false;
           let sshHost = "github.com";
@@ -845,7 +880,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
                             ? "git@github.com-personal:acme/app.git"
                             : input.args.includes("--push")
                               ? "https://github.com/" + pushRepository + ".git"
-                              : "https://github.com/acme/app.git",
+                              : "https://github.com/" + fetchRepository + ".git",
                         })),
                       )
                     : input.args[0] === "ls-remote"
@@ -1019,6 +1054,66 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
               "merge",
             );
           headSha = result.resultSha;
+          pushRepository = "other/project";
+          yield* fake.command(yield* command("checkLanding", destination), actor);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+          pushRepository = "acme/app";
+          yield* signMerge;
+          pushRepository = "other/project";
+          fetchRepository = pushRepository;
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          pushRepository = "acme/app";
+          fetchRepository = pushRepository;
+          yield* signMerge;
+          headBranch = "other-branch";
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          headBranch = child.thread.branch!;
+          yield* signMerge;
+          const followUp = (status: "running" | "failed" | "completed") => {
+            const ordinal = status === "completed" ? 3 : 2;
+            const runId = RunId.make("follow-up-" + ordinal);
+            return events.write({
+              events: [
+                {
+                  type: status === "failed" ? "run.updated" : "run.created",
+                  threadId: childThreadId,
+                  runId,
+                  id: EventId.make("worker-" + status),
+                  occurredAt: first.requestedAt,
+                  payload: {
+                    ...first,
+                    id: runId,
+                    ordinal,
+                    delegatedTaskId: worker.delegationId,
+                    status,
+                    completedAt: status === "running" ? null : first.requestedAt,
+                  },
+                },
+              ],
+            });
+          };
+          onLookup = followUp("running").pipe(Effect.orDie, Effect.asVoid);
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.deepEqual(writes, []);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* followUp("failed");
+          yield* human(yield* command("checkLanding"));
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+          yield* followUp("completed");
+          onLookup = human(yield* command("checkLanding")).pipe(Effect.orDie, Effect.asVoid);
+          const competing = {
+            ...(yield* command("checkLanding", destination)),
+            commandId: CommandId.make("competing-check"),
+          };
+          assert.equal(
+            (yield* fake.command(competing, actor).pipe(Effect.flip)).code,
+            "stale-revision",
+          );
+          assert.deepEqual((yield* session).tasks[0]!.landingCheck?.target, target);
+          onLookup = Effect.void;
+          yield* signMerge;
           const workflowResult = yield* workflowMerge(49).pipe(Effect.result);
           alias = true;
           yield* human(yield* command("revokeLanding", destination));
@@ -1167,6 +1262,8 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           headBranch = "ordinary";
           yield* wsMerge(44);
           yield* store.recordAttempt(owner, (yield* session).revision, completed);
+          assert.isNull((yield* session).tasks[0]!.review);
+          yield* fake.command(yield* command("checkLanding", destination), actor).pipe(Effect.flip);
           headSha = result.resultSha;
           headBranch = child.thread.branch!;
           yield* store.commitCommand(

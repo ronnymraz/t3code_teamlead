@@ -142,21 +142,58 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
     target: Target,
   ) {
-    const [row] =
-      yield* sql<AttemptRow>`${rows} AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${target.result.attemptId} AND a.is_current=1`;
-    if (!row?.cwd) return yield* blocked();
+    // Child activity and checkout changes can commit before the next TeamLead reconciliation.
+    const checkout = sql<{
+      cwd: string | null;
+      branch: string | null;
+      parent: string;
+      lastRun: string;
+    }>`SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,
+        json_extract(t.payload_json,'$.branch') AS branch,
+        last.run_id AS lastRun,
+        coalesce(json_extract(lead.payload_json,'$.worktreePath'), p.workspace_root) AS parent
+      FROM teamlead_attempts a
+      JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
+      JOIN orchestration_v2_projection_threads lead ON lead.thread_id=a.lead_id AND lead.project_id=t.project_id
+      JOIN projection_projects p ON p.project_id=lead.project_id
+      JOIN orchestration_v2_projection_runs last ON last.thread_id=t.thread_id
+        AND last.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)
+      WHERE a.environment_id=${environmentId} AND a.child_environment_id=${environmentId}
+        AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${target.result.attemptId}
+        AND a.is_current=1 AND a.active=0 AND last.status='completed'
+        AND t.deleted_at IS NULL AND lead.deleted_at IS NULL AND p.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id=t.thread_id AND r.status IN ('queued','preparing','starting','running','waiting'))
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+          WHERE q.thread_id=t.thread_id AND q.status='pending')`;
+    const [row] = yield* checkout;
+    if (!row?.cwd || !row.branch) return "Worker checkout is missing or work has not completed.";
     const cwd = row.cwd;
+    const [root, dir, ...extraPaths] = (yield* run(
+      cwd,
+      "rev-parse",
+      "--path-format=absolute",
+      "--show-toplevel",
+      "--git-common-dir",
+    )).split("\n");
     if (
-      (yield* fs.realPath(yield* run(cwd, "rev-parse", "--show-toplevel"))) !==
-      (yield* fs.realPath(cwd))
+      !root ||
+      !dir ||
+      extraPaths.length ||
+      (yield* fs.realPath(root)) !== (yield* fs.realPath(cwd))
     )
       return yield* blocked();
+    const common = yield* fs.realPath(dir);
+    const parentDir = yield* run(
+      row.parent,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    );
+    if (common !== (yield* fs.realPath(parentDir))) return "Worker repository changed.";
     let tip: string | null;
     let pushUrl: string | undefined;
     if (target.operation !== "push" && target.repositoryId.startsWith("local:")) {
-      const common = yield* fs.realPath(
-        yield* run(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"),
-      );
       if (target.repositoryId !== "local:" + common) return "Local repository changed.";
       tip = yield* run(
         cwd,
@@ -186,6 +223,8 @@ const make = Effect.gen(function* () {
         return yield* blocked("Cannot read the destination. Check access to origin and retry.");
       if ((yield* readUrl) !== url)
         return "Destination repository changed. TeamLead requires the worker origin.";
+      if (target.operation === "merge" && (yield* origin(cwd, true)).id !== id)
+        return "TeamLead cannot merge with different fetch and push repositories.";
       if (target.operation === "push") pushUrl = url;
       if (advertised.exitCode === 2 && advertised.stdout === "") tip = null;
       else {
@@ -200,8 +239,6 @@ const make = Effect.gen(function* () {
         tip = sha;
       }
     }
-    if ((yield* git.resolveCommit({ cwd, revision: "HEAD" })).commitSha !== target.result.resultSha)
-      return "Worker commit changed.";
     if (tip !== target.destinationTipSha)
       return target.destinationTipSha === null
         ? "Destination already exists. Request approval for its current tip."
@@ -230,7 +267,24 @@ const make = Effect.gen(function* () {
       if (ancestry.exitCode !== 0)
         return yield* blocked("Cannot verify push ancestry. Fetch the destination and retry.");
     }
-    return { pushUrl };
+    const status = (yield* run(
+      cwd,
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--no-ahead-behind",
+      "--untracked-files=normal",
+      "--ignore-submodules=none",
+    )).split("\n");
+    if (!status.includes("# branch.oid " + target.result.resultSha))
+      return "Worker commit changed.";
+    if (row.branch === "(detached)" || !status.includes("# branch.head " + row.branch))
+      return "Worker branch changed.";
+    if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
+    const [latest] = yield* checkout;
+    if (!Equal.equals(row, latest)) return "Worker changed during verification. Check again.";
+    return { pushUrl, branch: row.branch };
   });
 
   const record = Effect.fn("TeamleadLanding.record")(function* (
@@ -306,7 +360,7 @@ const make = Effect.gen(function* () {
     if (typeof inspection === "string") return yield* invalidate(session, target, inspection);
     if ((yield* current(scope, target)).session.revision !== session.revision)
       return yield* blocked("TeamLead changed during verification. Check again.");
-    return inspection.pushUrl;
+    return inspection;
   }, boundary);
   const authorized = Effect.fn("TeamleadLanding.authorized")(function* (row: AttemptRow) {
     const scope = { environmentId, leadThreadId: row.lead };
@@ -354,7 +408,7 @@ const make = Effect.gen(function* () {
           target,
           "Push destination changed. Use origin and the authorized full ref.",
         );
-      const url = yield* verify(session.scope, target);
+      const { pushUrl: url } = yield* verify(session.scope, target);
       if (!url) return yield* blocked();
       // Absence can recur after deletion. Claim the single creation attempt before handing Git its lease.
       if (target.destinationTipSha === null)
@@ -417,16 +471,12 @@ const make = Effect.gen(function* () {
           ) ?? [];
         if (!candidate && !layers.length) continue;
         if (!row.cwd) return yield* blocked();
-        const { id } = yield* origin(row.cwd, true);
-        const originIsBase =
-          id === base
+        // A changed origin cannot turn an already identified worker PR into an ordinary PR.
+        const sourceOrigin = origin(row.cwd, true);
+        const supervisedSource = (source: string, sha: string | null | undefined) =>
+          key(source) === base || carriesResult(sha)
             ? Effect.succeed(true)
-            : origin(row.cwd, false).pipe(Effect.map((remote) => remote.id === base));
-        const supervisedSource = (source: string, sha: string | null | undefined) => {
-          const sourceId = key(source);
-          if (sourceId === id) return Effect.succeed(true);
-          return sourceId === base || carriesResult(sha) ? originIsBase : Effect.succeed(false);
-        };
+            : sourceOrigin.pipe(Effect.map(({ id }) => id === key(source)));
         for (const layer of layers) {
           if (!pr.layerSource) return yield* blocked();
           const source = yield* pr.layerSource(layer.number);
@@ -436,7 +486,7 @@ const make = Effect.gen(function* () {
         if (!candidate) continue;
         const source = pr.headRepositoryNameWithOwner;
         if (!source) return yield* blocked("The host did not identify the pull request source.");
-        if (id !== key(source) || id !== base) {
+        if (key(source) !== base) {
           if (bound || (yield* supervisedSource(source, pr.headSha)))
             return yield* blocked(
               "TeamLead cannot merge a fork PR or use split remotes. Use one worker origin for source and destination.",
@@ -460,7 +510,9 @@ const make = Effect.gen(function* () {
         target.result.resultSha !== pr.headSha
       )
         return yield* invalidate(session, target, "Pull request target or head changed.");
-      yield* verify(session.scope, target);
+      const { branch } = yield* verify(session.scope, target);
+      if (branch !== pr.headBranch)
+        return yield* invalidate(session, target, "Pull request source branch changed.");
       return target.result.resultSha;
     }, boundary);
   return TeamleadLanding.of({
