@@ -1,6 +1,7 @@
 import {
   OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
+  type RunId,
   type TeamleadAttempt,
   type TeamleadAttemptRef,
   type TeamleadCommand,
@@ -200,11 +201,27 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
   );
 }
 
+function eligibleTask(session: TeamleadSession) {
+  const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
+  return (spec: TeamleadPlan["tasks"][number]) =>
+    tasks.get(spec.taskId)?.currentAttempt === null &&
+    spec.dependsOn.every((id) => tasks.get(id)?.acceptedResult);
+}
+
+export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
+  return (
+    session.startApproval !== null &&
+    !session.tasks.some((t) => t.currentAttempt && active(t.currentAttempt)) &&
+    plan.tasks.some(eligibleTask(session))
+  );
+}
+
 export function projectAttempt(
   session: TeamleadSession,
   plan: TeamleadPlan,
   attempt: TeamleadAttempt,
   reserve: boolean,
+  continuationRuns: ReadonlySet<RunId>,
 ) {
   const spec = plan.tasks.find((t) => t.taskId === attempt.taskId);
   const task = session.tasks.find((t) => t.taskId === attempt.taskId);
@@ -243,10 +260,7 @@ export function projectAttempt(
       plan.maxParallelism
     )
       return invalid("Parallelism limit reached.");
-    if (
-      !spec.dependsOn.every((id) => session.tasks.some((t) => t.taskId === id && t.acceptedResult))
-    )
-      return invalid("Dependencies have not been accepted.");
+    if (!eligibleTask(session)(spec)) return invalid("Dependencies have not been accepted.");
   } else if (
     !matches(old, attempt) ||
     old.delegationId !== attempt.delegationId ||
@@ -259,6 +273,7 @@ export function projectAttempt(
   ) {
     return invalid("Attempt identity or terminal state changed.");
   }
+  const ownsRun = (id: RunId) => id === attempt.childRunId || continuationRuns.has(id);
   if (
     (attempt.child &&
       (attempt.child.environmentId !== spec.worker.environmentId ||
@@ -270,7 +285,7 @@ export function projectAttempt(
       attempt.status === "completed") &&
       !attempt.childRunId) ||
     (attempt.resultSha && (!attempt.childRunId || !attempt.actualBaseSha)) ||
-    (attempt.pendingApproval && attempt.pendingApproval.runId !== attempt.childRunId)
+    (attempt.pendingApproval && !ownsRun(attempt.pendingApproval.runId))
   ) {
     return invalid("Attempt child, result or approval does not match its run.");
   }
@@ -278,16 +293,18 @@ export function projectAttempt(
   for (const q of attempt.questions) {
     if (
       !Equal.equals(q.child, attempt.child) ||
-      q.runId !== attempt.childRunId ||
+      !ownsRun(q.runId) ||
       seen.has(q.requestId) ||
       q.requestId === attempt.pendingApproval?.requestId
     )
       return invalid("Question does not identify a distinct request on the child run.");
     seen.add(q.requestId);
-    const prior = old?.questions.find((p) => sameQuestion(p, q));
+    const prior = old?.questions.find((p) => p.requestId === q.requestId);
     if (
       prior &&
-      (q.ownership !== prior.ownership || (prior.status === "resolved" && q.status !== "resolved"))
+      (!sameQuestion(prior, q) ||
+        q.ownership !== prior.ownership ||
+        (prior.status === "resolved" && q.status !== "resolved"))
     ) {
       return invalid("Question ownership or resolution changed outside its transition.");
     }
@@ -295,6 +312,11 @@ export function projectAttempt(
   if (old?.questions.some((q) => q.status === "pending" && !seen.has(q.requestId))) {
     return invalid("Resolve pending questions before removing them.");
   }
+  // SQLite JSON omits optional fields explicitly set to undefined by the delegate adapter.
+  const observation = Object.fromEntries(
+    Object.entries(attempt).filter(([, value]) => value !== undefined),
+  );
+  if (Equal.equals(old, observation)) return session;
   return replace(
     { ...session, revision: session.revision + 1 },
     { ...task, currentAttempt: attempt },

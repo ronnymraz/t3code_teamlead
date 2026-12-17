@@ -20,11 +20,13 @@ export default Effect.gen(function* () {
       revision INTEGER NOT NULL,
       plan_version INTEGER NOT NULL,
       state_json TEXT NOT NULL,
+      launchable INTEGER NOT NULL,
       PRIMARY KEY (environment_id, lead_id),
       FOREIGN KEY (environment_id, lead_id, plan_version)
         REFERENCES teamlead_plans (environment_id, lead_id, version)
     )
   `;
+  yield* sql`CREATE INDEX teamlead_launchable ON teamlead_sessions(environment_id, lead_id) WHERE launchable = 1`;
   yield* sql`
     CREATE TABLE teamlead_attempts (
       environment_id TEXT NOT NULL,
@@ -37,6 +39,7 @@ export default Effect.gen(function* () {
       child_thread_id TEXT,
       active INTEGER NOT NULL,
       is_current INTEGER NOT NULL DEFAULT 1,
+      landing_request_revision INTEGER,
       cancel_requested INTEGER NOT NULL DEFAULT 0,
       attempt_json TEXT NOT NULL,
       PRIMARY KEY (environment_id, lead_id, attempt_id),

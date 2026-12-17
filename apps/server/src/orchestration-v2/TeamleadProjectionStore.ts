@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  type RunId,
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadActor,
   TeamleadAttempt,
@@ -25,7 +26,13 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
-import { active, projectAttempt, projectCheck, projectCommand } from "./TeamleadProjection.ts";
+import {
+  active,
+  launchable,
+  projectAttempt,
+  projectCheck,
+  projectCommand,
+} from "./TeamleadProjection.ts";
 
 const SessionJson = Schema.fromJsonString(TeamleadSession);
 const PlanJson = Schema.fromJsonString(TeamleadPlan);
@@ -63,6 +70,7 @@ export class TeamleadProjectionStore extends Context.Service<
       scope: TeamleadScope,
       ref: TeamleadAttemptRef,
     ) => Read<TeamleadAttempt | null>;
+    readonly listLaunchable: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
     readonly listActive: (
       environmentId: EnvironmentId,
     ) => Read<
@@ -81,7 +89,7 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly recordAttempt: AttemptWrite;
     readonly recordLandingCheck: (
       scope: TeamleadScope,
-      expectedRevision: number,
+      requestRevision: number,
       check: TeamleadLandingCheck,
     ) => Write<number>;
   }
@@ -136,6 +144,14 @@ const make = Effect.gen(function* () {
     const [row] = yield* sql<{ attempt_json: string }>`SELECT attempt_json FROM teamlead_attempts
       WHERE ${owned(scope)} AND plan_version = ${ref.planVersion} AND task_id = ${ref.taskId} AND attempt_id = ${ref.attemptId}`;
     return row ? yield* decodeAttempt(row.attempt_json) : null;
+  });
+
+  const listLaunchable = Effect.fn("TeamleadProjectionStore.listLaunchable")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
+      SELECT lead_id FROM teamlead_sessions WHERE environment_id = ${environmentId} AND launchable = 1`;
+    return rows.map((row) => ({ environmentId, leadThreadId: row.lead_id }));
   });
 
   const listActive = Effect.fn("TeamleadProjectionStore.listActive")(function* (
@@ -230,6 +246,7 @@ const make = Effect.gen(function* () {
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
   const save = Effect.fn("TeamleadProjectionStore.save")(function* (
     session: TeamleadSession,
+    plan: TeamleadPlan,
     change: TeamleadHistoryEntry["change"],
     request: string | null = null,
   ) {
@@ -243,10 +260,10 @@ const make = Effect.gen(function* () {
       at: DateTime.formatIso(yield* DateTime.now),
       change,
     });
-    yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json)
-      VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state})
+    yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json,launchable)
+      VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(session, plan))})
       ON CONFLICT(environment_id,lead_id) DO UPDATE SET
-      revision=excluded.revision,plan_version=excluded.plan_version,state_json=excluded.state_json`;
+      revision=excluded.revision,plan_version=excluded.plan_version,state_json=excluded.state_json,launchable=excluded.launchable`;
     yield* sql`INSERT INTO teamlead_history(environment_id,lead_id,revision,command_id,request_json,entry_json)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
     return revision;
@@ -287,6 +304,10 @@ const make = Effect.gen(function* () {
           VALUES (${scope.environmentId},${scope.leadThreadId},${plan.version},${body})`;
         break;
       }
+      case "checkLanding":
+        yield* sql`UPDATE teamlead_attempts SET landing_request_revision=${session.revision}
+          WHERE ${owned(scope)} AND attempt_id=${action.target.result.attemptId}`;
+        break;
       case "retry":
         yield* sql`UPDATE teamlead_attempts SET is_current=0 WHERE ${owned(scope)} AND attempt_id=${action.attempt.attemptId}`;
         break;
@@ -304,6 +325,7 @@ const make = Effect.gen(function* () {
     }
     const revision = yield* save(
       session,
+      plan,
       {
         _tag: "command",
         commandId,
@@ -315,6 +337,26 @@ const make = Effect.gen(function* () {
     return { scope, commandId, revision };
   }, sql.withTransaction);
 
+  const continuationRuns = Effect.fn("TeamleadProjectionStore.continuationRuns")(function* (
+    scope: TeamleadScope,
+    attempt: TeamleadAttempt,
+  ) {
+    const ids = new Set(attempt.questions.map((q) => q.runId));
+    if (attempt.pendingApproval) ids.add(attempt.pendingApproval.runId);
+    if (!attempt.childRunId || attempt.child?.environmentId !== scope.environmentId)
+      return new Set<RunId>();
+    ids.delete(attempt.childRunId);
+    if (!ids.size) return ids;
+    const rows = yield* sql<{ run_id: RunId }>`
+      SELECT r.run_id FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_subagents task ON task.child_thread_id = r.thread_id
+      WHERE task.subagent_id = ${attempt.delegationId} AND task.thread_id = ${scope.leadThreadId}
+        AND task.origin = 'app_owned' AND r.thread_id = ${attempt.child.threadId}
+        AND r.run_id IN ${sql.in([...ids])} AND json_valid(r.payload_json)
+        AND json_extract(r.payload_json, '$.delegatedTaskId') = task.subagent_id`;
+    return new Set(rows.map((row) => row.run_id));
+  });
+
   const writeAttempt = (reserve: boolean) =>
     Effect.fn(
       reserve ? "TeamleadProjectionStore.reserveLaunch" : "TeamleadProjectionStore.recordAttempt",
@@ -323,8 +365,15 @@ const make = Effect.gen(function* () {
       if (!previous)
         return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
       const plan = yield* requirePlan(previous);
-      const session = projectAttempt(previous, plan, attempt, reserve);
+      const session = projectAttempt(
+        previous,
+        plan,
+        attempt,
+        reserve,
+        yield* continuationRuns(scope, attempt),
+      );
       if (isTeamleadError(session)) return yield* session;
+      if (session === previous) return previous.revision;
       if (reserve) {
         const body = yield* encodeAttempt(attempt);
         const rows =
@@ -337,19 +386,23 @@ const make = Effect.gen(function* () {
             message: "Attempt or delegation is already reserved.",
           });
       } else yield* updateAttempt(scope, attempt);
-      return yield* save(session, { _tag: "attempt", attempt });
+      return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
   const recordLandingCheck = Effect.fn("TeamleadProjectionStore.recordLandingCheck")(function* (
     scope: TeamleadScope,
-    expectedRevision: number,
+    requestRevision: number,
     check: TeamleadLandingCheck,
   ) {
-    const previous = yield* current(scope, expectedRevision);
+    const previous = yield* load(scope);
     if (!previous)
       return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
     const [request] = yield* sql<{ entry_json: string }>`SELECT entry_json FROM teamlead_history
-      WHERE ${owned(scope)} AND revision = ${expectedRevision} AND command_id IS NOT NULL`;
+      WHERE ${owned(scope)} AND revision = ${requestRevision} AND revision = (
+        SELECT landing_request_revision FROM teamlead_attempts
+        WHERE ${owned(scope)} AND attempt_id = ${check.target.result.attemptId}
+          AND plan_version = ${previous.planVersion} AND is_current = 1
+      )`;
     const change = request && (yield* decodeEntry(request.entry_json)).change;
     if (
       change?._tag !== "command" ||
@@ -363,7 +416,9 @@ const make = Effect.gen(function* () {
     }
     const session = projectCheck(previous, check);
     if (isTeamleadError(session)) return yield* session;
-    return yield* save(session, { _tag: "landingCheck", check });
+    yield* sql`UPDATE teamlead_attempts SET landing_request_revision=NULL
+      WHERE ${owned(scope)} AND attempt_id = ${check.target.result.attemptId}`;
+    return yield* save(session, yield* requirePlan(previous), { _tag: "landingCheck", check });
   }, sql.withTransaction);
 
   return TeamleadProjectionStore.of({
@@ -371,6 +426,7 @@ const make = Effect.gen(function* () {
     getPlan,
     getAttempt,
     listActive,
+    listLaunchable,
     history,
     getReceipt,
     commitCommand,
