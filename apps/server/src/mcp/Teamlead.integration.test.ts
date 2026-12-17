@@ -6,6 +6,7 @@ import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ChildProcessSpawner } from "effect/process";
 import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
@@ -40,6 +41,7 @@ import {
   CommandId,
   TurnItemId,
   RuntimeRequestId,
+  type TeamleadUpdate,
   TeamleadAttemptId,
   TeamleadPlan,
   type TeamleadLandingTarget,
@@ -347,6 +349,19 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
       });
 
       const server = yield* McpServer.McpServer;
+      const updates = yield* Queue.unbounded<TeamleadUpdate>();
+      if (scenario === "review") {
+        yield* store.subscribe(owner).pipe(
+          Stream.take(2),
+          Stream.runForEach((update) => Queue.offer(updates, update)),
+          Effect.forkScoped,
+        );
+        assert.deepEqual(yield* Queue.take(updates), {
+          _tag: "snapshot",
+          scope: owner,
+          session: null,
+        });
+      }
       const proposal = yield* server
         .callTool({
           name: "teamlead_propose",
@@ -362,6 +377,11 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
         );
       assert.isNotTrue(proposal.isError);
       if (scenario === "review") {
+        assert.deepEqual(yield* Queue.take(updates), {
+          _tag: "changed",
+          scope: owner,
+          revision: 1,
+        });
         const projections = yield* ProjectionStore.ProjectionStoreV2;
         const completed = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
         yield* projections.apply({
@@ -485,7 +505,16 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           "cancelled",
         );
       }
-      const receipt = yield* approve("administrative-bootstrap");
+      const start = approve("administrative-bootstrap");
+      const receipt =
+        scenario === "review"
+          ? yield* Effect.all([start, start], { concurrency: 2 }).pipe(
+              Effect.map(([first, duplicate]) => {
+                assert.deepEqual(duplicate, first);
+                return first;
+              }),
+            )
+          : yield* start;
       const readAttempt = Effect.fn("Story.attempt")(function* (index: number) {
         const attempt = (yield* store.getSession(owner))!.tasks[index]!.currentAttempt!;
         return { ...attempt, childThreadId: attempt.child?.threadId ?? null };
@@ -507,6 +536,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
         sibling ? 3 : 1,
       );
       const child = yield* preparedChild(childThreadId);
+      assert.lengthOf(child.runs, 1);
       const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       const setupStage = (yield* setupTracker.get(childThreadId))?.stages.find(
         (stage) => stage.id === "setup-script",
@@ -585,7 +615,11 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             action: { _tag: "accept", result },
           } as const;
         });
+        const finished = (yield* session).tasks[0]!;
+        assert.equal(finished.currentAttempt?.status, "completed");
+        assert.isNull(finished.acceptedResult);
         const reviewed = yield* review();
+        assert.isNull((yield* session).tasks[0]!.acceptedResult);
         if (scenario === "landing") {
           yield* execution.command(reviewed, actor);
           const result = reviewed.action.result;

@@ -14,7 +14,7 @@ Each worker gets a separate Git worktree on the lead's machine. Workers start fr
 
 ## Answer questions and review changes
 
-Open **Needs you** in the Teamlead panel to find blocked workers. Choose **Reserve for me** to take a question, then answer in the worker thread. **Release to lead** lets the lead answer again. Permission requests always open in the worker thread.
+Open **Needs you** in the Teamlead panel to find blocked workers. For a question that doesn’t block work, expand the task under **Team**. Choose **Reserve for me** to keep the lead from answering. Reserved questions appear under **Needs you**, where you can choose **Answer in thread** or **Release to lead**. Permission requests always open in the worker thread.
 
 A finished worker still needs review. Inspect its commit and checks, then request changes or approve the review. **Accept result** confirms that exact commit and lets dependent tasks start. Use **History** to inspect earlier attempts and decisions.
 
@@ -30,4 +30,4 @@ Teamlead cannot authorize an operation if it cannot verify a self-hosted SSH ori
 
 Choose **Stop** in the lead thread to stop that team. Other teams keep running.
 
-If the lead crashes, workers running separately keep going and notify the lead when they finish. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. The lead reports the failure and resumes the work in the same worker thread.
+If the lead crashes, workers running separately keep going and notify the lead when they finish. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. For a task in an approved plan, expand the failed task under **Team** and choose **Retry**. A new worker starts in a separate thread and worktree from the approved starting commit. Use **History** to inspect the previous attempt. For older delegations without an approved plan, the lead can resume work in the original worker thread.

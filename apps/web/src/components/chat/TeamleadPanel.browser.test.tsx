@@ -137,7 +137,49 @@ it("gates a versioned start and exact landing target on live owner state", async
     landingAuthorization: null,
     landingCheck: { target, status: "ready", checkedAt: "2026-10-01T00:00:00.000Z" },
   });
-  publish(2, [task]);
+  const finished = { ...task, acceptedResult: null, review: null, landingCheck: null };
+  const question = { child: task.currentAttempt!.child!, runId: "run", requestId: "question" };
+  const { resultSha: _resultSha, ...attempt } = task.currentAttempt!;
+  const pending = (ownership: "lead-answerable" | "human-reserved") =>
+    decodeTask({
+      ...finished,
+      currentAttempt: {
+        ...attempt,
+        status: "running",
+        workState: "working",
+        questions: [{ ...question, blocking: false, status: "pending", ownership }],
+      },
+    });
+  publish(2, [pending("lead-answerable")]);
+  await screen.getByText("Build UI · Running").click();
+  await expect.element(button("Answer in thread")).toBeVisible();
+  await button("Reserve for me").click();
+  expect(calls[1]).toMatchObject({
+    expectedRevision: 2,
+    action: {
+      _tag: "reserveQuestion",
+      attempt: { taskId: "web", attemptId: "a1", planVersion: 3 },
+      question,
+    },
+  });
+  publish(3, [pending("human-reserved")]);
+  await button("Release to lead").click();
+  expect(calls[2]).toMatchObject({
+    expectedRevision: 3,
+    action: { _tag: "releaseQuestion", question },
+  });
+  publish(4, [finished]);
+  await expect.element(screen.getByText("Build UI · Finished")).toBeVisible();
+  await expect.element(button("Accept result")).not.toBeInTheDocument();
+  await button("Approve review").click();
+  expect(calls[3]).toMatchObject({
+    expectedRevision: 4,
+    action: { _tag: "review", review: { result, verdict: "approved" } },
+  });
+  publish(5, [{ ...finished, review: task.review }]);
+  await button("Accept result").click();
+  expect(calls[4]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
+  publish(6, [task]);
   await button("web · Ready for authorization").click();
   await expect.element(screen.getByText(target.destinationTipSha)).toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
@@ -146,12 +188,12 @@ it("gates a versioned start and exact landing target on live owner state", async
   const authorize = button("Authorize target");
   await authorize.click();
   await expect.element(authorize).toBeDisabled();
-  expect(calls[1]).toMatchObject({
+  expect(calls[5]).toMatchObject({
     scope,
-    expectedRevision: 2,
+    expectedRevision: 6,
     action: { _tag: "authorizeLanding", target },
   });
-  publish(3, [
+  publish(7, [
     {
       ...task,
       landingAuthorization: task.landingCheck!.target,
@@ -162,9 +204,9 @@ it("gates a versioned start and exact landing target on live owner state", async
   const revoke = button("Revoke authorization");
   await expect.element(revoke).toBeEnabled();
   await revoke.click();
-  expect(calls[2]).toMatchObject({
+  expect(calls[6]).toMatchObject({
     scope,
-    expectedRevision: 3,
+    expectedRevision: 7,
     action: { _tag: "revokeLanding", target },
   });
   const firstPush = {
@@ -172,17 +214,17 @@ it("gates a versioned start and exact landing target on live owner state", async
     operation: "push" as const,
     destinationTipSha: null,
   };
-  publish(4, [{ ...task, landingCheck: { ...task.landingCheck!, target: firstPush } }]);
+  publish(8, [{ ...task, landingCheck: { ...task.landingCheck!, target: firstPush } }]);
   await expect
     .element(screen.getByText("Create this branch only if it does not exist."))
     .toBeVisible();
   await button("Authorize once").click();
-  expect(calls[3]).toMatchObject({
+  expect(calls[7]).toMatchObject({
     scope,
-    expectedRevision: 4,
+    expectedRevision: 8,
     action: { _tag: "authorizeLanding", target: firstPush },
   });
-  publish(5, [
+  publish(9, [
     {
       ...task,
       landingCheck: { ...task.landingCheck!, target: firstPush },
@@ -192,7 +234,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(revoke).toBeEnabled();
   registry.set(readerAtom, null);
   await expect.element(revoke).toBeDisabled();
-  expect(calls).toHaveLength(4);
+  expect(calls).toHaveLength(8);
   await screen.unmount();
   registry.dispose();
 });

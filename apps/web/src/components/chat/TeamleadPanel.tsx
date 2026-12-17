@@ -14,6 +14,7 @@ import {
   type TeamleadHistoryEntry,
   type TeamleadLandingTarget,
   type TeamleadPlan,
+  type TeamleadQuestion,
   type TeamleadScope,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -180,6 +181,7 @@ function Proposal({ plan, approved }: { plan: TeamleadPlan; approved: boolean })
 function useAttemptStatus(attempt: TeamleadAttempt | null) {
   const gt = useGT();
   if (!attempt) return gt`Not started`;
+  if (attempt.questions.some((q) => q.status === "pending" && q.blocking)) return gt`Blocked`;
   if (attempt.hasPendingChildRuns || attempt.workState === "waiting_for_children")
     return gt`Waiting for subagents`;
   return {
@@ -400,6 +402,31 @@ function Decision() {
     </details>
   );
 }
+function QuestionControls({
+  attempt,
+  question,
+  action,
+}: {
+  attempt: TeamleadAttempt;
+  question: TeamleadQuestion;
+  action: Extract<Action, { _tag: "reserveQuestion" | "releaseQuestion" }>;
+}) {
+  const gt = useGT();
+  const pending = attempt.questions.filter((q) => q.status === "pending");
+  const reserved = question.ownership === "human-reserved";
+  return (
+    <>
+      {pending.length > 1 && (
+        <span>#{pending.findIndex((q) => q.requestId === question.requestId) + 1}</span>
+      )}
+      {question.blocking && <span>{gt`Blocked`}</span>}
+      {reserved && <span>{gt`Reserved for you`}</span>}
+      <Command action={action}>{reserved ? gt`Release to lead` : gt`Reserve for me`}</Command>
+      <ChildLink child={question.child} label={gt`Answer in thread`} />
+    </>
+  );
+}
+
 function TeamTask({ row, id }: { row: Task; id: string }) {
   const gt = useGT();
   const { task, attempt, spec, review, accepted } = row;
@@ -448,7 +475,22 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
                   (q) => q.status === "pending" && !q.blocking && q.ownership === "lead-answerable",
                 )
                 .map((q) => (
-                  <ChildLink key={q.requestId} child={q.child} label={gt`Answer in thread`} />
+                  <div key={q.requestId} className={controls} data-request-id={q.requestId}>
+                    {gt`Question`}
+                    <QuestionControls
+                      attempt={attempt}
+                      question={q}
+                      action={{
+                        _tag: "reserveQuestion",
+                        attempt: {
+                          taskId: attempt.taskId,
+                          planVersion: attempt.planVersion,
+                          attemptId: attempt.attemptId,
+                        },
+                        question: { child: q.child, runId: q.runId, requestId: q.requestId },
+                      }}
+                    />
+                  </div>
                 ))}
               {!accepted && (
                 <Command
@@ -474,7 +516,15 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
   );
 }
 
-function Attention({ item, prefix }: { item: TeamleadAttention; prefix: string }) {
+function Attention({
+  item,
+  prefix,
+  title,
+}: {
+  item: TeamleadAttention;
+  prefix: string;
+  title: string | undefined;
+}) {
   const gt = useGT();
   const taskId =
     "attempt" in item
@@ -505,6 +555,7 @@ function Attention({ item, prefix }: { item: TeamleadAttention; prefix: string }
         type="button"
         className="min-w-0 cursor-pointer rounded text-left font-medium text-info-foreground hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         aria-controls={targetId}
+        data-request-id={item.kind === "question" ? item.question.requestId : undefined}
         onClick={(e) => {
           const details = e.currentTarget.ownerDocument.getElementById(targetId);
           if (details?.tagName === "DETAILS") {
@@ -514,23 +565,18 @@ function Attention({ item, prefix }: { item: TeamleadAttention; prefix: string }
           }
         }}
       >
-        {taskId ? <>{taskId} · </> : null}
+        {taskId ? <>{title ?? taskId} · </> : null}
         {label}
       </button>
       {item.kind === "permission" && item.attempt.child && (
         <ChildLink child={item.attempt.child} label={gt`Open approval`} />
       )}
       {item.kind === "question" && (
-        <>
-          <code>{item.question.requestId}</code>
-          {item.question.blocking && <span>{gt`Blocked`}</span>}
-          <Command action={item.ownershipAction}>
-            {item.question.ownership === "human-reserved"
-              ? gt`Release to lead`
-              : gt`Reserve for me`}
-          </Command>
-          <ChildLink child={item.question.child} label={gt`Answer in thread`} />
-        </>
+        <QuestionControls
+          attempt={item.attempt}
+          question={item.question}
+          action={item.ownershipAction}
+        />
       )}
     </li>
   );
@@ -658,6 +704,7 @@ function Session() {
   const [history, setHistory] = useState(false);
   const prefix = useId();
   if (!team) return null;
+  const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
   return (
     <>
@@ -668,7 +715,12 @@ function Session() {
         {attention.length > 0 && (
           <ul className="space-y-2">
             {attention.map((item) => (
-              <Attention key={item.key} item={item} prefix={prefix} />
+              <Attention
+                key={item.key}
+                item={item}
+                prefix={prefix}
+                title={"attempt" in item ? titles.get(item.attempt.taskId) : undefined}
+              />
             ))}
           </ul>
         )}

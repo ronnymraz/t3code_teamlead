@@ -260,10 +260,10 @@ const sameSite = { lax: "Lax", strict: "Strict", none: "None" } as const;
  * Signs in the way the pairing page does and returns the session cookies. Opening the page
  * instead races its reload after sign-in against the test's next `app.open`.
  */
-const signIn = Effect.fn("scenario.signIn")(function* (baseUrl: string) {
+export const signIn = Effect.fn("scenario.signIn")(function* (baseUrl: string, pairing?: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const credential = yield* fs.readFileString(path.join(T3_HOME, "browser-dev-token"));
+  const credential = pairing ?? (yield* fs.readFileString(path.join(T3_HOME, "browser-dev-token")));
   const client = yield* HttpApiClient.make(EnvironmentHttpApi, { baseUrl });
   // Only the cookies are read: a proof runs this against a base server whose body may differ.
   const response = yield* client.auth
