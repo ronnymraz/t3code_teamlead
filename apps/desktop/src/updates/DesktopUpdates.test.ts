@@ -46,12 +46,21 @@ describe("DesktopUpdates", () => {
         return Effect.gen(function* () {
           const updates = yield* DesktopUpdates.DesktopUpdates;
           yield* updates.configure;
-          return (yield* updates.check("menu")).checked;
+          return {
+            checked: (yield* updates.check("menu")).checked,
+            message: (yield* updates.getState).message,
+          };
         }).pipe(Effect.scoped, Effect.provide(harness.layer));
       };
-      assert.isFalse(yield* check("ronnymraz/t3code_teamlead", undefined));
-      assert.isFalse(yield* check("pingdotgg/t3code", "false"));
-      assert.isTrue(yield* check("ronnymraz/t3code_teamlead", "false"));
+      assert.deepEqual(yield* check("ronnymraz/t3code_teamlead", undefined), {
+        checked: false,
+        message: "Automatic updates are off by default.",
+      });
+      assert.deepEqual(yield* check("pingdotgg/t3code", "false"), {
+        checked: false,
+        message: "This update source cannot supply TeamLead releases.",
+      });
+      assert.isTrue((yield* check("ronnymraz/t3code_teamlead", "false")).checked);
     }),
   );
 
@@ -937,6 +946,10 @@ describe("DesktopUpdates under a managed policy", () => {
         const updates = yield* DesktopUpdates.DesktopUpdates;
         yield* updates.configure;
         assert.isFalse((yield* updates.check("menu")).checked);
+        assert.equal(
+          (yield* updates.getState).message,
+          "This update source cannot supply TeamLead releases.",
+        );
         assert.deepEqual(harness.feedUrls(), []);
       }),
     ).pipe(Effect.provide(harness.layer));

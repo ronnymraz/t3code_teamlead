@@ -49,6 +49,7 @@ import {
   releaseNotesOfOfferedVersion,
 } from "./releaseNotes.ts";
 import {
+  DESKTOP_UPDATES_ENABLED_BY_DEFAULT,
   desktopUpdateChannelOf,
   isAllowedReleaseSource,
   RELEASE_REPOSITORY,
@@ -371,20 +372,26 @@ function getAutoUpdateDisabledReason(args: {
   appImage?: string | undefined;
   isDebPackage: boolean;
   manualInstall: boolean;
-  disabledByEnv: boolean;
-  hasUpdateFeedConfig: boolean;
+  disabledByEnv: boolean | undefined;
+  feed: "missing" | "rejected" | "allowed";
 }): string | null {
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
   }
-  if (!args.hasUpdateFeedConfig || !isAllowedReleaseSource(args.policy.feedUrl)) {
+  if (args.feed === "rejected") {
+    return m(msg("This update source cannot supply TeamLead releases."));
+  }
+  if (args.feed === "missing") {
     return "Automatic updates are not available because no update feed is configured.";
   }
   if (args.isDevelopment || !args.isPackaged) {
     return "Automatic updates are only available in packaged production builds.";
   }
+  if (args.disabledByEnv === undefined && !DESKTOP_UPDATES_ENABLED_BY_DEFAULT) {
+    return m(msg("Automatic updates are off by default."));
+  }
   if (args.disabledByEnv) {
-    return "Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.";
+    return m(msg("Automatic updates are turned off."));
   }
   if (args.manualInstall) return null;
   if (args.platform === "linux" && !args.appImage && !args.isDebPackage) {
@@ -499,6 +506,13 @@ export const make = Effect.gen(function* () {
     appUpdateYmlConfig,
     (feed) => feed.provider === "github" && `${feed.owner}/${feed.repo}` === RELEASE_REPOSITORY,
   );
+  const feed = (() => {
+    if (policy.feedUrl !== undefined) {
+      return isAllowedReleaseSource(policy.feedUrl) ? "allowed" : "rejected";
+    }
+    if (officialFeed || mockUpdates) return "allowed";
+    return Option.isSome(appUpdateYmlConfig) ? "rejected" : "missing";
+  })();
   // AUR also unpacks AppImages. Leave system-owned copies to their package manager.
   const userId = yield* HostProcess.UserId;
   const manualInstall =
@@ -526,8 +540,8 @@ export const make = Effect.gen(function* () {
         appImage: Option.getOrUndefined(config.appImagePath),
         isDebPackage,
         manualInstall,
-        disabledByEnv: config.disableAutoUpdate,
-        hasUpdateFeedConfig: officialFeed || mockUpdates || policy.feedUrl !== undefined,
+        disabledByEnv: Option.getOrUndefined(config.disableAutoUpdate),
+        feed,
       }),
     );
   });
@@ -1488,7 +1502,7 @@ export const make = Effect.gen(function* () {
           provider: "generic",
           url: `http://localhost:${config.mockUpdateServerPort}`,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
-      } else if (policy.feedUrl !== undefined && isAllowedReleaseSource(policy.feedUrl)) {
+      } else if (policy.feedUrl !== undefined && feed === "allowed") {
         // The administrator's mirror replaces the GitHub feed baked into app-update.yml.
         yield* electronUpdater.setFeedURL({
           provider: "generic",
