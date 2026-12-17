@@ -7463,6 +7463,11 @@
   "d3136d981487784d": "Votre DNS ou votre pare-feu bloque peut-être T3 Connect. Essayez un autre réseau, comme un autre Wi-Fi ou les données mobiles.",
   "6fe2a1d2cdd2b639": "Il est peut-être surchargé, en veille ou hors réseau.",
   "94bf1f38fc8b649e": [["host"], " n’a pas confirmé le message dans les 60 secondes."],
+  "7f28fa8299c45464": [
+    "TeamLead sur ",
+    ["host"],
+    " est trop ancien pour lancer un lead TeamLead. Mettez-le à jour, puis renvoyez."
+  ],
   "43f8b64a91308514": "URL Git",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Saisissez le nom complet propriétaire/dépôt.",
@@ -14447,10 +14452,5 @@
     " »."
   ],
   "1d39176684bf17b3": "Impossible d'insérer les instructions de la compétence. Choisissez un fichier de compétence local complet et lisible.",
-  "184a922d82984a2b": "Ces instructions de la compétence rendraient le message trop long pour être envoyé. Raccourcissez le brouillon ou choisissez une compétence plus courte.",
-  "e7574b194b654c5a": [
-    "T3 Code sur ",
-    ["host"],
-    " est trop ancien pour lancer un lead Teamlead. Mettez-le à jour, puis renvoyez."
-  ]
+  "184a922d82984a2b": "Ces instructions de la compétence rendraient le message trop long pour être envoyé. Raccourcissez le brouillon ou choisissez une compétence plus courte."
 }

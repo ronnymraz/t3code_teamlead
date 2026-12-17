@@ -2976,6 +2976,11 @@
   "d3136d981487784d": "Dein DNS oder deine Firewall blockiert möglicherweise T3 Connect. Versuche ein anderes Netzwerk, etwa ein anderes WLAN oder mobile Daten.",
   "6fe2a1d2cdd2b639": "Er ist möglicherweise überlastet, im Ruhezustand oder nicht im Netzwerk.",
   "94bf1f38fc8b649e": [["host"], " hat die Nachricht nicht innerhalb von 60 Sekunden bestätigt."],
+  "7f28fa8299c45464": [
+    "TeamLead auf ",
+    ["host"],
+    " ist zu alt, um einen TeamLead-Lead zu starten. Aktualisiere es und sende dann erneut."
+  ],
   "43f8b64a91308514": "Git-URL",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Gib den vollständigen Namen im Format Besitzer/Repository ein.",
@@ -6759,6 +6764,7 @@
   "a20baba0c6f9c47f": "Umgebung verbinden",
   "5480cdeb9795f7a1": "Keine verbundene Umgebung kann ein Projekt hinzufügen",
   "abd95723403df0ca": ["Neuer Thread in ", ["project"]],
+  "7183112428c33f5f": ["Neuer TeamLead in ", ["project"]],
   "7ad1ff3a368cfe88": "Neuer Thread in...",
   "571ffaa4bc0b1432": "Neuer Thread ohne Projekt",
   "9a9813c9ac981d18": "Ein Issue einordnen",
@@ -6846,6 +6852,18 @@
   "1fe6afb5ec4534b7": "Einrichtung erforderlich",
   "f94fbc833a41a38e": [
     "Neuer Thread in",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Neuer TeamLead in",
     " ",
     {
       "t": "span",
@@ -7940,6 +7958,7 @@
   "b80b9f86f2172c46": "Alle Projekte",
   "7f1ecb85ce32596b": "Branch konnte nicht kopiert werden",
   "373e4ba119612e4e": "Thread-ID konnte nicht kopiert werden",
+  "bc55e31e196f921b": "Neuer TeamLead",
   "98fc8937fe327596": "Der Thread-Titel darf nicht leer sein",
   "44d341907571bd4f": "Thread konnte nicht umbenannt werden",
   "19180f7cff28da58": "Thread konnte nicht erledigt werden",
@@ -9874,6 +9893,16 @@
     },
     " mit einem Prompt im Eingabefeld, um ihn abzulegen."
   ],
+  "a2345d1aa53ddfff": "Dieser Server kann keinen TeamLead-Lead starten",
+  "fb3e48a5c955756d": [
+    "Aktualisiere TeamLead auf ",
+    ["host"],
+    ", um dies als Lead zu senden, oder entferne die TeamLead-Rolle, um einen normalen Thread zu senden."
+  ],
+  "7d18952e25baf6e7": "Ein TeamLead-Lead verwendet ein Modell",
+  "7751518068956320": "Wähle ein Modell oder entferne die TeamLead-Rolle, um an mehrere Modelle zu senden.",
+  "41854510d2fe5d50": "TeamLead-Rolle entfernen",
+  "b4267f7130196629": "Wird als TeamLead-Lead gesendet",
   "07937f191225f79b": [
     [
       "count",
@@ -11454,6 +11483,7 @@
   "4de003568e8815a2": "Rechnerressourcen werden geprüft",
   "f78afb774a96163b": "Die Ressourcenprüfung läuft noch. Du kannst im Eingabefeld einen Rechner wählen.",
   "07d96b279f79c972": "Wähle einen Rechner, um fortzufahren",
+  "bae52c520cbaa318": "Keine verbundene Maschine mit diesem Projekt kann einen TeamLead-Lead starten. Wähle im Composer eine Maschine oder entferne die TeamLead-Rolle.",
   "bab76e798ed2c746": "Kein Rechner kann alle angehängten Threads lesen. Wähle im Eingabefeld einen Rechner oder entferne die Threads.",
   "9c1ce0ddc95aba57": "Kein geeigneter Rechner hat freie Ressourcen. Wähle im Eingabefeld einen Rechner, um dies zu übergehen.",
   "82421569f3db4125": "Genehmigung abgelehnt. Deine Nachricht hat sich geändert und wurde daher nicht gesendet.",
@@ -23855,41 +23885,11 @@
   "1d39176684bf17b3": "Die Skill-Anweisungen konnten nicht eingefügt werden. Wähle eine vollständige, lesbare lokale Skill-Datei.",
   "215ec8bfe5df602c": "Die Skill-Anweisungen werden noch in diese Nachricht eingefügt.",
   "3f03e263cdc77407": "Sende erneut, sobald sie im Entwurf erscheinen.",
-  "e7574b194b654c5a": [
-    "T3 Code auf ",
-    ["host"],
-    " ist zu alt, um einen Teamlead-Lead zu starten. Aktualisiere es und sende dann erneut."
-  ],
-  "e91df8be1c0a1995": ["Neuer Teamlead in ", ["project"]],
   "82de812bbe15b076": "Ein Lead, der die Arbeit mit dir plant und Aufgaben in Worker-Threads ausführt",
-  "3d01d3317e1b220e": [
-    "Neuer Teamlead in",
-    " ",
-    {
-      "t": "span",
-      "i": 1,
-      "c": {
-        "i": 2,
-        "v": "v"
-      }
-    }
-  ],
-  "5e0af112eed4d37f": "Neuer Teamlead",
-  "0c77bc831cd8666e": "Dieser Server kann keinen Teamlead-Lead starten",
-  "1deae99788d7b85c": [
-    "Aktualisiere T3 Code auf ",
-    ["host"],
-    ", um dies als Lead zu senden, oder entferne die Teamlead-Rolle, um einen normalen Thread zu senden."
-  ],
-  "cb0277214c084e4d": "Ein Teamlead-Lead verwendet ein Modell",
-  "b44b390a8085016f": "Wähle ein Modell oder entferne die Teamlead-Rolle, um an mehrere Modelle zu senden.",
-  "d1230ebd9f8d5b36": "Teamlead-Rolle entfernen",
-  "25ac09f15f100664": "Wird als Teamlead-Lead gesendet",
   "ebeab72a64e8fdf3": "Dieser Ordner ist kein Git-Repository, daher können die Worker des Leads nicht in eigenen Worktrees arbeiten.",
   "9e6ef2f9e38157a9": "Der Lead plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus. Modell, Basis-Checkout und Berechtigungen unten gelten für den Lead.",
   "4b155ec368397cd9": "Implementierung",
   "c88e416e195a76ea": "Recherche",
   "80eea8bf570080ab": "Prüfung",
-  "32f47ed89434ad8f": "Design",
-  "3f752012be31cd7d": "Keine verbundene Maschine mit diesem Projekt kann einen Teamlead-Lead starten. Wähle im Composer eine Maschine oder entferne die Teamlead-Rolle."
+  "32f47ed89434ad8f": "Design"
 }

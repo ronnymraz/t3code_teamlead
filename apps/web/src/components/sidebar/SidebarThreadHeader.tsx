@@ -156,10 +156,10 @@ export function SidebarThreadHeader({
         </SidebarHeaderIconButton>
         {onNewTeamlead ? (
           <SidebarHeaderIconButton
-            label={gt`New Teamlead`}
+            label={gt`New TeamLead`}
             tooltip={
               <span className="flex flex-col gap-0.5">
-                <span>{gt`New Teamlead`}</span>
+                <span>{gt`New TeamLead`}</span>
                 <span className="text-muted-foreground">
                   {gt`A lead that plans the work with you and runs tasks in worker threads`}
                 </span>

@@ -1371,7 +1371,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             [
               { id: "new-thread", label: gt`New thread` },
               ...(canStartTeamleadIn(projectFolderTargetRef(group), serverConfigs)
-                ? [{ id: "new-teamlead", label: gt`New Teamlead` }]
+                ? [{ id: "new-teamlead", label: gt`New TeamLead` }]
                 : []),
               { id: "copy-path", label: gt`Copy path` },
               ...(canPinProject(group)

@@ -75,7 +75,7 @@ export function loadBalancingSendWarning(
       title: resolve(msg("Choose a machine to continue")),
       description: resolve(
         msg(
-          "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role.",
+          "No connected machine with this project can start a TeamLead lead. Choose a machine in the composer, or remove the TeamLead role.",
         ),
       ),
     };

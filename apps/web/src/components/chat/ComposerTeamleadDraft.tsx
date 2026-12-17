@@ -6,18 +6,18 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 
 export function teamleadServerOutdatedCopy(environmentLabel: string, resolve: MessageResolver) {
   return {
-    title: resolve(msg("This server cannot start a Teamlead lead")),
+    title: resolve(msg("This server cannot start a TeamLead lead")),
     description: resolve(
-      msg`Update T3 Code on ${{ host: environmentLabel }} to send this as a lead, or remove the Teamlead role to send an ordinary thread.`,
+      msg`Update TeamLead on ${{ host: environmentLabel }} to send this as a lead, or remove the TeamLead role to send an ordinary thread.`,
     ),
   };
 }
 
 export function teamleadMultipleModelsCopy(resolve: MessageResolver) {
   return {
-    title: resolve(msg("A Teamlead lead uses one model")),
+    title: resolve(msg("A TeamLead lead uses one model")),
     description: resolve(
-      msg("Choose one model, or remove the Teamlead role to send to several models."),
+      msg("Choose one model, or remove the TeamLead role to send to several models."),
     ),
   };
 }
@@ -36,7 +36,7 @@ export function teamleadDraftBannerItem(
     id: "teamlead-draft",
     wrapDescription: true,
     icon: <UsersIcon />,
-    dismissLabel: resolve(msg("Remove the Teamlead role")),
+    dismissLabel: resolve(msg("Remove the TeamLead role")),
     onDismiss: input.onRemove,
   };
   if (!input.serverSupportsLeads) {
@@ -49,7 +49,7 @@ export function teamleadDraftBannerItem(
   return {
     ...shared,
     variant: input.isGitRepo === false ? "warning" : "info",
-    title: resolve(msg("Sends as a Teamlead lead")),
+    title: resolve(msg("Sends as a TeamLead lead")),
     description:
       input.isGitRepo === false
         ? resolve(

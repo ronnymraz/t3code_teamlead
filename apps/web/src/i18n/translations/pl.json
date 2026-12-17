@@ -3600,6 +3600,11 @@
   "d3136d981487784d": "Twoje DNS lub zapora sieciowa może blokować T3 Connect. Spróbuj innej sieci, na przykład innego Wi-Fi lub danych komórkowych.",
   "6fe2a1d2cdd2b639": "Może być przeciążony, uśpiony lub poza siecią.",
   "94bf1f38fc8b649e": [["host"], " nie potwierdził wiadomości w ciągu 60 sekund."],
+  "7f28fa8299c45464": [
+    "TeamLead na ",
+    ["host"],
+    " jest za stary, aby uruchomić lidera TeamLead. Zaktualizuj go, a potem wyślij ponownie."
+  ],
   "43f8b64a91308514": "Adres URL gita",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Wpisz pełną nazwę właściciel/repozytorium.",
@@ -7420,6 +7425,7 @@
   "a20baba0c6f9c47f": "Połącz środowisko",
   "5480cdeb9795f7a1": "Żadne połączone środowisko nie może dodać projektu",
   "abd95723403df0ca": ["Nowy wątek w ", ["project"]],
+  "7183112428c33f5f": ["Nowy TeamLead w ", ["project"]],
   "7ad1ff3a368cfe88": "Nowy wątek w...",
   "571ffaa4bc0b1432": "Nowy wątek bez projektu",
   "9a9813c9ac981d18": "Klasyfikuj zgłoszenie",
@@ -7507,6 +7513,18 @@
   "1fe6afb5ec4534b7": "Wymagana konfiguracja",
   "f94fbc833a41a38e": [
     "Nowy wątek w",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Nowy TeamLead w",
     " ",
     {
       "t": "span",
@@ -8646,6 +8664,7 @@
   "b80b9f86f2172c46": "Wszystkie projekty",
   "7f1ecb85ce32596b": "Nie udało się skopiować gałęzi",
   "373e4ba119612e4e": "Nie udało się skopiować identyfikatora wątku",
+  "bc55e31e196f921b": "Nowy TeamLead",
   "98fc8937fe327596": "Tytuł wątku nie może być pusty",
   "44d341907571bd4f": "Nie udało się zmienić nazwy wątku",
   "19180f7cff28da58": "Nie udało się dokończyć wątku",
@@ -10790,6 +10809,16 @@
     },
     " z promptem w kompozytorze, aby go odłożyć."
   ],
+  "a2345d1aa53ddfff": "Ten serwer nie może uruchomić lidera TeamLead",
+  "fb3e48a5c955756d": [
+    "Zaktualizuj TeamLead na ",
+    ["host"],
+    ", aby wysłać to jako lidera, albo usuń rolę TeamLead, aby wysłać zwykły wątek."
+  ],
+  "7d18952e25baf6e7": "Lider TeamLead używa jednego modelu",
+  "7751518068956320": "Wybierz jeden model albo usuń rolę TeamLead, aby wysłać do kilku modeli.",
+  "41854510d2fe5d50": "Usuń rolę TeamLead",
+  "b4267f7130196629": "Wysyłane jako lider TeamLead",
   "07937f191225f79b": [
     [
       "count",
@@ -12361,6 +12390,7 @@
   "4de003568e8815a2": "Sprawdzanie zasobów komputera",
   "f78afb774a96163b": "Sprawdzanie zasobów nadal trwa. Możesz wybrać komputer w kompozytorze.",
   "07d96b279f79c972": "Wybierz komputer, aby kontynuować",
+  "bae52c520cbaa318": "Żadna połączona maszyna z tym projektem nie może uruchomić leada TeamLead. Wybierz maszynę w edytorze lub usuń rolę TeamLead.",
   "bab76e798ed2c746": "Żaden komputer nie może odczytać wszystkich załączonych wątków. Wybierz komputer w kompozytorze albo usuń wątki.",
   "9c1ce0ddc95aba57": "Żaden kwalifikujący się komputer nie ma dostępnych zasobów. Wybierz komputer w kompozytorze, aby wymusić.",
   "82421569f3db4125": "Zatwierdzenie odrzucone. Twoja wiadomość zmieniła się, więc nie została wysłana.",
@@ -25483,41 +25513,11 @@
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "215ec8bfe5df602c": "Nadal trwa wstawianie instrukcji umiejętności do tej wiadomości.",
   "3f03e263cdc77407": "Wyślij ponownie, gdy pojawią się w wersji roboczej.",
-  "e7574b194b654c5a": [
-    "T3 Code na ",
-    ["host"],
-    " jest za stary, aby uruchomić lidera Teamlead. Zaktualizuj go, a potem wyślij ponownie."
-  ],
-  "e91df8be1c0a1995": ["Nowy Teamlead w ", ["project"]],
   "82de812bbe15b076": "Lider, który planuje z tobą pracę i wykonuje zadania w wątkach workerów",
-  "3d01d3317e1b220e": [
-    "Nowy Teamlead w",
-    " ",
-    {
-      "t": "span",
-      "i": 1,
-      "c": {
-        "i": 2,
-        "v": "v"
-      }
-    }
-  ],
-  "5e0af112eed4d37f": "Nowy Teamlead",
-  "0c77bc831cd8666e": "Ten serwer nie może uruchomić lidera Teamlead",
-  "1deae99788d7b85c": [
-    "Zaktualizuj T3 Code na ",
-    ["host"],
-    ", aby wysłać to jako lidera, albo usuń rolę Teamlead, aby wysłać zwykły wątek."
-  ],
-  "cb0277214c084e4d": "Lider Teamlead używa jednego modelu",
-  "b44b390a8085016f": "Wybierz jeden model albo usuń rolę Teamlead, aby wysłać do kilku modeli.",
-  "d1230ebd9f8d5b36": "Usuń rolę Teamlead",
-  "25ac09f15f100664": "Wysyłane jako lider Teamlead",
   "ebeab72a64e8fdf3": "Ten folder nie jest repozytorium Git, więc workery lidera nie mogą pracować w osobnych worktree.",
   "9e6ef2f9e38157a9": "Lider planuje z tobą pracę i wykonuje zadania w wątkach workerów. Model, bazowy checkout i uprawnienia poniżej dotyczą lidera.",
   "4b155ec368397cd9": "Implementacja",
   "c88e416e195a76ea": "Badania",
   "80eea8bf570080ab": "Przegląd",
-  "32f47ed89434ad8f": "Projektowanie",
-  "3f752012be31cd7d": "Żadna połączona maszyna z tym projektem nie może uruchomić leada Teamlead. Wybierz maszynę w edytorze lub usuń rolę Teamlead."
+  "32f47ed89434ad8f": "Projektowanie"
 }
