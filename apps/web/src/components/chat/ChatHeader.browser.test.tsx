@@ -24,13 +24,14 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 import { render } from "../../../test/render";
 import { ChatHeader } from "./ChatHeader";
 
-function header(title: string, isTeamleadLead = false) {
+function header(title: string, isTeamleadLead = false, onOpenTeam?: () => void) {
   return (
     <>
       <ChatHeader
         activeThreadEnvironmentId={EnvironmentId.make("environment")}
         activeThreadId={ThreadId.make("thread")}
         activeThreadTitle={title}
+        onOpenTeam={onOpenTeam}
         isTeamleadLead={isTeamleadLead}
         isServerThread
         activeProject={null}
@@ -94,6 +95,10 @@ it("shows the Teamlead label only on a lead thread", async () => {
     .toBeVisible();
   expect(screen.container.querySelector('[data-testid="teamlead-label"]')).toBeNull();
 
-  await screen.rerender(header("Plan the release", true));
+  const openTeam = vi.fn();
+  await screen.rerender(header("Plan the release", true, openTeam));
+  screen.getByRole("button", { name: "Open Teamlead" }).element().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(openTeam).toHaveBeenCalledOnce();
   await expect.element(screen.getByTestId("teamlead-label")).toHaveTextContent("Teamlead");
 });

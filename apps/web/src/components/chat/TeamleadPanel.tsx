@@ -235,7 +235,11 @@ function Target({ target }: { target: TeamleadLandingTarget }) {
       </Field>
       <Field label={gt`Repository`}>{repositoryId}</Field>
       <Field label={gt`Destination`}>{destinationRef}</Field>
-      <Field label={gt`Destination tip`}>{destinationTipSha}</Field>
+      {destinationTipSha === null ? (
+        <p className="font-medium text-info-foreground">{gt`Create this branch only if it does not exist.`}</p>
+      ) : (
+        <Field label={gt`Destination tip`}>{destinationTipSha}</Field>
+      )}
     </div>
   );
 }
@@ -267,15 +271,35 @@ function Landing({ row }: { row: Task }) {
       </strong>
       {check && (
         <>
-          <RelativeTime timestamp={check.checkedAt} />
+          <span className="ml-2 text-muted-foreground">
+            <RelativeTime timestamp={check.checkedAt} />
+          </span>
           <Target target={check.target} />
           {check.reason && <p>{check.reason}</p>}
         </>
       )}
+      {check &&
+        !revoke &&
+        (signoff === "blocked" || signoff === "stale") &&
+        row.accepted &&
+        row.result &&
+        sameLandingTarget({ ...check.target, result: row.result }, check.target) && (
+          <Command
+            action={{ _tag: "checkLanding", target: check.target }}
+          >{gt`Check target`}</Command>
+        )}
       {authorize && (
         <>
-          <p>{gt`This allows one attempt, even if it fails. No Git operation runs here.`}</p>
-          <Command primary action={authorize}>{gt`Authorize once`}</Command>
+          <p>
+            {authorize.target.destinationTipSha === null
+              ? gt`This allows one attempt, even if it fails. No Git operation runs here.`
+              : gt`Authorization does not run the Git operation.`}
+          </p>
+          <Command key={JSON.stringify(authorize.target)} primary action={authorize}>
+            {authorize.target.destinationTipSha === null
+              ? gt`Authorize once`
+              : gt`Authorize target`}
+          </Command>
         </>
       )}
       {revoke && (
@@ -379,6 +403,7 @@ function Decision() {
 function TeamTask({ row, id }: { row: Task; id: string }) {
   const gt = useGT();
   const { task, attempt, spec, review, accepted } = row;
+  const [expanded, setExpanded] = useState(false);
   const status = useAttemptStatus(attempt);
   const active =
     attempt &&
@@ -395,7 +420,7 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
         ? gt`Changes requested`
         : status;
   return (
-    <details id={id}>
+    <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
         {spec?.title ?? task.taskId}{" "}
         <span className={accepted ? "text-success-foreground" : "text-muted-foreground"}>
@@ -403,46 +428,48 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
           · {verdict}
         </span>
       </summary>
-      <div className="space-y-2 pb-3">
-        {spec && (
-          <>
-            <p dir="auto" className="whitespace-pre-wrap">
-              {spec.brief}
-            </p>
-            {spec.dependsOn.length > 0 && (
-              <Field label={gt`Depends on`}>{spec.dependsOn.join(", ")}</Field>
-            )}
-          </>
-        )}
-        {attempt && (
-          <>
-            <Attempt attempt={attempt} />
-            {attempt.questions
-              .filter(
-                (q) => q.status === "pending" && !q.blocking && q.ownership === "lead-answerable",
-              )
-              .map((q) => (
-                <ChildLink key={q.requestId} child={q.child} label={gt`Answer in thread`} />
-              ))}
-            {!accepted && (
-              <Command
-                action={{
-                  _tag: active ? "cancel" : "retry",
-                  attempt: {
-                    taskId: attempt.taskId,
-                    attemptId: attempt.attemptId,
-                    planVersion: attempt.planVersion,
-                  },
-                }}
-              >
-                {active ? gt`Cancel attempt` : gt`Retry`}
-              </Command>
-            )}
-            {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
-            <Landing row={row} />
-          </>
-        )}
-      </div>
+      {expanded && (
+        <div className="space-y-2 pb-3">
+          {spec && (
+            <>
+              <p dir="auto" className="whitespace-pre-wrap">
+                {spec.brief}
+              </p>
+              {spec.dependsOn.length > 0 && (
+                <Field label={gt`Depends on`}>{spec.dependsOn.join(", ")}</Field>
+              )}
+            </>
+          )}
+          {attempt && (
+            <>
+              <Attempt attempt={attempt} />
+              {attempt.questions
+                .filter(
+                  (q) => q.status === "pending" && !q.blocking && q.ownership === "lead-answerable",
+                )
+                .map((q) => (
+                  <ChildLink key={q.requestId} child={q.child} label={gt`Answer in thread`} />
+                ))}
+              {!accepted && (
+                <Command
+                  action={{
+                    _tag: active ? "cancel" : "retry",
+                    attempt: {
+                      taskId: attempt.taskId,
+                      attemptId: attempt.attemptId,
+                      planVersion: attempt.planVersion,
+                    },
+                  }}
+                >
+                  {active ? gt`Cancel attempt` : gt`Retry`}
+                </Command>
+              )}
+              {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
+            </>
+          )}
+          <Landing row={row} />
+        </div>
+      )}
     </details>
   );
 }
@@ -462,7 +489,8 @@ function Attention({ item, prefix }: { item: TeamleadAttention; prefix: string }
     permission: gt`Needs approval`,
     question: gt`Question`,
     setup: gt`Setup`,
-    failure: gt`Failed`,
+    failure:
+      "attempt" in item && item.attempt.status === "interrupted" ? gt`Interrupted` : gt`Failed`,
     review: gt`Review`,
     "changes-requested": gt`Changes requested`,
     accept: gt`Accept result`,
@@ -514,6 +542,13 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   if (change._tag === "landingCheck")
     return (
       <>
+        <strong>
+          {
+            { ready: gt`Ready for authorization`, blocked: gt`Blocked`, stale: gt`Target changed` }[
+              change.check.status
+            ]
+          }
+        </strong>
         <Target target={change.check.target} />
         {change.check.reason}
       </>
@@ -528,7 +563,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
     cancel: gt`Cancel attempt`,
     decide: gt`Decision`,
     checkLanding: gt`Check target`,
-    authorizeLanding: gt`Authorize once`,
+    authorizeLanding: gt`Authorize target`,
     revokeLanding: gt`Revoke authorization`,
     releaseQuestion: gt`Release to lead`,
     reserveQuestion: gt`Reserve for me`,

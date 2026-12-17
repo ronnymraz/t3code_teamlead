@@ -143,7 +143,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   await button("Open worker").click();
   expect(openChild).toHaveBeenCalledWith("child");
-  const authorize = button("Authorize once");
+  const authorize = button("Authorize target");
   await authorize.click();
   await expect.element(authorize).toBeDisabled();
   expect(calls[1]).toMatchObject({
@@ -161,9 +161,38 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(authorize).not.toBeInTheDocument();
   const revoke = button("Revoke authorization");
   await expect.element(revoke).toBeEnabled();
+  await revoke.click();
+  expect(calls[2]).toMatchObject({
+    scope,
+    expectedRevision: 3,
+    action: { _tag: "revokeLanding", target },
+  });
+  const firstPush = {
+    ...task.landingCheck!.target,
+    operation: "push" as const,
+    destinationTipSha: null,
+  };
+  publish(4, [{ ...task, landingCheck: { ...task.landingCheck!, target: firstPush } }]);
+  await expect
+    .element(screen.getByText("Create this branch only if it does not exist."))
+    .toBeVisible();
+  await button("Authorize once").click();
+  expect(calls[3]).toMatchObject({
+    scope,
+    expectedRevision: 4,
+    action: { _tag: "authorizeLanding", target: firstPush },
+  });
+  publish(5, [
+    {
+      ...task,
+      landingCheck: { ...task.landingCheck!, target: firstPush },
+      landingAuthorization: firstPush,
+    },
+  ]);
+  await expect.element(revoke).toBeEnabled();
   registry.set(readerAtom, null);
   await expect.element(revoke).toBeDisabled();
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(4);
   await screen.unmount();
   registry.dispose();
 });
