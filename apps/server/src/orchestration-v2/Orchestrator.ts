@@ -364,7 +364,7 @@ export class OrchestratorSubagentThreadReadOnlyError extends Schema.TaggedError<
 ) {
   override get message(): string {
     if (isReviewer(this.threadId))
-      return "Reviewers only accept their original assignment. Taking control pauses automatic review. Release control to resume it.";
+      return "Reviewers only accept their original assignment. A user can take control of a reviewer to pause its review, then release control to resume it.";
     return "This subagent is run by its provider and cannot take messages. Message the parent thread instead.";
   }
 }

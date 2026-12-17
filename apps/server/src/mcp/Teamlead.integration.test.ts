@@ -1344,7 +1344,7 @@ it.live.each([
                   dispatchMode: { type: "start_immediately" },
                 })
                 .pipe(Effect.flip);
-              assert.include(rejection.message, "Taking control pauses");
+              assert.include(rejection.message, "take control of a reviewer to pause its review");
             }
             for (const trigger of ["shutdown", "startup", "startup"] as const) {
               yield* recovery.reconcile(trigger);
