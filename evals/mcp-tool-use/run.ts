@@ -775,6 +775,12 @@ const NATIVE_SCHEMAS: Readonly<Record<string, Omit<ApiTool, "name">>> = {
   },
 };
 
+// Claude Code sends no schema for tools it only names. Web tools get their usual one, the
+// rest load open.
+const open = { type: "object", additionalProperties: true };
+const nativeSchema = (name: string) =>
+  NATIVE_SCHEMAS[name] ?? { description: name, input_schema: open };
+
 /** Rebuilds the parts of a captured request that every case shares. */
 export const buildBase = (
   template: typeof MessagesRequest.Type,
@@ -851,11 +857,6 @@ export const buildBase = (
   );
   // gitStatus names a real repo state. Each case gets one built from its fake world instead.
   const gitStatusAt = reminders.findIndex((value) => value.includes("# gitStatus"));
-  // Claude Code sends no schema for tools it only names. Web tools get their usual one, the
-  // rest load open.
-  const open = { type: "object", additionalProperties: true };
-  const nativeSchema = (name: string) =>
-    NATIVE_SCHEMAS[name] ?? { description: name, input_schema: open };
   return {
     model,
     system: system.map(text),
@@ -1272,8 +1273,9 @@ const gitStatus = ({ setup }: McpToolUseCase) => {
 };
 
 const findTool = (base: Base, bare: string) =>
-  [...base.nativeTools, ...base.deferred].find((tool) => normalizeToolName(tool.name) === bare) ??
-  (base.codex ? { name: bare } : undefined);
+  [...base.nativeTools, ...base.deferred].find(
+    (tool) => tool.name === bare || normalizeToolName(tool.name) === bare,
+  ) ?? (base.codex ? { name: bare } : undefined);
 
 /** Adds deferred schemas to `tools` and returns the ToolSearch result Claude Code sends. */
 const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTool>): Block => {
@@ -1320,7 +1322,12 @@ export const buildMessages = (sample: Sample) => {
   let nextId = 0;
   for (const turn of priorTurns) {
     const calls = (turn.toolCalls ?? []).map((call) => {
-      const tool = findTool(base, call.tool);
+      // A prior turn can come from an external MCP server absent from the trimmed capture.
+      const tool =
+        findTool(base, call.tool) ??
+        (call.tool.startsWith("mcp__") && !isT3Name(call.tool)
+          ? { name: call.tool, ...nativeSchema(call.tool) }
+          : undefined);
       if (tool === undefined) throw new Error(`${testCase.id}: unknown prior tool ${call.tool}.`);
       const builder = isDeviceTool(call.tool)
         ? "withDevices"
