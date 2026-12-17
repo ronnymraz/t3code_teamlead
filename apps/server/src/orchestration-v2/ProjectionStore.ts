@@ -716,10 +716,14 @@ export interface OlderSettledThreadsListing {
 function teamleadControl(
   halted: boolean,
   controlled: ReadonlySet<NodeId>,
+  current: ReadonlySet<NodeId>,
   reserved: ReadonlySet<MessageId>,
   workerId?: NodeId,
+  recorded = false,
 ) {
   const heldWorker = workerId !== undefined && controlled.has(workerId);
+  // A retried or replanned attempt keeps its child thread, but none of its agent work may start again.
+  const retired = recorded && workerId !== undefined && !current.has(workerId);
   const holds = (
     messageId: MessageId,
     message: Pick<
@@ -728,14 +732,14 @@ function teamleadControl(
     >,
   ) => {
     if (message.createdBy === "user" && !message.scheduledTaskId) return false;
-    if (halted || heldWorker || reserved.has(messageId)) return true;
+    if (halted || heldWorker || retired || reserved.has(messageId)) return true;
     const source = message.notification?.source;
     const tasks =
       message.delegatedCompletion?.taskIds ??
       (source?.kind === "delegated_task" ? source.taskIds : []);
     return tasks.some((id) => controlled.has(id));
   };
-  return { halted, controlled, heldWorker, holds };
+  return { halted, controlled, heldWorker, retired, holds };
 }
 
 export interface ProjectionStoreV2Shape {
@@ -8797,11 +8801,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getTeamleadControl: ProjectionStoreV2Shape["getTeamleadControl"] = (leadId, workerId) =>
       sql<{
         halted: number;
-        user_controlled: number;
-        delegation_id: NodeId;
+        user_controlled: number | null;
+        delegation_id: NodeId | null;
         reserved: string | null;
+        recorded: number;
       }>`
-        SELECT s.halted, a.user_controlled, a.delegation_id, json_extract(q.value,'$.requestId') AS reserved
+        SELECT s.halted, a.user_controlled, a.delegation_id, json_extract(q.value,'$.requestId') AS reserved,
+          EXISTS (SELECT 1 FROM teamlead_attempts r WHERE r.environment_id=s.environment_id
+            AND r.lead_id=s.lead_id AND r.delegation_id=${workerId ?? null}) AS recorded
         FROM teamlead_sessions s
         LEFT JOIN teamlead_attempts a ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
           AND s.plan_version=a.plan_version AND a.is_current=1
@@ -8809,17 +8816,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND json_extract(q.value,'$.status')='pending'
         WHERE s.lead_id=${leadId}
         UNION ALL
-        SELECT s.halted, 1, json_extract(t.value, '$.reviewGate.reviewer.delegationId'), NULL
+        SELECT s.halted,
+          a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user',
+          json_extract(t.value, '$.reviewGate.reviewer.delegationId'), NULL, 0
         FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
         JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
           AND a.plan_version=s.plan_version AND a.is_current=1
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
-        WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL
-          AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`.pipe(
+        WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL`.pipe(
         Effect.map((rows) =>
           teamleadControl(
             rows.some((row) => row.halted === 1),
-            new Set(rows.flatMap((row) => (row.user_controlled ? [row.delegation_id] : []))),
+            new Set(
+              rows.flatMap((row) =>
+                row.user_controlled && row.delegation_id ? [row.delegation_id] : [],
+              ),
+            ),
+            new Set(rows.flatMap((row) => (row.delegation_id ? [row.delegation_id] : []))),
             new Set(
               rows.flatMap((row) =>
                 row.reserved
@@ -8828,6 +8841,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ),
             ),
             workerId,
+            rows.some((row) => row.recorded === 1),
           ),
         ),
         Effect.mapError(controlReadError(leadId)),

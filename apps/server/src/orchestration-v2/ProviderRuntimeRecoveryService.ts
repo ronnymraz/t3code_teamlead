@@ -550,8 +550,9 @@ export const make = Effect.gen(function* () {
                   }),
               ),
             );
-          if (control.halted || control.heldWorker) {
-            // Preserve the original assignment without issuing a start until release.
+          const message = queuedMessages.find((candidate) => candidate.id === run.userMessageId);
+          if (control.holds(run.userMessageId, message ?? { createdBy: "agent" })) {
+            // The held prompt keeps its run, unsent, until release decides it.
             resentRuns.push({ ...restart, status: "queued", queuePosition: 1 });
             continue;
           }
