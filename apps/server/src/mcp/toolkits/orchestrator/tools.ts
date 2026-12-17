@@ -2,9 +2,7 @@ import * as TeamleadExecution from "../../../orchestration-v2/TeamleadExecution.
 import {
   TeamleadTaskId,
   TeamleadSession,
-  TeamleadReview,
-  TeamleadDecision,
-  TeamleadResultRef,
+  TeamleadLeadAction,
   TeamleadLandingTarget,
   TeamleadPlan,
   TeamleadCommand,
@@ -103,7 +101,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const TeamleadProposeTool = Tool.make("teamlead_propose", {
   description:
-    "TeamLead only. Submit a local plan for human Approve and start. For independent review include reviewer {providerInstanceId, model, autoAccept} on the implementation task. Codex work requires a local Claude Agent instance with claude-opus-5-5. Claude work requires local Codex with gpt-6.3-astra. The user confirms reviewers at start. Only the user can attach a reviewer to an existing result. Never use dependsOn for review. No worker starts here. Use the environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
+    "TeamLead only. Submit an objective, limits and tasks for the user's Approve and start. Nothing starts here. On a running team work continues while approval waits. Keep every taskId and leave active, accepted and unreviewed tasks unchanged. limits.workers and limits.reviewers list allowed local {providerInstanceId, model} pairs. maxTasks includes cancelled tasks. correctionCycles (default 1) bounds lead retries per task separately for failures and rejections. requireReview requires a reviewer on every implementation. reviewIndependence sets the minimum. Use cross-provider (default, different driver), same-provider (same driver, different model, only for one provider or on request) or same-model (only by explicit user choice). autoAccept (default true) accepts after reviewer approval. Match reviewer.autoAccept to it. Never use dependsOn for review. Use environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only for an identical retry.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -120,7 +118,7 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
 
 const TeamleadStatusTool = Tool.make("teamlead_status", {
   description:
-    "Lead only. Read your current revision, attempts, questions, review and acceptance. Null before proposal.",
+    "Lead only. Read revision, attempts, questions, verdict independence, acceptance, failureCount and rejectionCount per task. Check halted and each attempt's control before acting. Only the user can resume the team or release a worker under user control. Null before proposal.",
   parameters: Schema.Struct({ taskId: Schema.optionalKey(TeamleadTaskId) }),
   success: Schema.NullOr(TeamleadSession),
   failure: OrchestratorMcpFailure,
@@ -147,16 +145,11 @@ const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
 
 const TeamleadActionTool = Tool.make("teamlead_action", {
   description:
-    "Lead only. Read teamlead_status first. Record decisions with decide. Never approve or supply reviewerDelegationId. Only for settled results without a reviewGate, use review with pending or changes-requested, or accept an already approved exact result. Only the user can assign or revoke reviewers. The server records assigned verdicts. Acceptance can start dependencies on the approved base. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
+    "Lead only. Read teamlead_status first. If halted, wait for the user to resume (“Resume the team first.”). For control=user wait for the user to release the worker (“Release worker control first.”). decide records a decision and rationale. Within approved limits, revise tasks with edits (add, update unstarted, failed or rejected tasks, cancel, restore, reorder with before). retry a failed, interrupted, cancelled or rejected attempt with optional notes. Rejections continue from the rejected commit with findings. The previous worker stops after launch. Failures and rejections each allow correctionCycles lead retries per task. cancel stops an active attempt. attachReviewer adds an allowed reviewer to a settled result without a gate. Without limits only decide, review, accept and checkLanding are allowed. Never approve or supply reviewerDelegationId. For settled results without reviewGate use review pending or changes-requested with a summary, or accept the exact result the user approved. Acceptance can start dependents. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
-    action: Schema.Union([
-      Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
-      Schema.TaggedStruct("review", { review: TeamleadReview }),
-      Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
-      Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
-    ]),
+    action: TeamleadLeadAction,
   }),
   success: TeamleadReceipt,
   failure: OrchestratorMcpFailure,
@@ -198,7 +191,7 @@ const TaskStatusTool = Tool.make("task_status", {
 
 const TaskCancelTool = Tool.make("task_cancel", {
   description:
-    "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result.",
+    "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result. Only the user can cancel a supervised worker here. Leads must use teamlead_action within approved limits.",
   parameters: OrchestratorMcpTaskCancelInput,
   success: OrchestratorMcpTaskCancelResult,
   failure: OrchestratorMcpFailure,
@@ -393,7 +386,7 @@ const ThreadWaitTool = Tool.make("t3_thread_wait", {
 
 const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   description:
-    "Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`.",
+    "Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. Only the user can interrupt a supervised worker. For an ordinary delegate, use `task_cancel`.",
   parameters: OrchestratorMcpThreadInterruptInput,
   success: OrchestratorMcpThreadInterruptResult,
   failure: OrchestratorMcpFailure,

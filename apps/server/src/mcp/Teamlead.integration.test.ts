@@ -1178,7 +1178,7 @@ it.live.each([
           const attach = Effect.fn("Story.attachReviewer")(function* (
             providerInstanceId: ProviderInstanceId,
           ) {
-            return yield* humanAction({
+            const command = {
               ...approval,
               commandId: CommandId.make("attach-" + providerInstanceId),
               expectedRevision: (yield* session).revision,
@@ -1191,7 +1191,25 @@ it.live.each([
                   autoAccept: true,
                 },
               },
-            });
+            } as const;
+            if (scenario === "review correction") {
+              const response = yield* server
+                .callTool({
+                  name: "teamlead_action",
+                  arguments: {
+                    commandId: command.commandId,
+                    expectedRevision: command.expectedRevision,
+                    action: command.action,
+                  },
+                })
+                .pipe(
+                  Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                  Effect.provideService(McpSchema.McpServerClient, mcpClient),
+                );
+              assert.isNotTrue(response.isError, JSON.stringify(response));
+              return;
+            }
+            yield* humanAction(command);
           });
           if (scenario === "cross-provider") {
             for (const id of [same.instanceId, alias.instanceId]) {

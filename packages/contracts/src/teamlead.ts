@@ -436,27 +436,31 @@ export type TeamleadSession = typeof TeamleadSession.Type;
 
 const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
 const revise = Schema.TaggedStruct("revise", { edits });
-const sharedActions = [
-  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
-  Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
+const leadActions = [
   Schema.TaggedStruct("attachReviewer", {
     result: TeamleadResultRef,
     policy: TeamleadReviewerPolicy,
   }),
+  Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef, notes }),
+  Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("review", { review: TeamleadReview }),
+  Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+  Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
+  Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
+] as const;
+export const TeamleadLeadAction = Schema.Union([revise, ...leadActions]);
+const sharedActions = [
+  ...leadActions,
+  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
   Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
   Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("takeControl", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("releaseControl", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("halt", { planVersion: PositiveInt }),
   Schema.TaggedStruct("resume", { planVersion: PositiveInt }),
-  Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef, notes }),
-  Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("reserveQuestion", questionTarget),
   Schema.TaggedStruct("releaseQuestion", questionTarget),
-  Schema.TaggedStruct("review", { review: TeamleadReview }),
-  Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
-  Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
-  Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
 ] as const;
