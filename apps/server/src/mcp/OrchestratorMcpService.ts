@@ -3029,8 +3029,7 @@ const make = Effect.gen(function* () {
       for (const pair of limits.reviewers)
         if (!teamleadModelAllowed(oldReviewers, pair)) yield* resolve(pair, true);
       for (const pair of limits.workers) {
-        if (teamleadModelAllowed(oldWorkers, pair)) continue;
-        yield* resolve(pair, false);
+        if (!teamleadModelAllowed(oldWorkers, pair)) yield* resolve(pair, false);
         if (
           limits.requireReview &&
           !limits.reviewers.some((reviewer) => independent(pair, reviewer))
@@ -3042,16 +3041,14 @@ const make = Effect.gen(function* () {
     for (const spec of plan.tasks) {
       // Keep historical pairs in the approval even when the provider is no longer installed.
       const old = previous.get(spec.taskId);
-      if (
+      const historical =
         old &&
         ((spec.cancelled && Equal.equals({ ...old, cancelled: true }, spec)) ||
-          (prior?.started.has(spec.taskId) && Equal.equals(old, spec)))
-      )
-        continue;
+          (prior?.started.has(spec.taskId) && Equal.equals(old, spec)));
       const { worker, reviewer } = spec;
-      yield* resolve(worker, false);
+      if (!historical) yield* resolve(worker, false);
       if (review !== "admit" || !reviewer) continue;
-      yield* resolve(reviewer, true);
+      if (!historical) yield* resolve(reviewer, true);
       if (!independent(worker, reviewer)) return yield* unsuitable();
     }
   });

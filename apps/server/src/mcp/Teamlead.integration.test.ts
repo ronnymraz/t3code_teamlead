@@ -527,10 +527,40 @@ it.live.each([
           version: 2,
           limits: { ...allowed.limits, workers: [pair, limits.reviewers[0]] },
         });
+        const priorPairs = decodePlan({
+          ...allowed,
+          limits: { ...noIndependentReviewer.limits, reviewers: [...limits.reviewers, pair] },
+        });
+        yield* service.workers.validate(owner, priorPairs, "admit");
+        for (const previous of [allowed, priorPairs]) {
+          const error = yield* service.workers
+            .validate(owner, noIndependentReviewer, "admit", {
+              plan: previous,
+              started: new Set([allowed.tasks[0]!.taskId]),
+            })
+            .pipe(Effect.flip);
+          assert.include(error.message, "independence");
+        }
+        const sameDriver = { providerInstanceId: same.instanceId, model: same.model };
+        const sameDriverPlan = decodePlan({
+          ...plan,
+          limits: {
+            ...limits,
+            reviewers: [sameDriver, ...limits.reviewers],
+            reviewIndependence: "same-provider",
+          },
+          tasks: [{ ...plan.tasks[0]!, reviewer: { ...sameDriver, autoAccept: true } }],
+        });
+        yield* service.workers.validate(owner, sameDriverPlan, "admit");
+        const stricterPlan = decodePlan({
+          ...sameDriverPlan,
+          version: 2,
+          limits: { ...sameDriverPlan.limits, reviewIndependence: "cross-provider" },
+        });
         yield* service.workers
-          .validate(owner, noIndependentReviewer, "admit", {
-            plan: allowed,
-            started: new Set([allowed.tasks[0]!.taskId]),
+          .validate(owner, stricterPlan, "admit", {
+            plan: sameDriverPlan,
+            started: new Set([plan.tasks[0]!.taskId]),
           })
           .pipe(Effect.flip);
         const gone = planAt(expectedBaseSha, ProviderInstanceId.make("removed-instance"));
