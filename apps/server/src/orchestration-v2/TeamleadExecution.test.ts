@@ -956,10 +956,14 @@ it.effect(
       const preparing = yield* Deferred.make<TeamleadAttempt>();
       const ready = yield* Deferred.make<void>();
       const launches: string[] = [];
+      const resumed: ThreadId[] = [];
       let interrupted = false;
       const workers = Execution.WorkerRuntime.of({
         environmentId: scope.environmentId,
-        resumeQueue: () => Effect.void,
+        resumeQueue: (id) =>
+          Effect.sync(() => {
+            resumed.push(id);
+          }),
         validate: () => Effect.void,
         reconcile: (owner, _, task, attempt, canLaunch) =>
           Effect.gen(function* () {
@@ -1062,10 +1066,12 @@ it.effect(
         assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
         yield* execution.command(resume, human);
         assert.isTrue((yield* read).halted);
+        resumed.length = 0;
         yield* execution.command(
           control((yield* read).revision, { _tag: "resume", planVersion: 1 }),
           human,
         );
+        assert.include(resumed, first.child!.threadId);
         yield* execution.recover;
         assert.deepEqual(launches, ["other:first", "lead:first", "lead:other"]);
         assert.isNull((yield* read).tasks[1]?.currentAttempt);

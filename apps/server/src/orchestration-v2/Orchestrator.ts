@@ -9404,6 +9404,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         steerFollowUpSource?.status === "cancelled" ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
+          !(held && command.restartContinuationOfRunId !== undefined) &&
           !wakeSkipsHold &&
           queuedRunStop?.skipsHeldQueue !== true)
           ? { queueHeld: true }
@@ -11264,7 +11265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRun === undefined ||
         !(
           // A restart interrupts the lead, but its approved reservations survive. Stop still wins below.
-          (reserved && (parentRun.status === "completed" || parentRun.status === "interrupted")) ||
+          (reserved && ["completed", "interrupted", "cancelled"].includes(parentRun.status)) ||
           isActiveRun(parentRun) ||
           (yield* backgroundSubagentOutlivesRun(parentRun))
         )

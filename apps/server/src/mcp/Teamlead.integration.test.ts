@@ -23,6 +23,7 @@ import * as Deferred from "effect/Deferred";
 import * as QuestionReactor from "../orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as TeamleadRpc from "../orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionWorker.ts";
+import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
 import { ProviderRuntimeRecoveryService } from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
@@ -81,6 +82,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { makeProviderSession } from "../../testkit/PersistenceFixtures.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
@@ -97,10 +99,19 @@ it.live.each([
   "review admission",
   "review restart",
   "review control",
+  "worker restart",
+  "halt restart",
+  "takeover resend",
+  "restart disabled",
   "landing",
 ] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
+    const restarting =
+      scenario === "worker restart" ||
+      scenario === "halt restart" ||
+      scenario === "takeover resend" ||
+      scenario === "restart disabled";
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
@@ -138,6 +149,7 @@ it.live.each([
       Layer.provideMerge(
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
+          settings: { continueThreadsAfterServerUpdate: scenario !== "restart disabled" },
           adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
             [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
               ({ instanceId, driver }) => ({
@@ -234,7 +246,7 @@ it.live.each([
           scenario === "implementation"
             ? "Implement the approved change."
             : `Review branch reviewed at ${proposed}.`,
-        role: scenario === "implementation" || gated ? "implementation" : "review",
+        role: scenario === "implementation" || gated || restarting ? "implementation" : "review",
         mode: "async",
         isolation: "worktree",
         clientRequestId: "worker-1",
@@ -640,7 +652,7 @@ it.live.each([
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
-      if (!gated && scenario !== "dependencies" && scenario !== "landing")
+      if (!gated && !restarting && scenario !== "dependencies" && scenario !== "landing")
         yield* run("commit", "--allow-empty", "-m", "after acceptance");
       assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
       const retry = yield* readAttempt(0);
@@ -685,14 +697,188 @@ it.live.each([
         child.thread.branch,
       );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
+      const first = child.runs[0]!;
+      const events = yield* EventSinkV2;
+      const recovery = yield* ProviderRuntimeRecoveryService;
+      const startTurn = Effect.fn("Story.startTurn")(function* (run: typeof first) {
+        yield* events.write({
+          events: [
+            {
+              type: "run.updated",
+              id: EventId.make("running-" + run.id),
+              threadId: run.threadId,
+              runId: run.id,
+              occurredAt: run.requestedAt,
+              payload: { ...run, status: "running", startedAt: run.requestedAt },
+            },
+            {
+              type: "provider-turn.updated",
+              id: EventId.make("cut-" + run.id),
+              threadId: run.threadId,
+              occurredAt: run.requestedAt,
+              payload: {
+                id: ProviderTurnId.make("cut-" + run.id),
+                providerThreadId: run.providerThreadId!,
+                nodeId: run.rootNodeId!,
+                runAttemptId: run.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: run.requestedAt,
+                completedAt: null,
+                model: run.modelSelection.model,
+              },
+            },
+          ],
+        });
+      });
+      if (restarting) {
+        const held = scenario === "halt restart";
+        const resend = scenario === "takeover resend";
+        const attempt = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
+        const control = Effect.fn("Story.controlRestart")(function* (
+          action: TeamleadCommand["action"],
+        ) {
+          return yield* rpc("administrative-bootstrap")({
+            scope: owner,
+            expectedRevision: (yield* store.getSession(owner))!.revision,
+            commandId: CommandId.make(action._tag),
+            action,
+          });
+        });
+        if (held) yield* control({ _tag: "halt", planVersion: 1 });
+        if (resend) yield* control({ _tag: "takeControl", attempt });
+        const lead = yield* orchestrator.getThreadProjection(threadId);
+        const sources = resend ? [lead] : [lead, child];
+        for (const source of sources) {
+          const run = source.runs[0]!;
+          const sessionId = ProviderSessionId.make("session-" + run.id);
+          yield* events.write({
+            events: [
+              {
+                type: "provider-session.attached",
+                threadId: run.threadId,
+                id: EventId.make("session-" + run.id),
+                occurredAt: run.requestedAt,
+                payload: makeProviderSession(sessionId, run.requestedAt, {
+                  driver,
+                  providerInstanceId: instanceId,
+                  cwd: source.thread.worktreePath ?? workspaceRoot,
+                  model,
+                }),
+              },
+              {
+                type: "provider-thread.updated",
+                threadId: run.threadId,
+                id: EventId.make("native-" + run.id),
+                occurredAt: run.requestedAt,
+                payload: {
+                  ...source.providerThreads[0]!,
+                  providerSessionId: sessionId,
+                  nativeThreadRef: { driver, nativeId: "native-" + run.id, strength: "strong" },
+                  status: "active",
+                },
+              },
+            ],
+          });
+          yield* startTurn(run);
+        }
+        if (held) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("later"),
+            threadId: childThreadId,
+            messageId: MessageId.make("later"),
+            text: "Follow up later",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "queue_after_active" },
+          });
+          yield* recovery.prepareForShutdown;
+          yield* recovery.reconcile("shutdown");
+        }
+        yield* recovery.reconcile("startup");
+        if (scenario === "worker restart") yield* recovery.reconcile("startup");
+        yield* execution.recover;
+        const sql = yield* SqlClient.SqlClient;
+        const starts = sql`SELECT 1 FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${childThreadId} AND effect_type = 'provider-turn.start'
+          AND status IN ('pending', 'running')`;
+        if (scenario === "restart disabled") {
+          assert.isEmpty(
+            yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_type='provider-runtime.continue'`,
+          );
+          assert.equal((yield* readAttempt(0)).status, "interrupted");
+          yield* control({ _tag: "retry", attempt });
+          assert.notEqual((yield* readAttempt(0)).attemptId, worker.attemptId);
+          return;
+        }
+        if (resend) {
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]?.status,
+            "queued",
+          );
+          assert.isEmpty(yield* starts);
+        }
+        yield* service.workers.validate(owner, plan, "admit");
+        for (const source of sources) {
+          const run = source.runs[0]!;
+          assert.lengthOf(
+            yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
+            WHERE effect_id = ${"effect:restart-continuation:" + run.id} AND status='pending'`,
+            1,
+          );
+          const dispatch = continueRestartedRun({ threadId: run.threadId, sourceRunId: run.id });
+          yield* dispatch;
+          yield* dispatch;
+          const projection = yield* orchestrator.getThreadProjection(run.threadId);
+          const continuations = projection.runs.filter(
+            (r) => r.restartContinuationOfRunId === run.id,
+          );
+          assert.lengthOf(continuations, 1);
+          assert.equal(continuations[0]?.status, held ? "queued" : "starting");
+          assert.equal(continuations[0]?.providerThreadId, run.providerThreadId);
+          if (run.threadId === childThreadId)
+            assert.equal(continuations[0]?.delegatedTaskId, worker.delegationId);
+        }
+        if (held || resend) {
+          yield* recovery.reconcile("startup");
+          yield* orchestrator.recoverDelegatedTasks;
+          yield* execution.recover;
+          yield* orchestrator.resumeQueuedRuns;
+          assert.isEmpty(yield* starts);
+          const release = resend
+            ? control({ _tag: "releaseControl", attempt })
+            : control({ _tag: "resume", planVersion: 1 });
+          yield* release;
+          if (held)
+            assert.equal(
+              (yield* orchestrator.getThreadProjection(threadId)).runs[1]?.status,
+              "starting",
+            );
+        }
+        const after = yield* orchestrator.getThreadProjection(childThreadId);
+        assert.equal(after.thread.worktreePath, cwd);
+        if (held) assert.isTrue(after.runs.find((r) => r.userMessageId === "later")?.queueHeld);
+        assert.lengthOf(after.runs, resend ? 1 : held ? 3 : 2);
+        const started = after.runs.filter((r) => r.status === "starting");
+        assert.lengthOf(started, 1);
+        if (resend) assert.equal(started[0]?.id, first.id);
+        else assert.equal(started[0]?.restartContinuationOfRunId, first.id);
+        assert.equal(after.runs[0]?.activeAttemptId, first.activeAttemptId);
+        yield* execution.recover;
+        assert.equal((yield* readAttempt(0)).attemptId, worker.attemptId);
+        assert.equal((yield* readAttempt(0)).status, "starting");
+        assert.lengthOf(yield* starts, 1);
+        return;
+      }
       if (gated || scenario === "dependencies" || scenario === "landing") {
-        const first = child.runs[0]!;
         if (scenario === "review large diff") {
           yield* fs.writeFileString(cwd + "/large.txt", "changed line\n".repeat(10000));
           yield* run("-C", cwd, "add", "large.txt");
         }
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
-        const events = yield* EventSinkV2;
         yield* events.write({
           events: [
             {
@@ -798,39 +984,6 @@ it.live.each([
               },
             });
           });
-          const recovery = yield* ProviderRuntimeRecoveryService;
-          const startTurn = Effect.fn("Story.startTurn")(function* (run: typeof first) {
-            yield* events.write({
-              events: [
-                {
-                  type: "run.updated",
-                  id: EventId.make("running-" + run.id),
-                  threadId: run.threadId,
-                  runId: run.id,
-                  occurredAt: run.requestedAt,
-                  payload: { ...run, status: "running", startedAt: run.requestedAt },
-                },
-                {
-                  type: "provider-turn.updated",
-                  id: EventId.make("cut-" + run.id),
-                  threadId: run.threadId,
-                  occurredAt: run.requestedAt,
-                  payload: {
-                    id: ProviderTurnId.make("cut-" + run.id),
-                    providerThreadId: run.providerThreadId!,
-                    nodeId: run.rootNodeId!,
-                    runAttemptId: run.activeAttemptId,
-                    nativeTurnRef: null,
-                    ordinal: 1,
-                    status: "running",
-                    startedAt: run.requestedAt,
-                    completedAt: null,
-                    model: run.modelSelection.model,
-                  },
-                },
-              ],
-            });
-          });
           if (scenario === "cross-provider") {
             for (const id of [same.instanceId, alias.instanceId]) {
               yield* attach(id).pipe(Effect.flip);
@@ -855,6 +1008,7 @@ it.live.each([
             assert.lengthOf(lead.subagents, 1);
             assert.equal(lead.runs[0]?.status, "interrupted");
             yield* control({ _tag: "resume", planVersion: 1 });
+            yield* service.workers.validate(owner, plan, "admit");
           }
           const attached = (yield* session).tasks[0]!;
           assert.deepEqual(attached.currentAttempt, finished.currentAttempt);

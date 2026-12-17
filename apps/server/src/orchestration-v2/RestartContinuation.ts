@@ -1,5 +1,4 @@
 import { isReviewer } from "./TeamleadReviewer.ts";
-import { isReservedChild } from "./TeamleadExecution.ts";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -55,9 +54,7 @@ function restartContinuationBlockReason(
   mode: "resend" | "continue" = "continue",
 ) {
   const { thread } = projection;
-  if (isReviewer(thread.id)) {
-    if (mode === "continue") return "reviewer";
-  } else if (isReservedChild(thread.id) || thread.teamleadRole === "lead") return "teamlead";
+  if (mode === "continue" && isReviewer(thread.id)) return "reviewer";
   if (thread.archivedAt !== null) return "archived";
   if (thread.deletedAt !== null) return "deleted";
   if (thread.settledOverride === "settled") return "settled";

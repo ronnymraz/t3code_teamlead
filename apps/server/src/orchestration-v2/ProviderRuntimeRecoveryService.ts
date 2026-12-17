@@ -1,5 +1,5 @@
 import { isReviewer } from "./TeamleadReviewer.ts";
-import { isReservedChild } from "./TeamleadExecution.ts";
+import { isReservedChild, teamleadControlTarget } from "./TeamleadExecution.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -454,18 +454,21 @@ export const make = Effect.gen(function* () {
         retryableMessageIds.has(run.userMessageId),
       );
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
-      const unattendedRuns = continueAfterRestart
-        ? unstartedRuns.filter((run) =>
-            queuedMessages.some(
-              (message) =>
-                message.id === run.userMessageId &&
-                !retryableMessageIds.has(message.id) &&
-                message.notification === undefined &&
-                message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
-            ),
-          )
-        : [];
+      const unattended = new Set(
+        continueAfterRestart
+          ? queuedMessages
+              .filter(
+                (message) =>
+                  !retryableMessageIds.has(message.id) &&
+                  message.notification === undefined &&
+                  message.delegatedCompletion === undefined &&
+                  (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+              )
+              .map((message) => message.id)
+          : [],
+      );
+      const unattendedRuns = unstartedRuns.filter((run) => unattended.has(run.userMessageId));
+      const target = teamleadControlTarget(projection.thread);
       // A reviewer cannot take a follow-up message. Resend its original read-only
       // assignment on the same run, through the bounded outbox path below.
       const reviewer = isReviewer(projection.thread.id);
@@ -519,20 +522,21 @@ export const make = Effect.gen(function* () {
         }
         const restart =
           run.status === "running" ? { ...run, status: "starting" as const, startedAt: null } : run;
-        const { lineage, forkedFrom } = projection.thread;
-        if (reviewer && lineage.parentThreadId && forkedFrom?.type === "node") {
-          const control = yield* projections.getTeamleadControl(lineage.parentThreadId).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          );
-          if (control.halted || control.controlled.has(forkedFrom.nodeId)) {
-            // Preserve the original read-only assignment without issuing a start until release.
+        if (target) {
+          const control = yield* projections
+            .getTeamleadControl(target.leadId, target.workerId)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            );
+          if (control.halted || control.heldWorker) {
+            // Preserve the original assignment without issuing a start until release.
             resentRuns.push({ ...restart, status: "queued", queuePosition: 1 });
             continue;
           }
@@ -657,6 +661,9 @@ export const make = Effect.gen(function* () {
             run.ordinal === 1 &&
             run.workspacePreparation?.type === "worktree" &&
             run.workspacePreparation.verifyBaseCommit) ||
+            (target &&
+              (run.restartContinuationOfRunId !== undefined ||
+                unattended.has(run.userMessageId))) ||
             leadWakes.has(run.userMessageId))
         )
           continue;
@@ -762,14 +769,20 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const interruptedStatus =
-        isReservedChild(projection.thread.id) || projection.thread.teamleadRole === "lead"
-          ? "interrupted"
-          : "cancelled";
+      const continuationSource =
+        continueAfterRestart && (trigger === "startup" || target !== undefined)
+          ? restartContinuationRun(
+              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
+              now,
+            )
+          : undefined;
       const cutReviews = reviewer ? resentRuns : [];
       for (const run of [...runs, ...cutReviews]) {
         const resending = cutReviews.includes(run);
-        const lostStatus = resending ? "cancelled" : interruptedStatus;
+        // The ordinary continuation path expects a cancelled source and provider turn.
+        // Without a continuation, keep TeamLead's interruption visible for manual retry.
+        const lostStatus =
+          target && !resending && continuationSource?.id !== run.id ? "interrupted" : "cancelled";
         if (!resending)
           events.push({
             id: yield* allocateEventId(),
@@ -1088,13 +1101,7 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
-        continueAfterRestart && trigger === "startup"
-          ? restartContinuationRun(
-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
-              now,
-            )
-          : undefined;
+      const continuationRun = trigger === "startup" ? continuationSource : undefined;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (

@@ -905,7 +905,7 @@ const make = Effect.gen(function* () {
             const reviewer =
               task.reviewGate?.status === "running" ? task.reviewGate.reviewer : undefined;
             for (const attempt of [task.currentAttempt, reviewer]) {
-              if (attempt?.child && active(attempt) && attempt.control !== "user")
+              if (attempt?.child && attempt.control !== "user")
                 yield* workers
                   .resumeQueue(attempt.child.threadId)
                   .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);

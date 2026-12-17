@@ -4333,6 +4333,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             child.runs.map((row) => [row.id, row.status, row.startedAt]),
             [[run.id, "starting", null]],
           );
+          assert.equal(child.runs[0]?.activeAttemptId, run.activeAttemptId);
           assert.deepEqual(child.messages, before.messages);
           const starts = yield* outbox.listByCommandId(
             CommandId.make(`command:restart-resend:${run.id}`),
@@ -4343,19 +4344,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           );
         });
         yield* recovery.reconcile("startup");
-        if (kind === "supervised") {
-          yield* recovery.reconcile("startup");
-          yield* orchestrator.recoverDelegatedTasks;
-          const child = yield* orchestrator.getThreadProjection(threadId);
-          assert.deepEqual(
-            child.runs.map((row) => row.status),
-            ["interrupted"],
-          );
-          assert.isEmpty(
-            yield* outbox.listByCommandId(CommandId.make(`command:restart-resend:${run.id}`)),
-          );
-          return;
-        }
         yield* expectResent;
         // The server stops again before the worker sent the prompt.
         yield* TestClock.adjust("1 second");

@@ -2793,7 +2793,7 @@ const make = Effect.gen(function* () {
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
     plan: TeamleadPlan,
-    { reviewOnly, reserved }: { reviewOnly: boolean; reserved: boolean },
+    reviewOnly: boolean,
   ) {
     const parent = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
       runStatuses: [],
@@ -2806,12 +2806,26 @@ const make = Effect.gen(function* () {
       parent.thread.archivedAt !== null ||
       parent.thread.interactionMode === "plan" ||
       !run?.rootNodeId ||
-      (!["running", "waiting", "completed", "starting"].includes(run.status) &&
-        !(reserved && run.status === "interrupted"))
+      !["running", "waiting", "completed", "starting", "interrupted", "cancelled"].includes(
+        run.status,
+      )
     ) {
       return yield* TeamleadExecution.denied(
         "An available TeamLead thread in default mode is required.",
       );
+    }
+    // A queued restart continuation can leave its cancelled source as the latest executed run.
+    if (run.status === "cancelled") {
+      const { turnItems } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
+        turnItemRunIds: [run.id],
+        turnItemTypes: ["system_notice"],
+      }).pipe(Effect.mapError(workerFailure));
+      const recovery = IdAllocator.derive.runSignalTurnItem({
+        runId: run.id,
+        signal: "server-recovery",
+      });
+      if (!turnItems.some((item) => item.id === recovery))
+        return yield* TeamleadExecution.denied("TeamLead thread is unavailable.");
     }
     const project = yield* requireProject(parent.thread.projectId).pipe(
       Effect.mapError(workerFailure),
@@ -2910,10 +2924,7 @@ const make = Effect.gen(function* () {
       return;
     }
     const attachment = typeof review === "object" ? review : undefined;
-    const { parent, cwd } = yield* leadCheckout(scope, plan, {
-      reviewOnly: !!attachment,
-      reserved: false,
-    });
+    const { parent, cwd } = yield* leadCheckout(scope, plan, !!attachment);
     const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
     for (const task of attachment ? [attachment.task] : plan.tasks) {
       if (!attachment) yield* workerTarget(parent, cwd, providers, task);
@@ -2990,10 +3001,7 @@ const make = Effect.gen(function* () {
           message: "Reserved delegation is missing.",
         });
       }
-      const checkout = yield* leadCheckout(scope, plan, {
-        reviewOnly: !!review,
-        reserved: true,
-      }).pipe(Effect.result);
+      const checkout = yield* leadCheckout(scope, plan, !!review).pipe(Effect.result);
       if (checkout._tag === "Failure") {
         if (review)
           return yield* new TeamleadError({
