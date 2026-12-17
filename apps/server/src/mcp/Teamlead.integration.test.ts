@@ -1,3 +1,11 @@
+import * as IssueTrackerRegistry from "../issue/IssueTrackerRegistry.ts";
+import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
+import * as WorkflowForge from "../workflows/WorkflowForge.ts";
+import * as IssueService from "../issue/IssueService.ts";
+import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import { ChildProcessSpawner } from "effect/process";
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import * as Result from "effect/Result";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
@@ -653,9 +661,90 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           assert.deepEqual(yield* guard(cwd, "origin", push.destinationRef), {
             sha: result.resultSha,
             tip: expectedBaseSha,
+            url: workspaceRoot,
           });
           yield* guard(cwd, "origin", "refs/heads/other").pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          const otherTip = (yield* run(
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "unrelated",
+          )).stdout.trim();
+          yield* run("update-ref", "refs/heads/diverged", otherTip);
+          const diverged = {
+            ...push,
+            destinationRef: "refs/heads/diverged",
+            destinationTipSha: otherTip,
+          };
+          yield* human(yield* command("checkLanding", diverged));
+          assert.include((yield* session).tasks[0]!.landingCheck?.reason ?? "", "fast-forward");
+          const bare = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-first-push-" }),
+          );
+          yield* run("init", "--bare", bare);
+          yield* run("--git-dir=" + bare, "fetch", workspaceRoot, "main:refs/heads/main");
+          yield* run("remote", "set-url", "origin", bare);
+          const firstPush = {
+            ...push,
+            repositoryId: "file:" + bare,
+            destinationRef: "refs/heads/" + child.thread.branch,
+            destinationTipSha: null,
+          };
+          const publish = git.pushCurrentBranch(cwd, null, { remoteName: "origin" });
+          const guarded = publish.pipe(Effect.provideService(beforePush, guard));
+          yield* guarded.pipe(Effect.flip);
+          const approveFirst = Effect.gen(function* () {
+            yield* human(yield* command("checkLanding", firstPush));
+            yield* human(yield* command("authorizeLanding", firstPush));
+          });
+          yield* approveFirst;
+          yield* execution.landing.verify(owner, firstPush);
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, firstPush);
+          const race = run(
+            "--git-dir=" + bare,
+            "update-ref",
+            firstPush.destinationRef,
+            expectedBaseSha,
+          );
+          yield* publish.pipe(
+            Effect.provideService(beforePush, (...args) =>
+              guard(...args).pipe(Effect.tap(() => race.pipe(Effect.orDie))),
+            ),
+            Effect.flip,
+          );
+          const published = run("--git-dir=" + bare, "rev-parse", firstPush.destinationRef).pipe(
+            Effect.map((r) => r.stdout.trim()),
+          );
+          assert.equal(yield* published, expectedBaseSha);
+          yield* guarded.pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* run("--git-dir=" + bare, "update-ref", "-d", firstPush.destinationRef);
+          yield* approveFirst;
+          const sameHead = run(
+            "--git-dir=" + bare,
+            "fetch",
+            workspaceRoot,
+            firstPush.destinationRef + ":" + firstPush.destinationRef,
+          );
+          yield* publish.pipe(
+            Effect.provideService(beforePush, (...args) =>
+              guard(...args).pipe(Effect.tap(() => sameHead.pipe(Effect.orDie))),
+            ),
+            Effect.flip,
+          );
+          assert.equal(yield* published, result.resultSha);
+          yield* guarded.pipe(Effect.flip);
+          yield* run("--git-dir=" + bare, "update-ref", "-d", firstPush.destinationRef);
+          yield* approveFirst;
+          yield* git
+            .pushCurrentBranch(cwd, null, { expectedBranch: child.thread.branch! })
+            .pipe(Effect.provideService(beforePush, guard));
+          assert.equal(yield* published, result.resultSha);
+          yield* run("--git-dir=" + bare, "update-ref", "-d", firstPush.destinationRef);
+          yield* guarded.pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* run("remote", "set-url", "origin", workspaceRoot);
           const forge = {
             projectId,
             host: "github.com",
@@ -688,24 +777,50 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           } as const;
           let onLookup = Effect.void;
           let pushRepository = "acme/app";
-          const fakeGit = Layer.succeed(GitVcsDriver.GitVcsDriver, {
-            ...git,
-            execute: (input) =>
-              input.args[0] === "remote"
-                ? git.execute(input).pipe(
-                    Effect.map((r) => ({
-                      ...r,
-                      stdout: input.args.includes("--push")
-                        ? "https://github.com/" + pushRepository + ".git"
-                        : "https://github.com/acme/app.git",
-                    })),
-                  )
-                : input.args[0] === "ls-remote"
-                  ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
-                      Effect.tap(() => onLookup),
-                    )
-                  : git.execute(input),
+          let alias = false;
+          let ancestryUnavailable = false;
+          let sshHost = "github.com";
+          const ssh = Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: () =>
+              Effect.succeed({
+                stdout: "hostname " + sshHost + "\n",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(sshHost ? 0 : 1),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
           });
+          const fakeGit = Layer.merge(
+            ssh,
+            Layer.succeed(GitVcsDriver.GitVcsDriver, {
+              ...git,
+              execute: (input) =>
+                ancestryUnavailable && input.operation === "TeamleadLanding.ancestry"
+                  ? git.execute({
+                      ...input,
+                      args: ["rev-parse", "--verify", "refs/heads/unavailable"],
+                    })
+                  : input.args[0] === "remote"
+                    ? git.execute(input).pipe(
+                        Effect.map((r) => ({
+                          ...r,
+                          stdout: alias
+                            ? "git@github.com-personal:acme/app.git"
+                            : input.args.includes("--push")
+                              ? "https://github.com/" + pushRepository + ".git"
+                              : "https://github.com/acme/app.git",
+                        })),
+                      )
+                    : input.args[0] === "ls-remote"
+                      ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
+                          Effect.tap(() => onLookup),
+                        )
+                      : git.execute(input),
+            }),
+          );
           const fake = yield* TeamleadExecution.pipe(
             Effect.provide(
               Layer.fresh(executionLayer).pipe(
@@ -720,6 +835,15 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             ),
           );
           const fakeHuman = { kind: "user", id: "session" } as const;
+          const remotePush = { ...push, repositoryId: destination.repositoryId };
+          yield* fake.command(yield* command("checkLanding", remotePush), actor);
+          yield* fake.command(yield* command("authorizeLanding", remotePush), fakeHuman);
+          ancestryUnavailable = true;
+          const unavailable = yield* fake.landing.verify(owner, remotePush).pipe(Effect.flip);
+          assert.include(unavailable.message, "Fetch the destination");
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, remotePush);
+          ancestryUnavailable = false;
+          yield* fake.landing.verify(owner, remotePush);
           const signMerge = Effect.gen(function* () {
             yield* fake.command(yield* command("checkLanding", destination), actor);
             yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
@@ -801,22 +925,18 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           yield* run("remote", "set-url", "--push", "origin", "https://github.com/acme/app.git");
           const prServer = yield* McpServer.McpServer.pipe(
             Effect.provide(
-              Layer.fresh(
-                McpHttpServer.layerPullRequestsToolkit.pipe(
-                  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-                  Layer.provide([
-                    GitManager.layer,
-                    WorkspaceFolders.layer,
-                    PullRequestReviewGuideService.layer.pipe(
-                      Layer.provide(PullRequestReviewGuides.layer),
-                    ),
-                  ]),
-                  Layer.provide([
-                    Layer.succeed(PullRequestService.PullRequestService, prs),
-                    fakeGit,
-                  ]),
-                ),
+              McpHttpServer.layerPullRequestsToolkit.pipe(
+                Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+                Layer.provide([
+                  GitManager.layer,
+                  WorkspaceFolders.layer,
+                  PullRequestReviewGuideService.layer.pipe(
+                    Layer.provide(PullRequestReviewGuides.layer),
+                  ),
+                ]),
+                Layer.provide([Layer.succeed(PullRequestService.PullRequestService, prs), fakeGit]),
               ),
+              { local: true },
             ),
           );
           const leadMerge = (number: number) =>
@@ -839,6 +959,56 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
               repository: "acme/app",
               action: "merge",
             });
+          const workflow = yield* WorkflowForge.WorkflowForge.pipe(
+            Effect.provide(
+              WorkflowForge.layer.pipe(
+                Layer.provide([
+                  Layer.succeed(Landing.TeamleadLanding, fake.landing),
+                  Layer.succeed(PullRequestService.PullRequestService, prs),
+                  IssueService.layer.pipe(
+                    Layer.provide([
+                      IssueTrackerBindings.layer,
+                      Layer.succeed(
+                        IssueTrackerRegistry.IssueTrackerRegistry,
+                        IssueTrackerRegistry.fromTrackers([]),
+                      ),
+                    ]),
+                  ),
+                  Layer.succeed(ProjectService.ProjectService, projects),
+                ]),
+              ),
+            ),
+          );
+          const workflowMerge = (number: number) =>
+            workflow.pullRequests.act(
+              { projectId, host: "github.com", repository: "acme/app", number },
+              "merge",
+            );
+          headSha = result.resultSha;
+          const workflowResult = yield* workflowMerge(49).pipe(Effect.result);
+          alias = true;
+          yield* human(yield* command("revokeLanding", destination));
+          const aliasLead = yield* leadMerge(47);
+          const aliasWs = yield* wsMerge(48).pipe(Effect.result);
+          assert.deepEqual(writes, [], "workflow or SSH alias bypass");
+          assert.isTrue(Result.isFailure(workflowResult));
+          assert.isTrue(aliasLead.isError);
+          assert.include(JSON.stringify(aliasLead), "No human landing authorization");
+          assert.isTrue(Result.isFailure(aliasWs));
+          yield* signMerge;
+          sshHost = "";
+          yield* wsMerge(42).pipe(Effect.flip);
+          sshHost = "github.com-personal";
+          yield* wsMerge(42).pipe(Effect.flip);
+          sshHost = "github.com\nhostname gitlab.com";
+          yield* wsMerge(42).pipe(Effect.flip);
+          sshHost = "github.com";
+          yield* wsMerge(42);
+          const authorizedAlias = yield* leadMerge(47);
+          assert.isNotTrue(authorizedAlias.isError, JSON.stringify(authorizedAlias));
+          assert.deepEqual(writes.splice(0), [42, 47]);
+          alias = false;
+          headSha = proposed;
           pushRepository = "fork/app";
           yield* wsMerge(42).pipe(Effect.flip);
           pushRepository = "acme/app";
@@ -931,16 +1101,17 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           headRepositoryNameWithOwner = "acme/app";
           yield* linkToLead(44);
           headBranch = "ordinary";
+          yield* workflowMerge(44);
           yield* wsMerge(44);
           assert.isNotTrue((yield* leadMerge(44)).isError);
-          assert.deepEqual(writes, [43, 43, 44, 44]);
+          assert.deepEqual(writes, [43, 43, 44, 44, 44]);
           headSha = result.resultSha;
           yield* wsMerge(44).pipe(Effect.flip);
           headBranch = child.thread.branch!;
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* signMerge;
           yield* wsMerge(42);
-          assert.deepEqual(writes, [43, 43, 44, 44, 42]);
+          assert.deepEqual(writes, [43, 43, 44, 44, 44, 42]);
           const revoke = yield* command("revokeLanding", destination);
           onLookup = human(revoke).pipe(Effect.orDie, Effect.asVoid);
           yield* enforce(forge).pipe(Effect.flip);

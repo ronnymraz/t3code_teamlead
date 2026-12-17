@@ -3963,14 +3963,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const sha = yield* localHead();
       const create = ahead.manager.createPullRequest(input);
       yield* create.pipe(
-        Effect.provideService(beforePush, () => Effect.succeed({ sha, tip: sha })),
+        Effect.provideService(beforePush, () => Effect.succeed({ url: remoteDir, sha, tip: sha })),
         Effect.flip,
       );
       expect(yield* remoteHead("feature/unpushed")).toBe(tip);
       yield* create.pipe(
         Effect.provideService(beforePush, (_cwd, remote, ref) => {
           expect([remote, ref]).toEqual(["origin", "refs/heads/feature/unpushed"]);
-          return Effect.succeed({ sha, tip });
+          return Effect.succeed({ url: remoteDir, sha, tip });
         }),
       );
       expect(yield* remoteHead("feature/unpushed")).toBe(yield* localHead());

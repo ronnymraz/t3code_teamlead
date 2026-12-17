@@ -67,6 +67,14 @@ describe("Teamlead supervision", () => {
     ).toThrow();
     const landing = { ...command, action: { _tag: "authorizeLanding", target } };
     expect(encodeCommand(decodeCommand(landing))).toEqual(landing);
+    const first = {
+      ...landing,
+      action: {
+        ...landing.action,
+        target: { ...target, operation: "push", destinationTipSha: null },
+      },
+    };
+    expect(encodeCommand(decodeCommand(first))).toEqual(first);
     const revoke = { ...command, action: { _tag: "revokeLanding", target } };
     expect(encodeCommand(decodeCommand(revoke))).toEqual(revoke);
     for (const invalid of [
@@ -79,6 +87,9 @@ describe("Teamlead supervision", () => {
       ...[
         { ...target, result: { ...result, resultSha: result.resultSha.toUpperCase() } },
         { ...target, destinationTipSha: undefined },
+        { ...target, operation: "merge", destinationTipSha: null },
+        { ...target, operation: "cherry-pick", destinationTipSha: null },
+        { ...target, operation: "push", destinationTipSha: undefined },
         { ...target, destinationRef: "HEAD" },
         { ...target, destinationRef: "refs/heads/../main" },
         { ...target, repositoryId: "" },

@@ -1,3 +1,4 @@
+import * as TeamleadLanding from "./orchestration-v2/TeamleadLanding.ts";
 import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
 import * as TeamleadExecutionWorker from "./orchestration-v2/TeamleadExecutionWorker.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -696,6 +697,7 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
     WorkflowForge.layer.pipe(
+      Layer.provide(TeamleadLanding.layer.pipe(Layer.provide(GitVcsDriver.layer))),
       Layer.provide(layerIssueService),
       Layer.provide(layerPullRequestService),
       Layer.provide(RuntimeLayer.layerProjectService),

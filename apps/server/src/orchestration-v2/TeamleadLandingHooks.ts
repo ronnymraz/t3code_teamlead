@@ -6,7 +6,7 @@ export type PushGuard = (
   cwd: string,
   remote: string | undefined,
   ref: string | undefined,
-) => Effect.Effect<{ sha: string; tip: string } | undefined, TeamleadError>;
+) => Effect.Effect<{ url: string; sha: string; tip: string | null } | undefined, TeamleadError>;
 
 export type MergeGuard = (input: {
   projectId: ProjectId;

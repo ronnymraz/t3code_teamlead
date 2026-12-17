@@ -147,7 +147,7 @@ const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
 
 const TeamleadActionTool = Tool.make("teamlead_action", {
   description:
-    "Lead only. Record a decision, review an exact completed result or accept it after approved review. Acceptance can start dependencies on the approved base. Read teamlead_status first. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and current destinationTipSha. A changed request clears authorization. Wait for separate human signoff.",
+    "Lead only. Record a decision, review an exact completed result or accept it after approved review. Acceptance can start dependencies on the approved base. Read teamlead_status first. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,

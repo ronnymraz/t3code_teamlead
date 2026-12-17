@@ -1,3 +1,5 @@
+import { resolveSshRemoteUrl } from "../project/RepositoryIdentityResolver.ts";
+import { ProcessRunner } from "../processRunner.ts";
 import * as Path from "effect/Path";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -5,6 +7,7 @@ import * as Schema from "effect/Schema";
 import {
   CommandId,
   TeamleadError,
+  TeamleadSha,
   type TeamleadActor,
   type TeamleadCommand,
   type TeamleadLandingCheck,
@@ -56,6 +59,7 @@ export class TeamleadLanding extends Context.Service<
 
 const blocked = (message = "Cannot verify Teamlead landing. Stop and refresh.") =>
   new TeamleadError({ code: "landing-blocked", message });
+const isSha = Schema.is(TeamleadSha);
 const isTeamleadError = Schema.is(TeamleadError);
 const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError((e) => (isTeamleadError(e) ? e : blocked())));
@@ -63,6 +67,7 @@ const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
 const make = Effect.gen(function* () {
   const store = yield* Store.TeamleadProjectionStore;
   const git = yield* GitVcsDriver;
+  const runner = yield* ProcessRunner;
   const random = yield* SecureRandom.SecureRandom;
   const sql = yield* SqlClient.SqlClient;
   const fs = yield* FileSystem.FileSystem;
@@ -114,12 +119,16 @@ const make = Effect.gen(function* () {
         const parsed = URL.parse(url);
         if (!parsed || parsed.port || parsed.search || parsed.hash) return yield* blocked();
       }
-      const remote = parseGitRemoteRepository(url);
+      const keyUrl = yield* resolveSshRemoteUrl(url).pipe(
+        Effect.provideService(ProcessRunner, runner),
+      );
+      if (!keyUrl) return yield* blocked();
+      const remote = parseGitRemoteRepository(keyUrl);
       const id = path.isAbsolute(url)
         ? "file:" + (yield* fs.realPath(url))
         : remote
           ? sourceControlDefinitions.canonicalRepositoryKey(
-              sourceControlDefinitions.repositoryKeyFromRemote(url),
+              sourceControlDefinitions.repositoryKeyFromRemote(keyUrl),
             )
           : null;
       if (!id) return yield* blocked();
@@ -142,7 +151,8 @@ const make = Effect.gen(function* () {
       (yield* fs.realPath(cwd))
     )
       return yield* blocked();
-    let tip: string;
+    let tip: string | null;
+    let pushUrl: string | undefined;
     if (target.operation !== "push" && target.repositoryId.startsWith("local:")) {
       const common = yield* fs.realPath(
         yield* run(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"),
@@ -166,28 +176,61 @@ const make = Effect.gen(function* () {
       const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
       if (id !== target.repositoryId)
         return "Destination repository changed. Teamlead requires the worker origin.";
-      const refs = yield* run(cwd, "ls-remote", "--refs", "--", url, target.destinationRef);
+      const advertised = yield* git.execute({
+        operation: "TeamleadLanding.destination",
+        cwd,
+        args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
+        allowNonZeroExit: true,
+      });
+      if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
+        return yield* blocked("Cannot read the destination. Check access to origin and retry.");
       if ((yield* readUrl) !== url)
         return "Destination repository changed. Teamlead requires the worker origin.";
-      tip =
-        refs
-          .split("\n")
-          .find((line) => line.endsWith("\t" + target.destinationRef))
-          ?.split("\t")[0] ?? "";
+      if (target.operation === "push") pushUrl = url;
+      if (advertised.exitCode === 2 && advertised.stdout === "") tip = null;
+      else {
+        const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
+        if (
+          advertised.exitCode !== 0 ||
+          !isSha(sha) ||
+          ref !== target.destinationRef ||
+          extra.length
+        )
+          return yield* blocked("Cannot verify the advertised destination ref. Retry the check.");
+        tip = sha;
+      }
     }
     if ((yield* git.resolveCommit({ cwd, revision: "HEAD" })).commitSha !== target.result.resultSha)
       return "Worker commit changed.";
-    if (tip !== target.destinationTipSha) return "Destination tip changed or disappeared.";
-    if (target.operation === "push")
-      yield* run(
-        cwd,
-        "--no-replace-objects",
-        "merge-base",
-        "--is-ancestor",
-        tip,
-        target.result.resultSha,
-      );
-    return null;
+    if (tip !== target.destinationTipSha)
+      return target.destinationTipSha === null
+        ? "Destination already exists. Request approval for its current tip."
+        : "Destination tip changed or disappeared.";
+    if (target.operation === "push" && tip !== null) {
+      const ancestry = yield* git
+        .execute({
+          operation: "TeamleadLanding.ancestry",
+          cwd,
+          allowNonZeroExit: true,
+          args: [
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            tip,
+            target.result.resultSha,
+          ],
+        })
+        .pipe(
+          Effect.mapError(() =>
+            blocked("Cannot verify push ancestry. Fetch the destination and retry."),
+          ),
+        );
+      if (ancestry.exitCode === 1)
+        return "Push is not a fast-forward. Integrate the destination and review the new result.";
+      if (ancestry.exitCode !== 0)
+        return yield* blocked("Cannot verify push ancestry. Fetch the destination and retry.");
+    }
+    return { pushUrl };
   });
 
   const record = Effect.fn("TeamleadLanding.record")(function* (
@@ -208,7 +251,7 @@ const make = Effect.gen(function* () {
     yield* store.recordLandingCheck(input.scope, receipt.revision, check);
     return receipt;
   }, sql.withTransaction);
-  const invalidate = Effect.fn("TeamleadLanding.invalidate")(function* (
+  const markStale = Effect.fn("TeamleadLanding.markStale")(function* (
     session: TeamleadSession,
     target: Target,
     reason: string,
@@ -224,6 +267,13 @@ const make = Effect.gen(function* () {
       target,
       reason,
     );
+  });
+  const invalidate = Effect.fn("TeamleadLanding.invalidate")(function* (
+    session: TeamleadSession,
+    target: Target,
+    reason: string,
+  ) {
+    yield* markStale(session, target, reason);
     return yield* blocked(reason);
   });
   const request = Effect.fn("TeamleadLanding.request")(function* (
@@ -232,11 +282,11 @@ const make = Effect.gen(function* () {
     target: Target,
   ) {
     yield* current(input.scope, target);
-    const reason = yield* inspect(input.scope, target);
-    return yield* record(input, actor, target, reason);
+    const inspection = yield* inspect(input.scope, target);
+    return yield* record(input, actor, target, typeof inspection === "string" ? inspection : null);
   }, boundary);
 
-  const verify = Effect.fn("TeamleadLanding.verify")(function* (
+  const verify = Effect.fn("TeamleadLanding.verifyTarget")(function* (
     scope: TeamleadScope,
     target: Target,
     authorizeAtRevision?: number,
@@ -252,10 +302,11 @@ const make = Effect.gen(function* () {
       return yield* blocked(
         "A matching ready check and separate human authorization are required.",
       );
-    const reason = yield* inspect(scope, target);
-    if (reason) return yield* invalidate(session, target, reason);
+    const inspection = yield* inspect(scope, target);
+    if (typeof inspection === "string") return yield* invalidate(session, target, inspection);
     if ((yield* current(scope, target)).session.revision !== session.revision)
       return yield* blocked("Teamlead changed during verification. Check again.");
+    return inspection.pushUrl;
   }, boundary);
   const authorized = Effect.fn("TeamleadLanding.authorized")(function* (row: AttemptRow) {
     const scope = { environmentId, leadThreadId: row.lead };
@@ -303,8 +354,16 @@ const make = Effect.gen(function* () {
           target,
           "Push destination changed. Use origin and the authorized full ref.",
         );
-      yield* verify(session.scope, target);
-      return { sha: target.result.resultSha, tip: target.destinationTipSha };
+      const url = yield* verify(session.scope, target);
+      if (!url) return yield* blocked();
+      // Absence can recur after deletion. Claim the single creation attempt before handing Git its lease.
+      if (target.destinationTipSha === null)
+        yield* markStale(
+          session,
+          target,
+          "First-push approval used. Check the branch before requesting another push.",
+        );
+      return { url, sha: target.result.resultSha, tip: target.destinationTipSha };
     }, boundary);
 
   const merge = (caller?: ThreadId): MergeGuard =>
@@ -404,6 +463,11 @@ const make = Effect.gen(function* () {
       yield* verify(session.scope, target);
       return target.result.resultSha;
     }, boundary);
-  return TeamleadLanding.of({ request, verify, push, merge });
+  return TeamleadLanding.of({
+    request,
+    verify: Effect.fn("TeamleadLanding.verify")((...args) => verify(...args).pipe(Effect.asVoid)),
+    push,
+    merge,
+  });
 });
 export const layer = Layer.effect(TeamleadLanding, make).pipe(Layer.provide(Store.layer));

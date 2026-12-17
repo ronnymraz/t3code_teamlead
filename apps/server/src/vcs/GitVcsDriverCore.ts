@@ -5837,7 +5837,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // The branch read above is compared and pushed by its own ref, so a checkout that changes
     // meanwhile cannot send, or vouch for, another branch's commits.
     const source = details.branch ? `refs/heads/${details.branch}` : "HEAD";
-    const pushArgs = Effect.fn("GitVcsDriver.pushArgs")(function* (remote?: string, name?: string) {
+    const pushTo = Effect.fn("GitVcsDriver.pushTo")(function* (
+      operation: string,
+      remote?: string,
+      name?: string,
+    ) {
       const ref = name && "refs/heads/" + name;
       const guard = yield* beforePush;
       const pin =
@@ -5855,28 +5859,56 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               }),
           ),
         ));
-      if (!remote || !ref) return ["push"];
-      return pin
-        ? [
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            "--force-with-lease=" + ref + ":" + pin.tip,
-            "--",
-            remote,
-            pin.sha + ":" + ref,
-          ]
-        : ["push", "--", remote, source + ":" + ref];
+      const options = { timeoutMs: null, pushes: true };
+      if (!pin || !ref) {
+        const args = remote && ref ? ["push", "--", remote, source + ":" + ref] : ["push"];
+        return yield* executeGitWithStableDiagnostics(operation, cwd, args, options);
+      }
+      const result = yield* executeGitWithStableDiagnostics(
+        operation,
+        cwd,
+        [
+          "push",
+          "--porcelain",
+          "--no-follow-tags",
+          "--recurse-submodules=no",
+          "--force-with-lease=" + ref + ":" + (pin.tip ?? ""),
+          "--",
+          pin.url,
+          pin.sha + ":" + ref,
+        ],
+        options,
+      );
+      // Git reports success without checking the lease if a competing writer pushed the same SHA.
+      if (
+        pin.tip === null &&
+        !result.stdout
+          .split("\n")
+          .some((line) => line.startsWith("*\t" + pin.sha + ":" + ref + "\t"))
+      )
+        return yield* new GitCommandError({
+          ...gitCommandContext({ operation, cwd, args: ["push"] }),
+          detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
+        });
+      // Pushing a pinned URL bypasses Git's automatic remote-tracking update. Refresh it
+      // before the PR step checks for unpublished commits.
+      if (remote && name && (yield* pushesOnlyToFetchUrl(cwd, remote))) {
+        yield* fetchRemoteTrackingBranch({ cwd, remoteName: remote, remoteBranch: name }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Pushed, but could not refresh the tracking ref", { cause }),
+          ),
+        );
+      }
+      return result;
     });
     // Callers pass exact Git remote names; trim() would strip Unicode whitespace Git allows.
     const requestedRemoteName = options?.remoteName || null;
     if (requestedRemoteName) {
       const publishBranch = resolvePublishBranchName(branch, requestedRemoteName);
-      yield* executeGitWithStableDiagnostics(
+      yield* pushTo(
         "GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote",
-        cwd,
-        yield* pushArgs(requestedRemoteName, publishBranch),
-        { timeoutMs: null, pushes: true },
+        requestedRemoteName,
+        publishBranch,
       );
       return {
         status: "pushed" as const,
@@ -5991,13 +6023,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         }
       }
-      yield* executeGitWithStableDiagnostics(
+      yield* pushTo(
         upstream
           ? "GitVcsDriver.pushCurrentBranch.pushOwnBranch"
           : "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
-        cwd,
-        yield* pushArgs(remoteName, publishBranch),
-        { timeoutMs: null, pushes: true },
+        remoteName,
+        publishBranch,
       );
       return {
         status: "pushed" as const,
@@ -6008,11 +6039,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     if (destination?.upstream) {
-      yield* executeGitWithStableDiagnostics(
+      yield* pushTo(
         "GitVcsDriver.pushCurrentBranch.pushUpstream",
-        cwd,
-        yield* pushArgs(destination.remoteName, destination.branchName),
-        { timeoutMs: null, pushes: true },
+        destination.remoteName,
+        destination.branchName,
       );
       return {
         status: "pushed" as const,
@@ -6038,15 +6068,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         detail: `Could not resolve where to push ${options.expectedBranch}. Nothing was pushed.`,
       });
     }
-    yield* executeGitWithStableDiagnostics(
-      "GitVcsDriver.pushCurrentBranch.push",
-      cwd,
-      yield* pushArgs(),
-      {
-        timeoutMs: null,
-        pushes: true,
-      },
-    );
+    yield* pushTo("GitVcsDriver.pushCurrentBranch.push");
     return {
       status: "pushed" as const,
       branch,

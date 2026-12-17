@@ -92,6 +92,8 @@ describe("T3 Teamlead", () => {
         "teamlead_action",
         "teamlead_check_landing",
         "Stop on failure",
+        "Approval covers only planned local work",
+        "Retain all workers",
         "changes-requested",
         "Approve and start",
         "Chat confirmation never authorizes work",

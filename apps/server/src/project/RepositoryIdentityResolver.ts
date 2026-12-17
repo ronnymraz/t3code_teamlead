@@ -205,10 +205,11 @@ const IPV4 = /^[\d.]+$/u;
 // Keys an SSH remote by the host its ssh config alias (`Host github.com-personal`) points at.
 // A dotted host may be a forge whose SSH endpoint has another name, so only a public forge
 // replaces it. `ssh -G` prints the configuration it would use and opens no connection.
-const sshResolvedRemoteUrl = Effect.fn("RepositoryIdentityResolver.sshResolvedRemoteUrl")(
+export const resolveSshRemoteUrl = Effect.fn("RepositoryIdentityResolver.sshResolvedRemoteUrl")(
   function* (remoteUrl: string) {
-    const match = isSshRemoteUrl(remoteUrl) ? SSH_REMOTE.exec(remoteUrl.trim()) : null;
-    if (!match) return remoteUrl;
+    if (!isSshRemoteUrl(remoteUrl)) return remoteUrl;
+    const match = SSH_REMOTE.exec(remoteUrl.trim());
+    if (!match) return null;
     const [, scheme = "", user = "", host = "", rest = ""] = match;
     if (sourceControlDefinitions.findByPublicHost(host)) return remoteUrl;
     const processRunner = yield* ProcessRunner.ProcessRunner;
@@ -222,13 +223,17 @@ const sshResolvedRemoteUrl = Effect.fn("RepositoryIdentityResolver.sshResolvedRe
         timeoutBehavior: "timedOutResult",
       })
       .pipe(Effect.option);
-    if (result._tag === "None" || result.value.code !== 0) return remoteUrl;
-    const hostName = result.value.stdout
-      .split("\n")
-      .find((line) => line.startsWith("hostname "))
-      ?.slice("hostname ".length)
-      .trim()
-      .toLowerCase();
+    if (
+      result._tag === "None" ||
+      result.value.code !== 0 ||
+      result.value.timedOut ||
+      result.value.stdoutTruncated ||
+      result.value.stdoutInvalidUtf8
+    )
+      return null;
+    const hosts = result.value.stdout.split("\n").filter((line) => line.startsWith("hostname "));
+    if (hosts.length !== 1) return null;
+    const hostName = hosts[0]?.slice("hostname ".length).trim().toLowerCase();
     if (
       hostName === undefined ||
       !SSH_HOST_NAME.test(hostName) ||
@@ -236,11 +241,15 @@ const sshResolvedRemoteUrl = Effect.fn("RepositoryIdentityResolver.sshResolvedRe
       hostName === host.toLowerCase() ||
       (host.includes(".") && !sourceControlDefinitions.findByPublicHost(hostName))
     ) {
-      return remoteUrl;
+      return null;
     }
     return `${scheme}${user}${hostName}${rest}`;
   },
 );
+
+// Display identity can fall back to the literal host. Landing requires a resolved identity.
+const sshResolvedRemoteUrl = (url: string) =>
+  resolveSshRemoteUrl(url).pipe(Effect.map((resolved) => resolved ?? url));
 
 function buildRepositoryOrigin(
   originUrl: string | undefined,

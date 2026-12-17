@@ -161,9 +161,7 @@ export const TeamleadReview = Schema.Struct({
 });
 export type TeamleadReview = typeof TeamleadReview.Type;
 
-export const TeamleadLandingTarget = Schema.Struct({
-  result: TeamleadResultRef,
-  operation: Schema.Literals(["merge", "cherry-pick", "push"]),
+const landingFields = {
   repositoryId: TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),
   destinationRef: GitRefName.check(
     Schema.isPattern(/^refs\/heads\/[^\p{Cc} ~^:?*[\\]+$/u),
@@ -177,8 +175,21 @@ export const TeamleadLandingTarget = Schema.Struct({
           .every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock")),
     ),
   ),
-  destinationTipSha: TeamleadSha,
-});
+};
+export const TeamleadLandingTarget = Schema.Union([
+  Schema.Struct({
+    result: TeamleadResultRef,
+    operation: Schema.Literals(["merge", "cherry-pick"]),
+    ...landingFields,
+    destinationTipSha: TeamleadSha,
+  }),
+  Schema.Struct({
+    result: TeamleadResultRef,
+    operation: Schema.Literal("push"),
+    ...landingFields,
+    destinationTipSha: Schema.NullOr(TeamleadSha),
+  }),
+]);
 export type TeamleadLandingTarget = typeof TeamleadLandingTarget.Type;
 
 export const TeamleadLandingCheck = Schema.Struct({

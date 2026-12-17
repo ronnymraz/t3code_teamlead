@@ -1,3 +1,4 @@
+import * as ProcessRunner from "../processRunner.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -27,6 +28,7 @@ import * as Execution from "./TeamleadExecution.ts";
 
 const scope = { environmentId: EnvironmentId.make("owner"), leadThreadId: ThreadId.make("lead") };
 const landingSupport = Layer.mergeAll(
+  ProcessRunner.layer,
   GitVcsDriver.layer.pipe(
     Layer.provide([ServerConfig.layerTest("/repo", { prefix: "teamlead-" }), VcsProcess.layer]),
   ),
