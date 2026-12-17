@@ -86,6 +86,9 @@ it.layer(layer)("cascadeRebaseStack", (it) => {
       const top = yield* repo.head("feat/answer-doc");
       expect(yield* repo.git("rev-parse", `${bottom}~1`)).toBe(main);
       expect(yield* repo.git("rev-parse", `${top}~1`)).toBe(bottom);
+      expect(yield* repo.git("log", "-1", "--format=%cn <%ce>", top)).toBe(
+        "TeamLead <noreply@arcantus.io>",
+      );
       expect(yield* repo.git("log", "--format=%s", `${bottom}..${top}`)).toBe(
         "B: document the answer",
       );
@@ -97,7 +100,7 @@ it.layer(layer)("cascadeRebaseStack", (it) => {
       const repo = yield* setup;
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cascade-signing-" });
-      // A signing program that always fails, like gpg with no key for T3 Code's identity.
+      // A signing program that always fails, like gpg with no key for TeamLead's identity.
       yield* fs.writeFileString(
         `${home}/gitconfig`,
         "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n",
