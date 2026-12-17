@@ -35,6 +35,7 @@ import {
   active,
   applyEdits,
   launchable,
+  launchConfirmed,
   projectAttempt,
   projectCheck,
   projectGate,
@@ -383,8 +384,7 @@ const make = Effect.gen(function* () {
       !current ||
       current.attemptId !== successor.attemptId ||
       !active(current) ||
-      !successor.childRunId ||
-      !successor.actualBaseSha ||
+      !launchConfirmed(successor) ||
       !previous?.child ||
       active(previous) ||
       previous.control === "user"

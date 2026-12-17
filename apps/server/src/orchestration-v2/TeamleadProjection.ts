@@ -278,6 +278,13 @@ function count(
 export const startSha = (attempt: TeamleadAttempt) =>
   attempt.correction?.resultSha ?? attempt.baseSha;
 
+// A preparing run already has an ID, but the runtime cannot confirm its checkout yet.
+export function launchConfirmed(attempt: TeamleadAttempt) {
+  return (
+    !!attempt.childRunId && !!attempt.actualBaseSha && attempt.actualBaseSha === startSha(attempt)
+  );
+}
+
 function resetTask(task: TeamleadTask): TeamleadTask {
   return {
     ...emptyTask(task.taskId),
@@ -537,7 +544,7 @@ export function projectCommand(
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
         const notes = action.notes ? { notes: action.notes } : {};
         const context: TeamleadCorrection =
-          failed(attempt) && attempt.correction && !attempt.actualBaseSha
+          failed(attempt) && attempt.correction && !launchConfirmed(attempt)
             ? { ...attempt.correction, ...notes }
             : {
                 from: action.attempt,

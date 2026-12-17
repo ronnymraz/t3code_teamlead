@@ -40,6 +40,7 @@ import {
   applyEdits,
   authorityError,
   eligibleTask,
+  launchConfirmed,
   occupied,
   permits,
   reviewing,
@@ -670,7 +671,7 @@ const make = Effect.gen(function* () {
         }
       }
       const history =
-        attempt.correction && !attempt.actualBaseSha ? yield* predecessors(scope, attempt) : [];
+        attempt.correction && !launchConfirmed(attempt) ? yield* predecessors(scope, attempt) : [];
       const result = yield* workers
         .reconcile(scope, plan, task, attempt, canLaunch, cancelled, undefined, history)
         .pipe(Effect.result);
@@ -682,7 +683,7 @@ const make = Effect.gen(function* () {
       const next = result.success;
       // Until retirement is durable the reservation must stay active, even for an immediately settled run.
       const previous = history[0];
-      if (previous?.child && !previous.supersededBy && next.childRunId && next.actualBaseSha) {
+      if (previous?.child && !previous.supersededBy && launchConfirmed(next)) {
         const retired = yield* workers.retire(scope, previous, next.attemptId).pipe(Effect.result);
         if (retired._tag === "Failure") {
           failure ??= retired.failure;

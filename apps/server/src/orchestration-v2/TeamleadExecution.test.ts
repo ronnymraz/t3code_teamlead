@@ -1504,9 +1504,16 @@ it.effect(
   },
 );
 
-it.effect.each(["before reservation", "failed launch", "before retirement"] as const)(
-  "recovers exactly one correction after a fault %s",
+const correctionFaults = [
+  "before reservation",
+  "failed launch",
+  "failed preparation",
+  "before retirement",
+] as const;
+it.effect.each(correctionFaults)(
+  "recovers exactly one correction and retires the previous worker once after a fault %s",
   (fault) => {
+    const failedLaunch = fault === "failed launch" || fault === "failed preparation";
     const launches = new Set<string>();
     const retired: string[] = [];
     let injected = false;
@@ -1515,10 +1522,14 @@ it.effect.each(["before reservation", "failed launch", "before retirement"] as c
       ...runtime,
       reconcile: (scope, plan, spec, attempt, canLaunch) => {
         if (attempt.correction) {
-          if (!injected && fault === "failed launch") {
+          if (!injected && failedLaunch) {
             injected = true;
             return Effect.succeed({
               ...attempt,
+              ...(fault === "failed preparation" && {
+                child: { environmentId: scope.environmentId, threadId: ThreadId.make("preparing") },
+                childRunId: RunId.make("preparing"),
+              }),
               status: "failed" as const,
               workState: "result_available" as const,
             });
@@ -1589,7 +1600,7 @@ it.effect.each(["before reservation", "failed launch", "before retirement"] as c
           yield* sql`DROP TRIGGER fail_launch`;
           assert.isNull(pending.currentAttempt);
           assert.equal(pending.correction?.findings, "Missing test.");
-        } else if (fault === "failed launch") {
+        } else if (failedLaunch) {
           assert.equal(pending.failureCount, 1);
           assert.equal(pending.currentAttempt!.correction?.resultSha, previous.resultSha);
           yield* execution.command(
