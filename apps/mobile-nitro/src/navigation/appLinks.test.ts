@@ -4,6 +4,15 @@ import { parseAppLink } from "./appLinks.ts";
 import { notificationLinkFromBody } from "./notificationLinks.ts";
 
 describe("parseAppLink", () => {
+  it("keeps relay screens out of direct pairing builds", () => {
+    expect(parseAppLink("/connect-onboarding")).toBeNull();
+    expect(parseAppLink("/settings/notifications")).toBeNull();
+    expect(parseAppLink("/settings/environment-new")).toEqual({
+      kind: "settings",
+      screen: { name: "AddEnvironment" },
+    });
+  });
+
   it("maps apps/mobile paths across t3nitro, t3code, and https://app.t3.codes", () => {
     expect(parseAppLink("t3nitro://threads/env%201/thread-1")).toEqual({
       kind: "thread",
