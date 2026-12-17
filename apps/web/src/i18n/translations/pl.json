@@ -11470,6 +11470,28 @@
   "a520d2aeb4737f3f": "Lider TeamLead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
   "7bde58ccb12946d1": "Lider TeamLead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "Zaakceptowany wynik ",
+    ["inputTaskId"],
+    " jest w konflikcie z pozostałymi wymaganiami wstępnymi."
+  ],
+  "f06c825571ae597c": [
+    "Zaakceptowany wynik ",
+    ["inputTaskId"],
+    " nie ma wspólnej historii z bazą planu."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " plik więcej"],
+        "few": [["count"], " pliki więcej"],
+        "many": [["count"], " plików więcej"],
+        "other": [["count"], " pliku więcej"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Fragment terminala, ", ["label"]],
   "f983c86e40757526": ["Wiersz ", ["lineStart"]],
   "5ab46cb99970414f": "Przechwycone wyjście terminala",
@@ -11775,6 +11797,7 @@
   "153dca26049e2574": "Zakończono",
   "1d1eab2bbb405001": ["Poprawka do próby ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Zastąpiono próbą ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Wymagania wstępne",
   "8bcb2174415df170": "Wynik",
   "e2d822a16278d7de": "Otwórz agenta",
   "923f23c203c37117": "Zadania",
@@ -15810,6 +15833,8 @@
   "2d1a5f9429b12bf0": "Ukryj wersje robocze",
   "76182af1ca82e194": "Zatwierdzone",
   "b2278352631abb42": "Zażądano zmian",
+  "e192af6f29d5c85c": "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne. Poproś lidera, aby dodał zadanie z recenzentem, które scali sprzeczne wyniki, i dodał je do zależności tego zadania.",
+  "5480e665c4158035": "Wyniki jego wymagań wstępnych zmieniły się po rozpoczęciu tej próby. Ponów ją, aby zacząć od bieżących wyników.",
   "a25e7c6111a27da9": ["Niepowodzenia ", ["count"], " z ", ["limit"]],
   "0f9576e6fe330b00": ["Odrzucenia ", ["count"], " z ", ["limit"]],
   "e2a544133f483dc2": "Zaakceptuj bez niezależnej weryfikacji",
@@ -15819,6 +15844,8 @@
   "fa9bd1a16bc85e25": "Odpowiedz w wątku",
   "9984d70c2c98ed0e": "Uwagi do następnej próby",
   "b4fd1b3fbc6f34d0": "Poproś o poprawkę",
+  "9907ec46e4be9659": "Konflikt wymagań wstępnych",
+  "57c57f9313c52402": "Zmienione wymagania wstępne",
   "d427a8aee03faad8": "Zaakceptowano bez weryfikacji",
   "9db30902441e85e6": "W trakcie recenzji",
   "57760afbb4e4c303": "Anuluj próbę",

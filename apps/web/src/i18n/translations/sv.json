@@ -10415,6 +10415,26 @@
   "a520d2aeb4737f3f": "TeamLead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
   "7bde58ccb12946d1": "TeamLead-lead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "Det godkända resultatet från ",
+    ["inputTaskId"],
+    " är i konflikt med de andra förutsättningarna."
+  ],
+  "f06c825571ae597c": [
+    "Det godkända resultatet från ",
+    ["inputTaskId"],
+    " har ingen gemensam historik med planens bas."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " fil till"],
+        "other": [["count"], " filer till"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Terminalutdrag, ", ["label"]],
   "f983c86e40757526": ["Rad ", ["lineStart"]],
   "5ab46cb99970414f": "Inspelad terminalutdata",
@@ -10714,6 +10734,7 @@
   "153dca26049e2574": "Klar",
   "1d1eab2bbb405001": ["Rättelse av försök ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Ersatt av försök ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Förutsättningar",
   "8bcb2174415df170": "Resultat",
   "e2d822a16278d7de": "Öppna arbetare",
   "923f23c203c37117": "Uppgifter",
@@ -14529,6 +14550,8 @@
   "2d1a5f9429b12bf0": "Dölj utkast",
   "76182af1ca82e194": "Godkänd",
   "b2278352631abb42": "Ändringar begärda",
+  "e192af6f29d5c85c": "Uppgiften startar när dess förutsättningar ändras. Be ledaren lägga till en uppgift med granskare som sammanfogar de motstridiga resultaten och lägga till den bland uppgiftens beroenden.",
+  "5480e665c4158035": "Resultaten från dess förutsättningar ändrades efter att det här försöket startade. Försök igen för att starta från de aktuella resultaten.",
   "a25e7c6111a27da9": ["Misslyckanden ", ["count"], " av ", ["limit"]],
   "0f9576e6fe330b00": ["Avslag ", ["count"], " av ", ["limit"]],
   "e2a544133f483dc2": "Godkänn utan oberoende granskning",
@@ -14538,6 +14561,8 @@
   "fa9bd1a16bc85e25": "Svara i tråden",
   "9984d70c2c98ed0e": "Anteckningar för nästa försök",
   "b4fd1b3fbc6f34d0": "Begär rättelse",
+  "9907ec46e4be9659": "Konflikt i förutsättningar",
+  "57c57f9313c52402": "Förutsättningar ändrade",
   "d427a8aee03faad8": "Godkänt utan granskning",
   "9db30902441e85e6": "Granskar",
   "57760afbb4e4c303": "Avbryt försök",

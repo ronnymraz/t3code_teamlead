@@ -10527,6 +10527,26 @@
   "a520d2aeb4737f3f": "Lead TeamLead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
   "7bde58ccb12946d1": "Lead TeamLead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "Le résultat accepté de ",
+    ["inputTaskId"],
+    " est en conflit avec les autres prérequis."
+  ],
+  "f06c825571ae597c": [
+    "Le résultat accepté de ",
+    ["inputTaskId"],
+    " ne partage aucun historique avec la base du plan."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " autre fichier"],
+        "other": [["count"], " autres fichiers"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Extrait du terminal, ", ["label"]],
   "f983c86e40757526": ["Ligne ", ["lineStart"]],
   "5ab46cb99970414f": "Sortie du terminal capturée",
@@ -10826,6 +10846,7 @@
   "153dca26049e2574": "Terminé",
   "1d1eab2bbb405001": ["Correction de la tentative ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Remplacée par la tentative ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Prérequis",
   "8bcb2174415df170": "Résultat",
   "e2d822a16278d7de": "Ouvrir l’agent",
   "923f23c203c37117": "Tâches",
@@ -14667,6 +14688,8 @@
   "2d1a5f9429b12bf0": "Masquer les brouillons",
   "76182af1ca82e194": "Approuvée",
   "b2278352631abb42": "Modifications demandées",
+  "e192af6f29d5c85c": "La tâche démarre quand ses prérequis changent. Demandez au responsable d'ajouter une tâche avec un relecteur qui fusionne les résultats en conflit, puis de l'ajouter aux dépendances de cette tâche.",
+  "5480e665c4158035": "Les résultats de ses prérequis ont changé après le début de cette tentative. Réessayez-la pour partir des résultats actuels.",
   "a25e7c6111a27da9": ["Échecs : ", ["count"], " sur ", ["limit"]],
   "0f9576e6fe330b00": ["Refus : ", ["count"], " sur ", ["limit"]],
   "e2a544133f483dc2": "Accepter sans examen indépendant",
@@ -14676,6 +14699,8 @@
   "fa9bd1a16bc85e25": "Répondre dans le fil",
   "9984d70c2c98ed0e": "Notes pour la prochaine tentative",
   "b4fd1b3fbc6f34d0": "Demander une correction",
+  "9907ec46e4be9659": "Conflit de prérequis",
+  "57c57f9313c52402": "Prérequis modifiés",
   "d427a8aee03faad8": "Accepté sans examen",
   "9db30902441e85e6": "En cours de révision",
   "57760afbb4e4c303": "Annuler la tentative",

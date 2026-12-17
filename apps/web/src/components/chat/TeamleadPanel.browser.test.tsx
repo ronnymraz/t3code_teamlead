@@ -3,6 +3,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { createTeamleadAtoms, type TeamleadReader } from "@t3tools/client-runtime/state/teamlead";
 import {
   ServerProvider,
+  TeamleadHistoryPage,
   TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
@@ -24,6 +25,7 @@ import { TeamleadPanel } from "./TeamleadPanel";
 
 const decodeProvider = Schema.decodeSync(ServerProvider);
 const decodeTask = Schema.decodeSync(TeamleadTask);
+const decodeHistory = Schema.decodeSync(TeamleadHistoryPage);
 const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
 const baseSha = "a".repeat(40);
 const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
@@ -208,7 +210,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await button("Accept result").click();
   expect(calls[4]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
   publish(6, [task]);
-  await button("web · Ready for authorization").click();
+  await button("Build UI · Ready for authorization").click();
   await expect.element(screen.getByText(target.destinationTipSha)).toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   await button("Open worker").click();
@@ -596,6 +598,171 @@ it("opens a correction limit from Needs you, sends retry notes and keeps the sup
         attempt: { ...from, attemptId: "correction" },
         notes: "Add keyboard coverage.",
       },
+    },
+  ]);
+  await screen.unmount();
+  registry.dispose();
+});
+
+it("shows a held dependent's conflicting files in Needs you and offers a retry when prerequisites changed", async () => {
+  const { atoms, calls } = setup();
+  const registry = AtomRegistry.make();
+  const worker = plan.tasks[0]!.worker;
+  const spec = (taskId: string, title: string, dependsOn: string[]) => ({
+    taskId,
+    title,
+    brief: title,
+    dependsOn,
+    worker,
+  });
+  const stacked = decodePlan({
+    ...plan,
+    tasks: [
+      spec("left", "Left", []),
+      spec("right", "Right", []),
+      spec("web", "Build UI", ["left", "right"]),
+      spec("docs", "Write docs", ["left"]),
+    ],
+  });
+  const ref = (taskId: string, sha: string) => ({
+    planVersion: 3,
+    taskId,
+    attemptId: taskId + "-1",
+    resultSha: sha.repeat(40),
+  });
+  const completed = (result: ReturnType<typeof ref>) => ({
+    ...result,
+    delegationId: result.attemptId,
+    child: null,
+    childRunId: "run",
+    providerInstanceId: "codex",
+    model: "model",
+    status: "completed" as const,
+    workState: "result_available" as const,
+    hasPendingChildRuns: false,
+    pendingApproval: null,
+    questions: [],
+  });
+  const accepted = (result: ReturnType<typeof ref>) =>
+    decodeTask({
+      taskId: result.taskId,
+      currentAttempt: completed(result),
+      review: { result, verdict: "approved" },
+      acceptedResult: result,
+      landingCheck: null,
+      landingAuthorization: null,
+    });
+  const left = ref("left", "b");
+  const right = ref("right", "c");
+  const conflict = {
+    inputs: [left, right],
+    inputTaskId: "right",
+    reason: "conflict" as const,
+    files: [
+      "apps/web/src/components/chat/a-very-long-component-file-name-that-wraps.tsx",
+      "README.md",
+    ],
+    fileCount: 25,
+  };
+  const docs = ref("docs", "d");
+  const tasks = [
+    accepted(left),
+    accepted(right),
+    decodeTask({
+      taskId: "web",
+      currentAttempt: null,
+      review: null,
+      acceptedResult: null,
+      landingCheck: null,
+      landingAuthorization: null,
+      inputConflict: conflict,
+    }),
+    decodeTask({
+      taskId: "docs",
+      currentAttempt: {
+        ...completed(docs),
+        baseSha: left.resultSha,
+        inputs: { results: [ref("left", "e")], planBaseSha: baseSha, digest: "f".repeat(64) },
+      },
+      review: { result: docs, verdict: "approved" },
+      acceptedResult: null,
+      landingCheck: null,
+      landingAuthorization: null,
+      inputsChanged: true,
+    }),
+  ];
+  registry.set(readerAtom, {
+    snapshot: () => Effect.never,
+    plan: () => Effect.succeed(stacked),
+    history: () =>
+      Effect.succeed(
+        decodeHistory({
+          scope,
+          entries: [
+            {
+              revision: 8,
+              at: "2026-06-17T00:00:00.000Z",
+              change: { _tag: "inputConflict", taskId: "web", conflict },
+            },
+          ],
+          nextBeforeRevision: null,
+        }),
+      ),
+    subscribe: () =>
+      Stream.concat(
+        Stream.succeed<TeamleadUpdate>({
+          _tag: "snapshot",
+          scope,
+          session: {
+            scope,
+            revision: 9,
+            planVersion: 3,
+            startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+            tasks,
+          },
+        }),
+        Stream.never,
+      ),
+  });
+  const container = document.createElement("div");
+  container.style.width = "260px";
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={scope} openChild={() => {}} />
+    </RegistryContext>,
+    { container },
+  );
+  registry.set(permission, true);
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  const needsYou = screen
+    .getByRole("listitem")
+    .filter({ hasText: "Build UI · Prerequisites conflict" });
+  await expect.element(needsYou).toBeVisible();
+  await expect
+    .element(
+      needsYou.getByText("The accepted result of right conflicts with the other prerequisites."),
+    )
+    .toBeVisible();
+  await expect.element(needsYou.getByText("README.md")).toBeVisible();
+  await expect.element(needsYou.getByText("23 more files")).toBeVisible();
+  await button("Build UI · Prerequisites conflict").click();
+  await expect
+    .element(screen.getByText(/^The task starts when its prerequisites change\./))
+    .toBeVisible();
+  await button("Write docs · Prerequisites changed").click();
+  await expect
+    .element(screen.getByText(/^Its prerequisite results changed after this attempt started\./))
+    .toBeVisible();
+  await expect.element(screen.getByText(`left · ${"e".repeat(40)}`)).toBeVisible();
+  await expect.element(button("Accept result")).not.toBeInTheDocument();
+  await screen.getByText("History", { exact: true }).click();
+  await expect.element(screen.getByText("web · Prerequisites conflict")).toBeVisible();
+  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  await button("Retry").click();
+  expect(calls).toMatchObject([
+    {
+      expectedRevision: 9,
+      action: { _tag: "retry", attempt: { planVersion: 3, taskId: "docs", attemptId: "docs-1" } },
     },
   ]);
   await screen.unmount();

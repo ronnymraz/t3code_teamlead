@@ -573,6 +573,30 @@ describe("Teamlead attention", () => {
       "changes-requested",
     ]);
   });
+  it("asks for a person on held prerequisites and on results built from changed ones", () => {
+    const conflict = {
+      inputs: [
+        { ...result, taskId: "left" },
+        { ...result, taskId: "right", resultSha: baseSha },
+      ],
+      inputTaskId: "right",
+      reason: "conflict",
+      files: ["shared.txt"],
+      fileCount: 1,
+    };
+    const held = view({ currentAttempt: null, inputConflict: conflict }).needsYou;
+    expect(held.map(({ kind }) => kind)).toEqual(["conflict"]);
+    expect(held[0]).toMatchObject({ taskId: "task", conflict });
+    const changed = (changes: Parameters<typeof view>[0]) =>
+      view({
+        inputsChanged: true,
+        review: { result, verdict: "approved" },
+        ...changes,
+      }).needsYou.map(({ kind }) => kind);
+    expect(changed({})).toEqual(["inputs-changed"]);
+    // A running attempt keeps working; the item appears once it ends.
+    expect(changed({ currentAttempt: { ...attempt, status: "running" } })).toEqual(["setup"]);
+  });
   it("keeps earlier attempts and their verdicts, but only requests attention for a newer proposal", () => {
     const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
     const old = view({

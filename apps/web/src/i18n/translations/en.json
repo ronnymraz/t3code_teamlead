@@ -10294,6 +10294,26 @@
   "a520d2aeb4737f3f": "TeamLead lead: plans the work with you and runs tasks in worker threads.",
   "7bde58ccb12946d1": "TeamLead lead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "The accepted result of ",
+    ["inputTaskId"],
+    " conflicts with the other prerequisites."
+  ],
+  "f06c825571ae597c": [
+    "The accepted result of ",
+    ["inputTaskId"],
+    " shares no history with the plan base."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " more file"],
+        "other": [["count"], " more files"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Terminal excerpt, ", ["label"]],
   "f983c86e40757526": ["Line ", ["lineStart"]],
   "5ab46cb99970414f": "Captured terminal output",
@@ -10593,6 +10613,7 @@
   "153dca26049e2574": "Finished",
   "1d1eab2bbb405001": ["Correction of attempt ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Superseded by attempt ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Prerequisites",
   "8bcb2174415df170": "Result",
   "e2d822a16278d7de": "Open worker",
   "923f23c203c37117": "Tasks",
@@ -14405,6 +14426,8 @@
   "2d1a5f9429b12bf0": "Hide drafts",
   "76182af1ca82e194": "Approved",
   "b2278352631abb42": "Changes requested",
+  "e192af6f29d5c85c": "The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that merges the conflicting results and add it to this task's dependencies.",
+  "5480e665c4158035": "Its prerequisite results changed after this attempt started. Retry it to start from the current results.",
   "a25e7c6111a27da9": ["Failures ", ["count"], " of ", ["limit"]],
   "0f9576e6fe330b00": ["Rejections ", ["count"], " of ", ["limit"]],
   "e2a544133f483dc2": "Accept without independent review",
@@ -14414,6 +14437,8 @@
   "fa9bd1a16bc85e25": "Answer in thread",
   "9984d70c2c98ed0e": "Notes for the next attempt",
   "b4fd1b3fbc6f34d0": "Request correction",
+  "9907ec46e4be9659": "Prerequisites conflict",
+  "57c57f9313c52402": "Prerequisites changed",
   "d427a8aee03faad8": "Accepted without review",
   "9db30902441e85e6": "Reviewing",
   "57760afbb4e4c303": "Cancel attempt",

@@ -2,12 +2,14 @@ import { OrchestratorMcpTerminalDelegatedTaskStatus } from "@t3tools/contracts";
 import type {
   TeamleadAttempt,
   TeamleadCommand,
+  TeamleadInputConflict,
   TeamleadLandingTarget,
   TeamleadStoredPlan,
   TeamleadQuestion,
   TeamleadResultRef,
   TeamleadSession,
   TeamleadTask,
+  TeamleadTaskId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -96,7 +98,11 @@ type Attention =
       question: TeamleadQuestion;
       ownershipAction: ReturnType<typeof ownershipAction>;
     }
-  | { kind: "failure" | "limit" | "setup" | "review-blocked"; attempt: TeamleadAttempt }
+  | {
+      kind: "failure" | "limit" | "setup" | "review-blocked" | "inputs-changed";
+      attempt: TeamleadAttempt;
+    }
+  | { kind: "conflict"; taskId: TeamleadTaskId; conflict: TeamleadInputConflict }
   | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
   | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget };
 
@@ -136,6 +142,13 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
   const limit = current?.limits?.correctionCycles;
   for (const { task, attempt, settled, result, review, accepted, signoff, spec } of tasks) {
     if (spec?.cancelled) continue;
+    const conflict = task.inputConflict;
+    if (conflict)
+      add(
+        { kind: "conflict", taskId: task.taskId, conflict },
+        task.taskId,
+        conflict.inputs.map((input) => input.resultSha),
+      );
     if (attempt && attempt.taskId === task.taskId) {
       const id = [task.taskId, attempt.attemptId];
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
@@ -171,7 +184,10 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
         }
       }
       const status = task.reviewGate?.status;
-      if (status === "blocked" || (status === "revoked" && settled)) {
+      // Its result cannot be accepted until a retry starts from the current prerequisites.
+      if (task.inputsChanged) {
+        if (isTerminal(attempt.status)) add({ kind: "inputs-changed", attempt }, ...id);
+      } else if (status === "blocked" || (status === "revoked" && settled)) {
         add({ kind: "review-blocked", attempt }, ...id, result?.resultSha);
       } else if (settled && result && !accepted && (!status || status === "settled")) {
         const kind =
