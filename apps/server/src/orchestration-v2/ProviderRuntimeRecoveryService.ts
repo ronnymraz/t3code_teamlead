@@ -1,5 +1,9 @@
 import { isReviewer } from "./TeamleadReviewer.ts";
-import { isReservedChild, teamleadControlTarget } from "./TeamleadExecution.ts";
+import {
+  isReservedChild,
+  isTeamleadRestartWork,
+  teamleadControlTarget,
+} from "./TeamleadExecution.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -653,36 +657,13 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
-      const leadWakes = new Set(
-        projection.thread.teamleadRole === "lead"
-          ? queuedMessages
-              .filter(
-                (message) =>
-                  message.delegatedCompletion ||
-                  message.notification?.source.kind === "delegated_task",
-              )
-              .map((message) => message.id)
-          : [],
-      );
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
-        // Supervision gates these unstarted runs at dequeue. An ordinary recovery
-        // hold would survive release, leaving a verified worker or a lead wake stranded.
-        if (
-          run.status === "queued" &&
-          ((isReservedChild(projection.thread.id) &&
-            run.ordinal === 1 &&
-            run.workspacePreparation?.type === "worktree" &&
-            run.workspacePreparation.verifyBaseCommit) ||
-            (target &&
-              (run.restartContinuationOfRunId !== undefined ||
-                unattended.has(run.userMessageId))) ||
-            leadWakes.has(run.userMessageId))
-        )
-          continue;
+        // The queue decides held restart work before anything else once released.
+        if (isTeamleadRestartWork(projection.thread, run)) continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),

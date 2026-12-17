@@ -6,6 +6,7 @@ import {
   CommandId,
   type EnvironmentId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2Run,
   type ThreadId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -44,6 +45,8 @@ import {
   userControlled,
 } from "./TeamleadProjection.ts";
 import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
+import { supersedesRestartSource } from "./RestartBackgroundNote.ts";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 
 type Operation<A> = Effect.Effect<A, TeamleadError>;
 
@@ -116,13 +119,36 @@ const reservedChildPrefix = IdAllocator.derive.delegatedTaskThread({
 });
 export const isReservedChild = (threadId: ThreadId) => threadId.startsWith(reservedChildPrefix);
 
-export function teamleadControlTarget(thread: OrchestrationV2AppThread) {
+export function teamleadControlTarget(
+  thread: Pick<OrchestrationV2AppThread, "id" | "lineage" | "forkedFrom" | "teamleadRole">,
+) {
   if (isReservedChild(thread.id) && thread.lineage.parentThreadId)
     return {
       leadId: thread.lineage.parentThreadId,
       workerId: thread.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : undefined,
     };
   if (thread.teamleadRole === "lead") return { leadId: thread.id };
+}
+
+/**
+ * A continuation of a cut turn, or a reserved child's unsent assignment, left queued by a
+ * restart or a hold. The queue decides it first once released: it runs, or newer work retires it.
+ */
+export const isTeamleadRestartWork = (thread: OrchestrationV2AppThread, run: OrchestrationV2Run) =>
+  run.status === "queued" &&
+  teamleadControlTarget(thread) !== undefined &&
+  (run.restartContinuationOfRunId !== undefined ||
+    (isReservedChild(thread.id) && run.ordinal === 1));
+
+/** Work that ran after the cut supersedes its continuation; any work at all supersedes the assignment. */
+export function restartWorkSuperseded(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  work: OrchestrationV2Run,
+): boolean {
+  if (work.restartContinuationOfRunId === undefined)
+    return latestExecutedRun(runs.filter((run) => run.id !== work.id)) !== null;
+  const source = runs.find((run) => run.id === work.restartContinuationOfRunId);
+  return source === undefined || supersedesRestartSource(runs, source);
 }
 
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(

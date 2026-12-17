@@ -2,7 +2,9 @@ import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
 import {
   answeringLead,
   isReservedChild,
+  isTeamleadRestartWork,
   reservedWorker,
+  restartWorkSuperseded,
   teamleadControlTarget,
 } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -193,7 +195,6 @@ import {
   isRestartContinuationSource,
   latestRestartContinuation,
   runOutcome,
-  supersedesRestartSource,
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
@@ -1457,6 +1458,9 @@ function queuedRunCancellationEvents(
 ): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> {
   const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
   const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+  // A continuation that never left the queue carried none of its source's work, so it ends
+  // as a run that never started: it supersedes nothing and is no task's result.
+  const { restartContinuationOfRunId: _source, ...unstarted } = run;
   const events: Array<Omit<OrchestrationV2DomainEvent, "id">> = [
     {
       type: "run.updated",
@@ -1465,7 +1469,7 @@ function queuedRunCancellationEvents(
       ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+      payload: { ...unstarted, status: "cancelled", queuePosition: null, completedAt: now },
     },
   ];
   if (attempt !== undefined && rootNode !== undefined) {
@@ -2878,25 +2882,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const message = projection.messages.find((m) => m.id === run.userMessageId);
         return !message || hold.holds(message.id, message);
       };
-      let storedQueuedRun =
-        options?.queuedRunId === undefined
-          ? nextQueuedRun(projection, held)
-          : projection.runs.find(
-              (run) => run.id === options.queuedRunId && run.status === "queued" && !held(run),
-            );
-      // A TeamLead hold can keep a continuation queued while the user redirects the thread.
-      const supersededContinuation = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
-        if (!hold || run.restartContinuationOfRunId === undefined) return false;
+      // Released restart work runs before anything queued with it, unless newer work retired it.
+      const restartWork = projection.runs
+        .filter(
+          (run) =>
+            run.queueHeld !== true && !held(run) && isTeamleadRestartWork(projection.thread, run),
+        )
+        .toSorted((left, right) => left.ordinal - right.ordinal);
+      let resumedRunId: RunId | undefined;
+      if (restartWork.length > 0) {
         const { runs } = yield* projectionStore
           .getThreadRecords(threadId, ["runs"])
           .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-        const source = runs.find((candidate) => candidate.id === run.restartContinuationOfRunId);
-        return source !== undefined && supersedesRestartSource(runs, source);
-      });
+        const retired = restartWork.filter((run) => restartWorkSuperseded(runs, run));
+        resumedRunId = restartWork.find((run) => !retired.includes(run))?.id;
+        if (retired.length > 0) {
+          const now = yield* DateTime.now;
+          yield* writeSystemEvents(
+            retired.flatMap((run) => queuedRunCancellationEvents(projection, run, now)),
+          );
+          projection = yield* readCommandProjection(threadId, recentRuns);
+        }
+      }
+      const pickedRunId = options?.queuedRunId ?? resumedRunId;
+      let storedQueuedRun =
+        pickedRunId === undefined
+          ? nextQueuedRun(projection, held)
+          : projection.runs.find(
+              (run) => run.id === pickedRunId && run.status === "queued" && !held(run),
+            );
       while (
         storedQueuedRun !== undefined &&
-        (isStalePullRequestWatchWake(projection, storedQueuedRun) ||
-          (yield* supersededContinuation(storedQueuedRun)))
+        isStalePullRequestWatchWake(projection, storedQueuedRun)
       ) {
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
@@ -3010,10 +3027,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return wakes.length > 0;
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
-      // Started runs have prompts; cancelled queued messages do not.
-      const newerRunIds = projection.runs
-        .filter((run) => run.status !== "queued" && run.ordinal > queuedRun.ordinal)
-        .map((run) => run.id);
+      // Started runs have prompts; cancelled queued messages do not. Restart work keeps its place.
+      const newerRunIds = isTeamleadRestartWork(projection.thread, queuedRun)
+        ? []
+        : projection.runs
+            .filter((run) => run.status !== "queued" && run.ordinal > queuedRun.ordinal)
+            .map((run) => run.id);
       const startedAhead =
         newerRunIds.length > 0 &&
         (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
@@ -4261,6 +4280,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }
+  });
+
+  const resumeTeamleadQueue = Effect.fn("Orchestrator.resumeTeamleadQueue")(function* (
+    threadId: ThreadId,
+  ) {
+    yield* threadDispatch
+      .withLock(
+        threadId,
+        Effect.gen(function* () {
+          // A hold kept the last run's end from releasing what a restart held behind it.
+          if ((yield* projectionStore.getHeldQueuedRuns(threadId)).length > 0) {
+            const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+            const latest = latestExecutedRun(runs);
+            if (latest?.status === "completed") yield* releaseUnattendedHolds(threadId, latest.id);
+          }
+          yield* startNextQueuedRun(threadId, { latestRunEnded: true });
+        }),
+      )
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
   });
 
   const resumeQueuedRuns = Effect.gen(function* () {
@@ -20164,11 +20202,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
   return OrchestratorV2.of({
-    resumeTeamleadQueue: Effect.fn("OrchestratorV2.resumeTeamleadQueue")(function* (threadId) {
-      yield* threadDispatch
-        .withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true }))
-        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-    }),
+    resumeTeamleadQueue,
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,
