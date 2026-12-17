@@ -169,6 +169,14 @@ export function authorityError(
       message:
         "This team was approved without limits. Ask the user to approve a proposal with limits.",
     });
+  if (action._tag === "revise" && plan.limits) {
+    for (const edit of action.edits) {
+      if (edit._tag !== "cancel" && edit._tag !== "restore") continue;
+      const task = session.tasks.find((t) => t.taskId === edit.taskId);
+      if (task && correctionLimitReached(task, plan.limits.correctionCycles))
+        return invalid("Correction limit reached. Ask the user to retry or approve a new plan.");
+    }
+  }
 }
 
 const isPlan = Schema.is(TeamleadPlan);
@@ -182,6 +190,15 @@ function rejected(task: TeamleadTask, attempt: TeamleadAttempt) {
     review?.verdict === "changes-requested" &&
     matches(attempt, review.result) &&
     attempt.resultSha === review.result.resultSha
+  );
+}
+
+function correctionLimitReached(task: TeamleadTask, cycles: number) {
+  const attempt = task.currentAttempt;
+  if (!attempt) return false;
+  return (
+    (failed(attempt) && (task.failureCount ?? 0) > cycles) ||
+    (rejected(task, attempt) && (task.rejectionCount ?? 0) > cycles)
   );
 }
 
@@ -537,8 +554,7 @@ export function projectCommand(
         if (by === "lead") {
           if (!correction && !failed(attempt))
             return invalid("Retry requires a failure or a rejected result.");
-          const count = correction ? task.rejectionCount : task.failureCount;
-          if ((count ?? 0) > plan.limits!.correctionCycles)
+          if (correctionLimitReached(task, plan.limits!.correctionCycles))
             return invalid("Correction limit reached. Ask the user to retry.");
         }
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;

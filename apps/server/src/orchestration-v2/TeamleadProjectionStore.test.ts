@@ -963,7 +963,7 @@ const isTeamleadError = Schema.is(TeamleadError);
 const editCases: ReadonlyArray<{
   name: string;
   edits: readonly [TeamleadTaskEdit, ...TeamleadTaskEdit[]];
-  held?: "halt" | "control" | "legacy" | "scope";
+  held?: "halt" | "control" | "legacy" | "scope" | "limit" | "restore-limit";
   expected?: readonly string[];
 }> = [
   {
@@ -997,6 +997,12 @@ const editCases: ReadonlyArray<{
   { name: "frozen worker", edits: [{ _tag: "update", taskId: first!.taskId, title: "Changed" }] },
   { name: "cancelled dependency", edits: [{ _tag: "cancel", taskId: first!.taskId }] },
   { name: "cycle", edits: [{ _tag: "update", taskId: third!.taskId, dependsOn: [third!.taskId] }] },
+  { name: "rejection limit", edits: split, held: "limit" },
+  {
+    name: "restore at the limit",
+    edits: [{ _tag: "restore", taskId: first!.taskId }],
+    held: "restore-limit",
+  },
   { name: "scope change", edits: split, held: "scope" },
   { name: "user control", edits: split, held: "control" },
   { name: "halt", edits: split, held: "halt" },
@@ -1012,33 +1018,52 @@ it.effect.each(editCases)(
         yield* store.commitCommand(command(3, { _tag: "takeControl", attempt: ref }), actor);
       if (held === "halt")
         yield* store.commitCommand(command(3, { _tag: "halt", planVersion: 1 }), actor);
+      const limited = held === "limit" || held === "restore-limit";
+      if (limited) {
+        yield* store.recordAttempt(scope, 3, done);
+        yield* store.commitCommand(
+          command(4, { _tag: "review", review: { result, verdict: "changes-requested" } }),
+          actor,
+        );
+      }
       const session = (yield* store.getSession(scope))!;
-      const next = applyEdits(plan, edits, 2);
-      const result = isTeamleadError(next)
+      const current = limited
+        ? {
+            ...plan,
+            limits: { ...plan.limits, correctionCycles: 0 },
+            tasks:
+              held === "restore-limit"
+                ? plan.tasks.map((task) => ({ ...task, cancelled: true as const }))
+                : plan.tasks,
+          }
+        : plan;
+      const next = applyEdits(current, edits, 2);
+      const projected = isTeamleadError(next)
         ? next
         : projectCommand(
             session,
             command(session.revision, { _tag: "revise", edits }),
             held === "scope" ? { ...next, maxParallelism: 2 } : next,
             { kind: "agent", id: scope.leadThreadId },
-            held === "legacy" ? legacyPlan : plan,
+            held === "legacy" ? legacyPlan : current,
           );
       if (!expected) {
-        assert.instanceOf(result, TeamleadError);
+        assert.instanceOf(projected, TeamleadError);
+        if (limited) assert.include((projected as TeamleadError).message, "limit reached");
         if (held === "control" || held === "halt")
           assert.equal(
-            (result as TeamleadError).message,
+            (projected as TeamleadError).message,
             held === "control" ? "Release worker control first." : "Resume the team first.",
           );
       } else {
-        if (isTeamleadError(result)) return assert.fail(result.message);
-        assert.equal(result.startApproval?.planVersion, 2);
+        if (isTeamleadError(projected)) return assert.fail(projected.message);
+        assert.equal(projected.startApproval?.planVersion, 2);
         assert.deepEqual(
-          result.tasks.map((t) => t.taskId),
+          projected.tasks.map((t) => t.taskId),
           expected,
         );
         assert.deepEqual(
-          result.tasks.find((t) => t.taskId === first!.taskId)?.currentAttempt,
+          projected.tasks.find((t) => t.taskId === first!.taskId)?.currentAttempt,
           queued,
         );
       }

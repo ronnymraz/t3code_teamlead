@@ -1432,6 +1432,47 @@ it.effect(
 );
 
 it.effect(
+  "cannot bypass the failure limit by cancelling and re-adding a task in one revision",
+  () =>
+    withExecution(
+      settle(() => "failed"),
+      Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        const store = yield* Store.TeamleadProjectionStore;
+        const spec = plan.tasks[0]!;
+        const send = Effect.fn("test.send")(function* (action: TeamleadCommand["action"]) {
+          const expectedRevision = (yield* store.getSession(scope))?.revision ?? 0;
+          return yield* execution.command(
+            {
+              scope,
+              action,
+              expectedRevision,
+              commandId: CommandId.make("lead-" + expectedRevision),
+            },
+            lead,
+          );
+        });
+        yield* send({ _tag: "propose", plan: { ...plan, tasks: [spec] } });
+        yield* execution.command(start, human);
+        const read = store.getSession(scope).pipe(Effect.map((session) => session!));
+        yield* send({ _tag: "retry", attempt: ref((yield* read).tasks[0]!.currentAttempt!) });
+        const before = yield* read;
+        assert.equal(before.tasks[0]!.failureCount, 2);
+        const error = yield* send({
+          _tag: "revise",
+          edits: [
+            { _tag: "cancel", taskId: spec.taskId },
+            { _tag: "add", task: { ...spec, taskId: TeamleadTaskId.make("first-again") } },
+          ],
+        }).pipe(Effect.flip);
+        assert.include(error.message, "limit reached");
+        assert.deepEqual(yield* read, before);
+        assert.equal(yield* store.latestVersion(scope), 1);
+      }),
+    ),
+);
+
+it.effect(
   "replays a revision once, cancels running work, skips cancelled tasks and restores their priority",
   () => {
     const cancelled: string[] = [];
