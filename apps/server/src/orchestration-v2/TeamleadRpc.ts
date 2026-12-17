@@ -1,7 +1,13 @@
-import { type TeamleadCommand, TeamleadError } from "@t3tools/contracts";
+import {
+  type PullRequestActionInput,
+  type TeamleadCommand,
+  TeamleadError,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import type { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
+import type { PullRequestService } from "../pullRequest/PullRequestService.ts";
+import { beforeMerge } from "./TeamleadLandingHooks.ts";
 import * as TeamleadExecution from "./TeamleadExecution.ts";
 
 export const handler = (
@@ -28,3 +34,10 @@ export const handler = (
         }),
       );
   });
+
+export const pullRequestsRunAction = (
+  execution: TeamleadExecution.TeamleadExecution["Service"],
+  pullRequests: PullRequestService["Service"],
+  input: PullRequestActionInput,
+) =>
+  pullRequests.runAction(input).pipe(Effect.provideService(beforeMerge, execution.landing.merge()));

@@ -18,6 +18,8 @@ export type MergeGuard = (input: {
     {
       headSha?: string | null | undefined;
       headBranch: string;
+      headRepositoryNameWithOwner?: string | null | undefined;
+      layerSource?: (number: number) => Effect.Effect<string | null | undefined, TeamleadError>;
       baseBranch: string;
       layers?: PullRequestStack["layers"] | undefined;
     },

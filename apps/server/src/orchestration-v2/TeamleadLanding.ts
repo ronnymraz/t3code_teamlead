@@ -105,6 +105,25 @@ const make = Effect.gen(function* () {
       return yield* blocked("Review and accept the current completed attempt first.");
     return { session, task };
   });
+  const origin = Effect.fn("TeamleadLanding.origin")(function* (cwd: string, push: boolean) {
+    const readUrl = run(cwd, "remote", "get-url", ...(push ? ["--push"] : []), "--all", "origin");
+    const url = yield* readUrl;
+    if (!url || url.includes("\n")) return yield* blocked();
+    if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(url)) {
+      const parsed = URL.parse(url);
+      if (!parsed || parsed.port || parsed.search || parsed.hash) return yield* blocked();
+    }
+    const remote = parseGitRemoteRepository(url);
+    const id = path.isAbsolute(url)
+      ? "file:" + (yield* fs.realPath(url))
+      : remote
+        ? sourceControlDefinitions.canonicalRepositoryKey(
+            sourceControlDefinitions.repositoryKeyFromRemote(url),
+          )
+        : null;
+    if (!id) return yield* blocked();
+    return { id, url, readUrl };
+  });
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
     scope: TeamleadScope,
     target: Target,
@@ -139,29 +158,7 @@ const make = Effect.gen(function* () {
         ),
       );
     } else {
-      const readUrl = run(
-        cwd,
-        "remote",
-        "get-url",
-        ...(target.operation === "push" ? ["--push"] : []),
-        "--all",
-        "origin",
-      );
-      const url = yield* readUrl;
-      if (!url || url.includes("\n")) return yield* blocked();
-      if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(url)) {
-        const parsed = URL.parse(url);
-        if (!parsed || parsed.port || parsed.search || parsed.hash) return yield* blocked();
-      }
-      const remote = parseGitRemoteRepository(url);
-      const id = path.isAbsolute(url)
-        ? "file:" + (yield* fs.realPath(url))
-        : remote
-          ? sourceControlDefinitions.canonicalRepositoryKey(
-              sourceControlDefinitions.repositoryKeyFromRemote(url),
-            )
-          : null;
-      if (!id) return yield* blocked();
+      const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
       if (id !== target.repositoryId) return "Destination repository changed.";
       const refs = yield* run(cwd, "ls-remote", "--refs", "--", url, target.destinationRef);
       if ((yield* readUrl) !== url) return "Destination repository changed.";
@@ -268,7 +265,8 @@ const make = Effect.gen(function* () {
       if (!candidates.length) return;
       const root = yield* fs.realPath(yield* run(cwd, "rev-parse", "--show-toplevel"));
       const matches = yield* Effect.filter(candidates, (row) => {
-        if (row.child === caller || row.cwd === root) return Effect.succeed(true);
+        if (row.child === caller || row.cwd === cwd || row.cwd === root)
+          return Effect.succeed(true);
         if (!row.cwd || path.basename(row.cwd) !== path.basename(root))
           return Effect.succeed(false);
         return fs.realPath(row.cwd).pipe(
@@ -300,37 +298,62 @@ const make = Effect.gen(function* () {
 
   const merge = (caller?: ThreadId): MergeGuard =>
     Effect.fn("TeamleadLanding.merge")(function* (input) {
-      const candidates = yield* sql<
-        AttemptRow & { branch: string | null; sha: string | null; linked: number | null }
-      >`
-      SELECT ${columns}, json_extract(t.payload_json,'$.branch') AS branch,
-        json_extract(a.attempt_json,'$.resultSha') AS sha,
-        json_extract(link.value,'$.number') AS linked
+      const candidates = yield* sql<AttemptRow & { branch: string | null; created: number | null }>`
+      SELECT ${columns},
+        CASE WHEN a.is_current=1 AND a.plan_version=s.plan_version AND t.deleted_at IS NULL
+          THEN json_extract(t.payload_json,'$.branch') END AS branch,
+        json_extract(link.value,'$.number') AS created
       ${attempts}
+      JOIN teamlead_sessions s ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
       LEFT JOIN json_each(t.payload_json,'$.pullRequests') link
         ON lower(json_extract(link.value,'$.host'))=lower(${input.host})
         AND lower(json_extract(link.value,'$.repository'))=lower(${input.repository})
         AND json_extract(link.value,'$.source')='created'
       WHERE ${owned}
-        AND (t.thread_id=${caller ?? null} OR json_extract(t.payload_json,'$.projectId')=${input.projectId} OR linked IS NOT NULL)`;
+        AND (branch IS NOT NULL OR created IS NOT NULL OR t.thread_id=${caller ?? null})
+        AND (t.thread_id=${caller ?? null} OR json_extract(t.payload_json,'$.projectId')=${input.projectId} OR created IS NOT NULL
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads owner, json_each(owner.payload_json,'$.pullRequests') pr
+            WHERE owner.thread_id IN (a.lead_id,t.thread_id)
+            AND lower(json_extract(pr.value,'$.host'))=lower(${input.host})
+            AND lower(json_extract(pr.value,'$.repository'))=lower(${input.repository})
+            AND json_extract(pr.value,'$.number')=${input.number} AND json_extract(pr.value,'$.source')!='stack-dismissed'))`;
       if (!candidates.length) return;
       const pr = yield* input.read;
+      const key = (repository: string) =>
+        sourceControlDefinitions.canonicalRepositoryKey(
+          (input.host + "/" + repository).toLowerCase(),
+        );
+      const base = key(input.repository);
       let match: AttemptRow | undefined;
       for (const row of candidates) {
-        if (
-          row.child === caller ||
-          row.linked === input.number ||
-          (row.sha && row.sha === pr.headSha && row.branch === pr.headBranch) ||
-          pr.layers?.some(
-            (layer) =>
-              layer.number === row.linked ||
-              (row.sha && row.sha === layer.headSha && row.branch === layer.headBranch),
-          )
-        ) {
-          if (match && match.child !== row.child)
-            return yield* blocked("Ambiguous Teamlead attempts.");
-          match = row;
+        const bound = row.child === caller || row.created === input.number;
+        if (pr.layers?.some((layer) => layer.number === row.created))
+          return yield* blocked("A supervised PR cannot land in a stack.");
+        // A lead can link several tasks' PRs. Identify each current source independently of its changing head.
+        const layers =
+          pr.layers?.filter(
+            (layer) => layer.headBranch === row.branch && layer.number !== input.number,
+          ) ?? [];
+        if (!bound && row.branch !== pr.headBranch && !layers.length) continue;
+        if (!row.cwd) return yield* blocked();
+        const { id } = yield* origin(row.cwd, true);
+        for (const layer of layers) {
+          if (!pr.layerSource) return yield* blocked();
+          const source = yield* pr.layerSource(layer.number);
+          if (!source || id === key(source))
+            return yield* blocked("A supervised PR cannot land in a stack.");
         }
+        if (!bound && row.branch !== pr.headBranch) continue;
+        const source = pr.headRepositoryNameWithOwner;
+        if (!source) return yield* blocked("The host did not identify the pull request source.");
+        if (id !== key(source)) {
+          if (bound)
+            return yield* blocked("Pull request source does not match the worker repository.");
+          continue;
+        }
+        if (match && match.child !== row.child)
+          return yield* blocked("Ambiguous Teamlead attempts.");
+        match = row;
       }
       if (!match) return;
       if (input.unattended || !pr.headSha)
@@ -340,10 +363,7 @@ const make = Effect.gen(function* () {
       const { session, target } = yield* authorized(match);
       if (target.operation !== "merge") return yield* blocked();
       if (
-        target.repositoryId !==
-          sourceControlDefinitions.canonicalRepositoryKey(
-            (input.host + "/" + input.repository).toLowerCase(),
-          ) ||
+        target.repositoryId !== base ||
         target.destinationRef !== "refs/heads/" + pr.baseBranch ||
         target.result.resultSha !== pr.headSha
       )

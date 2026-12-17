@@ -2736,27 +2736,15 @@ const make = Effect.gen(function* () {
       input.stackNumber !== undefined ||
       input.expectedStackHeads !== undefined ||
       (project.api.capabilities.stacks === true && project.api.capabilities.stackActions !== true);
-    const pin = yield* guard({
-      projectId: project.project.id,
-      host: project.host,
-      repository: project.repository,
-      number: input.number,
-      unattended: input.action === "enable-auto-merge" || stack,
-      read: Effect.gen(function* () {
-        const pr = yield* project.api.getChangeRequest({
-          cwd: project.project.workspaceRoot,
-          host: project.host,
-          repository: project.repository,
-          number: input.number,
-        });
-        const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
-        return {
-          headSha: pr.headSha,
-          headBranch: pr.headBranch,
-          baseBranch: pr.baseBranch,
-          layers,
-        };
-      }).pipe(
+    const read = (number: number) =>
+      project.api.getChangeRequest({
+        cwd: project.project.workspaceRoot,
+        host: project.host,
+        repository: project.repository,
+        number,
+      });
+    const verifiedRead = <A, E>(effect: Effect.Effect<A, E>) =>
+      effect.pipe(
         Effect.tapError(Effect.logWarning),
         Effect.mapError(
           () =>
@@ -2765,7 +2753,29 @@ const make = Effect.gen(function* () {
               message: "Cannot verify the pull request.",
             }),
         ),
-      ),
+      );
+    const pin = yield* guard({
+      projectId: project.project.id,
+      host: project.host,
+      repository: project.repository,
+      number: input.number,
+      unattended: input.action === "enable-auto-merge" || stack,
+      read: Effect.gen(function* () {
+        const pr = yield* read(input.number);
+        const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
+        return {
+          headSha: pr.headSha,
+          headBranch: pr.headBranch,
+          headRepositoryNameWithOwner: pr.headRepositoryNameWithOwner,
+          baseBranch: pr.baseBranch,
+          layers,
+          layerSource: (number: number) =>
+            read(number).pipe(
+              Effect.map((layer) => layer.headRepositoryNameWithOwner),
+              verifiedRead,
+            ),
+        };
+      }).pipe(verifiedRead),
     }).pipe(
       Effect.mapError(
         (e) => new PullRequestOperationError({ operation: "runAction", detail: e.message }),

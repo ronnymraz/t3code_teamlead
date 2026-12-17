@@ -1,3 +1,12 @@
+import * as Result from "effect/Result";
+import { SourceControlProviderKind } from "@t3tools/contracts";
+import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
+import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
+import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as Exit from "effect/Exit";
 import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
@@ -655,6 +664,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             unattended: false,
             read: Effect.succeed({
               headBranch: child.thread.branch!,
+              headRepositoryNameWithOwner: "acme/app",
               headSha: result.resultSha,
               baseBranch: "main",
             }),
@@ -670,13 +680,29 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
               }),
             }),
           );
-          yield* merge(forge).pipe(Effect.flip);
+
           const destination = {
             ...target,
             operation: "merge",
             repositoryId: "github.com/acme/app",
           } as const;
           let onLookup = Effect.void;
+          const fakeGit = Layer.succeed(GitVcsDriver.GitVcsDriver, {
+            ...git,
+            execute: (input) =>
+              input.args[0] === "remote"
+                ? git.execute(input).pipe(
+                    Effect.map((r) => ({
+                      ...r,
+                      stdout: "https://github.com/acme/app.git",
+                    })),
+                  )
+                : input.args[0] === "ls-remote"
+                  ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
+                      Effect.tap(() => onLookup),
+                    )
+                  : git.execute(input),
+          });
           const fake = yield* TeamleadExecution.pipe(
             Effect.provide(
               Layer.fresh(executionLayer).pipe(
@@ -686,38 +712,147 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
                     environmentId: owner.environmentId,
                   }),
                 ),
-                Layer.provide(
-                  Layer.succeed(GitVcsDriver.GitVcsDriver, {
-                    ...git,
-                    execute: (input) =>
-                      input.args[0] === "remote"
-                        ? git.execute(input).pipe(
-                            Effect.map((r) => ({
-                              ...r,
-                              stdout: "https://github.com/acme/app.git",
-                            })),
-                          )
-                        : input.args[0] === "ls-remote"
-                          ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
-                              Effect.tap(() => onLookup),
-                            )
-                          : git.execute(input),
-                  }),
-                ),
+                Layer.provide(fakeGit),
               ),
             ),
           );
           const fakeHuman = { kind: "user", id: "session" } as const;
-          yield* fake.command(yield* command("checkLanding", destination), actor);
-          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          const signMerge = Effect.gen(function* () {
+            yield* fake.command(yield* command("checkLanding", destination), actor);
+            yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          });
+          yield* signMerge;
           const enforce = fake.landing.merge();
           assert.equal(yield* enforce(forge), result.resultSha);
+          let headBranch = child.thread.branch!;
+          let headSha = proposed;
+          let baseBranch = "main";
+          let headRepositoryNameWithOwner: string | null = "acme/app";
+          const writes: number[] = [];
+          const date = "2026-07-01T00:00:00Z";
+          const { service: prs } = yield* makePullRequestServiceHarness({
+            projects: [
+              {
+                id: projectId,
+                title: "Teamlead",
+                workspaceRoot,
+                repositoryIdentity: {
+                  canonicalKey: destination.repositoryId,
+                  locator: {
+                    source: "git-remote",
+                    remoteName: "origin",
+                    remoteUrl: "https://github.com/acme/app.git",
+                  },
+                  provider: SourceControlProviderKind.make("github"),
+                  displayName: "acme/app",
+                },
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: date,
+                updatedAt: date,
+              },
+            ],
+            providers: [
+              fakePullRequestProvider("github", {
+                getChangeRequest: ({ number }) =>
+                  Effect.succeed({
+                    number,
+                    title: "Work",
+                    body: "",
+                    url: "https://github.com/acme/app/pull/" + number,
+                    author: null,
+                    headBranch,
+                    headSha,
+                    headRepositoryNameWithOwner,
+                    baseBranch,
+                    state: "open",
+                    isDraft: false,
+                    mergeability: "mergeable",
+                    additions: 1,
+                    deletions: 0,
+                    createdAt: date,
+                    updatedAt: date,
+                    reviewRequestLogins: [],
+                    labels: [],
+                    changedFiles: 1,
+                    mergedAt: null,
+                    closedAt: null,
+                    reviewers: [],
+                    checks: [],
+                    mergeCapabilities: { merge: true, squash: true, rebase: true },
+                    viewerPermissions: {
+                      actions: ["merge"],
+                      comment: true,
+                      resolve: true,
+                      verdicts: [],
+                      requestReviewers: true,
+                    },
+                  }),
+                runAction: ({ number }) =>
+                  Effect.sync(() => {
+                    writes.push(number);
+                  }),
+              }),
+            ],
+          });
+          yield* run("remote", "set-url", "--push", "origin", "https://github.com/acme/app.git");
+          const prServer = yield* McpServer.McpServer.pipe(
+            Effect.provide(
+              Layer.fresh(
+                McpHttpServer.layerPullRequestsToolkit.pipe(
+                  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+                  Layer.provide([
+                    GitManager.layer,
+                    WorkspaceFolders.layer,
+                    PullRequestReviewGuideService.layer.pipe(
+                      Layer.provide(PullRequestReviewGuides.layer),
+                    ),
+                  ]),
+                  Layer.provide([
+                    Layer.succeed(PullRequestService.PullRequestService, prs),
+                    fakeGit,
+                  ]),
+                ),
+              ),
+            ),
+          );
+          const leadMerge = (number: number) =>
+            prServer
+              .callTool({
+                name: "pull_request_merge",
+                arguments: { repository: "acme/app", number, expectedHeadSha: headSha },
+              })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  ...scope,
+                  capabilities: new Set(["orchestration", "pull-requests"] as const),
+                }),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+          const wsMerge = (number: number) =>
+            TeamleadRpc.pullRequestsRunAction(fake, prs, {
+              projectId,
+              number,
+              repository: "acme/app",
+              action: "merge",
+            });
+          const leadDrift = yield* leadMerge(42);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* signMerge;
+          const wsDrift = yield* wsMerge(42).pipe(Effect.result);
+          assert.deepEqual(writes, [], "changed heads reached the forge");
+          assert.isTrue(leadDrift.isError, JSON.stringify(leadDrift));
+          assert.isTrue(Result.isFailure(wsDrift));
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          headSha = result.resultSha;
+          yield* signMerge;
           yield* enforce({ ...forge, unattended: true }).pipe(Effect.flip);
           yield* enforce({
             ...forge,
             unattended: true,
             read: Effect.succeed({
               headBranch: "top",
+              layerSource: () => Effect.succeed("acme/app"),
               baseBranch: "main",
               headSha: proposed,
               layers: [
@@ -730,17 +865,45 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
               ],
             }),
           }).pipe(Effect.flip);
-          yield* enforce({
-            ...forge,
-            read: Effect.succeed({
-              headBranch: child.thread.branch!,
-              baseBranch: "other",
-              headSha: result.resultSha,
-            }),
-          }).pipe(Effect.flip);
+          const linkToLead = (number: number) =>
+            orchestrator.dispatch({
+              type: "thread.pull-request.link",
+              commandId: CommandId.make("lead-pr-" + number),
+              threadId,
+              host: "github.com",
+              repository: "acme/app",
+              number,
+              url: "https://github.com/acme/app/pull/" + number,
+              source: "agent",
+            });
+          yield* linkToLead(42);
+          headRepositoryNameWithOwner = null;
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          headRepositoryNameWithOwner = "acme/app";
+          baseBranch = "other";
+          yield* wsMerge(42).pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
-          yield* fake.command(yield* command("checkLanding", destination), actor);
-          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          yield* signMerge;
+          assert.isTrue((yield* leadMerge(42)).isError);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.deepEqual(writes, []);
+          baseBranch = "main";
+          yield* linkToLead(43);
+          headRepositoryNameWithOwner = "fork/app";
+          assert.isNotTrue((yield* leadMerge(43)).isError);
+          yield* wsMerge(43);
+          headRepositoryNameWithOwner = "acme/app";
+          yield* linkToLead(44);
+          headBranch = "ordinary";
+          yield* wsMerge(44);
+          assert.isNotTrue((yield* leadMerge(44)).isError);
+          assert.deepEqual(writes, [43, 43, 44, 44]);
+          headBranch = child.thread.branch!;
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* signMerge;
+          yield* wsMerge(42);
+          assert.deepEqual(writes, [43, 43, 44, 44, 42]);
           const revoke = yield* command("revokeLanding", destination);
           onLookup = human(revoke).pipe(Effect.orDie, Effect.asVoid);
           yield* enforce(forge).pipe(Effect.flip);
@@ -753,6 +916,17 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           );
           yield* enforce(forge).pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* store.commitCommand(
+            {
+              ...approval,
+              commandId: CommandId.make("new-plan"),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "propose", plan: { ...plan, version: 2 } },
+            },
+            actor,
+          );
+          yield* wsMerge(45);
+          assert.equal(writes.at(-1), 45, "A previous plan does not reserve the branch name.");
           return;
         }
         // Simulate shutdown after the acceptance commit and before scheduling the dependent.
