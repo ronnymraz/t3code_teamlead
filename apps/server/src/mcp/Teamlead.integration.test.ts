@@ -25,6 +25,7 @@ import {
   RuntimeRequestId,
   TeamleadAttemptId,
   TeamleadPlan,
+  type TeamleadLandingTarget,
   EnvironmentId,
   EventId,
   MessageId,
@@ -58,7 +59,7 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
-it.live.each(["implementation", "review", "ordinary review", "dependencies"] as const)(
+it.live.each(["implementation", "review", "ordinary review", "dependencies", "landing"] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
     const instanceId = ProviderInstanceId.make("codex");
@@ -367,7 +368,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
         markHttpListening: Effect.void,
         enqueueCommand: (effect) => effect,
       });
-      const approve = (subject: string) =>
+      const rpc = (subject: string) =>
         TeamleadRpc.handler(
           {
             sessionId: AuthSessionId.make("human"),
@@ -377,7 +378,8 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
           },
           startup,
           execution,
-        )(approval);
+        );
+      const approve = (subject: string) => rpc(subject)(approval);
       for (const subject of ["mcp-client", "scheduled-task", "cli-issued-session"]) {
         assert.equal((yield* approve(subject).pipe(Effect.flip)).code, "forbidden");
       }
@@ -476,7 +478,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
-      if (scenario !== "dependencies")
+      if (scenario !== "dependencies" && scenario !== "landing")
         yield* run("commit", "--allow-empty", "-m", "after acceptance");
       assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
       const retry = yield* readAttempt(0);
@@ -520,7 +522,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
         child.thread.branch,
       );
       assert.isFalse(yield* fs.exists(`${cwd}/uncommitted`));
-      if (scenario === "dependencies") {
+      if (scenario === "dependencies" || scenario === "landing") {
         const first = child.runs[0]!;
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
         const events = yield* EventSinkV2;
@@ -545,7 +547,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
         yield* restore;
         yield* execution.recover;
         const session = store.getSession(owner).pipe(Effect.map((s) => s!));
-        assert.isNull((yield* session).tasks[1]!.currentAttempt);
+        if (scenario === "dependencies") assert.isNull((yield* session).tasks[1]!.currentAttempt);
         const actor = { kind: "agent", id: threadId } as const;
         const ref = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
         const review = Effect.fn("Story.review")(function* () {
@@ -566,8 +568,194 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies"] as 
             action: { _tag: "accept", result },
           } as const;
         });
-        // Simulate shutdown after the acceptance commit and before scheduling the dependent.
         const reviewed = yield* review();
+        if (scenario === "landing") {
+          yield* execution.command(reviewed, actor);
+          const result = reviewed.action.result;
+          const target = {
+            result,
+            operation: "cherry-pick",
+            repositoryId: "local:" + workspaceRoot + "/.git",
+            destinationRef: "refs/heads/main",
+            destinationTipSha: expectedBaseSha,
+          } as const;
+          const command = Effect.fn("Story.landing")(function* (
+            _tag: "checkLanding" | "authorizeLanding" | "revokeLanding",
+            destination: TeamleadLandingTarget = target,
+          ) {
+            const expectedRevision = (yield* session).revision;
+            return {
+              ...approval,
+              expectedRevision,
+              commandId: CommandId.make("landing-" + expectedRevision),
+              action: { _tag, target: destination },
+            };
+          });
+          const human = rpc("administrative-bootstrap");
+          const check = execution.landing.verify(owner, target);
+          const call = (name: string, args: Record<string, unknown>) =>
+            server
+              .callTool({ name, arguments: args })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+          const { scope: _, ...requestInput } = yield* command("checkLanding");
+          assert.isNotTrue((yield* call("teamlead_action", requestInput)).isError);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "ready");
+          yield* check.pipe(Effect.flip);
+          const sign = yield* command("authorizeLanding");
+          assert.equal((yield* execution.command(sign, actor).pipe(Effect.flip)).code, "forbidden");
+          assert.equal((yield* rpc("mcp-client")(sign).pipe(Effect.flip)).code, "forbidden");
+          yield* human(sign);
+          yield* execution.command(yield* command("checkLanding"), actor);
+          const signed = yield* session;
+          assert.isNotTrue((yield* call("teamlead_check_landing", { target })).isError);
+          yield* check;
+          yield* execution.landing
+            .verify(owner, { ...target, operation: "merge" })
+            .pipe(Effect.flip);
+          yield* failReads;
+          yield* check.pipe(Effect.flip);
+          yield* restore;
+          assert.deepEqual(yield* session, signed);
+          yield* human(yield* command("revokeLanding"));
+          yield* human(sign);
+          yield* check.pipe(Effect.flip);
+          yield* human(yield* command("authorizeLanding"));
+          yield* run("update-ref", "refs/heads/main", proposed);
+          yield* check.pipe(Effect.flip);
+          yield* run("update-ref", "refs/heads/main", expectedBaseSha);
+          yield* check.pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.equal((yield* session).tasks[0]!.landingCheck?.status, "stale");
+
+          yield* run("remote", "add", "origin", workspaceRoot);
+          const push = {
+            ...target,
+            operation: "push",
+            repositoryId: "file:" + workspaceRoot,
+          } as const;
+          const guard = execution.landing.push();
+          assert.isUndefined(yield* guard(workspaceRoot, "origin", push.destinationRef));
+          yield* guard(cwd, "origin", push.destinationRef).pipe(Effect.flip);
+          yield* human(yield* command("checkLanding", push));
+          yield* human(yield* command("authorizeLanding", push));
+          assert.deepEqual(yield* guard(cwd, "origin", push.destinationRef), {
+            sha: result.resultSha,
+            tip: expectedBaseSha,
+          });
+          yield* guard(cwd, "origin", "refs/heads/other").pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          const forge = {
+            projectId,
+            host: "github.com",
+            repository: "acme/app",
+            number: 42,
+            unattended: false,
+            read: Effect.succeed({
+              headBranch: child.thread.branch!,
+              headSha: result.resultSha,
+              baseBranch: "main",
+            }),
+          };
+          const merge = execution.landing.merge();
+          assert.isUndefined(
+            yield* merge({
+              ...forge,
+              read: Effect.succeed({
+                headBranch: "ordinary",
+                headSha: proposed,
+                baseBranch: "main",
+              }),
+            }),
+          );
+          yield* merge(forge).pipe(Effect.flip);
+          const destination = {
+            ...target,
+            operation: "merge",
+            repositoryId: "github.com/acme/app",
+          } as const;
+          let onLookup = Effect.void;
+          const fake = yield* TeamleadExecution.pipe(
+            Effect.provide(
+              Layer.fresh(executionLayer).pipe(
+                Layer.provide(
+                  Layer.succeed(WorkerRuntime, {
+                    ...service.workers,
+                    environmentId: owner.environmentId,
+                  }),
+                ),
+                Layer.provide(
+                  Layer.succeed(GitVcsDriver.GitVcsDriver, {
+                    ...git,
+                    execute: (input) =>
+                      input.args[0] === "remote"
+                        ? git.execute(input).pipe(
+                            Effect.map((r) => ({
+                              ...r,
+                              stdout: "https://github.com/acme/app.git",
+                            })),
+                          )
+                        : input.args[0] === "ls-remote"
+                          ? run("ls-remote", "--refs", workspaceRoot, target.destinationRef).pipe(
+                              Effect.tap(() => onLookup),
+                            )
+                          : git.execute(input),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const fakeHuman = { kind: "user", id: "session" } as const;
+          yield* fake.command(yield* command("checkLanding", destination), actor);
+          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          const enforce = fake.landing.merge();
+          assert.equal(yield* enforce(forge), result.resultSha);
+          yield* enforce({ ...forge, unattended: true }).pipe(Effect.flip);
+          yield* enforce({
+            ...forge,
+            unattended: true,
+            read: Effect.succeed({
+              headBranch: "top",
+              baseBranch: "main",
+              headSha: proposed,
+              layers: [
+                {
+                  number: 41,
+                  state: "open" as const,
+                  headBranch: child.thread.branch!,
+                  headSha: result.resultSha,
+                },
+              ],
+            }),
+          }).pipe(Effect.flip);
+          yield* enforce({
+            ...forge,
+            read: Effect.succeed({
+              headBranch: child.thread.branch!,
+              baseBranch: "other",
+              headSha: result.resultSha,
+            }),
+          }).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* fake.command(yield* command("checkLanding", destination), actor);
+          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          const revoke = yield* command("revokeLanding", destination);
+          onLookup = human(revoke).pipe(Effect.orDie, Effect.asVoid);
+          yield* enforce(forge).pipe(Effect.flip);
+          onLookup = Effect.void;
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          onLookup = run("-C", cwd, "commit", "--allow-empty", "-m", "drift").pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+          yield* enforce(forge).pipe(Effect.flip);
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          return;
+        }
+        // Simulate shutdown after the acceptance commit and before scheduling the dependent.
         const beforeFailure = yield* session;
         yield* failReads;
         yield* execution.command(reviewed, actor).pipe(Effect.flip);

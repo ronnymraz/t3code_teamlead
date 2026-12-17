@@ -1,3 +1,4 @@
+import * as Landing from "./TeamleadLanding.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as NodeUtil from "node:util";
@@ -65,6 +66,7 @@ export class WorkerRuntime extends Context.Service<WorkerRuntime, Workers>()(
 export class TeamleadExecution extends Context.Service<
   TeamleadExecution,
   {
+    readonly landing: Landing.TeamleadLanding["Service"];
     readonly command: (
       command: TeamleadCommand,
       actor: TeamleadActor,
@@ -98,6 +100,7 @@ export const answeringLead = Context.Reference<TeamleadScope | undefined>(
 export const reservedWorker = Symbol("reserved Teamlead worker");
 
 const make = Effect.gen(function* () {
+  const landing = yield* Landing.TeamleadLanding;
   const store = yield* TeamleadProjectionStore;
   const sql = yield* SqlClient.SqlClient;
   const digest = yield* Digest.Digest;
@@ -373,12 +376,18 @@ const make = Effect.gen(function* () {
       const allowed =
         action._tag === "propose"
           ? lead
-          : ["review", "accept", "decide"].includes(action._tag)
+          : ["review", "accept", "decide", "checkLanding"].includes(action._tag)
             ? human || lead
             : human &&
-              ["approveAndStart", "retry", "cancel", "reserveQuestion", "releaseQuestion"].includes(
-                action._tag,
-              );
+              [
+                "approveAndStart",
+                "retry",
+                "cancel",
+                "reserveQuestion",
+                "releaseQuestion",
+                "authorizeLanding",
+                "revokeLanding",
+              ].includes(action._tag);
       if (scope.environmentId !== workers.environmentId || !allowed)
         return yield* denied("This actor cannot perform that Teamlead action.");
       const schedules =
@@ -399,6 +408,10 @@ const make = Effect.gen(function* () {
           currentRevision: session?.revision ?? 0,
         });
       }
+      if (action._tag === "checkLanding")
+        return yield* landing.request(input, actor, action.target);
+      if (action._tag === "authorizeLanding")
+        yield* landing.verify(scope, action.target, input.expectedRevision);
       const plan =
         action._tag === "propose"
           ? action.plan
@@ -486,7 +499,14 @@ const make = Effect.gen(function* () {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
     return yield* boundary(store.getSession(scope));
   });
-  return TeamleadExecution.of({ status, command, recover: boundary(recover), reconcile, observe });
+  return TeamleadExecution.of({
+    landing,
+    status,
+    command,
+    recover: boundary(recover),
+    reconcile,
+    observe,
+  });
 });
 
-export const layer = Layer.effect(TeamleadExecution, make);
+export const layer = Layer.effect(TeamleadExecution, make).pipe(Layer.provide(Landing.layer));

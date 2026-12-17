@@ -231,6 +231,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "capabilities",
   ),
   teamlead_status: tool(["Read", "Reading", "Read", "Teamlead status"], "delegate"),
+  teamlead_check_landing: tool(
+    ["Check", "Checking", "Checked", "landing authorization"],
+    "delegate",
+  ),
   teamlead_action: tool(["Record", "Recording", "Recorded", "a Teamlead action"], "delegate"),
   teamlead_propose: tool(["Propose", "Proposing", "Proposed", "a Teamlead plan"], "delegate"),
   delegate_task: tool(["Delegate", "Delegating", "Delegated", "a child task"], "delegate"),

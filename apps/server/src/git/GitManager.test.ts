@@ -1,4 +1,6 @@
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import {
+  TeamleadError,
   type PullRequestActionInput,
   type PullRequestDetail,
   type PullRequestSummary,
@@ -3930,12 +3932,23 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
 
       // A branch without an upstream is published first.
       const unpublished = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-      yield* unpublished.manager.createPullRequest({
+      const input = {
         cwd: repoDir,
         projectId: ProjectId.make("project-1"),
         title: "Feature",
         body: "Body",
-      });
+      };
+      const deny = Effect.provideService(beforePush, () =>
+        Effect.fail(new TeamleadError({ code: "landing-blocked", message: "Revoked" })),
+      );
+      yield* runStackedAction(unpublished.manager, { cwd: repoDir, action: "commit_push_pr" }).pipe(
+        deny,
+        Effect.flip,
+      );
+      yield* unpublished.manager.createPullRequest(input).pipe(deny, Effect.flip);
+      expect(yield* remoteHead("feature/unpushed")).toBe("");
+      expect(created(unpublished.providerCalls)).toHaveLength(0);
+      yield* unpublished.manager.createPullRequest(input);
       expect(yield* remoteHead("feature/unpushed")).toBe(yield* localHead());
       expect(created(unpublished.providerCalls)).toMatchObject([
         { headSelector: "feature/unpushed" },
@@ -3946,12 +3959,20 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(repoDir, ["add", "late.txt"]);
       yield* runGit(repoDir, ["commit", "-m", "Late commit"]);
       const ahead = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-      yield* ahead.manager.createPullRequest({
-        cwd: repoDir,
-        projectId: ProjectId.make("project-1"),
-        title: "Feature",
-        body: "Body",
-      });
+      const tip = (yield* remoteHead("feature/unpushed"))!;
+      const sha = yield* localHead();
+      const create = ahead.manager.createPullRequest(input);
+      yield* create.pipe(
+        Effect.provideService(beforePush, () => Effect.succeed({ sha, tip: sha })),
+        Effect.flip,
+      );
+      expect(yield* remoteHead("feature/unpushed")).toBe(tip);
+      yield* create.pipe(
+        Effect.provideService(beforePush, (_cwd, remote, ref) => {
+          expect([remote, ref]).toEqual(["origin", "refs/heads/feature/unpushed"]);
+          return Effect.succeed({ sha, tip });
+        }),
+      );
       expect(yield* remoteHead("feature/unpushed")).toBe(yield* localHead());
       expect(created(ahead.providerCalls)).toHaveLength(1);
 

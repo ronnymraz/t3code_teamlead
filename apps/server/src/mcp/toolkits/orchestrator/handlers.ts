@@ -80,6 +80,18 @@ const handlers = {
   teamlead_propose: McpToolAccess.actsAsCaller(({ commandId, expectedRevision, plan }) =>
     leadCommand({ commandId, expectedRevision, action: { _tag: "propose", plan } }),
   ),
+  teamlead_check_landing: McpToolAccess.actsAsCaller(({ target }) =>
+    Effect.gen(function* () {
+      const { execution, scope, caller } = yield* leadContext;
+      if (caller.interactionMode === "plan")
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Plan mode is read-only.",
+        });
+      yield* execution.landing.verify(scope, target).pipe(Effect.mapError(leadFailure));
+      return { authorized: true } as const;
+    }),
+  ),
   teamlead_action: McpToolAccess.actsAsCaller((input) => leadCommand(input)),
   teamlead_status: McpToolAccess.readsAsCaller(({ taskId }) =>
     Effect.gen(function* () {

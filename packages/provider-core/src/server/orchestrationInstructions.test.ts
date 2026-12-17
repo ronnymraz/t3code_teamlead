@@ -90,6 +90,8 @@ describe("T3 Teamlead", () => {
         "teamlead_propose",
         "teamlead_status",
         "teamlead_action",
+        "teamlead_check_landing",
+        "Stop on failure",
         "changes-requested",
         "Approve and start",
         "Chat confirmation never authorizes work",

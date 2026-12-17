@@ -1,3 +1,4 @@
+import { beforeMerge } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -17,6 +18,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import {
+  TeamleadError,
   PullRequestOperationError,
   PullRequestUnavailableError,
   resolvePullRequestAuthorFilter,
@@ -2649,11 +2651,14 @@ const make = Effect.gen(function* () {
                     ),
                   )
                 : Effect.succeed(false);
-            return pinnedHead(project, input, "runAction").pipe(
-              Effect.zipWith(mergeSettings, (expectedHeadSha, removeAgentCreditsOnMerge) => ({
-                expectedHeadSha,
-                removeAgentCreditsOnMerge,
-              })),
+            return mergeSettings.pipe(
+              Effect.zipWith(
+                actionHead(project, input),
+                (removeAgentCreditsOnMerge, expectedHeadSha) => ({
+                  expectedHeadSha,
+                  removeAgentCreditsOnMerge,
+                }),
+              ),
               Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge }) =>
                 project.api
                   .runAction({
@@ -2719,6 +2724,61 @@ const make = Effect.gen(function* () {
           : operation;
       }),
     );
+
+  const actionHead = Effect.fn("PullRequestService.actionHead")(function* (
+    project: SupportedProject,
+    input: PullRequestActionInput,
+  ) {
+    const guard = yield* beforeMerge;
+    if (!guard || (input.action !== "merge" && input.action !== "enable-auto-merge"))
+      return yield* pinnedHead(project, input, "runAction");
+    const stack =
+      input.stackNumber !== undefined ||
+      input.expectedStackHeads !== undefined ||
+      (project.api.capabilities.stacks === true && project.api.capabilities.stackActions !== true);
+    const pin = yield* guard({
+      projectId: project.project.id,
+      host: project.host,
+      repository: project.repository,
+      number: input.number,
+      unattended: input.action === "enable-auto-merge" || stack,
+      read: Effect.gen(function* () {
+        const pr = yield* project.api.getChangeRequest({
+          cwd: project.project.workspaceRoot,
+          host: project.host,
+          repository: project.repository,
+          number: input.number,
+        });
+        const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
+        return {
+          headSha: pr.headSha,
+          headBranch: pr.headBranch,
+          baseBranch: pr.baseBranch,
+          layers,
+        };
+      }).pipe(
+        Effect.tapError(Effect.logWarning),
+        Effect.mapError(
+          () =>
+            new TeamleadError({
+              code: "landing-blocked",
+              message: "Cannot verify the pull request.",
+            }),
+        ),
+      ),
+    }).pipe(
+      Effect.mapError(
+        (e) => new PullRequestOperationError({ operation: "runAction", detail: e.message }),
+      ),
+    );
+    if (!pin) return yield* pinnedHead(project, input, "runAction");
+    if (input.expectedHeadSha !== undefined && !isHeadSha(pin, input.expectedHeadSha))
+      return yield* new PullRequestOperationError({
+        operation: "runAction",
+        detail: "Pull request head changed.",
+      });
+    return pin;
+  });
 
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.
   const pinnedHead = (

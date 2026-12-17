@@ -1,5 +1,6 @@
 import * as TeamleadSync from "./orchestration-v2/TeamleadSync.ts";
 import * as TeamleadProjectionStore from "./orchestration-v2/TeamleadProjectionStore.ts";
+import { beforePush, beforeMerge } from "./orchestration-v2/TeamleadLandingHooks.ts";
 import * as TeamleadRpc from "./orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecution from "./orchestration-v2/TeamleadExecution.ts";
 import {
@@ -4448,6 +4449,7 @@ const layerWsRpc = (
             withPullRequestViewer(input, pullRequests.setFilesViewed(input)),
           [WS_METHODS.pullRequestsRunAction]: (input) =>
             withPullRequestViewer(input, pullRequests.runAction(input)).pipe(
+              Effect.provideService(beforeMerge, execution.landing.merge()),
               Effect.tap(() =>
                 resolvePullRequestSyncKey(input).pipe(
                   Effect.flatMap((key) =>
@@ -4854,7 +4856,7 @@ const layerWsRpc = (
                           ),
                         ),
                       ),
-                  }),
+                  }).pipe(Stream.provideService(beforePush, execution.landing.push())),
                 ),
               ),
             ),

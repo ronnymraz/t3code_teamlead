@@ -1,3 +1,8 @@
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as ServerConfig from "../config.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -21,6 +26,15 @@ import * as Schema from "effect/Schema";
 import * as Execution from "./TeamleadExecution.ts";
 
 const scope = { environmentId: EnvironmentId.make("owner"), leadThreadId: ThreadId.make("lead") };
+const landingSupport = Layer.mergeAll(
+  GitVcsDriver.layer.pipe(
+    Layer.provide([ServerConfig.layerTest("/repo", { prefix: "teamlead-" }), VcsProcess.layer]),
+  ),
+  Layer.succeed(ServerEnvironment, {
+    getEnvironmentId: Effect.succeed(scope.environmentId),
+    getDescriptor: Effect.die("unused"),
+  }),
+).pipe(Layer.provideMerge([NodeServices.layer, NodeCrypto.layer]));
 const baseSha = "a".repeat(40);
 const plan = Schema.decodeUnknownSync(TeamleadPlan)({
   version: 1,
@@ -211,8 +225,8 @@ it.effect(
         Execution.layer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            landingSupport,
             Layer.succeed(Execution.WorkerRuntime, workers),
-            NodeCrypto.layer,
           ]),
         ),
       ),
@@ -338,8 +352,8 @@ it.effect(
         Execution.layer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            landingSupport,
             Layer.succeed(Execution.WorkerRuntime, workers),
-            NodeCrypto.layer,
           ]),
         ),
       ),
@@ -516,8 +530,8 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
         Execution.layer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            landingSupport,
             Layer.succeed(Execution.WorkerRuntime, workers),
-            NodeCrypto.layer,
           ]),
         ),
       ),

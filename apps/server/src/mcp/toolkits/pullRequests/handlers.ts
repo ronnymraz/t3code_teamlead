@@ -1,3 +1,5 @@
+import * as Landing from "../../../orchestration-v2/TeamleadLanding.ts";
+import { beforePush, beforeMerge } from "../../../orchestration-v2/TeamleadLandingHooks.ts";
 import {
   CommandId,
   GitCommandError,
@@ -432,6 +434,7 @@ const pushHooksQuestion = (
 };
 
 const make = Effect.gen(function* () {
+  const landing = yield* Landing.TeamleadLanding;
   const engine = yield* Orchestrator.OrchestratorV2;
   const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
   const watches = yield* PullRequestWatchService.PullRequestWatchService;
@@ -1333,6 +1336,7 @@ const make = Effect.gen(function* () {
               pushHooks,
             })
             .pipe(
+              Effect.provideService(beforePush, landing.push(thread.id)),
               Effect.mapError((error) =>
                 isPushHooksUnapproved(error)
                   ? error
@@ -1580,7 +1584,7 @@ const make = Effect.gen(function* () {
     ),
     pull_request_merge: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
-        const { target, ref } = yield* locate(input);
+        const { thread, target, ref } = yield* locate(input);
         // A host whose plain merge lands the layers below takes no stack scope.
         const stack =
           input.stack === true && !(yield* pullRequests.mergeLandsStack(ref))
@@ -1594,7 +1598,10 @@ const make = Effect.gen(function* () {
             ...(input.method === undefined ? {} : { mergeMethod: input.method }),
             ...stack,
           })
-          .pipe(Effect.mapError(forgeFailure));
+          .pipe(
+            Effect.provideService(beforeMerge, landing.merge(thread.id)),
+            Effect.mapError(forgeFailure),
+          );
         // The host has acted by now, so a failed read is not a failed merge: an error here
         // would invite a second merge.
         return yield* pullRequests.summary({ ...ref, allowStale: false }).pipe(
@@ -1652,4 +1659,7 @@ const make = Effect.gen(function* () {
   } satisfies McpToolAccess.Handlers<typeof PullRequestsToolkit.tools>;
 });
 
-export const layer = McpToolAccess.toLayer(PullRequestsToolkit, make);
+export const layer = McpToolAccess.toLayer(
+  PullRequestsToolkit,
+  make.pipe(Effect.provide(Landing.layer)),
+);

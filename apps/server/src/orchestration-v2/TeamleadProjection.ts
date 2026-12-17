@@ -193,7 +193,9 @@ export function projectCommand(
       const task = resultTask(session, action.target.result);
       if (isTeamleadError(task)) return task;
       if (action._tag === "checkLanding")
-        return replace(session, { ...task, landingCheck: null, landingAuthorization: null });
+        return Equal.equals(task.landingAuthorization, action.target)
+          ? session
+          : replace(session, { ...task, landingCheck: null, landingAuthorization: null });
       if (action._tag === "revokeLanding") {
         if (!Equal.equals(task.landingAuthorization, action.target))
           return invalid("Authorization does not match this target.");
@@ -219,7 +221,14 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
   if (isTeamleadError(task)) return task;
   return replace(
     { ...session, revision: session.revision + 1 },
-    { ...task, landingCheck: check, landingAuthorization: null },
+    {
+      ...task,
+      landingCheck: check,
+      landingAuthorization:
+        check.status === "ready" && Equal.equals(task.landingAuthorization, check.target)
+          ? task.landingAuthorization
+          : null,
+    },
   );
 }
 

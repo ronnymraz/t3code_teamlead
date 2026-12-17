@@ -5,6 +5,7 @@ import {
   TeamleadReview,
   TeamleadDecision,
   TeamleadResultRef,
+  TeamleadLandingTarget,
   TeamleadPlan,
   TeamleadCommand,
   TeamleadReceipt,
@@ -131,9 +132,22 @@ const TeamleadStatusTool = Tool.make("teamlead_status", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
+  description:
+    "Lead only. Required immediately before each direct landing. Supply the exact human-authorized target from teamlead_status. Never proceed on failure. Does not grant authorization or land work.",
+  parameters: Schema.Struct({ target: TeamleadLandingTarget }),
+  success: Schema.Struct({ authorized: Schema.Literal(true) }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Check landing authorization")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const TeamleadActionTool = Tool.make("teamlead_action", {
   description:
-    "Lead only. Record a decision, review an exact completed result or accept it after approved review. Acceptance can start dependencies on the approved base. Read teamlead_status first.",
+    "Lead only. Record a decision, review an exact completed result or accept it after approved review. Acceptance can start dependencies on the approved base. Read teamlead_status first. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and current destinationTipSha. A changed request clears authorization. Wait for separate human signoff.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -141,6 +155,7 @@ const TeamleadActionTool = Tool.make("teamlead_action", {
       Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
       Schema.TaggedStruct("review", { review: TeamleadReview }),
       Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+      Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
     ]),
   }),
   success: TeamleadReceipt,
@@ -462,6 +477,7 @@ export const OrchestratorToolkit = Toolkit.make(
   TeamleadProposeTool,
   TeamleadStatusTool,
   TeamleadActionTool,
+  TeamleadCheckLandingTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,
