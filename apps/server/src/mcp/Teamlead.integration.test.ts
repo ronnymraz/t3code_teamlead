@@ -6,6 +6,13 @@ import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ChildProcessSpawner } from "effect/process";
 import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.ts";
+import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
+import {
+  makeCapturingCodexAdapter,
+  type CapturedTurn,
+} from "../../testkit/CapturingCodexAdapter.ts";
+import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -105,7 +112,7 @@ const alternate = {
 };
 const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
 
-const teamleadLayer = (continueThreadsAfterServerUpdate = true) => {
+const teamleadLayer = (continueThreadsAfterServerUpdate = true, correction = false) => {
   let branchNumber = 0;
   const layer = Layer.mergeAll(
     OrchestratorMcpService.layer,
@@ -141,7 +148,15 @@ const teamleadLayer = (continueThreadsAfterServerUpdate = true) => {
               driver,
               getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
               planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-              openSession: () => Effect.die("Provider execution is disabled in this test."),
+              openSession: (input) =>
+                correction
+                  ? Effect.flatMap(Ref.make<readonly CapturedTurn[]>([]), (turns) =>
+                      makeCapturingCodexAdapter(turns, {
+                        response: "Ready",
+                        modelSelection: { instanceId, model },
+                      }).openSession(input),
+                    )
+                  : Effect.die("Provider execution is disabled in this test."),
             }),
           ),
         ),
@@ -177,6 +192,7 @@ it.live.each([
   "review moved HEAD",
   "review large diff",
   "review admission",
+  "review correction",
   "review same-provider",
   "review same-model",
   "review execution drift",
@@ -215,7 +231,10 @@ it.live.each([
       reviewIndependence: minimum,
     } as const;
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
-    const { layer, branchCount } = teamleadLayer(scenario !== "restart disabled");
+    const { layer, branchCount } = teamleadLayer(
+      scenario !== "restart disabled",
+      scenario === "review correction",
+    );
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
@@ -968,6 +987,43 @@ it.live.each([
           yield* fs.writeFileString(cwd + "/large.txt", "changed line\n".repeat(10000));
           yield* run("-C", cwd, "add", "large.txt");
         }
+        const sessionId = ProviderSessionId.make("correction-worker");
+        if (scenario === "review correction") {
+          const sessions = yield* ProviderSessionManagerV2;
+          yield* sessions.open({
+            threadId: childThreadId,
+            providerSessionId: sessionId,
+            modelSelection: first.modelSelection,
+            runtimePolicy: { cwd, runtimeMode, interactionMode: "default" },
+          });
+          yield* events.write({
+            events: [
+              {
+                type: "provider-session.attached",
+                threadId: childThreadId,
+                id: EventId.make("worker-session"),
+                occurredAt: first.requestedAt,
+                payload: makeProviderSession(sessionId, first.requestedAt, {
+                  driver,
+                  providerInstanceId: instanceId,
+                  cwd,
+                  model,
+                }),
+              },
+              {
+                type: "provider-thread.updated",
+                threadId: childThreadId,
+                id: EventId.make("worker-native"),
+                occurredAt: first.requestedAt,
+                payload: {
+                  ...child.providerThreads[0]!,
+                  providerSessionId: sessionId,
+                  status: "active",
+                },
+              },
+            ],
+          });
+        }
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
         yield* events.write({
           events: [
@@ -1306,7 +1362,7 @@ it.live.each([
               1,
             );
           }
-          const submit = (json: string) =>
+          const submit = (json: string, reviewId: ThreadId = reviewChild.thread.id) =>
             server.callTool({ name: "t3_submit_output", arguments: { json } }).pipe(
               Effect.provideService(McpInvocationContext.McpInvocationContext, {
                 ...scope,
@@ -1331,8 +1387,9 @@ it.live.each([
           );
           const submission = yield* submit(
             JSON.stringify({
-              verdict: "approved",
-              summary: "Checked the diff.",
+              verdict: scenario === "review correction" ? "changes-requested" : "approved",
+              summary:
+                scenario === "review correction" ? "Fix the missing test." : "Checked the diff.",
               resultSha: result.resultSha,
             }),
           );
@@ -1348,39 +1405,137 @@ it.live.each([
           );
           yield* execution.recover;
           assert.isNull((yield* session).tasks[0]!.acceptedResult);
-          const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
-          yield* events.write({
-            events: [
-              {
-                type: "provider-turn.updated",
-                id: EventId.make("review-turn"),
-                threadId: reviewId,
-                occurredAt: submitted.requestedAt,
-                payload: {
-                  id: ProviderTurnId.make("review-turn"),
-                  providerThreadId: submitted.providerThreadId!,
-                  nodeId: submitted.rootNodeId!,
-                  runAttemptId: submitted.activeAttemptId,
-                  nativeTurnRef: null,
-                  ordinal: scenario === "review restart" || scenario === "review control" ? 2 : 1,
-                  status: "completed",
-                  startedAt: submitted.requestedAt,
-                  completedAt: submitted.requestedAt,
-                  model: scenario === "review execution drift" ? model : selected.model,
+          const finishReview = Effect.fn("Story.finishReview")(function* (reviewId: ThreadId) {
+            const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
+            yield* events.write({
+              events: [
+                {
+                  type: "provider-turn.updated",
+                  id: EventId.make("review-turn-" + reviewId),
+                  threadId: reviewId,
+                  occurredAt: submitted.requestedAt,
+                  payload: {
+                    id: ProviderTurnId.make("review-turn-" + reviewId),
+                    providerThreadId: submitted.providerThreadId!,
+                    nodeId: submitted.rootNodeId!,
+                    runAttemptId: submitted.activeAttemptId,
+                    nativeTurnRef: null,
+                    ordinal: scenario === "review restart" || scenario === "review control" ? 2 : 1,
+                    status: "completed",
+                    startedAt: submitted.requestedAt,
+                    completedAt: submitted.requestedAt,
+                    model: scenario === "review execution drift" ? model : selected.model,
+                  },
                 },
-              },
-              {
-                type: "run.updated",
-                id: EventId.make("review-done"),
-                threadId: reviewId,
-                runId: submitted.id,
-                occurredAt: submitted.requestedAt,
-                payload: { ...submitted, status: "completed", completedAt: submitted.requestedAt },
-              },
-            ],
+                {
+                  type: "run.updated",
+                  id: EventId.make("review-done-" + reviewId),
+                  threadId: reviewId,
+                  runId: submitted.id,
+                  occurredAt: submitted.requestedAt,
+                  payload: {
+                    ...submitted,
+                    status: "completed",
+                    completedAt: submitted.requestedAt,
+                  },
+                },
+              ],
+            });
+            yield* execution.observe(reviewId)!;
           });
-          yield* execution.observe(reviewId)!;
+          yield* finishReview(reviewId);
           const settled = (yield* session).tasks[0]!;
+          if (scenario === "review correction") {
+            assert.equal(settled.review?.verdict, "changes-requested");
+            const sessions = yield* ProviderSessionManagerV2;
+            assert.isTrue(yield* sessions.isLive(sessionId));
+            const correct = Effect.fn("Story.correct")(function* (
+              attempt: typeof ref,
+              notes: string,
+            ) {
+              yield* execution.command(
+                {
+                  ...approval,
+                  commandId: CommandId.make("correct-" + attempt.attemptId),
+                  expectedRevision: (yield* session).revision,
+                  action: { _tag: "retry", attempt, notes },
+                },
+                { kind: "user", id: "human" },
+              );
+              const next = yield* readAttempt(0);
+              assert.isNotNull(next.childThreadId, JSON.stringify(next));
+              const replacement = yield* preparedChild(next.childThreadId!);
+              yield* execution.recover;
+              return replacement;
+            });
+            const replacement = yield* correct(ref, "Cover both cases.");
+            const successor = yield* readAttempt(0);
+            assert.equal(successor.actualBaseSha, result.resultSha);
+            assert.equal(successor.baseSha, expectedBaseSha);
+            const worktree = replacement.thread.worktreePath!;
+            assert.notEqual(worktree, cwd);
+            assert.equal(yield* head(worktree), result.resultSha);
+            assert.include(replacement.messages[0]!.text, request.task);
+            assert.include(replacement.messages[0]!.text, "Fix the missing test.");
+            assert.include(replacement.messages[0]!.text, "Cover both cases.");
+            assert.equal((yield* store.getAttempt(owner, ref))?.supersededBy, successor.attemptId);
+            assert.isFalse(yield* sessions.isLive(sessionId));
+            const receipts = yield* CommandReceiptStoreV2;
+            const stopped = yield* receipts.getByCommandId(
+              CommandId.make("teamlead-supersede:" + ref.attemptId),
+            );
+            assert.equal(Option.getOrThrow(stopped).commandType, "thread.stop");
+            assert.equal(yield* head(cwd), result.resultSha);
+            assert.equal(
+              (yield* run("-C", cwd, "branch", "--show-current")).stdout.trim(),
+              child.thread.branch,
+            );
+            assert.equal(
+              (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]?.status,
+              "completed",
+            );
+            yield* run("-C", worktree, "commit", "--allow-empty", "-m", "correction");
+            yield* run("-C", worktree, "merge-base", "--is-ancestor", result.resultSha, "HEAD");
+            const corrected = replacement.runs[0]!;
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  threadId: corrected.threadId,
+                  runId: corrected.id,
+                  id: EventId.make("corrected"),
+                  occurredAt: corrected.requestedAt,
+                  payload: {
+                    ...corrected,
+                    status: "completed",
+                    completedAt: corrected.requestedAt,
+                  },
+                },
+              ],
+            });
+            yield* execution.observe(corrected.threadId)!;
+            const correctedRef = { ...ref, attemptId: successor.attemptId };
+            const fresh = (yield* session).tasks[0]!.reviewGate!.reviewer!;
+            assert.notEqual(fresh.attemptId, gate!.reviewer!.attemptId);
+            const reviewerId = fresh.child!.threadId;
+            yield* preparedChild(reviewerId);
+            assert.isNotTrue(
+              (yield* submit(
+                JSON.stringify({
+                  verdict: "changes-requested",
+                  summary: "One more case.",
+                  resultSha: yield* head(worktree),
+                }),
+                reviewerId,
+              )).isError,
+            );
+            yield* finishReview(reviewerId);
+            const second = yield* correct(correctedRef, "Add an edge case.");
+            assert.include(second.messages[0]!.text, "Cover both cases.");
+            assert.include(second.messages[0]!.text, "Fix the missing test.");
+            assert.include(second.messages[0]!.text, "One more case.");
+            return;
+          }
           if (scenario === "review execution drift") {
             assert.equal(settled.reviewGate?.status, "blocked");
             assert.equal(settled.reviewGate?.reasonCode, "provider");

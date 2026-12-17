@@ -104,6 +104,7 @@ export class TeamleadProjectionStore extends Context.Service<
     ) => Write<number>;
     readonly reserveLaunch: AttemptWrite;
     readonly recordAttempt: AttemptWrite;
+    readonly supersede: (scope: TeamleadScope, successor: TeamleadAttempt) => Write<void>;
     readonly recordLandingCheck: (
       scope: TeamleadScope,
       requestRevision: number,
@@ -369,6 +370,46 @@ const make = Effect.gen(function* () {
       });
   });
 
+  const supersede = Effect.fn("TeamleadProjectionStore.supersede")(function* (
+    scope: TeamleadScope,
+    successor: TeamleadAttempt,
+  ) {
+    const session = yield* load(scope);
+    const current = session?.tasks.find((t) => t.taskId === successor.taskId)?.currentAttempt;
+    const from = current?.correction?.from;
+    const previous = from && (yield* getAttempt(scope, from));
+    if (
+      !session ||
+      !current ||
+      current.attemptId !== successor.attemptId ||
+      !active(current) ||
+      !successor.childRunId ||
+      !successor.actualBaseSha ||
+      !previous?.child ||
+      active(previous) ||
+      previous.control === "user"
+    )
+      return yield* new TeamleadError({
+        code: "invalid-transition",
+        message: "No confirmed replacement for this worker.",
+      });
+    if (previous.supersededBy === successor.attemptId) return;
+    const attempt = { ...previous, supersededBy: successor.attemptId };
+    const body = yield* encodeAttempt(attempt);
+    const rows = yield* sql`UPDATE teamlead_attempts SET attempt_json=${body}
+      WHERE ${owned(scope)} AND attempt_id=${previous.attemptId} AND is_current=0 AND active=0
+        AND json_extract(attempt_json,'$.supersededBy') IS NULL RETURNING attempt_id`;
+    if (!rows.length)
+      return yield* new TeamleadError({
+        code: "invalid-transition",
+        message: "Predecessor changed.",
+      });
+    yield* save({ ...session, revision: session.revision + 1 }, yield* requirePlan(session), {
+      _tag: "attempt",
+      attempt,
+    });
+  }, sql.withTransaction);
+
   const commitCommand = Effect.fn("TeamleadProjectionStore.commitCommand")(function* (
     command: TeamleadCommand,
     actor: TeamleadActor,
@@ -568,6 +609,7 @@ const make = Effect.gen(function* () {
     recordGate,
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
+    supersede,
     recordLandingCheck,
   });
 });

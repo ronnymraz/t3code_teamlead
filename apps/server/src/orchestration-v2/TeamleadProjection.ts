@@ -543,9 +543,18 @@ export function projectCommand(
         return replace(session, {
           ...resetTask(task),
           correction: context,
-          ...(task.reviewGate?.status === "revoked" && {
-            reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
-          }),
+          ...(task.reviewGate?.status === "revoked"
+            ? {
+                reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
+              }
+            : task.reviewGate &&
+                context.resultSha &&
+                !plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer
+              ? {
+                  // A reviewer attached to the rejected result is absent from the original task spec.
+                  reviewGate: { policy: task.reviewGate.policy, status: "pending" },
+                }
+              : {}),
         });
       }
       const question = attempt.questions.find((q) => sameQuestion(q, action.question));
@@ -803,8 +812,8 @@ export function projectAttempt(
     attempt.status !== "completed" ||
     (old?.resultIdentity && !Equal.equals(old.resultIdentity, attempt.resultIdentity));
   const gate =
-    reserve && task.reviewGate?.status !== "revoked"
-      ? spec.reviewer && { policy: spec.reviewer, status: "pending" as const }
+    reserve && task.reviewGate?.status !== "revoked" && spec.reviewer
+      ? { policy: spec.reviewer, status: "pending" as const }
       : task.reviewGate;
   const updated = changed ? resetTask(task) : task;
   return replace(

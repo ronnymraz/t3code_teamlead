@@ -81,6 +81,11 @@ export interface Workers {
         },
     prior?: { plan: TeamleadStoredPlan; started: ReadonlySet<TeamleadTaskId> },
   ) => Operation<void>;
+  readonly retire: (
+    scope: TeamleadScope,
+    previous: TeamleadAttempt,
+    successorId: TeamleadAttemptId,
+  ) => Operation<void>;
   readonly reconcile: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -89,6 +94,7 @@ export interface Workers {
     canLaunch: Operation<boolean>,
     cancelRequested?: boolean,
     review?: TeamleadReviewTarget & { requestedModel?: string | null },
+    predecessors?: readonly TeamleadAttempt[],
   ) => Operation<TeamleadAttempt>;
 }
 
@@ -491,6 +497,22 @@ const make = Effect.gen(function* () {
     return advanced;
   });
 
+  const predecessors = Effect.fn("TeamleadExecution.predecessors")(function* (
+    scope: TeamleadScope,
+    attempt: TeamleadAttempt,
+  ) {
+    const history: TeamleadAttempt[] = [];
+    let from = attempt.correction?.from;
+    while (from && history.length < 3) {
+      const prior = yield* store.getAttempt(scope, from);
+      if (!prior) return yield* invalid("Missing retry context.");
+      history.push(prior);
+      if (attempt.child || !attempt.correction?.resultSha) break;
+      from = prior.correction?.from;
+    }
+    return history;
+  });
+
   const reconcileUnlocked = Effect.fn("TeamleadExecution.reconcile")(function* (
     scope: TeamleadScope,
     changedChild?: ThreadId,
@@ -647,8 +669,10 @@ const make = Effect.gen(function* () {
           continue;
         }
       }
+      const history =
+        attempt.correction && !attempt.actualBaseSha ? yield* predecessors(scope, attempt) : [];
       const result = yield* workers
-        .reconcile(scope, plan, task, attempt, canLaunch, cancelled)
+        .reconcile(scope, plan, task, attempt, canLaunch, cancelled, undefined, history)
         .pipe(Effect.result);
       if (result._tag === "Failure") {
         // A missing checkout must not prevent recovery of its siblings.
@@ -656,6 +680,16 @@ const make = Effect.gen(function* () {
         continue;
       }
       const next = result.success;
+      // Until retirement is durable the reservation must stay active, even for an immediately settled run.
+      const previous = history[0];
+      if (previous?.child && !previous.supersededBy && next.childRunId && next.actualBaseSha) {
+        const retired = yield* workers.retire(scope, previous, next.attemptId).pipe(Effect.result);
+        if (retired._tag === "Failure") {
+          failure ??= retired.failure;
+          continue;
+        }
+        yield* store.supersede(scope, next);
+      }
       if (NodeUtil.isDeepStrictEqual(attempt, next)) continue;
       if (!active(next) && changedChild) yield* refreshSignoffs();
       const keepWatching = yield* sql.withTransaction(

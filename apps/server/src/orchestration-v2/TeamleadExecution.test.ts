@@ -85,6 +85,7 @@ it.effect(
     const running = new Set(["first", "other"]);
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
@@ -308,6 +309,7 @@ it.effect(
     let dispatches = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
@@ -432,6 +434,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     let verified = false;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt, _canLaunch, cancel) =>
@@ -637,6 +640,7 @@ it.effect.each([
   let complete = false;
   const workers = Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
+    retire: () => Effect.void,
     resumeQueue: () => Effect.void,
     validate: () => Effect.void,
     reconcile: Effect.fn("fixture.reconcile")(
@@ -1023,6 +1027,7 @@ it.effect(
       let interrupted = false;
       const workers = Execution.WorkerRuntime.of({
         environmentId: scope.environmentId,
+        retire: () => Effect.void,
         resumeQueue: (id) =>
           Effect.sync(() => {
             resumed.push(id);
@@ -1148,6 +1153,7 @@ const settle = (
 ) =>
   Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
+    retire: () => Effect.void,
     resumeQueue: () => Effect.void,
     validate: () => Effect.void,
     reconcile: (_, __, task, attempt) =>
@@ -1172,7 +1178,11 @@ const settle = (
   });
 const withExecution = <A, E>(
   workers: Execution.Workers,
-  body: Effect.Effect<A, E, Execution.TeamleadExecution | Store.TeamleadProjectionStore>,
+  body: Effect.Effect<
+    A,
+    E,
+    Execution.TeamleadExecution | Store.TeamleadProjectionStore | SqlClient.SqlClient
+  >,
 ) =>
   body.pipe(
     Effect.provide(
@@ -1488,6 +1498,129 @@ it.effect(
               : [],
           ),
           [7, 6],
+        );
+      }),
+    );
+  },
+);
+
+it.effect.each(["before reservation", "failed launch", "before retirement"] as const)(
+  "recovers exactly one correction after a fault %s",
+  (fault) => {
+    const launches = new Set<string>();
+    const retired: string[] = [];
+    let injected = false;
+    const runtime = settle(() => "completed");
+    const workers: Execution.Workers = {
+      ...runtime,
+      reconcile: (scope, plan, spec, attempt, canLaunch) => {
+        if (attempt.correction) {
+          if (!injected && fault === "failed launch") {
+            injected = true;
+            return Effect.succeed({
+              ...attempt,
+              status: "failed" as const,
+              workState: "result_available" as const,
+            });
+          }
+          launches.add(attempt.attemptId);
+        }
+        return runtime.reconcile(scope, plan, spec, attempt, canLaunch);
+      },
+      retire: (_, previous, id) => {
+        assert.isTrue(launches.has(id));
+        if (!injected && fault === "before retirement") {
+          injected = true;
+          return Effect.fail(
+            new TeamleadError({ code: "invalid-transition", message: "lost launch reply" }),
+          );
+        }
+        retired.push(previous.attemptId);
+        return Effect.void;
+      },
+    };
+    return withExecution(
+      workers,
+      Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* Store.TeamleadProjectionStore;
+        const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+        yield* execution.command(
+          {
+            ...start,
+            expectedRevision: 0,
+            commandId: CommandId.make("propose"),
+            action: { _tag: "propose", plan: { ...plan, tasks: [plan.tasks[0]!] } },
+          },
+          lead,
+        );
+        yield* execution.command(start, human);
+        const previous = (yield* read).tasks[0]!.currentAttempt!;
+        yield* execution.command(
+          {
+            ...start,
+            commandId: CommandId.make("reject"),
+            expectedRevision: (yield* read).revision,
+            action: {
+              _tag: "review",
+              review: {
+                verdict: "changes-requested",
+                result: resultOf(previous),
+                summary: "Missing test.",
+              },
+            },
+          },
+          lead,
+        );
+        if (fault === "before reservation")
+          yield* sql`CREATE TEMP TRIGGER fail_launch BEFORE INSERT ON teamlead_attempts BEGIN SELECT RAISE(ABORT,'launch fault'); END`;
+        const retry = {
+          ...start,
+          commandId: CommandId.make("correct"),
+          expectedRevision: (yield* read).revision,
+          action: { _tag: "retry", attempt: ref(previous), notes: "Keep the public API." },
+        } as const;
+        const receipt = yield* execution.command(retry, lead);
+        const pending = (yield* read).tasks[0]!;
+        assert.isEmpty(retired);
+        assert.isUndefined((yield* store.getAttempt(scope, previous))?.supersededBy);
+        if (fault === "before reservation") {
+          yield* sql`DROP TRIGGER fail_launch`;
+          assert.isNull(pending.currentAttempt);
+          assert.equal(pending.correction?.findings, "Missing test.");
+        } else if (fault === "failed launch") {
+          assert.equal(pending.failureCount, 1);
+          assert.equal(pending.currentAttempt!.correction?.resultSha, previous.resultSha);
+          yield* execution.command(
+            {
+              ...retry,
+              commandId: CommandId.make("retry-launch"),
+              expectedRevision: (yield* read).revision,
+              action: { _tag: "retry", attempt: ref(pending.currentAttempt!) },
+            },
+            lead,
+          );
+        } else {
+          assert.equal(pending.currentAttempt?.status, "queued");
+          assert.equal(launches.size, 1);
+        }
+        yield* execution.recover;
+        yield* execution.recover;
+        assert.deepEqual(yield* execution.command(retry, lead), receipt);
+        const next = (yield* read).tasks[0]!.currentAttempt!;
+        assert.equal(next.status, "completed");
+        assert.deepEqual(next.correction?.from, ref(previous));
+        assert.equal(next.correction?.notes, "Keep the public API.");
+        assert.equal(next.correction?.findings, "Missing test.");
+        assert.equal(next.actualBaseSha, previous.resultSha);
+        assert.deepEqual([...launches], [next.attemptId]);
+        assert.deepEqual(retired, [previous.attemptId]);
+        assert.equal((yield* store.getAttempt(scope, previous))?.supersededBy, next.attemptId);
+        const history = (yield* store.history({ scope, limit: 50 })).entries;
+        assert.lengthOf(
+          history.filter((row) => row.change._tag === "attempt" && row.change.attempt.supersededBy),
+          1,
         );
       }),
     );

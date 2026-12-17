@@ -744,6 +744,36 @@ function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
   );
 }
 
+function retryBrief(
+  brief: string,
+  correction: NonNullable<TeamleadAttempt["correction"]>,
+  predecessors: readonly TeamleadAttempt[],
+) {
+  const { from, resultSha, branch, findings, notes } = correction;
+  const lines = [brief, ""];
+  if (resultSha) {
+    lines.push(
+      `Correction of attempt ${from.attemptId}. Your worktree starts at its rejected commit ${resultSha}${branch ? ` (branch ${branch})` : ""}. Keep the work the findings do not mention, fix every finding, commit on top and report as the brief asks.`,
+    );
+    if (findings) lines.push("Findings", findings);
+  } else
+    lines.push(
+      `Retry of attempt ${from.attemptId}, which ended ${predecessors[0]?.status}. Start from the base.`,
+    );
+  if (notes) lines.push("Notes", notes);
+  if (resultSha) {
+    const earlier = predecessors.flatMap((attempt) => {
+      const prior = attempt.correction;
+      if (!prior || (!prior.findings && !prior.notes)) return [];
+      return [
+        `${attempt.attemptId} · ${[prior.findings, prior.notes].filter(Boolean).join(" / ")}`,
+      ];
+    });
+    if (earlier.length) lines.push("Earlier corrections of this task, newest first", ...earlier);
+  }
+  return lines.join("\n");
+}
+
 const isTeamleadVerdict = Schema.is(TeamleadVerdict);
 const isApprovalRequestKind = Schema.is(ProviderRequestKind);
 
@@ -3016,6 +3046,66 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const clearWorkerQueue = Effect.fn("OrchestratorMcpService.clearWorkerQueue")(function* (
+    childThreadId: ThreadId,
+    stopId: CommandId,
+    delegationId?: TeamleadAttempt["delegationId"],
+  ) {
+    const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]);
+    for (const queued of stopped.runs) {
+      if (queued.status !== "queued" || (delegationId && queued.delegatedTaskId !== delegationId))
+        continue;
+      yield* threadManagement
+        .dispatch({
+          type: "queued-run.cancel",
+          threadId: childThreadId,
+          runId: queued.id,
+          commandId: CommandId.make(`${stopId}:queued:${queued.id}`),
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+    }
+    for (const request of stopped.runtimeRequests) {
+      if (
+        request.kind !== "user_input" ||
+        request.status !== "pending" ||
+        request.responseCapability.type !== "message"
+      )
+        continue;
+      yield* threadManagement
+        .dispatch({
+          type: "thread.user-input.dismiss",
+          threadId: childThreadId,
+          requestId: request.id,
+          commandId: CommandId.make(`${stopId}:dismiss:${request.id}`),
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+    }
+  }, Effect.mapError(workerFailure));
+
+  const retire = Effect.fn("OrchestratorMcpService.retireTeamleadWorker")(function* (
+    scope: TeamleadScope,
+    previous: TeamleadAttempt,
+    successorId: TeamleadAttempt["attemptId"],
+  ) {
+    const threadId = previous.child?.threadId;
+    if (
+      !threadId ||
+      previous.child?.environmentId !== scope.environmentId ||
+      threadId !==
+        IdAllocator.derive.delegatedTaskThread({
+          commandId: TeamleadExecution.workerCommandId(previous.attemptId),
+        }) ||
+      previous.control === "user" ||
+      previous.attemptId === successorId
+    )
+      return yield* TeamleadExecution.denied("Cannot retire this worker.");
+    const commandId = CommandId.make(`teamlead-supersede:${previous.attemptId}`);
+    yield* threadManagement
+      .retireThread({ threadId, commandId })
+      .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
+    yield* clearWorkerQueue(threadId, commandId);
+  });
+
   const reconcile = Effect.fn("OrchestratorMcpService.reconcileTeamlead")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -3024,6 +3114,7 @@ const make = Effect.gen(function* () {
     canLaunch: Effect.Effect<boolean, TeamleadError>,
     cancelRequested = false,
     review?: TeamleadReviewTarget & { requestedModel?: string | null },
+    predecessors: readonly TeamleadAttempt[] = [],
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
     const independent = (driver: string) =>
@@ -3103,7 +3194,9 @@ const make = Effect.gen(function* () {
             message: "Reviewer no longer meets the approved independence level.",
             reviewReason: "provider",
           });
-        let brief = task.brief;
+        let brief = attempt.correction
+          ? retryBrief(task.brief, attempt.correction, predecessors)
+          : task.brief;
         if (review) {
           const diff = (summary: boolean) =>
             gitDriver
@@ -3252,36 +3345,7 @@ const make = Effect.gen(function* () {
             }),
         })
         .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]).pipe(
-        Effect.mapError(workerFailure),
-      );
-      for (const queued of stopped.runs) {
-        if (queued.status !== "queued" || queued.delegatedTaskId !== attempt.delegationId) continue;
-        yield* threadManagement
-          .dispatch({
-            type: "queued-run.cancel",
-            threadId: childThreadId,
-            runId: queued.id,
-            commandId: CommandId.make(`${stopId}:queued:${queued.id}`),
-          })
-          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      }
-      for (const request of stopped.runtimeRequests) {
-        if (
-          request.kind !== "user_input" ||
-          request.status !== "pending" ||
-          request.responseCapability.type !== "message"
-        )
-          continue;
-        yield* threadManagement
-          .dispatch({
-            type: "thread.user-input.dismiss",
-            threadId: childThreadId,
-            requestId: request.id,
-            commandId: CommandId.make(`${stopId}:dismiss:${request.id}`),
-          })
-          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      }
+      yield* clearWorkerQueue(childThreadId, stopId, attempt.delegationId);
       delegated = (yield* lookup) ?? delegated;
     } else if (run.status === "preparing" && (yield* canLaunch))
       yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
@@ -3455,6 +3519,7 @@ const make = Effect.gen(function* () {
     workers: {
       validate,
       reconcile,
+      retire,
       resumeQueue: (threadId) =>
         threadManagement
           .resumeTeamleadQueue(threadId)
