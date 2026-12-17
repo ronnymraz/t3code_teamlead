@@ -1,0 +1,153 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import { TeamleadCommand, TeamleadHistoryPage, TeamleadPlan, TeamleadUpdate } from "./index.ts";
+
+const encodeCommand = Schema.encodeSync(TeamleadCommand);
+const encodeHistoryPage = Schema.encodeSync(TeamleadHistoryPage);
+const decodeHistoryPage = Schema.decodeUnknownSync(TeamleadHistoryPage);
+const encodeUpdate = Schema.encodeSync(TeamleadUpdate);
+const decodeUpdate = Schema.decodeUnknownSync(TeamleadUpdate);
+
+const scope = { environmentId: "owner", leadThreadId: "lead" };
+const baseSha = "a".repeat(40);
+const task = {
+  taskId: "M2-01",
+  title: "Contracts",
+  brief: "Add wire schemas",
+  dependsOn: [],
+  worker: {
+    environmentId: "remote",
+    providerInstanceId: "codex",
+    model: "model",
+    role: "implementation",
+  },
+};
+const plan = { version: 1, brief: "Supervision", baseSha, tasks: [task], maxParallelism: 1 };
+const result = {
+  planVersion: 1,
+  taskId: task.taskId,
+  attemptId: "try-2",
+  resultSha: "b".repeat(64),
+};
+const target = {
+  result,
+  operation: "merge",
+  repositoryId: "repo",
+  destinationRef: "refs/heads/main",
+  destinationTipSha: baseSha,
+};
+const command = { scope, commandId: "command", expectedRevision: 3 };
+
+describe("Teamlead supervision", () => {
+  it("keeps start approval separate from exact landing authority and discards caller authority", () => {
+    const decode = Schema.decodeUnknownSync(TeamleadCommand);
+    const start = {
+      ...command,
+      action: { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
+    };
+    expect(decode({ ...start, actor: "human" })).toEqual(start);
+    const landing = { ...command, action: { _tag: "authorizeLanding", target } };
+    expect(encodeCommand(decode(landing))).toEqual(landing);
+    for (const invalid of [
+      { ...start, expectedRevision: -1 },
+      { ...start, commandId: " " },
+      { ...start, action: { ...start.action, confirmedBaseSha: "abcdef1" } },
+      { ...start, action: { ...start.action, _tag: "authorizeLanding" } },
+      ...[
+        { ...target, destinationTipSha: undefined },
+        { ...target, destinationRef: "HEAD" },
+        { ...target, destinationRef: "refs/heads/../main" },
+        { ...target, repositoryId: "" },
+        { ...target, result: { ...result, attemptId: " " } },
+        { ...target, result: { ...result, resultSha: "abcdef1" } },
+      ].map((invalidTarget) => ({
+        ...landing,
+        action: { ...landing.action, target: invalidTarget },
+      })),
+    ]) {
+      expect(() => decode(invalid)).toThrow();
+    }
+  });
+
+  it("rejects plans that could strand tasks, including cycles across forward references", () => {
+    const decode = Schema.decodeUnknownSync(TeamleadPlan);
+    const next = { ...task, taskId: "next", dependsOn: [task.taskId] };
+    expect(decode({ ...plan, tasks: [next, task] }).tasks).toEqual([next, task]);
+    for (const tasks of [
+      [task, task],
+      [next],
+      [next, { ...task, dependsOn: ["next"] }],
+      [{ ...task, taskId: "bad id" }],
+    ]) {
+      expect(() => decode({ ...plan, tasks })).toThrow();
+    }
+  });
+
+  it("retains prior attempts, child ownership and delegate metadata across history and reconnect", () => {
+    const child = { environmentId: "remote", threadId: "worker" };
+    const attempt = {
+      ...result,
+      delegationId: "delegate-2",
+      child,
+      childRunId: "run",
+      providerInstanceId: "codex",
+      model: "model",
+      executedModel: null,
+      actualBaseSha: baseSha,
+      status: "completed",
+      workState: "waiting_for_children",
+      hasPendingChildRuns: true,
+      questions: [{ child, requestId: "request", runId: "run" }],
+      branchProvenance: "from parent HEAD",
+      setup: { status: "not-configured", actionName: "setup", next: "Configure setup" },
+    };
+    const previous = {
+      planVersion: 1,
+      taskId: task.taskId,
+      attemptId: "try-1",
+      delegationId: "delegate-1",
+      child: null,
+      childRunId: null,
+      providerInstanceId: "codex",
+      model: null,
+      status: "failed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      questions: [],
+    };
+    const page = {
+      scope,
+      entries: [attempt, previous].map((value, index) => ({
+        revision: 4 - index,
+        at: "2026-12-16T00:00:00Z",
+        change: { _tag: "attempt", attempt: value },
+      })),
+      nextBeforeRevision: 3,
+    };
+    expect(encodeHistoryPage(decodeHistoryPage(page))).toEqual(page);
+    const snapshot = {
+      _tag: "snapshot",
+      scope,
+      session: {
+        scope,
+        revision: 4,
+        plan,
+        startApproval: { planVersion: 1, confirmedBaseSha: baseSha },
+        tasks: [
+          {
+            taskId: task.taskId,
+            currentAttempt: attempt,
+            review: null,
+            acceptedResult: null,
+            landingCheck: null,
+            landingAuthorization: null,
+          },
+        ],
+      },
+    };
+    expect(() =>
+      decodeUpdate({ ...snapshot, scope: { ...scope, environmentId: "other" } }),
+    ).toThrow();
+    expect(encodeUpdate(decodeUpdate(snapshot))).toEqual(snapshot);
+  });
+});
