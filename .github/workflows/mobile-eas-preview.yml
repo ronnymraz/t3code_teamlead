@@ -85,15 +85,7 @@ jobs:
         working-directory: apps/mobile
         run: |
           eas env:pull preview --non-interactive
-          node --input-type=module <<'NODE'
-          import { appendFileSync, readFileSync } from "node:fs";
-          import { parseEnv } from "node:util";
-          const env = parseEnv(readFileSync(".env.local", "utf8"));
-          const googleServicesFile = env.T3CODE_ANDROID_GOOGLE_SERVICES_FILE;
-          if (googleServicesFile) {
-            appendFileSync(process.env.GITHUB_ENV, `T3CODE_ANDROID_GOOGLE_SERVICES_FILE=${googleServicesFile}\n`);
-          }
-          NODE
+          node "$GITHUB_WORKSPACE/.github/scripts/mobile-eas-env.cjs"
 
       # The same command the Expo action runs, so this is the runtime version the update gets.
       - id: client
@@ -206,15 +198,7 @@ jobs:
         working-directory: apps/mobile
         run: |
           eas env:pull preview --non-interactive
-          node --input-type=module <<'NODE'
-          import { appendFileSync, readFileSync } from "node:fs";
-          import { parseEnv } from "node:util";
-          const env = parseEnv(readFileSync(".env.local", "utf8"));
-          const googleServicesFile = env.T3CODE_ANDROID_GOOGLE_SERVICES_FILE;
-          if (googleServicesFile) {
-            appendFileSync(process.env.GITHUB_ENV, `T3CODE_ANDROID_GOOGLE_SERVICES_FILE=${googleServicesFile}\n`);
-          }
-          NODE
+          node "$GITHUB_WORKSPACE/.github/scripts/mobile-eas-env.cjs"
 
       # The same command the Expo action runs, so this is the runtime version the update gets.
       - id: client
