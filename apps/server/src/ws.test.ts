@@ -1,3 +1,4 @@
+import { beforePush, type PushGuard } from "./orchestration-v2/TeamleadLandingHooks.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind an isolated WebSocket negotiation fixture.
@@ -2892,10 +2893,18 @@ it.effect("a git action that fails partway still refreshes the repository status
       detail: "refresh failed",
     });
     const refreshed = yield* Deferred.make<string>();
+    const pushGuard: PushGuard = () => Effect.undefined;
     const exit = yield* Ws.runGitStackedActionStream(
       { actionId: "action", cwd: "/repo", action: "commit_push" },
       {
-        gitWorkflow: { runStackedAction: () => Effect.fail(failure) },
+        pushGuard,
+        gitWorkflow: {
+          runStackedAction: () =>
+            Effect.gen(function* () {
+              assert.equal(yield* beforePush, pushGuard);
+              return yield* failure;
+            }),
+        },
         refreshStatus: (cwd) =>
           Ws.refreshGitStatus(
             {

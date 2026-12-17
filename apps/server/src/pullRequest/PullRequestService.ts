@@ -2754,6 +2754,7 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+    const observed = yield* Effect.cached(Effect.suspend(() => read(input.number)));
     const pin = yield* guard({
       projectId: project.project.id,
       host: project.host,
@@ -2761,7 +2762,7 @@ const make = Effect.gen(function* () {
       number: input.number,
       unattended: input.action === "enable-auto-merge" || stack,
       read: Effect.gen(function* () {
-        const pr = yield* read(input.number);
+        const pr = yield* observed;
         const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
         return {
           headSha: pr.headSha,
@@ -2781,7 +2782,7 @@ const make = Effect.gen(function* () {
         (e) => new PullRequestOperationError({ operation: "runAction", detail: e.message }),
       ),
     );
-    if (!pin) return yield* pinnedHead(project, input, "runAction");
+    if (!pin) return yield* pinnedHead(project, input, "runAction", observed);
     if (input.expectedHeadSha !== undefined && !isHeadSha(pin, input.expectedHeadSha))
       return yield* new PullRequestOperationError({
         operation: "runAction",
@@ -2795,30 +2796,32 @@ const make = Effect.gen(function* () {
     project: SupportedProject,
     input: { readonly number: number; readonly expectedHeadSha?: string | undefined },
     operation: string,
+    observed?: ReturnType<SupportedProject["api"]["getChangeRequest"]>,
   ): Effect.Effect<string | undefined, PullRequestError> => {
     const expected = input.expectedHeadSha;
     return expected === undefined
       ? Effect.undefined
-      : project.api
-          .getChangeRequest({
+      : (
+          observed ??
+          project.api.getChangeRequest({
             cwd: project.project.workspaceRoot,
             repository: project.repository,
             host: project.host,
             number: input.number,
           })
-          .pipe(
-            Effect.mapError(toPullRequestError(operation)),
-            Effect.flatMap((current) =>
-              typeof current.headSha === "string" && isHeadSha(current.headSha, expected)
-                ? Effect.succeed(current.headSha)
-                : Effect.fail(
-                    new PullRequestOperationError({
-                      operation,
-                      detail: `The head is now ${current.headSha ?? "unknown"}, not ${expected}. Review the new commits first.`,
-                    }),
-                  ),
-            ),
-          );
+        ).pipe(
+          Effect.mapError(toPullRequestError(operation)),
+          Effect.flatMap((current) =>
+            typeof current.headSha === "string" && isHeadSha(current.headSha, expected)
+              ? Effect.succeed(current.headSha)
+              : Effect.fail(
+                  new PullRequestOperationError({
+                    operation,
+                    detail: `The head is now ${current.headSha ?? "unknown"}, not ${expected}. Review the new commits first.`,
+                  }),
+                ),
+          ),
+        );
   };
 
   const comment: PullRequestService["Service"]["comment"] = (input) =>

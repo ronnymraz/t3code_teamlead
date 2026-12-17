@@ -1,3 +1,4 @@
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -3391,6 +3392,21 @@ export const make = Effect.gen(function* () {
     input: Parameters<GitManager["Service"]["createPullRequest"]>[0],
   ) {
     const { cwd } = input;
+    const guard = yield* beforePush;
+    if (guard)
+      yield* guard(cwd, undefined, undefined).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "createPullRequest",
+              cwd,
+              reason: "private-unsupported",
+              detail:
+                "Teamlead cannot push private PRs to a companion repository. Stop and keep the changes private.",
+              cause,
+            }),
+        ),
+      );
     const provider = yield* sourceControlProvider(cwd);
     const definition = sourceControlDefinitions.get(provider.kind);
     const terms = definition.changeRequest;

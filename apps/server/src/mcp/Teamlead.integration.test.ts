@@ -687,6 +687,7 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
             repositoryId: "github.com/acme/app",
           } as const;
           let onLookup = Effect.void;
+          let pushRepository = "acme/app";
           const fakeGit = Layer.succeed(GitVcsDriver.GitVcsDriver, {
             ...git,
             execute: (input) =>
@@ -694,7 +695,9 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
                 ? git.execute(input).pipe(
                     Effect.map((r) => ({
                       ...r,
-                      stdout: "https://github.com/acme/app.git",
+                      stdout: input.args.includes("--push")
+                        ? "https://github.com/" + pushRepository + ".git"
+                        : "https://github.com/acme/app.git",
                     })),
                   )
                 : input.args[0] === "ls-remote"
@@ -836,6 +839,9 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
               repository: "acme/app",
               action: "merge",
             });
+          pushRepository = "fork/app";
+          yield* wsMerge(42).pipe(Effect.flip);
+          pushRepository = "acme/app";
           const leadDrift = yield* leadMerge(42);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* signMerge;
@@ -889,8 +895,37 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           assert.deepEqual(writes, []);
           baseBranch = "main";
+          const privatePr = yield* prServer
+            .callTool({
+              name: "pull_request_create",
+              arguments: {
+                title: "Private",
+                body: "Body",
+                head: child.thread.branch!,
+                private: true,
+              },
+            })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                ...scope,
+                capabilities: new Set(["orchestration", "pull-requests"] as const),
+              }),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+          assert.isTrue(privatePr.isError);
+          assert.include(JSON.stringify(privatePr), "companion repository");
           yield* linkToLead(43);
           headRepositoryNameWithOwner = "fork/app";
+          headBranch = "different-fork-branch";
+          const forkLead = yield* leadMerge(43);
+          const forkWs = yield* wsMerge(43).pipe(Effect.result);
+          assert.deepEqual(writes, [], "fork reached the forge");
+          assert.isTrue(forkLead.isError);
+          assert.include(JSON.stringify(forkLead), "fork PR");
+          assert.isTrue(Result.isFailure(forkWs));
+          headBranch = child.thread.branch!;
+          yield* wsMerge(43).pipe(Effect.flip);
+          headSha = expectedBaseSha;
           assert.isNotTrue((yield* leadMerge(43)).isError);
           yield* wsMerge(43);
           headRepositoryNameWithOwner = "acme/app";
@@ -899,6 +934,8 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           yield* wsMerge(44);
           assert.isNotTrue((yield* leadMerge(44)).isError);
           assert.deepEqual(writes, [43, 43, 44, 44]);
+          headSha = result.resultSha;
+          yield* wsMerge(44).pipe(Effect.flip);
           headBranch = child.thread.branch!;
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* signMerge;
@@ -916,6 +953,17 @@ it.live.each(["implementation", "review", "ordinary review", "dependencies", "la
           );
           yield* enforce(forge).pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          const completed = yield* readAttempt(0);
+          yield* store.recordAttempt(owner, (yield* session).revision, {
+            ...completed,
+            resultSha: expectedBaseSha,
+          });
+          headSha = expectedBaseSha;
+          headBranch = "ordinary";
+          yield* wsMerge(44);
+          yield* store.recordAttempt(owner, (yield* session).revision, completed);
+          headSha = result.resultSha;
+          headBranch = child.thread.branch!;
           yield* store.commitCommand(
             {
               ...approval,

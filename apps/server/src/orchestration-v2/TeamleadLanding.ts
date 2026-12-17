@@ -105,25 +105,30 @@ const make = Effect.gen(function* () {
       return yield* blocked("Review and accept the current completed attempt first.");
     return { session, task };
   });
-  const origin = Effect.fn("TeamleadLanding.origin")(function* (cwd: string, push: boolean) {
-    const readUrl = run(cwd, "remote", "get-url", ...(push ? ["--push"] : []), "--all", "origin");
-    const url = yield* readUrl;
-    if (!url || url.includes("\n")) return yield* blocked();
-    if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(url)) {
-      const parsed = URL.parse(url);
-      if (!parsed || parsed.port || parsed.search || parsed.hash) return yield* blocked();
-    }
-    const remote = parseGitRemoteRepository(url);
-    const id = path.isAbsolute(url)
-      ? "file:" + (yield* fs.realPath(url))
-      : remote
-        ? sourceControlDefinitions.canonicalRepositoryKey(
-            sourceControlDefinitions.repositoryKeyFromRemote(url),
-          )
-        : null;
-    if (!id) return yield* blocked();
-    return { id, url, readUrl };
-  });
+  const origin = Effect.fn("TeamleadLanding.origin")(
+    function* (cwd: string, push: boolean) {
+      const readUrl = run(cwd, "remote", "get-url", ...(push ? ["--push"] : []), "--all", "origin");
+      const url = yield* readUrl;
+      if (!url || url.includes("\n")) return yield* blocked();
+      if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(url)) {
+        const parsed = URL.parse(url);
+        if (!parsed || parsed.port || parsed.search || parsed.hash) return yield* blocked();
+      }
+      const remote = parseGitRemoteRepository(url);
+      const id = path.isAbsolute(url)
+        ? "file:" + (yield* fs.realPath(url))
+        : remote
+          ? sourceControlDefinitions.canonicalRepositoryKey(
+              sourceControlDefinitions.repositoryKeyFromRemote(url),
+            )
+          : null;
+      if (!id) return yield* blocked();
+      return { id, url, readUrl };
+    },
+    Effect.mapError(() =>
+      blocked("Teamlead needs a single verifiable origin URL. Check the worker remote and retry."),
+    ),
+  );
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
     scope: TeamleadScope,
     target: Target,
@@ -159,9 +164,11 @@ const make = Effect.gen(function* () {
       );
     } else {
       const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
-      if (id !== target.repositoryId) return "Destination repository changed.";
+      if (id !== target.repositoryId)
+        return "Destination repository changed. Teamlead requires the worker origin.";
       const refs = yield* run(cwd, "ls-remote", "--refs", "--", url, target.destinationRef);
-      if ((yield* readUrl) !== url) return "Destination repository changed.";
+      if ((yield* readUrl) !== url)
+        return "Destination repository changed. Teamlead requires the worker origin.";
       tip =
         refs
           .split("\n")
@@ -291,17 +298,26 @@ const make = Effect.gen(function* () {
       if (target.operation !== "push")
         return yield* blocked("A separate push authorization is required.");
       if (remote !== "origin" || target.destinationRef !== ref)
-        return yield* invalidate(session, target, "Push destination changed.");
+        return yield* invalidate(
+          session,
+          target,
+          "Push destination changed. Use origin and the authorized full ref.",
+        );
       yield* verify(session.scope, target);
       return { sha: target.result.resultSha, tip: target.destinationTipSha };
     }, boundary);
 
   const merge = (caller?: ThreadId): MergeGuard =>
     Effect.fn("TeamleadLanding.merge")(function* (input) {
-      const candidates = yield* sql<AttemptRow & { branch: string | null; created: number | null }>`
+      const live = sql`a.is_current=1 AND a.plan_version=s.plan_version AND t.deleted_at IS NULL`;
+      const candidates = yield* sql<
+        AttemptRow & { branch: string | null; created: number | null; result: string | null }
+      >`
       SELECT ${columns},
-        CASE WHEN a.is_current=1 AND a.plan_version=s.plan_version AND t.deleted_at IS NULL
+        CASE WHEN ${live}
           THEN json_extract(t.payload_json,'$.branch') END AS branch,
+        CASE WHEN ${live} AND json_extract(a.attempt_json,'$.resultSha') <> json_extract(a.attempt_json,'$.actualBaseSha')
+          THEN json_extract(a.attempt_json,'$.resultSha') END AS result,
         json_extract(link.value,'$.number') AS created
       ${attempts}
       JOIN teamlead_sessions s ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
@@ -309,8 +325,9 @@ const make = Effect.gen(function* () {
         ON lower(json_extract(link.value,'$.host'))=lower(${input.host})
         AND lower(json_extract(link.value,'$.repository'))=lower(${input.repository})
         AND json_extract(link.value,'$.source')='created'
+        AND (${Number(input.unattended)} OR json_extract(link.value,'$.number')=${input.number})
       WHERE ${owned}
-        AND (branch IS NOT NULL OR created IS NOT NULL OR t.thread_id=${caller ?? null})
+        AND (branch IS NOT NULL OR result IS NOT NULL OR created IS NOT NULL OR t.thread_id=${caller ?? null})
         AND (t.thread_id=${caller ?? null} OR json_extract(t.payload_json,'$.projectId')=${input.projectId} OR created IS NOT NULL
           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads owner, json_each(owner.payload_json,'$.pullRequests') pr
             WHERE owner.thread_id IN (a.lead_id,t.thread_id)
@@ -330,25 +347,41 @@ const make = Effect.gen(function* () {
         if (pr.layers?.some((layer) => layer.number === row.created))
           return yield* blocked("A supervised PR cannot land in a stack.");
         // A lead can link several tasks' PRs. Identify each current source independently of its changing head.
+        const carriesResult = (sha: string | null | undefined) =>
+          row.result !== null && row.result === sha?.toLowerCase();
+        const candidate = bound || row.branch === pr.headBranch || carriesResult(pr.headSha);
         const layers =
           pr.layers?.filter(
-            (layer) => layer.headBranch === row.branch && layer.number !== input.number,
+            (layer) =>
+              (layer.headBranch === row.branch || carriesResult(layer.headSha)) &&
+              layer.number !== input.number,
           ) ?? [];
-        if (!bound && row.branch !== pr.headBranch && !layers.length) continue;
+        if (!candidate && !layers.length) continue;
         if (!row.cwd) return yield* blocked();
         const { id } = yield* origin(row.cwd, true);
+        const originIsBase =
+          id === base
+            ? Effect.succeed(true)
+            : origin(row.cwd, false).pipe(Effect.map((remote) => remote.id === base));
+        const supervisedSource = (source: string, sha: string | null | undefined) => {
+          const sourceId = key(source);
+          if (sourceId === id) return Effect.succeed(true);
+          return sourceId === base || carriesResult(sha) ? originIsBase : Effect.succeed(false);
+        };
         for (const layer of layers) {
           if (!pr.layerSource) return yield* blocked();
           const source = yield* pr.layerSource(layer.number);
-          if (!source || id === key(source))
+          if (!source || (yield* supervisedSource(source, layer.headSha)))
             return yield* blocked("A supervised PR cannot land in a stack.");
         }
-        if (!bound && row.branch !== pr.headBranch) continue;
+        if (!candidate) continue;
         const source = pr.headRepositoryNameWithOwner;
         if (!source) return yield* blocked("The host did not identify the pull request source.");
-        if (id !== key(source)) {
-          if (bound)
-            return yield* blocked("Pull request source does not match the worker repository.");
+        if (id !== key(source) || id !== base) {
+          if (bound || (yield* supervisedSource(source, pr.headSha)))
+            return yield* blocked(
+              "Teamlead cannot merge a fork PR or use split remotes. Use one worker origin for source and destination.",
+            );
           continue;
         }
         if (match && match.child !== row.child)

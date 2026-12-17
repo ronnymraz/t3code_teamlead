@@ -4268,6 +4268,15 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         const supported = yield* makeManager({
           providerScenario: { privateRemote, prListSequence: [[], [open]] },
         });
+        const denied = yield* createPrivate(supported.manager).pipe(
+          Effect.provideService(beforePush, () =>
+            Effect.fail(new TeamleadError({ code: "landing-blocked", message: "Supervised" })),
+          ),
+          Effect.result,
+        );
+        expect(yield* heads(companionDir)).toEqual([]);
+        expect((yield* runGit(repoDir, ["remote"])).stdout.trim()).toBe("origin");
+        expect(denied._tag).toBe("Failure");
         expect(yield* createPrivate(supported.manager)).toMatchObject({
           status: "created",
           number: 9,
