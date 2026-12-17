@@ -48,8 +48,9 @@ import {
   RunId,
   TurnItemId,
   RuntimeRequestId,
-  type TeamleadUpdate,
+  type TeamleadActor,
   type TeamleadCommand,
+  type TeamleadUpdate,
   TeamleadAttemptId,
   TeamleadPlan,
   type TeamleadLandingTarget,
@@ -88,6 +89,78 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
+const instanceId = ProviderInstanceId.make("codex");
+const driver = ProviderDriverKind.make("codex");
+const model = "test-model";
+const reviewer = {
+  instanceId: ProviderInstanceId.make("claudeAgent"),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  model: "claude-opus-5-5",
+};
+const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
+const unsupported = {
+  instanceId: ProviderInstanceId.make("other"),
+  driver: ProviderDriverKind.make("other"),
+  model,
+};
+const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
+
+const teamleadLayer = (continueThreadsAfterServerUpdate = true) => {
+  let branchNumber = 0;
+  const layer = Layer.mergeAll(
+    OrchestratorMcpService.layer,
+    OrchestratorMcpService.layerTeamlead,
+    Store.layer,
+    Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    ),
+  ).pipe(
+    Layer.provideMerge(
+      Layer.fresh(ThreadLaunch.layer).pipe(
+        Layer.updateService(TextGeneration.TextGeneration, (service) => ({
+          ...service,
+          generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
+        })),
+      ),
+    ),
+    Layer.provideMerge(
+      McpToolkitSupport.makeMcpTestBaseLayer({
+        name: "teamlead-delegation",
+        settings: { continueThreadsAfterServerUpdate },
+        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
+          [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
+            ({ instanceId, driver }) => ({
+              instanceId,
+              driver,
+              getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+              planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+              openSession: () => Effect.die("Provider execution is disabled in this test."),
+            }),
+          ),
+        ),
+        providerRegistry: ProviderRegistryMock.layer(
+          [{ instanceId, driver, model }, reviewer, alias, unsupported, same].map(
+            ({ instanceId, driver, model }) => ({
+              instanceId,
+              driver,
+              enabled: true,
+              installed: true,
+              version: "test",
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: "2026-06-17T00:00:00.000Z",
+              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+              slashCommands: [],
+              skills: [],
+            }),
+          ),
+        ),
+      }),
+    ),
+  );
+  return { layer, branchCount: () => branchNumber };
+};
+
 it.live.each([
   "implementation",
   "review",
@@ -114,74 +187,8 @@ it.live.each([
       scenario === "takeover resend" ||
       scenario === "restart disabled";
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
-    const instanceId = ProviderInstanceId.make("codex");
-    const driver = ProviderDriverKind.make("codex");
-    const model = "test-model";
-    const reviewer = {
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      driver: ProviderDriverKind.make("claudeAgent"),
-      model: "claude-opus-5-5",
-    };
-    const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
-    const unsupported = {
-      instanceId: ProviderInstanceId.make("other"),
-      driver: ProviderDriverKind.make("other"),
-      model,
-    };
-    const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
-    let branchNumber = 0;
-    const layer = Layer.mergeAll(
-      OrchestratorMcpService.layer,
-      OrchestratorMcpService.layerTeamlead,
-      Store.layer,
-      Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
-        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-      ),
-    ).pipe(
-      Layer.provideMerge(
-        Layer.fresh(ThreadLaunch.layer).pipe(
-          Layer.updateService(TextGeneration.TextGeneration, (service) => ({
-            ...service,
-            generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
-          })),
-        ),
-      ),
-      Layer.provideMerge(
-        McpToolkitSupport.makeMcpTestBaseLayer({
-          name: "teamlead-delegation",
-          settings: { continueThreadsAfterServerUpdate: scenario !== "restart disabled" },
-          adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
-            [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
-              ({ instanceId, driver }) => ({
-                instanceId,
-                driver,
-                getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
-                planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-                openSession: () => Effect.die("Provider execution is disabled in this test."),
-              }),
-            ),
-          ),
-          providerRegistry: ProviderRegistryMock.layer(
-            [{ instanceId, driver, model }, reviewer, alias, unsupported, same].map(
-              ({ instanceId, driver, model }) => ({
-                instanceId,
-                driver,
-                enabled: true,
-                installed: true,
-                version: "test",
-                status: "ready",
-                auth: { status: "authenticated" },
-                checkedAt: "2026-06-17T00:00:00.000Z",
-                models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
-                slashCommands: [],
-                skills: [],
-              }),
-            ),
-          ),
-        }),
-      ),
-    );
+    const { layer, branchCount } = teamleadLayer(scenario !== "restart disabled");
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
@@ -1110,7 +1117,7 @@ it.live.each([
           assert.isFalse(
             yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
           );
-          assert.equal(branchNumber, 1);
+          assert.equal(branchCount(), 1);
           if (scenario === "review large diff") {
             const prompt = reviewChild.messages.find((m) => m.id === reviewRun.userMessageId)!.text;
             assert.include(prompt, "large.txt");
@@ -2721,3 +2728,161 @@ it.live.each([
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
 );
+
+// Defect: a dependent worker is pinned to the plan base, so its checkout lacks the accepted prerequisite result.
+it.live.fails("starts a dependent worker from its accepted prerequisite result", () => {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const execution = yield* TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const workspaceRoot = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-stack-" }),
+    );
+    const run = (...args: string[]) =>
+      git.execute({ operation: "teamlead-test", cwd: workspaceRoot, args });
+    const head = (cwd: string) =>
+      git.resolveCommit({ cwd, revision: "HEAD" }).pipe(Effect.map((commit) => commit.commitSha));
+    yield* run("init", "-b", "main");
+    yield* run("config", "user.email", "worker@example.test");
+    yield* run("config", "user.name", "Worker");
+    yield* run("commit", "--allow-empty", "-m", "base");
+    const baseSha = yield* head(workspaceRoot);
+    const projectId = ProjectId.make("project:teamlead");
+    const threadId = ThreadId.make("thread:lead");
+    yield* (yield* ProjectService.ProjectService).create({
+      commandId: CommandId.make("project"),
+      projectId,
+      title: "Teamlead",
+      workspaceRoot,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-lead"),
+      threadId,
+      projectId,
+      title: "Lead",
+      teamleadRole: "lead",
+      modelSelection: { instanceId, model },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: "main",
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-lead"),
+      threadId,
+      messageId: MessageId.make("lead-message"),
+      text: "Plan stacked work",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const owner = { environmentId: EnvironmentId.make("env-local"), leadThreadId: threadId };
+    const lead = { kind: "agent", id: threadId } as const;
+    const worker = {
+      environmentId: owner.environmentId,
+      providerInstanceId: instanceId,
+      model,
+      role: "implementation",
+    } as const;
+    const plan = decodePlan({
+      version: 1,
+      brief: "Stacked",
+      baseSha,
+      maxParallelism: 2,
+      tasks: [
+        { taskId: "first", title: "First", brief: "Add the base.", dependsOn: [], worker },
+        { taskId: "next", title: "Next", brief: "Build on first.", dependsOn: ["first"], worker },
+      ],
+    });
+    const session = store.getSession(owner).pipe(Effect.map((s) => s!));
+    let step = 0;
+    const command = (action: TeamleadCommand["action"], actor: TeamleadActor = lead) =>
+      Effect.flatMap(session, ({ revision }) =>
+        execution.command(
+          {
+            scope: owner,
+            commandId: CommandId.make(`step-${++step}`),
+            expectedRevision: revision,
+            action,
+          },
+          actor,
+        ),
+      );
+    yield* execution.command(
+      {
+        scope: owner,
+        commandId: CommandId.make("propose"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan },
+      },
+      lead,
+    );
+    yield* command(
+      { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
+      {
+        kind: "user",
+        id: "human",
+      },
+    );
+    const preparedChild = (id: ThreadId) =>
+      orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
+        Stream.filter(
+          ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.andThen(orchestrator.getThreadProjection(id)),
+      );
+    const first = (yield* session).tasks[0]!.currentAttempt!;
+    const child = yield* preparedChild(first.child!.threadId);
+    const cwd = child.thread.worktreePath!;
+    yield* run("-C", cwd, "commit", "--allow-empty", "-m", "first result");
+    const resultSha = yield* head(cwd);
+    const completed = child.runs[0]!;
+    yield* (yield* EventSinkV2).write({
+      events: [
+        {
+          type: "run.updated",
+          threadId: child.thread.id,
+          runId: completed.id,
+          id: EventId.make("first-completed"),
+          occurredAt: completed.requestedAt,
+          payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
+        },
+      ],
+    });
+    yield* execution.recover;
+    const result = {
+      planVersion: 1,
+      taskId: first.taskId,
+      attemptId: first.attemptId,
+      resultSha,
+    };
+    yield* command(
+      { _tag: "review", review: { result, verdict: "approved" } },
+      { kind: "user", id: "human" },
+    );
+    yield* command({ _tag: "accept", result });
+    assert.deepEqual((yield* session).tasks[0]!.acceptedResult, result);
+    const next = (yield* session).tasks[1]!.currentAttempt!;
+    const dependent = yield* preparedChild(next.child!.threadId);
+    const contains = yield* git.execute({
+      operation: "teamlead-test",
+      cwd: dependent.thread.worktreePath!,
+      args: ["merge-base", "--is-ancestor", resultSha, "HEAD"],
+      allowNonZeroExit: true,
+    });
+    assert.equal(
+      contains.exitCode,
+      0,
+      `dependent HEAD ${yield* head(dependent.thread.worktreePath!)} lacks accepted ${resultSha} (plan base ${baseSha})`,
+    );
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped);
+});
