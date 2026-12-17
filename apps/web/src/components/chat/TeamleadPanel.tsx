@@ -23,7 +23,7 @@ import {
   type TeamleadCommand,
   type TeamleadHistoryEntry,
   type TeamleadLandingTarget,
-  type TeamleadPlan,
+  type TeamleadStoredPlan,
   type TeamleadQuestion,
   type TeamleadScope,
   type ThreadId,
@@ -175,8 +175,8 @@ function ScopeDetails({
   plan,
   current,
 }: {
-  plan: TeamleadPlan;
-  current: TeamleadPlan | undefined;
+  plan: TeamleadStoredPlan;
+  current: TeamleadStoredPlan | undefined;
 }) {
   const gt = useGT();
   const { limits } = plan;
@@ -254,9 +254,9 @@ function Proposal({
   state,
   current,
 }: {
-  plan: TeamleadPlan;
+  plan: TeamleadStoredPlan;
   state: PlanState;
-  current: TeamleadPlan | undefined;
+  current: TeamleadStoredPlan | undefined;
 }) {
   const { scope } = use(Panel)!;
   const providers = useAtomValue(serverEnvironment.providersValueAtom(scope.environmentId));
@@ -1030,6 +1030,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const { action, actor } = change;
   const title = {
     propose: gt`Plan`,
+    revise: gt`Task list revised`,
     declineProposal: gt`Decline`,
     halt: gt`Halt`,
     resume: gt`Resume`,
@@ -1212,7 +1213,7 @@ function PlanContent({
 }: {
   version: number;
   state: PlanState;
-  current?: TeamleadPlan | undefined;
+  current?: TeamleadStoredPlan | undefined;
 }) {
   const gt = useGT();
   const { leads, scope } = use(Panel)!;

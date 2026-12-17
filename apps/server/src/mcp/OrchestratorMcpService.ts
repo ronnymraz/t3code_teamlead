@@ -19,7 +19,7 @@ import {
   type TeamleadScope,
   type TeamleadAttempt,
   type TeamleadTaskSpec,
-  type TeamleadPlan,
+  type TeamleadStoredPlan,
   ProviderDriverKind,
   type RunId,
   idleCompactionOf,
@@ -111,6 +111,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -2798,7 +2799,7 @@ const make = Effect.gen(function* () {
     new TeamleadError({ code: "invalid-transition", message: error.message });
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     reviewOnly: boolean,
   ) {
     const parent = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
@@ -2905,8 +2906,9 @@ const make = Effect.gen(function* () {
 
   const validate = Effect.fn("OrchestratorMcpService.validateTeamlead")(function* (
     scope: TeamleadScope,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     review?: Parameters<TeamleadExecution.Workers["validate"]>[2],
+    prior?: Parameters<TeamleadExecution.Workers["validate"]>[3],
   ) {
     // An already dispatched review can finish after the lead's turn was interrupted.
     if (review === "accept") {
@@ -2968,7 +2970,7 @@ const make = Effect.gen(function* () {
         ),
       );
     const limits = review === "admit" ? plan.limits : undefined;
-    if (limits) {
+    if (limits && !prior) {
       for (const pair of limits.workers) yield* resolve(pair, false);
       for (const pair of limits.reviewers) yield* resolve(pair, true);
       if (
@@ -2977,17 +2979,46 @@ const make = Effect.gen(function* () {
       )
         return yield* unsuitable();
     }
-    for (const { worker, reviewer } of plan.tasks) {
-      if (!limits) yield* resolve(worker, false);
+    if (limits && prior) {
+      for (const pair of limits.workers)
+        if (
+          !teamleadModelAllowed(
+            prior.plan.limits?.workers ?? prior.plan.tasks.map((t) => t.worker),
+            pair,
+          )
+        )
+          yield* resolve(pair, false);
+      for (const pair of limits.reviewers)
+        if (
+          !teamleadModelAllowed(
+            prior.plan.limits?.reviewers ??
+              prior.plan.tasks.flatMap((t) => (t.reviewer ? [t.reviewer] : [])),
+            pair,
+          )
+        )
+          yield* resolve(pair, true);
+    }
+    const previous = new Map(prior?.plan.tasks.map((task) => [task.taskId, task]));
+    for (const spec of plan.tasks) {
+      // Keep historical pairs in the approval even when the provider is no longer installed.
+      const old = previous.get(spec.taskId);
+      if (
+        old &&
+        ((spec.cancelled && Equal.equals({ ...old, cancelled: true }, spec)) ||
+          (prior?.started.has(spec.taskId) && Equal.equals(old, spec)))
+      )
+        continue;
+      const { worker, reviewer } = spec;
+      if (!limits || prior) yield* resolve(worker, false);
       if (review !== "admit" || !reviewer) continue;
-      if (!limits) yield* resolve(reviewer, true);
+      if (!limits || prior) yield* resolve(reviewer, true);
       if (!independent(worker, reviewer)) return yield* unsuitable();
     }
   });
 
   const reconcile = Effect.fn("OrchestratorMcpService.reconcileTeamlead")(function* (
     scope: TeamleadScope,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     task: TeamleadTaskSpec,
     attempt: TeamleadAttempt,
     canLaunch: Effect.Effect<boolean, TeamleadError>,

@@ -50,6 +50,12 @@ const plan = decodePlan({
   brief: "Plan",
   baseSha,
   maxParallelism: 1,
+  limits: {
+    workers: [{ providerInstanceId: "codex", model: "model" }],
+    reviewers: [],
+    requireReview: false,
+    maxTasks: 6,
+  },
   tasks: ["first", "dependent", "other"].map((taskId) => ({
     taskId,
     title: taskId,
@@ -255,7 +261,12 @@ it.effect(
           },
         },
       } as const;
-      yield* execution.command(retry, lead).pipe(Effect.flip);
+      // An upgraded database can still have an approved M2 plan.
+      yield* sql`UPDATE teamlead_plans SET plan_json=json_remove(plan_json,'$.limits') WHERE version=1`;
+      assert.include(
+        (yield* execution.command(retry, lead).pipe(Effect.flip)).message,
+        "approved without limits",
+      );
       yield* execution.command(retry, human);
       yield* execution.command(retry, human);
       assert.equal(new Set(calls.map((a) => a.delegationId)).size, 4);
@@ -608,7 +619,16 @@ it.effect.each([
       autoAccept: taskId !== "manual",
     },
   }));
-  const approved = decodePlan({ ...plan, maxParallelism: 5, tasks });
+  const approved = decodePlan({
+    ...plan,
+    maxParallelism: 5,
+    limits: {
+      ...plan.limits,
+      workers: tasks.slice(0, 2).map((t) => t.worker),
+      reviewers: tasks.slice(0, 2).map((t) => t.reviewer),
+    },
+    tasks: tasks.map((t) => ({ ...t, reviewer: { ...t.reviewer, autoAccept: true } })),
+  });
   const launches: string[] = [];
   let checks = 0;
   let failures = 0;
@@ -640,7 +660,7 @@ it.effect.each([
           ...attempt,
           child,
           childRunId: runId,
-          actualBaseSha: target?.resultSha ?? baseSha,
+          actualBaseSha: target?.resultSha ?? attempt.correction?.resultSha ?? baseSha,
         };
         checks++;
         if (
@@ -704,6 +724,9 @@ it.effect.each([
       },
       lead,
     );
+    // M2 allowed different auto-accept settings on individual tasks.
+    const db = yield* SqlClient.SqlClient;
+    yield* db`UPDATE teamlead_plans SET plan_json=json_remove(json_set(plan_json,'$.tasks[3].reviewer.autoAccept',json('false')),'$.limits')`;
     yield* execution.command(start, human).pipe(Effect.flip);
     yield* execution.command(
       { ...start, action: { ...start.action, confirmReviewers: true } },
@@ -967,6 +990,10 @@ it.effect.each([
       retried.review?.reviewerDelegationId,
       done.tasks[2]!.review?.reviewerDelegationId,
     );
+    assert.notEqual(
+      retried.reviewGate?.reviewer?.attemptId,
+      done.tasks[2]?.reviewGate?.reviewer?.attemptId,
+    );
     assert.equal(retried.rejectionCount, 2);
     yield* store
       .recordGate(scope, (yield* read).revision, ref(2).taskId, done.tasks[2]!.reviewGate!)
@@ -1133,7 +1160,7 @@ const settle = (
           }),
         },
         childRunId: RunId.make(attempt.attemptId),
-        actualBaseSha: baseSha,
+        actualBaseSha: attempt.correction?.resultSha ?? attempt.baseSha!,
         workState: "result_available" as const,
         ...(outcome(task.taskId, attempt) === "completed"
           ? {
@@ -1268,8 +1295,7 @@ it.effect("keeps settled results when the lead revises the plan to add a reviewe
   ),
 );
 
-// Defect: retry is human-only, so a failed attempt or rejected result strands the session until a person acts.
-it.effect.fails("lets the lead retry a failed attempt and a rejected result", () => {
+it.effect("lets the lead retry a failed attempt and a rejected result", () => {
   let failing: TeamleadAttempt["attemptId"] | undefined;
   return withExecution(
     settle((task, attempt) => {
@@ -1315,7 +1341,155 @@ it.effect.fails("lets the lead retry a failed attempt and a rejected result", ()
         const next = (yield* read).tasks.find((t) => t.taskId === attempt.taskId)!.currentAttempt;
         assert.notEqual(next?.attemptId, attempt.attemptId);
         assert.equal(next?.status, "completed");
+        assert.deepEqual(next?.correction?.from, ref(attempt));
+        if (attempt === rejected) {
+          assert.equal(next?.correction?.resultSha, rejected.resultSha);
+          assert.equal(next?.correction?.findings, "Defect.");
+          assert.equal(next?.actualBaseSha, rejected.resultSha);
+        }
       }
     }),
   );
 });
+
+it.effect(
+  "counts failures and rejections separately across reassignment and allows human retries past both limits",
+  () => {
+    const failures = new Set<string>();
+    const workers = settle((_task, attempt) => {
+      if (failures.size < 2) failures.add(attempt.attemptId);
+      return failures.has(attempt.attemptId) ? "failed" : "completed";
+    });
+    return withExecution(
+      workers,
+      Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        const store = yield* Store.TeamleadProjectionStore;
+        const read = store.getSession(scope).pipe(Effect.map((s) => s!.tasks[0]!));
+        let step = 0;
+        const send = Effect.fn("test.command")(function* (
+          action: TeamleadCommand["action"],
+          actor: TeamleadActor = lead,
+        ) {
+          return yield* execution.command(
+            {
+              scope,
+              commandId: CommandId.make("counter-" + ++step),
+              expectedRevision: (yield* store.getSession(scope))?.revision ?? 0,
+              action,
+            },
+            actor,
+          );
+        });
+        const spec = plan.tasks[0]!;
+        const worker = { ...spec.worker, model: "alternative" };
+        yield* send({
+          _tag: "propose",
+          plan: {
+            ...plan,
+            tasks: [spec],
+            limits: { ...plan.limits, workers: [...plan.limits.workers, worker] },
+          },
+        });
+        yield* send(start.action, human);
+        const initial = (yield* read).currentAttempt!;
+        yield* send({ _tag: "revise", edits: [{ _tag: "update", taskId: spec.taskId, worker }] });
+        yield* send({ _tag: "retry", attempt: ref(initial) });
+        const failed = yield* read;
+        assert.equal(failed.currentAttempt?.model, worker.model);
+        assert.equal(failed.failureCount, 2);
+        const retry = { _tag: "retry", attempt: ref(failed.currentAttempt!) } as const;
+        assert.include((yield* send(retry).pipe(Effect.flip)).message, "limit reached");
+        yield* send(retry, human);
+        for (const round of [1, 2]) {
+          const attempt = (yield* read).currentAttempt!;
+          yield* send({
+            _tag: "review",
+            review: { result: resultOf(attempt), verdict: "changes-requested", summary: "Defect." },
+          });
+          assert.equal((yield* read).rejectionCount, round);
+          const retry = { _tag: "retry", attempt: ref(attempt) } as const;
+          if (round === 2)
+            assert.include((yield* send(retry).pipe(Effect.flip)).message, "limit reached");
+          yield* send(retry, round === 1 ? lead : human);
+        }
+        assert.equal((yield* read).failureCount, 2);
+        assert.equal((yield* read).rejectionCount, 2);
+        assert.equal((yield* read).currentAttempt?.correction?.by, "user");
+      }),
+    );
+  },
+);
+
+it.effect(
+  "replays a revision once, cancels running work, skips cancelled tasks and restores their priority",
+  () => {
+    const cancelled: string[] = [];
+    const workers: Execution.Workers = {
+      ...settle(() => "completed"),
+      reconcile: (_, __, task, attempt, ___, cancel) => {
+        if (cancel) cancelled.push(task.taskId);
+        return Effect.succeed({
+          ...attempt,
+          child: { environmentId: scope.environmentId, threadId: ThreadId.make(task.taskId) },
+          childRunId: RunId.make(task.taskId),
+          actualBaseSha: baseSha,
+          ...(cancel
+            ? { status: "cancelled" as const, workState: "result_available" as const }
+            : { status: "running" as const }),
+        });
+      },
+    };
+    return withExecution(
+      workers,
+      Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        const store = yield* Store.TeamleadProjectionStore;
+        const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+        const send = Effect.fn("test.send")(function* (action: TeamleadCommand["action"]) {
+          const expectedRevision = (yield* store.getSession(scope))?.revision ?? 0;
+          const cmd = {
+            scope,
+            commandId: CommandId.make("cmd-" + expectedRevision),
+            expectedRevision,
+            action,
+          };
+          const receipt = yield* execution.command(cmd, lead);
+          assert.deepEqual(yield* execution.command(cmd, lead), receipt);
+        });
+        const spec = { ...twoTasks, maxParallelism: 1 };
+        yield* send({ _tag: "propose", plan: spec });
+        yield* execution.command(start, human);
+        yield* send({ _tag: "propose", plan: { ...spec, version: 5 } });
+        const [first, other] = spec.tasks;
+        yield* send({
+          _tag: "revise",
+          edits: [
+            { _tag: "cancel", taskId: first!.taskId },
+            { _tag: "cancel", taskId: other!.taskId },
+          ],
+        });
+        assert.deepEqual(cancelled, ["first"]);
+        const session = yield* read;
+        assert.equal(session.planVersion, 6);
+        assert.equal(session.proposedPlanVersion, 5);
+        assert.isNull(session.tasks[1]?.currentAttempt);
+        assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+        yield* send({ _tag: "revise", edits: [{ _tag: "restore", taskId: other!.taskId }] });
+        const active = (yield* read).tasks[1]!.currentAttempt!;
+        assert.equal(active.status, "running");
+        yield* send({ _tag: "cancel", attempt: ref(active) });
+        assert.deepEqual(cancelled, ["first", "other"]);
+        const entries = (yield* store.history({ scope, limit: 50 })).entries;
+        assert.deepEqual(
+          entries.flatMap(({ change }) =>
+            change._tag === "command" && change.action._tag === "revise"
+              ? [change.action.planVersion]
+              : [],
+          ),
+          [7, 6],
+        );
+      }),
+    );
+  },
+);

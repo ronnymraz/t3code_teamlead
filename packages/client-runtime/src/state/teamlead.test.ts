@@ -5,7 +5,7 @@ import {
   EnvironmentId,
   TEAMLEAD_HISTORY_MAX_ROWS,
   TeamleadHistoryPage,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
   ThreadId,
@@ -41,7 +41,7 @@ const scope = Schema.decodeSync(TeamleadScope)({
   leadThreadId: "lead",
 });
 const baseSha = "a".repeat(40);
-const decodePlan = Schema.decodeSync(TeamleadPlan);
+const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
 const plan = decodePlan({
   version: 1,
   brief: "Plan",

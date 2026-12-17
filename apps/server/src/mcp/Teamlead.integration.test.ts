@@ -208,7 +208,7 @@ it.live.each([
     const limits = {
       workers: [{ providerInstanceId: instanceId, model }],
       reviewers: [{ providerInstanceId: selected.instanceId, model: selected.model }],
-      maxTasks: 3,
+      maxTasks: 4,
       correctionCycles: 1,
       requireReview: false,
       autoAccept: true,
@@ -342,6 +342,7 @@ it.live.each([
         decodePlan({
           version: 1,
           brief: "Team",
+          limits: { ...limits, workers: [{ providerInstanceId, model }] },
           baseSha,
           maxParallelism: 2,
           tasks: [
@@ -502,6 +503,22 @@ it.live.each([
           ],
         });
         yield* service.workers.validate(owner, allowed, "admit");
+        const gone = planAt(expectedBaseSha, ProviderInstanceId.make("removed-instance"));
+        const prior = { plan: gone, started: new Set([gone.tasks[0]!.taskId]) };
+        const expanded = decodePlan({
+          ...gone,
+          version: 2,
+          limits: { ...gone.limits, workers: [...gone.limits.workers, pair] },
+          tasks: [...gone.tasks, { ...candidate.tasks[0], taskId: "unrelated" }],
+        });
+        yield* service.workers.validate(owner, expanded, "admit", prior);
+        for (const task of [
+          { ...gone.tasks[0], title: "edited" },
+          { ...gone.tasks[0], taskId: "added" },
+        ])
+          yield* service.workers
+            .validate(owner, decodePlan({ ...expanded, tasks: [task] }), "admit", prior)
+            .pipe(Effect.flip);
         for (const change of [
           { workers: [pair, limits.reviewers[0]] },
           { reviewers: [...limits.reviewers, { ...pair, model: "unavailable" }] },
@@ -521,7 +538,7 @@ it.live.each([
           arguments: {
             commandId: "propose",
             expectedRevision: 0,
-            plan: { ...plan, tasks, maxParallelism: 4, ...(selected !== reviewer && { limits }) },
+            plan: { ...plan, tasks, maxParallelism: 4, limits },
           },
         })
         .pipe(
@@ -2923,6 +2940,7 @@ it.live.fails("starts a dependent worker from its accepted prerequisite result",
     const plan = decodePlan({
       version: 1,
       brief: "Stacked",
+      limits: { workers: [worker], reviewers: [], maxTasks: 2, requireReview: false },
       baseSha,
       maxParallelism: 2,
       tasks: [

@@ -3,7 +3,7 @@ import type {
   OrchestrationV2TurnItem,
   TeamleadAttempt,
   TeamleadAttemptRef,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadScope,
   TeamleadSession,
   TeamleadTaskId,
@@ -242,7 +242,7 @@ export function classifyAttempt(
 /** Classifies one planned task from the persisted M2 session and plan. */
 export function classifyTask(input: {
   readonly session: TeamleadSession;
-  readonly plan: TeamleadPlan;
+  readonly plan: TeamleadStoredPlan;
   readonly taskId: TeamleadTaskId;
   readonly activity: ChildActivity;
   readonly now: number;

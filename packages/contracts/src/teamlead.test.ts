@@ -38,6 +38,15 @@ const task = {
     role: "implementation",
   },
 };
+const limits = {
+  workers: [{ providerInstanceId: "codex", model: "model" }],
+  reviewers: [],
+  maxTasks: 4,
+  requireReview: false,
+  correctionCycles: 1,
+  reviewIndependence: "cross-provider",
+  autoAccept: true,
+};
 const plan = { version: 1, brief: "Supervision", baseSha, tasks: [task], maxParallelism: 1 };
 const result = {
   planVersion: 1,
@@ -113,7 +122,7 @@ describe("Teamlead supervision", () => {
 
   it("rejects plans that could strand tasks, including cycles across forward references", () => {
     const next = { ...task, taskId: "next", dependsOn: [task.taskId] };
-    expect(decodePlan({ ...plan, tasks: [next, task] }).tasks).toEqual([next, task]);
+    expect(decodePlan({ ...plan, limits, tasks: [next, task] }).tasks).toEqual([next, task]);
     for (const tasks of [
       [
         {
@@ -124,14 +133,16 @@ describe("Teamlead supervision", () => {
       ],
       [task, task],
       [next],
+      [next, { ...task, cancelled: true }],
       [next, { ...task, dependsOn: ["next"] }],
       [{ ...task, taskId: "bad id" }],
     ]) {
-      expect(() => decodePlan({ ...plan, tasks })).toThrow();
+      expect(() => decodePlan({ ...plan, limits, tasks })).toThrow();
     }
   });
 
   it("decodes M2 plans and sessions without new authority or implied approval limits", () => {
+    expect(() => decodePlan(plan)).toThrow();
     const old = decodeStoredPlan(plan);
     expect(old.limits).toBeUndefined();
     expect(reviewMinimum(old)).toBe("cross-provider");
@@ -221,6 +232,7 @@ describe("Teamlead supervision", () => {
         _tag: "propose",
         plan: {
           ...plan,
+          limits,
           tasks: Array.from({ length: 4 }, (_, i) => ({ ...task, taskId: String(i), brief })),
         },
       },

@@ -3,7 +3,7 @@ import type {
   TeamleadAttempt,
   TeamleadCommand,
   TeamleadLandingTarget,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadQuestion,
   TeamleadResultRef,
   TeamleadSession,
@@ -103,7 +103,7 @@ type Attention =
 export type TeamleadAttention = Attention &
   Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };
 
-export function selectTeamlead(session: TeamleadSession, plan?: TeamleadPlan) {
+export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPlan) {
   const { scope, revision, planVersion } = session;
   const current = plan?.version === planVersion ? plan : undefined;
   const proposal =

@@ -3,7 +3,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { createTeamleadAtoms, type TeamleadReader } from "@t3tools/client-runtime/state/teamlead";
 import {
   ServerProvider,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
   type TeamleadCommand,
@@ -26,7 +26,7 @@ const decodeProvider = Schema.decodeSync(ServerProvider);
 const decodeTask = Schema.decodeSync(TeamleadTask);
 const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
 const baseSha = "a".repeat(40);
-const decodePlan = Schema.decodeSync(TeamleadPlan);
+const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
 const plan = decodePlan({
   version: 3,
   baseSha,

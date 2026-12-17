@@ -6,7 +6,7 @@ import {
   type TeamleadCommand,
   type TeamleadHistoryInput,
   type TeamleadHistoryPage,
-  type TeamleadPlan,
+  type TeamleadStoredPlan,
   type TeamleadPlanInput,
   type TeamleadReceipt,
   type TeamleadScope,
@@ -38,7 +38,7 @@ export * from "./teamleadView.ts";
 export interface TeamleadReader<E> {
   readonly subscribe: (scope: TeamleadScope) => Stream.Stream<TeamleadUpdate, E>;
   readonly snapshot: (scope: TeamleadScope) => Effect.Effect<TeamleadSnapshot, E>;
-  readonly plan: (input: TeamleadPlanInput) => Effect.Effect<TeamleadPlan, E>;
+  readonly plan: (input: TeamleadPlanInput) => Effect.Effect<TeamleadStoredPlan, E>;
   readonly history: (input: TeamleadHistoryInput) => Effect.Effect<TeamleadHistoryPage, E>;
 }
 export interface TeamleadRegistration<E> {
@@ -226,7 +226,7 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
   const plans = Atom.family((planVersion: number) =>
     Atom.make((get) => {
       const previous = Option.getOrNull(
-        get.self<AsyncResult.AsyncResult<TeamleadPlan, E | string>>(),
+        get.self<AsyncResult.AsyncResult<TeamleadStoredPlan, E | string>>(),
       );
       if (previous && AsyncResult.isSuccess(previous)) return Effect.succeed(previous.value);
       const reader = registration && get(registration.readerAtom);

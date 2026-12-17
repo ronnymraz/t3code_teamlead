@@ -17,6 +17,8 @@ import {
   TeamleadHistoryPage,
   TeamleadPlan,
   TeamleadTaskId,
+  TeamleadError,
+  type TeamleadTaskEdit,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -34,6 +36,7 @@ import * as Queue from "effect/Queue";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as TeamleadSync from "./TeamleadSync.ts";
+import { applyEdits, projectCommand } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 
 const actor = { kind: "user", id: "owner" } as const;
@@ -51,6 +54,7 @@ const plan = Schema.decodeUnknownSync(TeamleadPlan)({
   brief: "Build",
   baseSha,
   maxParallelism: 1,
+  limits: { workers: [worker], reviewers: [], maxTasks: 5, requireReview: false },
   tasks: ["first", "second", "third"].map((taskId) => ({
     taskId,
     title: taskId,
@@ -368,6 +372,7 @@ it.effect(
         ...queued,
         attemptId: TeamleadAttemptId.make("two"),
         delegationId: NodeId.make("new"),
+        correction: { from: ref, by: "user" },
       });
       yield* Effect.flip(store.recordAttempt(scope, 6, done));
       assert.strictEqual((yield* store.getAttempt(scope, ref))?.status, "failed");
@@ -681,6 +686,7 @@ it.effect(
       yield* store.commitCommand(command(9, { _tag: "retry", attempt: ref }), actor);
       const next = {
         planVersion: 2,
+        correction: { from: ref, by: "user", resultSha: result.resultSha } as const,
         attemptId: TeamleadAttemptId.make("again"),
         delegationId: NodeId.make("again"),
       };
@@ -688,6 +694,7 @@ it.effect(
       yield* store.recordAttempt(scope, 11, {
         ...done,
         ...next,
+        actualBaseSha: result.resultSha,
         child: { ...child, threadId: ThreadId.make("next") },
       });
       yield* store.commitCommand(
@@ -888,12 +895,14 @@ it.effect(
       assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       const retry = {
         ...queued,
+        correction: { from: ref, by: "user" } as const,
         attemptId: TeamleadAttemptId.make("retry"),
         delegationId: NodeId.make("retry"),
       };
       yield* store.reserveLaunch(scope, 5, retry);
       yield* store.recordAttempt(scope, 6, {
         ...done,
+        correction: retry.correction,
         attemptId: retry.attemptId,
         delegationId: retry.delegationId,
       });
@@ -905,5 +914,101 @@ it.effect(
       );
       yield* store.commitCommand(command(8, { _tag: "accept", result: retried }), actor);
       assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+    }).pipe(Effect.provide(memory)),
+);
+
+const [first, second, third] = plan.tasks;
+const { limits: _limits, ...legacyPlan } = plan;
+const part = { ...third!, taskId: TeamleadTaskId.make("part") };
+const part2 = { ...third!, taskId: TeamleadTaskId.make("part2") };
+const split = [
+  { _tag: "cancel", taskId: first!.taskId },
+  { _tag: "add", task: part, before: second!.taskId },
+  { _tag: "add", task: part2 },
+  { _tag: "update", taskId: second!.taskId, dependsOn: [part.taskId, part2.taskId], before: null },
+] as const;
+const isTeamleadError = Schema.is(TeamleadError);
+const editCases: ReadonlyArray<{
+  name: string;
+  edits: readonly [TeamleadTaskEdit, ...TeamleadTaskEdit[]];
+  held?: "halt" | "control" | "legacy" | "scope";
+  expected?: readonly string[];
+}> = [
+  {
+    name: "split, redirect dependents and reorder",
+    edits: split,
+    expected: ["first", "part", "third", "part2", "second"],
+  },
+  {
+    name: "restore",
+    edits: [
+      { _tag: "cancel", taskId: third!.taskId },
+      { _tag: "restore", taskId: third!.taskId },
+    ],
+    expected: ["first", "second", "third"],
+  },
+  {
+    name: "move active",
+    edits: [{ _tag: "update", taskId: first!.taskId, before: null }],
+    expected: ["second", "third", "first"],
+  },
+  {
+    name: "task limit includes cancellations",
+    edits: [...split, { _tag: "add", task: { ...part, taskId: TeamleadTaskId.make("extra") } }],
+  },
+  {
+    name: "unapproved pair",
+    edits: [
+      { _tag: "update", taskId: third!.taskId, worker: { ...third!.worker, model: "other" } },
+    ],
+  },
+  { name: "frozen worker", edits: [{ _tag: "update", taskId: first!.taskId, title: "Changed" }] },
+  { name: "cancelled dependency", edits: [{ _tag: "cancel", taskId: first!.taskId }] },
+  { name: "cycle", edits: [{ _tag: "update", taskId: third!.taskId, dependsOn: [third!.taskId] }] },
+  { name: "scope change", edits: split, held: "scope" },
+  { name: "user control", edits: split, held: "control" },
+  { name: "halt", edits: split, held: "halt" },
+  { name: "M2 approval", edits: split, held: "legacy" },
+];
+it.effect.each(editCases)(
+  "validates revisions against approved limits and control - $name",
+  ({ edits, held, expected }) =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      yield* store.reserveLaunch(scope, 2, queued);
+      if (held === "control")
+        yield* store.commitCommand(command(3, { _tag: "takeControl", attempt: ref }), actor);
+      if (held === "halt")
+        yield* store.commitCommand(command(3, { _tag: "halt", planVersion: 1 }), actor);
+      const session = (yield* store.getSession(scope))!;
+      const next = applyEdits(plan, edits, 2);
+      const result = isTeamleadError(next)
+        ? next
+        : projectCommand(
+            session,
+            command(session.revision, { _tag: "revise", edits }),
+            held === "scope" ? { ...next, maxParallelism: 2 } : next,
+            { kind: "agent", id: scope.leadThreadId },
+            held === "legacy" ? legacyPlan : plan,
+          );
+      if (!expected) {
+        assert.instanceOf(result, TeamleadError);
+        if (held === "control" || held === "halt")
+          assert.equal(
+            (result as TeamleadError).message,
+            held === "control" ? "Release worker control first." : "Resume the team first.",
+          );
+      } else {
+        if (isTeamleadError(result)) return assert.fail(result.message);
+        assert.equal(result.startApproval?.planVersion, 2);
+        assert.deepEqual(
+          result.tasks.map((t) => t.taskId),
+          expected,
+        );
+        assert.deepEqual(
+          result.tasks.find((t) => t.taskId === first!.taskId)?.currentAttempt,
+          queued,
+        );
+      }
     }).pipe(Effect.provide(memory)),
 );

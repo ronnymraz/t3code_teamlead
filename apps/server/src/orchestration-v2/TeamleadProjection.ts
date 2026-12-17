@@ -2,6 +2,9 @@ import {
   OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
   teamleadIndependence,
+  sameScope,
+  type TeamleadCorrection,
+  type TeamleadTaskEdit,
   independenceAllows,
   reviewMinimum,
   type RunId,
@@ -11,6 +14,7 @@ import {
   type TeamleadCommand,
   type TeamleadLandingCheck,
   TeamleadPlan,
+  type TeamleadStoredPlan,
   teamleadModelAllowed,
   type TeamleadQuestionRef,
   type TeamleadResultRef,
@@ -125,17 +129,101 @@ export function permits(
   scope: TeamleadSession["scope"],
 ) {
   const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
-  if (action._tag === "propose") return lead;
+  if (action._tag === "propose" || action._tag === "revise") return lead;
   if (actor.kind === "user") return true;
   if (!lead) return false;
   if (action._tag === "review")
     return action.review.verdict !== "approved" && !action.review.reviewerDelegationId;
-  return ["accept", "decide", "checkLanding"].includes(action._tag);
+  return ["accept", "decide", "checkLanding", "retry", "cancel", "attachReviewer"].includes(
+    action._tag,
+  );
+}
+
+export function authorityError(
+  action: TeamleadCommand["action"],
+  actor: TeamleadActor,
+  session: TeamleadSession | null,
+  plan: TeamleadStoredPlan,
+) {
+  if (!["revise", "retry", "cancel", "attachReviewer"].includes(action._tag)) return;
+  if (!session?.startApproval || session.startApproval.planVersion !== plan.version)
+    return invalid("No approved plan.");
+  if (!permits(action, actor, session.scope))
+    return new TeamleadError({
+      code: "forbidden",
+      message: "This actor cannot perform that TeamLead action.",
+    });
+  if (actor.kind === "agent" && !plan.limits)
+    return new TeamleadError({
+      code: "forbidden",
+      message:
+        "This team was approved without limits. Ask the user to approve a proposal with limits.",
+    });
 }
 
 const isPlan = Schema.is(TeamleadPlan);
+const failed = (attempt: TeamleadAttempt) =>
+  ["failed", "cancelled", "interrupted"].includes(attempt.status);
 
-function validateRevision(current: TeamleadPlan, next: TeamleadPlan, session: TeamleadSession) {
+function rejected(task: TeamleadTask, attempt: TeamleadAttempt) {
+  const review = task.review;
+  return (
+    attempt.status === "completed" &&
+    review?.verdict === "changes-requested" &&
+    matches(attempt, review.result) &&
+    attempt.resultSha === review.result.resultSha
+  );
+}
+
+export function applyEdits(
+  current: TeamleadStoredPlan,
+  edits: readonly TeamleadTaskEdit[],
+  version: number,
+) {
+  const tasks = [...current.tasks];
+  for (const edit of edits) {
+    const id = edit._tag === "add" ? edit.task.taskId : edit.taskId;
+    const index = tasks.findIndex((task) => task.taskId === id);
+    const existing = tasks[index];
+    if (edit._tag === "add" ? existing : !existing)
+      return invalid("Expected a new ID for add and an existing task for every other edit.");
+    if (edit._tag === "cancel" || edit._tag === "restore") {
+      if (!!existing!.cancelled === (edit._tag === "cancel"))
+        return invalid("Task already has this cancellation state.");
+      tasks[index] =
+        edit._tag === "cancel"
+          ? { ...existing!, cancelled: true }
+          : Struct.omit(existing!, ["cancelled"]);
+      continue;
+    }
+    let next;
+    if (edit._tag === "update") {
+      const { _tag, before, reviewer, ...fields } = edit;
+      next = { ...existing!, ...fields };
+      if (reviewer === null) next = Struct.omit(next, ["reviewer"]);
+      else if (reviewer) next = { ...next, reviewer };
+      if (before === undefined) {
+        tasks[index] = next;
+        continue;
+      }
+      tasks.splice(index, 1);
+    } else next = edit.task;
+    const target =
+      edit.before == null ? tasks.length : tasks.findIndex((task) => task.taskId === edit.before);
+    if (target < 0) return invalid("Move before another task in this plan.");
+    tasks.splice(target, 0, next);
+  }
+  const plan = { ...current, tasks, version };
+  return isPlan(plan)
+    ? plan
+    : invalid("Tasks must fit the approved limits and have valid dependencies.");
+}
+
+function validateRevision(
+  current: TeamleadStoredPlan,
+  next: TeamleadStoredPlan,
+  session: TeamleadSession,
+) {
   if (!isPlan(next)) return invalid("Tasks must fit the proposed limits.");
   const specs = new Map(next.tasks.map((spec) => [spec.taskId, spec]));
   const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
@@ -144,22 +232,26 @@ function validateRevision(current: TeamleadPlan, next: TeamleadPlan, session: Te
     if (!replacement) return invalid("A revision must keep every approved task ID.");
     const task = tasks.get(spec.taskId);
     if (!task) return invalid("Missing approved task.");
+    if (
+      spec.cancelled !== replacement.cancelled &&
+      (task.acceptedResult || reviewing(task) || userControlled(task))
+    )
+      return invalid("Cannot change cancellation for an accepted, controlled or reviewing task.");
     const attempt = task.currentAttempt;
     const editable =
       !occupied(task) &&
       !task.acceptedResult &&
       !userControlled(task) &&
-      (!attempt ||
-        ["failed", "cancelled", "interrupted"].includes(attempt.status) ||
-        (task.review?.verdict === "changes-requested" &&
-          matches(attempt, task.review.result) &&
-          attempt.resultSha === task.review.result.resultSha));
-    if (!editable && !Equal.equals(spec, replacement))
+      (!attempt || failed(attempt) || rejected(task, attempt));
+    if (
+      !editable &&
+      !Equal.equals(Struct.omit(spec, ["cancelled"]), Struct.omit(replacement, ["cancelled"]))
+    )
       return invalid("Cannot edit an active, controlled, accepted or unreviewed task.");
   }
 }
 
-function tasksForPlan(plan: TeamleadPlan, session: TeamleadSession | null) {
+function tasksForPlan(plan: TeamleadStoredPlan, session: TeamleadSession | null) {
   const tasks = new Map(session?.tasks.map((task) => [task.taskId, task]));
   return plan.tasks.map(({ taskId }) => tasks.get(taskId) ?? emptyTask(taskId));
 }
@@ -167,13 +259,23 @@ function tasksForPlan(plan: TeamleadPlan, session: TeamleadSession | null) {
 function count(
   task: TeamleadTask,
   attemptId: TeamleadAttempt["attemptId"],
-  counter: "rejectionCount",
+  counter: "rejectionCount" | "failureCount",
 ) {
   if (task.counted === attemptId) return task;
   return { ...task, counted: attemptId, [counter]: (task[counter] ?? 0) + 1 };
 }
 
-export const startSha = (attempt: TeamleadAttempt) => attempt.baseSha;
+export const startSha = (attempt: TeamleadAttempt) =>
+  attempt.correction?.resultSha ?? attempt.baseSha;
+
+function resetTask(task: TeamleadTask): TeamleadTask {
+  return {
+    ...emptyTask(task.taskId),
+    ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
+    ...(task.failureCount && { failureCount: task.failureCount }),
+    ...(task.counted && { counted: task.counted }),
+  };
+}
 
 export function controlError(
   session: TeamleadSession | null,
@@ -197,11 +299,16 @@ export function controlError(
     switch (action._tag) {
       case "propose":
         return true;
+      case "revise":
+        return action.edits.some((edit) => edit._tag !== "add" && edit.taskId === task.taskId);
+      case "cancel":
+        return !human && task.taskId === action.attempt.taskId;
       case "retry":
         return task.taskId === action.attempt.taskId;
       case "attachReviewer":
         return (
-          task.reviewGate?.reviewer?.control === "user" && task.taskId === action.result.taskId
+          (!human || task.reviewGate?.reviewer?.control === "user") &&
+          task.taskId === action.result.taskId
         );
       case "review":
         return (
@@ -226,14 +333,17 @@ export function controlError(
 export function projectCommand(
   previous: TeamleadSession | null,
   command: TeamleadCommand,
-  plan: TeamleadPlan,
+  plan: TeamleadStoredPlan,
   actor: TeamleadActor,
-  currentPlan: TeamleadPlan,
+  currentPlan: TeamleadStoredPlan,
 ): TeamleadSession | TeamleadError {
   const blocked = controlError(previous, command.action, actor);
   if (blocked) return blocked;
   const { action, scope } = command;
+  const denied = authorityError(action, actor, previous, currentPlan);
+  if (denied) return denied;
   if (action._tag === "propose") {
+    if (!isPlan(plan)) return invalid("A proposal must include valid limits.");
     if (previous?.startApproval) {
       const error = validateRevision(currentPlan, plan, previous);
       return (
@@ -259,6 +369,18 @@ export function projectCommand(
       const halted = action._tag === "halt";
       if (!!session.halted === halted) return invalid("Team already has this state.");
       return { ...session, halted };
+    }
+    case "revise": {
+      if (!sameScope(currentPlan, plan) || plan.version <= currentPlan.version)
+        return invalid("A revision must keep the approved scope.");
+      const error = validateRevision(currentPlan, plan, session);
+      if (error) return error;
+      return {
+        ...session,
+        planVersion: plan.version,
+        startApproval: { ...session.startApproval!, planVersion: plan.version },
+        tasks: tasksForPlan(plan, session),
+      };
     }
     case "declineProposal": {
       if (action.planVersion !== session.proposedPlanVersion)
@@ -304,6 +426,8 @@ export function projectCommand(
       if (
         !session.startApproval ||
         spec?.worker.role !== "implementation" ||
+        spec.cancelled ||
+        (actor.kind === "agent" && task.reviewGate) ||
         task.acceptedResult ||
         reviewing(task) ||
         (task.reviewGate && !["revoked", "blocked"].includes(task.reviewGate.status)) ||
@@ -386,12 +510,39 @@ export function projectCommand(
       if (action._tag === "cancel")
         return active(attempt) ? session : invalid("Attempt has finished.");
       if (action._tag === "retry") {
-        if (occupied(task) || task.acceptedResult)
-          return invalid("Cannot retry an active or accepted attempt.");
+        if (
+          occupied(task) ||
+          task.acceptedResult ||
+          plan.tasks.find((t) => t.taskId === task.taskId)?.cancelled
+        )
+          return invalid("Cannot retry an active, accepted or cancelled task.");
+        const correction = rejected(task, attempt);
+        const by = actor.kind === "user" ? "user" : "lead";
+        if (by === "lead") {
+          if (!correction && !failed(attempt))
+            return invalid("Retry requires a failure or a rejected result.");
+          const count = correction ? task.rejectionCount : task.failureCount;
+          if ((count ?? 0) > plan.limits!.correctionCycles)
+            return invalid("Correction limit reached. Ask the user to retry.");
+        }
+        const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
+        const notes = action.notes ? { notes: action.notes } : {};
+        const context: TeamleadCorrection =
+          failed(attempt) && attempt.correction && !attempt.actualBaseSha
+            ? { ...attempt.correction, ...notes }
+            : {
+                from: action.attempt,
+                by,
+                ...notes,
+                ...(correction && {
+                  resultSha: task.review!.result.resultSha,
+                  ...(attempt.resultIdentity && { branch: attempt.resultIdentity.branch }),
+                  ...(findings && { findings }),
+                }),
+              };
         return replace(session, {
-          ...emptyTask(task.taskId),
-          ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
-          ...(task.counted && { counted: task.counted }),
+          ...resetTask(task),
+          correction: context,
           ...(task.reviewGate?.status === "revoked" && {
             reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
           }),
@@ -507,9 +658,10 @@ export function accepted(task: TeamleadTask | undefined) {
   );
 }
 
-function eligibleTask(session: TeamleadSession) {
+export function eligibleTask(session: TeamleadSession) {
   const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
-  return (spec: TeamleadPlan["tasks"][number]) =>
+  return (spec: TeamleadStoredPlan["tasks"][number]) =>
+    !spec.cancelled &&
     tasks.get(spec.taskId)?.currentAttempt === null &&
     spec.dependsOn.every((id) => {
       const dependency = tasks.get(id);
@@ -517,7 +669,7 @@ function eligibleTask(session: TeamleadSession) {
     });
 }
 
-export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
+export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
   return (
     !session.halted &&
     session.startApproval !== null &&
@@ -527,6 +679,7 @@ export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
         (reviewing(t) ||
           (t.reviewGate &&
             t.currentAttempt?.status === "completed" &&
+            !plan.tasks.find((spec) => spec.taskId === t.taskId)?.cancelled &&
             t.reviewGate.status === "pending")),
     ) ||
       (!session.tasks.some(occupied) && plan.tasks.some(eligibleTask(session))))
@@ -535,7 +688,7 @@ export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
 
 export function projectAttempt(
   session: TeamleadSession,
-  plan: TeamleadPlan,
+  plan: TeamleadStoredPlan,
   attempt: TeamleadAttempt,
   reserve: boolean,
   continuationRuns: ReadonlySet<RunId>,
@@ -545,11 +698,13 @@ export function projectAttempt(
   if (
     !spec ||
     !task ||
+    attempt.supersededBy ||
     (reserve &&
       (attempt.planVersion !== plan.version ||
         session.startApproval?.planVersion !== plan.version ||
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
         attempt.baseSha !== plan.baseSha ||
+        !Equal.equals(task.correction, attempt.correction) ||
         attempt.providerInstanceId !== spec.worker.providerInstanceId ||
         attempt.model !== spec.worker.model))
   ) {
@@ -586,6 +741,7 @@ export function projectAttempt(
     old.providerInstanceId !== attempt.providerInstanceId ||
     old.model !== attempt.model ||
     old.baseSha !== attempt.baseSha ||
+    !Equal.equals(old.correction, attempt.correction) ||
     old.control !== attempt.control ||
     (old.child && !Equal.equals(old.child, attempt.child)) ||
     (old.childRunId && old.childRunId !== attempt.childRunId) ||
@@ -650,12 +806,13 @@ export function projectAttempt(
     reserve && task.reviewGate?.status !== "revoked"
       ? spec.reviewer && { policy: spec.reviewer, status: "pending" as const }
       : task.reviewGate;
+  const updated = changed ? resetTask(task) : task;
   return replace(
     { ...session, revision: session.revision + 1 },
     {
-      ...(changed ? emptyTask(task.taskId) : task),
-      ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
-      ...(task.counted && { counted: task.counted }),
+      ...(!active(attempt) && failed(attempt)
+        ? count(updated, attempt.attemptId, "failureCount")
+        : updated),
       ...(gate && {
         reviewGate:
           changed && (gate.target || old?.resultSha) && gate.status !== "revoked"
@@ -672,7 +829,7 @@ export function projectAttempt(
 }
 
 export function reviewAssessment(
-  plan: TeamleadPlan,
+  plan: TeamleadStoredPlan,
   attempt: TeamleadAttempt,
   target: TeamleadReviewTarget,
   reviewer: TeamleadAttempt,
@@ -714,7 +871,7 @@ export function reviewAssessment(
 
 export function projectGate(
   session: TeamleadSession,
-  plan: TeamleadPlan,
+  plan: TeamleadStoredPlan,
   taskId: TeamleadTaskId,
   gate: TeamleadReviewGate,
 ) {
