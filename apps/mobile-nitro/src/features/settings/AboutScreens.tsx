@@ -354,9 +354,10 @@ export function LicenseDetailScreen() {
 }
 
 const repository = "https://github.com/ronnymraz/t3code_teamlead/blob/main";
-const LEGAL_URL = `${repository}/LICENSE`;
+const LEGAL_URL = `${repository}/LEGAL.md`;
 const LEGAL_DOCUMENT_URLS = [
   LEGAL_URL,
+  `${repository}/LICENSE`,
   `${repository}/TRADEMARK.md`,
   `${repository}/SECURITY.md`,
   `${repository}/docs/user/telemetry.md`,

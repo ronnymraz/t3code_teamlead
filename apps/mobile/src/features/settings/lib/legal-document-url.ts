@@ -1,7 +1,8 @@
 const repository = "https://github.com/ronnymraz/t3code_teamlead/blob/main";
-export const LEGAL_URL = `${repository}/LICENSE`;
+export const LEGAL_URL = `${repository}/LEGAL.md`;
 const ALLOWED_LEGAL_DOCUMENT_URLS = [
   LEGAL_URL,
+  `${repository}/LICENSE`,
   `${repository}/TRADEMARK.md`,
   `${repository}/SECURITY.md`,
   `${repository}/docs/user/telemetry.md`,
