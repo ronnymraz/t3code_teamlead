@@ -9863,7 +9863,7 @@
   "359a378d204fef31": "Dev",
   "5d4dcc8a1fbee6bf": "Preview",
   "72204cfcf2944f48": "실행 중인 코딩 환경을 위한 모바일 제어 화면",
-  "4dff75c6cde64b6e": "T3 Code, 스레드",
+  "aa4f6eaad0458d4d": [["product"], ", 스레드"],
   "fef8fba3d31d6e90": [["name"], " 다시 업로드"],
   "c487d01b5d9e8bf4": [["name"], " 업로드 중, ", ["percent"], "%"],
   "b7fc3c8b11777d62": [["name"], " 열기"],

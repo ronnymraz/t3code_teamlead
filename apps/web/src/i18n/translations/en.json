@@ -12913,6 +12913,7 @@
   "b56e9401514cd4dd": "Could not finish setup",
   "33d42c9d59f5feb3": "Your settings could not be saved. Try again.",
   "271368293f28803c": "Welcome",
+  "c7cdc09400dfe9c4": ["Welcome to ", ["product"]],
   "6736fa884520a914": "Projects · after your first agent is ready",
   "20ef7845b99603bb": "Importing…",
   "e15b25bd53fb80a4": [
@@ -19670,7 +19671,6 @@
   "2cc1ee6977e4b43a": "Approve the app on GitHub to finish signing in.",
   "7979a498bb621ce5": "A far higher GitHub API rate limit than a personal token or gh login.",
   "f3884f4e29e50718": "Sign in with GitHub",
-  "edf393ff951b533a": "Welcome to T3 Code",
   "f932a5c20cca3fa7": "Sign in below for the best experience",
   "4ce0ed431793c08c": "Sign in with Google",
   "ac1c9d60f51adb0b": "Sign in with email",
@@ -21148,7 +21148,7 @@
   "5d79960ab601b701": "Choose shortcut",
   "2fbd421139ce3c29": "Go back",
   "c4828c33d09ed09c": "Go forward",
-  "18600b36873c0a35": "T3 Code home",
+  "cd281a2db6d8d32f": [["product"], " home"],
   "aba2fe3ecdb4e1ed": [
     [
       "count",

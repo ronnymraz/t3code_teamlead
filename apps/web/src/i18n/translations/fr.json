@@ -13200,6 +13200,7 @@
   "b56e9401514cd4dd": "Impossible de terminer la configuration",
   "33d42c9d59f5feb3": "Impossible d’enregistrer vos paramètres. Réessayez.",
   "271368293f28803c": "Bienvenue",
+  "c7cdc09400dfe9c4": ["Bienvenue dans ", ["product"]],
   "6736fa884520a914": "Projets · après votre premier agent prêt",
   "20ef7845b99603bb": "Import…",
   "e15b25bd53fb80a4": [
@@ -19987,7 +19988,6 @@
   "2cc1ee6977e4b43a": "Approuvez l’app sur GitHub pour terminer la connexion.",
   "7979a498bb621ce5": "Une limite de débit de l’API GitHub bien plus élevée qu’avec un jeton personnel ou gh login.",
   "f3884f4e29e50718": "Se connecter avec GitHub",
-  "edf393ff951b533a": "Bienvenue dans T3 Code",
   "f932a5c20cca3fa7": "Connectez-vous ci-dessous pour une expérience optimale",
   "4ce0ed431793c08c": "Se connecter avec Google",
   "ac1c9d60f51adb0b": "Se connecter par e-mail",
@@ -21525,7 +21525,7 @@
   "5d79960ab601b701": "Choisir un raccourci",
   "2fbd421139ce3c29": "Revenir en arrière",
   "c4828c33d09ed09c": "Avancer",
-  "18600b36873c0a35": "Accueil T3 Code",
+  "cd281a2db6d8d32f": ["Accueil ", ["product"]],
   "aba2fe3ecdb4e1ed": [
     [
       "count",
