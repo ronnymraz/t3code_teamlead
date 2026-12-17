@@ -1,13 +1,13 @@
-import type { ProjectId } from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { isNetworkPath } from "@t3tools/shared/path";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -19,10 +19,40 @@ import { mediaFileRevision, openMediaFile, statMediaFile } from "../assets/Media
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 
-const fixed = [".teamlead/memory/MEMORY.md", ".teamlead/rules.md", ".teamlead/config.toml"];
+const fixed = [
+  ".teamlead/memory/MEMORY.md",
+  ".teamlead/memory/REFERENCE.md",
+  ".teamlead/rules.md",
+  ".teamlead/config.toml",
+];
 const topics = ".teamlead/memory/topics";
 const sessions = ".teamlead/memory/sessions";
 const maxBytes = 1024 * 1024;
+const stageLifetimeMs = 24 * 60 * 60 * 1000;
+const isStageId = Schema.is(Schema.String.check(Schema.isUUID(4)));
+
+function isStage(name: string) {
+  return (
+    name.startsWith(".teamlead-") &&
+    name.endsWith(".tmp") &&
+    isStageId(name.slice(".teamlead-".length, -4))
+  );
+}
+
+// v1 parses one assignment per line, stops strings at the first quote and ignores headers.
+function isFlatConfig(text: string) {
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (
+      !/^[A-Za-z_]\w*\s*=\s*(?:"[^"\\]*"|true|false|[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:#.*)?$/u.test(
+        line,
+      )
+    )
+      return false;
+  }
+  return true;
+}
 
 function access(relativePath: string) {
   if (fixed.includes(relativePath)) return "edit";
@@ -35,9 +65,12 @@ function access(relativePath: string) {
   return null;
 }
 
-class TeamleadProjectFileError extends Schema.TaggedError<TeamleadProjectFileError>()(
+export class TeamleadProjectFileError extends Schema.TaggedError<TeamleadProjectFileError>()(
   "TeamleadProjectFileError",
   {
+    projectId: ProjectId,
+    operation: Schema.Literals(["list", "read", "write"]),
+    relativePath: Schema.NullOr(Schema.String),
     reason: Schema.Literals([
       "denied",
       "read-only",
@@ -50,10 +83,20 @@ class TeamleadProjectFileError extends Schema.TaggedError<TeamleadProjectFileErr
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
+  static io(request: FileOperation) {
+    return (cause: unknown) =>
+      isTeamleadProjectFileError(cause)
+        ? cause
+        : new TeamleadProjectFileError({ ...request, reason: "io", cause });
+  }
+
   override get message() {
     return `TeamLead project file operation failed (${this.reason}).`;
   }
 }
+
+export const isTeamleadProjectFileError = Schema.is(TeamleadProjectFileError);
+type FileOperation = Pick<TeamleadProjectFileError, "projectId" | "operation" | "relativePath">;
 
 interface FileRequest {
   readonly projectId: ProjectId;
@@ -83,15 +126,23 @@ export class TeamleadProjectFiles extends Context.Service<
   }
 >()("t3/project/TeamleadProjectFiles") {}
 
-const denied = new TeamleadProjectFileError({ reason: "denied" });
-const conflict = new TeamleadProjectFileError({ reason: "conflict" });
-const isFileError = Schema.is(TeamleadProjectFileError);
-const ioError = (cause: unknown) =>
-  isFileError(cause) ? cause : new TeamleadProjectFileError({ reason: "io", cause });
-
 function sameFile(a: FileSystem.File.Info, b: FileSystem.File.Info | null) {
   return (
     b !== null && b.dev === a.dev && Option.isSome(a.ino) && Option.getOrNull(b.ino) === a.ino.value
+  );
+}
+
+function sameSingleFile(expected: FileSystem.File.Info, actual: FileSystem.File.Info | null) {
+  return (
+    actual?.type === "File" && Option.getOrNull(actual.nlink) === 1n && sameFile(expected, actual)
+  );
+}
+
+function isStaleStage(info: FileSystem.File.Info, staleBefore: number) {
+  return (
+    Option.getOrNull(info.nlink) === 1n &&
+    Option.isSome(info.mtime) &&
+    info.mtime.value.getTime() < staleBefore
   );
 }
 
@@ -103,23 +154,32 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const internal = yield* makeIsServerInternalPath;
   const home = yield* HostProcess.HomeDirectory;
-  const writes = yield* KeyedLock.make<ProjectId>();
+  const realHome = yield* fs.realPath(home).pipe(Effect.orElseSucceed(() => home));
+  const platform = yield* HostProcess.Platform;
+  const locks = yield* KeyedLock.make<ProjectId>();
 
-  const rootFor = Effect.fn("TeamleadProjectFiles.rootFor")(function* (projectId: ProjectId) {
+  const rootFor = Effect.fn("TeamleadProjectFiles.rootFor")(function* (request: FileOperation) {
+    const { projectId } = request;
     const project = Option.getOrNull(yield* projects.get(projectId));
-    if (!project || project.projectId !== projectId) return yield* denied;
-    const root = project.workspaceRoot;
+    if (!project || project.projectId !== projectId)
+      return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
+    const registered = project.workspaceRoot;
     if (
-      !path.isAbsolute(root) ||
+      !path.isAbsolute(registered) ||
+      isNetworkPath(registered) ||
+      path.resolve(registered) !== registered ||
+      registered === home
+    )
+      return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
+    const root = yield* fs.realPath(registered);
+    if (
       isNetworkPath(root) ||
-      path.resolve(root) !== root ||
       path.dirname(root) === root ||
-      root === home ||
-      (yield* fs.realPath(root)) !== root ||
+      root === realHome ||
       (yield* fs.lstat(root)).type !== "Directory" ||
       (yield* internal(root))
     )
-      return yield* denied;
+      return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
     return root;
   });
 
@@ -132,6 +192,7 @@ const make = Effect.gen(function* () {
     );
 
   const directory = Effect.fn("TeamleadProjectFiles.directory")(function* (
+    request: FileOperation,
     root: string,
     relative: string,
     create = false,
@@ -150,70 +211,145 @@ const make = Effect.gen(function* () {
         info = yield* fs.lstat(current);
       }
       if (!info) return null;
-      if (info.type !== "Directory") return yield* denied;
+      if (info.type !== "Directory") {
+        if (request.operation === "list") return null;
+        return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
+      }
     }
     if ((yield* fs.realPath(current)) !== current || (yield* internal(current)))
-      return yield* denied;
+      return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
     return current;
   });
 
-  const regularFile = Effect.fn("TeamleadProjectFiles.regularFile")(function* (file: string) {
-    const info = yield* entry(file);
-    if (info && (info.type !== "File" || Option.getOrNull(info.nlink) !== 1n)) return yield* denied;
-    return info;
+  const removeStage = Effect.fn("TeamleadProjectFiles.removeStage")(function* (
+    temp: string,
+    expected: FileSystem.File.Info,
+    staleBefore?: number,
+  ) {
+    if ((yield* fs.realPath(path.dirname(temp))) !== path.dirname(temp)) return false;
+    const info = yield* entry(temp);
+    if (
+      !info ||
+      info.type !== "File" ||
+      !sameFile(expected, info) ||
+      (staleBefore !== undefined && !isStaleStage(info, staleBefore))
+    )
+      return false;
+    yield* fs.remove(temp);
+    return true;
   });
 
-  const list: TeamleadProjectFiles["Service"]["list"] = Effect.fn("TeamleadProjectFiles.list")(
-    function* (projectId) {
-      const root = yield* rootFor(projectId);
-      const result: string[] = [];
-      for (const relative of fixed) {
-        if (
-          (yield* directory(root, path.dirname(relative))) &&
-          (yield* regularFile(path.join(root, relative)))
-        )
-          result.push(relative);
-      }
-      for (const relative of [topics, sessions]) {
-        const dir = yield* directory(root, relative);
-        if (!dir) continue;
-        for (const name of yield* fs.readDirectory(dir)) {
-          const file = `${relative}/${name}`;
-          if (access(file) && (yield* regularFile(path.join(dir, name)))) result.push(file);
-        }
-      }
-      return result.sort();
-    },
-    Effect.mapError(ioError),
-  );
+  const scanStages = Effect.fn("TeamleadProjectFiles.scanStages")(function* (
+    dir: string,
+    names: ReadonlyArray<string>,
+    staleBefore?: number,
+  ) {
+    const linked = new Map<bigint, string>();
+    for (const name of names) {
+      if (!isStage(name)) continue;
+      const temp = path.join(dir, name);
+      const info = yield* entry(temp);
+      if (info?.type !== "File") continue;
+      if (Option.getOrNull(info.nlink) === 2n && Option.isSome(info.ino))
+        linked.set(info.ino.value, temp);
+      else if (staleBefore !== undefined && isStaleStage(info, staleBefore))
+        yield* removeStage(temp, info, staleBefore).pipe(Effect.ignore({ log: true }));
+    }
+    return linked;
+  });
 
-  const load = Effect.fn("TeamleadProjectFiles.load")(function* (file: string) {
-    const info = yield* regularFile(file);
+  const regularFile = Effect.fn("TeamleadProjectFiles.regularFile")(function* (
+    request: FileOperation,
+    file: string,
+    stages?: ReadonlyMap<bigint, string>,
+  ) {
+    let info = yield* entry(file);
+    if (!info) return null;
+    // A crash between link and unlink leaves exactly two names for the staged inode.
+    if (
+      info.type === "File" &&
+      Option.getOrNull(info.nlink) === 2n &&
+      Option.isSome(info.ino) &&
+      (request.relativePath === null || access(request.relativePath) === "edit")
+    ) {
+      const dir = path.dirname(file);
+      const linked = stages ?? (yield* scanStages(dir, yield* fs.readDirectory(dir)));
+      const temp = linked.get(info.ino.value);
+      if (temp) {
+        const remove = removeStage(temp, info);
+        if (request.operation === "list") yield* remove.pipe(Effect.ignore({ log: true }));
+        else yield* remove;
+      }
+      info = yield* entry(file);
+    }
+    if (info?.type === "File" && Option.getOrNull(info.nlink) === 1n) return info;
+    if (request.operation === "list") return null;
+    return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
+  });
+
+  // Readers can repair interrupted creates, so they share the writer's critical section.
+  function run<A, E>(operation: Effect.Effect<A, E>, request: FileOperation) {
+    return locks
+      .withLock(request.projectId, operation)
+      .pipe(Effect.mapError(TeamleadProjectFileError.io(request)));
+  }
+
+  // The public methods trace these operations and supply only safe request fields to errors.
+  const list = Effect.fnUntraced(function* (request: FileOperation) {
+    const root = yield* rootFor(request);
+    const result: string[] = [];
+    const staleBefore = (yield* Clock.currentTimeMillis) - stageLifetimeMs;
+    for (const relative of [".teamlead", ".teamlead/memory", topics, sessions]) {
+      const dir = yield* directory(request, root, relative);
+      if (!dir) continue;
+      const names = yield* fs.readDirectory(dir);
+      const stages =
+        relative === sessions
+          ? new Map<bigint, string>()
+          : yield* scanStages(dir, names, staleBefore);
+      for (const name of names) {
+        const file = relative + "/" + name;
+        if (!access(file)) continue;
+        const info = yield* regularFile(request, path.join(dir, name), stages);
+        if (info && info.size <= maxBytes) result.push(file);
+      }
+    }
+    return result.sort();
+  }, run);
+
+  const load = Effect.fn("TeamleadProjectFiles.load")(function* (
+    request: FileOperation,
+    file: string,
+  ) {
+    const info = yield* regularFile(request, file);
     if (!info) return null;
     const opened = yield* openMediaFile(file, {
       device: String(info.dev),
       inode: String(Option.getOrNull(info.ino)),
     });
-    if (!opened || opened.info.nlink !== 1n) return yield* denied;
+    if (!opened || opened.info.nlink !== 1n)
+      return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
     if (opened.info.size > maxBytes)
-      return yield* new TeamleadProjectFileError({ reason: "too-large" });
+      return yield* new TeamleadProjectFileError({ ...request, reason: "too-large" });
     const bytes = new Uint8Array(Number(opened.info.size));
     let offset = 0;
     while (offset < bytes.length) {
       const { bytesRead } = yield* Effect.tryPromise({
         try: () => opened.handle.read(bytes, offset, bytes.length - offset),
-        catch: ioError,
+        catch: TeamleadProjectFileError.io(request),
       });
-      if (!bytesRead) return yield* conflict;
+      if (!bytesRead)
+        return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
       offset += bytesRead;
     }
     if (mediaFileRevision(opened.info) !== mediaFileRevision(yield* statMediaFile(file, opened)))
-      return yield* conflict;
+      return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
     const text = yield* Effect.try({
       try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
-      catch: (cause) => new TeamleadProjectFileError({ reason: "invalid-text", cause }),
+      catch: (cause) => new TeamleadProjectFileError({ ...request, reason: "invalid-text", cause }),
     });
-    if (text.includes("\0")) return yield* new TeamleadProjectFileError({ reason: "invalid-text" });
+    if (text.includes("\0"))
+      return yield* new TeamleadProjectFileError({ ...request, reason: "invalid-text" });
     return {
       text,
       sha256: Hex.encode(yield* digest.digest(Digest.sha256, bytes)),
@@ -221,42 +357,45 @@ const make = Effect.gen(function* () {
     };
   }, Effect.scoped);
 
-  const read: TeamleadProjectFiles["Service"]["read"] = Effect.fn("TeamleadProjectFiles.read")(
-    function* ({ projectId, relativePath }) {
-      const permission = access(relativePath);
-      if (!permission) return yield* denied;
-      const root = yield* rootFor(projectId);
-      if (!(yield* directory(root, path.dirname(relativePath)))) return null;
-      const file = yield* load(path.join(root, relativePath));
-      return file && { text: file.text, sha256: file.sha256, readOnly: permission === "read" };
-    },
-    Effect.mapError(ioError),
-  );
+  const read = Effect.fnUntraced(function* (request: FileOperation & FileRequest) {
+    const { relativePath } = request;
+    const permission = access(relativePath);
+    if (!permission) return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
+    const root = yield* rootFor(request);
+    if (!(yield* directory(request, root, path.dirname(relativePath)))) return null;
+    const file = yield* load(request, path.join(root, relativePath));
+    return file && { text: file.text, sha256: file.sha256, readOnly: permission === "read" };
+  }, run);
 
-  const write: TeamleadProjectFiles["Service"]["write"] = Effect.fn("TeamleadProjectFiles.write")(
-    function* ({ projectId, relativePath, text, expectedSha256 }) {
+  const write = Effect.fnUntraced(
+    function* (request: FileOperation & FileRequest, text: string, expectedSha256: string | null) {
+      const { relativePath } = request;
       const permission = access(relativePath);
-      if (!permission) return yield* denied;
+      if (!permission) return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
       if (permission === "read")
-        return yield* new TeamleadProjectFileError({ reason: "read-only" });
-      const root = yield* rootFor(projectId);
+        return yield* new TeamleadProjectFileError({ ...request, reason: "read-only" });
+      const root = yield* rootFor(request);
       if (!text.isWellFormed() || text.includes("\0"))
-        return yield* new TeamleadProjectFileError({ reason: "invalid-text" });
+        return yield* new TeamleadProjectFileError({ ...request, reason: "invalid-text" });
       if (Buffer.byteLength(text) > maxBytes)
-        return yield* new TeamleadProjectFileError({ reason: "too-large" });
+        return yield* new TeamleadProjectFileError({ ...request, reason: "too-large" });
       if (relativePath === ".teamlead/config.toml") {
+        if (!isFlatConfig(text))
+          return yield* new TeamleadProjectFileError({ ...request, reason: "invalid-toml" });
         yield* Effect.try({
           try: () => parseToml(text.replace(/^\uFEFF/, "")),
-          catch: () => new TeamleadProjectFileError({ reason: "invalid-toml" }),
+          catch: (cause) =>
+            new TeamleadProjectFileError({ ...request, reason: "invalid-toml", cause }),
         });
       }
 
       const folder = path.dirname(relativePath);
-      const dir = yield* directory(root, folder, expectedSha256 === null);
-      if (!dir) return yield* conflict;
+      const dir = yield* directory(request, root, folder, expectedSha256 === null);
+      if (!dir) return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
       const target = path.join(root, relativePath);
-      const before = yield* load(target);
-      if ((before?.sha256 ?? null) !== expectedSha256) return yield* conflict;
+      const before = yield* load(request, target);
+      if ((before?.sha256 ?? null) !== expectedSha256)
+        return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
       const bytes = new TextEncoder().encode(text);
       const snapshot = {
         text,
@@ -267,62 +406,82 @@ const make = Effect.gen(function* () {
 
       // The shared atomic writer follows symlinks. Stage exclusively beside the target instead.
       const temp = path.join(dir, `.teamlead-${yield* random.uuidV4()}.tmp`);
-      // Flush the directory after the staged name is gone. A sync error cannot undo publication.
-      yield* Effect.addFinalizer((exit) =>
-        Exit.isSuccess(exit)
-          ? fs.open(dir, { flag: "r", noFollow: true }).pipe(
-              Effect.flatMap((handle) => handle.sync),
-              Effect.scoped,
-              Effect.ignore({ log: true }),
-            )
-          : Effect.void,
-      );
       const stage = yield* fs.open(temp, {
         flag: "wx",
-        mode: before ? before.info.mode & 0o777 : 0o600,
+        mode: before ? before.info.mode & 0o777 : 0o666,
       });
       const staged = yield* stage.stat;
-      let renamed = false;
+      let cleanup = true;
       yield* Effect.addFinalizer(() =>
-        Effect.gen(function* () {
-          if (!renamed && sameFile(staged, yield* entry(temp))) yield* fs.remove(temp);
-        }).pipe(Effect.ignore({ log: true })),
+        cleanup ? removeStage(temp, staged).pipe(Effect.ignore({ log: true })) : Effect.void,
       );
-      if ((yield* fs.realPath(temp)) !== temp || !sameFile(staged, yield* regularFile(temp)))
-        return yield* denied;
+      if ((yield* fs.realPath(temp)) !== temp || !sameSingleFile(staged, yield* entry(temp)))
+        return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
       yield* stage.writeAll(bytes);
+      if (before && (staged.mode & 0o777) !== (before.info.mode & 0o777)) {
+        // Restore bits masked by umask on the verified inode, never through a replaceable path.
+        const opened = yield* openMediaFile(temp, {
+          device: String(staged.dev),
+          inode: String(Option.getOrNull(staged.ino)),
+        });
+        if (!opened || opened.info.nlink !== 1n)
+          return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
+        yield* Effect.tryPromise({
+          try: () => opened.handle.chmod(before.info.mode & 0o777),
+          catch: TeamleadProjectFileError.io(request),
+        });
+      }
       yield* stage.sync;
 
-      if ((yield* rootFor(projectId)) !== root || !(yield* directory(root, folder)))
-        return yield* denied;
+      if ((yield* rootFor(request)) !== root || !(yield* directory(request, root, folder)))
+        return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
       if (before) {
-        const current = yield* load(target);
+        const current = yield* load(request, target);
         if (!current || current.sha256 !== expectedSha256 || current.info.mode !== before.info.mode)
-          return yield* conflict;
+          return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
       }
-      if (!sameFile(staged, yield* regularFile(temp))) return yield* denied;
+      if (!sameSingleFile(staged, yield* entry(temp)))
+        return yield* new TeamleadProjectFileError({ ...request, reason: "denied" });
       if (before) {
-        if (!sameFile(before.info, yield* regularFile(target))) return yield* conflict;
+        if (!sameSingleFile(before.info, yield* entry(target)))
+          return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
         yield* fs.rename(temp, target);
-        renamed = true;
       } else {
         // link is an atomic create-if-absent, even if another editor just created the file.
         yield* fs.link(temp, target).pipe(
           Effect.catchIf(
             (e) => e.reason._tag === "AlreadyExists",
-            () => Effect.fail(conflict),
+            () => Effect.fail(new TeamleadProjectFileError({ ...request, reason: "conflict" })),
           ),
         );
+        if (!(yield* removeStage(temp, staged)) || !sameSingleFile(staged, yield* entry(target)))
+          return yield* new TeamleadProjectFileError({ ...request, reason: "conflict" });
+      }
+      cleanup = false;
+      // Windows does not support opening a directory for fsync.
+      if (platform !== "win32") {
+        const parent = yield* fs.open(dir, { flag: "r", noFollow: true });
+        yield* parent.sync;
       }
       return snapshot;
     },
     Effect.scoped,
     Effect.uninterruptible,
-    (operation, { projectId }) => writes.withLock(projectId, operation),
-    Effect.mapError(ioError),
+    run,
   );
 
-  return TeamleadProjectFiles.of({ list, read, write });
+  return TeamleadProjectFiles.of({
+    list: Effect.fn("TeamleadProjectFiles.list")((projectId) =>
+      list({ projectId, operation: "list", relativePath: null }),
+    ),
+    read: Effect.fn("TeamleadProjectFiles.read")(({ projectId, relativePath }) =>
+      read({ projectId, operation: "read", relativePath }),
+    ),
+    write: Effect.fn("TeamleadProjectFiles.write")(
+      ({ projectId, relativePath, text, expectedSha256 }) =>
+        write({ projectId, operation: "write", relativePath }, text, expectedSha256),
+    ),
+  });
 });
 
 export const layer = Layer.effect(TeamleadProjectFiles, make);

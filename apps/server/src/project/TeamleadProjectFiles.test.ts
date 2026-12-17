@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { EventId, ProjectId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -21,6 +23,7 @@ const dependencies = Layer.mergeAll(
 ).pipe(Layer.provideMerge([NodeServices.layer, NodeCrypto.layer]));
 
 const memory = ".teamlead/memory/MEMORY.md";
+const reference = ".teamlead/memory/REFERENCE.md";
 const topic = ".teamlead/memory/topics/build notes.md";
 const rules = ".teamlead/rules.md";
 const config = ".teamlead/config.toml";
@@ -88,7 +91,7 @@ it.layer(Files.layer.pipe(Layer.provideMerge(dependencies)))("TeamleadProjectFil
       Effect.gen(function* () {
         const { fs, files, projectId, file, seed, read, write } = yield* fixture("source");
         const toml =
-          "\uFEFF# Keep this\r\nworkers = 2  # inline\r\n[future]\r\ncustom = { x = '✓' }";
+          '\uFEFF# Keep this\r\nworkers = 2  # inline\r\ncustom = "✓ #1" # note\r\nauto_trust = true';
         const summary = "# Session 1\r\nUTF-8 ✓\r\n";
         const sha256 = "e8b257cbc8b427993fa571e9184e10954dc70ae2c9e9856e5168326d2c63cadb";
         yield* seed("teamlead.json", "{}");
@@ -100,10 +103,9 @@ it.layer(Files.layer.pipe(Layer.provideMerge(dependencies)))("TeamleadProjectFil
         assert.isNotNull(original);
         assert.strictEqual(original.text, toml);
         assert.deepStrictEqual(yield* read(digest), { text: summary, sha256, readOnly: true });
-        assert.strictEqual(
-          (yield* Effect.flip(write(digest, "overwrite", sha256))).reason,
-          "read-only",
-        );
+        const refused = yield* Effect.flip(write(digest, "overwrite", sha256));
+        assert.strictEqual(refused.reason, "read-only");
+        assert.strictEqual(refused.relativePath, digest);
         const edited = yield* write(
           config,
           original.text.replace("workers = 2", "workers = 3"),
@@ -114,16 +116,22 @@ it.layer(Files.layer.pipe(Layer.provideMerge(dependencies)))("TeamleadProjectFil
           Buffer.from(toml.replace("2", "3")),
         );
         assert.deepStrictEqual(yield* read(config), edited);
-        for (const relative of [memory, topic, rules]) {
+        for (const relative of [memory, reference, topic, rules]) {
           assert.isNull(yield* read(relative));
           const text = `\uFEFF# ${relative}\r\n✓  \r\n`;
           const saved = yield* write(relative, text, null);
           assert.deepStrictEqual(yield* read(relative), saved);
           assert.deepStrictEqual(yield* fs.readFile(file(relative)), Buffer.from(text));
         }
+        const prior = yield* read(reference);
+        assert.isNotNull(prior);
+        yield* seed(reference, "v1 edit");
+        const conflict = yield* Effect.flip(write(reference, "stale", prior.sha256));
+        assert.strictEqual(conflict.reason, "conflict");
+        assert.strictEqual((yield* read(reference))?.text, "v1 edit");
         assert.deepStrictEqual(
           yield* files.list(projectId),
-          [memory, topic, rules, config, digest].sort(),
+          [memory, reference, topic, rules, config, digest].sort(),
         );
         assert.strictEqual((yield* read(digest))?.sha256, sha256);
         assert.strictEqual(
@@ -222,6 +230,27 @@ it.layer(Files.layer.pipe(Layer.provideMerge(dependencies)))("TeamleadProjectFil
       }),
   );
 
+  it.effect("refuses config syntax that v1 skips or reads differently", () =>
+    Effect.gen(function* () {
+      const { read, write } = yield* fixture("flat-config");
+      const original = yield* write(config, "workers = 2", null);
+      for (const text of [
+        "workers = 2\n[future]\nworkers = 9",
+        "hosts = [1, 2]",
+        "custom = { x = 1 }",
+        'name = "a\\"b"',
+        'name = "a\\nb"',
+        "name = 'text'",
+        "worker.count = 9",
+        "workers = 1_000",
+      ]) {
+        const error = yield* Effect.flip(write(config, text, original.sha256));
+        assert.strictEqual(error.reason, "invalid-toml", text);
+      }
+      assert.deepStrictEqual(yield* read(config), original);
+    }),
+  );
+
   it.effect("refuses malformed or oversized text without rewriting the original", () =>
     Effect.gen(function* () {
       const { fs, file, seed, read, write } = yield* fixture("invalid");
@@ -269,19 +298,145 @@ it.layer(Files.layer.pipe(Layer.provideMerge(dependencies)))("TeamleadProjectFil
         assert.strictEqual((yield* Effect.flip(read(relative))).reason, "denied");
         assert.strictEqual((yield* Effect.flip(write(relative, "unsafe", null))).reason, "denied");
       }
-      assert.strictEqual(
-        (yield* Effect.flip(files.list(ProjectId.make("missing")))).reason,
-        "denied",
-      );
+      const missing = ProjectId.make("missing");
+      const error = yield* Effect.flip(files.list(missing));
+      assert.strictEqual(error.reason, "denied");
+      assert.instanceOf(error, Files.TeamleadProjectFileError);
+      assert.isTrue(Files.isTeamleadProjectFileError(error));
+      assert.strictEqual(error.projectId, missing);
+      assert.strictEqual(error.operation, "list");
+      assert.isNull(error.relativePath);
       yield* removeProject;
       assert.strictEqual((yield* Effect.flip(read(config))).reason, "denied");
       assert.strictEqual((yield* Effect.flip(write(rules, "unsafe", null))).reason, "denied");
     }),
   );
 
-  it.effect("rejects hard links, file and directory symlinks and linked project roots", () =>
+  it.effect("skips unsafe entries without hiding the rest of the project", () =>
     Effect.gen(function* () {
-      const { fs, path, root, base, file, seed, read, write } = yield* fixture("links");
+      const { fs, files, projectId, file, seed, read } = yield* fixture("list");
+      yield* seed(memory, "index");
+      yield* seed(topic, "topic");
+      yield* fs.makeDirectory(file(".teamlead/memory/topics/folder.md"));
+      yield* fs.link(file(memory), file(".teamlead/memory/topics/hard.md"));
+      if (symlinksSupported) {
+        yield* fs.symlink(file(topic), file(rules));
+        yield* fs.symlink(file(topic), file(".teamlead/memory/topics/alias.md"));
+        yield* fs.symlink(file(".teamlead/memory/topics"), file(".teamlead/memory/sessions"));
+      }
+      assert.deepStrictEqual(yield* files.list(projectId), [topic]);
+      assert.strictEqual((yield* Effect.flip(read(memory))).reason, "denied");
+    }),
+  );
+
+  it.effect("reports a failed create cleanup and recovers the published file on read", () =>
+    Effect.gen(function* () {
+      const { fs, projectId, file, read, write, seed } = yield* fixture("unlink");
+      yield* seed(memory, "unaffected");
+      const error = yield* Effect.gen(function* () {
+        const files = yield* Files.TeamleadProjectFiles;
+        const failed = yield* Effect.flip(
+          files.write({ projectId, relativePath: topic, text: "published", expectedSha256: null }),
+        );
+        assert.deepStrictEqual(yield* files.list(projectId), [memory]);
+        return failed;
+      }).pipe(
+        Effect.provide(Layer.fresh(Files.layer)),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          remove: () => fs.remove(file("missing")),
+        }),
+      );
+      assert.strictEqual(error.reason, "io");
+      assert.strictEqual(error.operation, "write");
+      assert.strictEqual(error.projectId, projectId);
+      assert.strictEqual(error.relativePath, topic);
+      const saved = yield* read(topic);
+      assert.isNotNull(saved);
+      assert.strictEqual(saved.text, "published");
+      assert.deepStrictEqual(yield* fs.readDirectory(file(".teamlead/memory/topics")), [
+        "build notes.md",
+      ]);
+      yield* write(topic, "updated", saved.sha256);
+    }),
+  );
+
+  it.effect("recovers interrupted creates and prunes only stale, private stage files", () =>
+    Effect.gen(function* () {
+      const { fs, files, projectId, file, seed, read } = yield* fixture("crash");
+      const stage = ".teamlead/.teamlead-11111111-1111-4111-8111-111111111111.tmp";
+      const old = ".teamlead/.teamlead-22222222-2222-4222-8222-222222222222.tmp";
+      const fresh = ".teamlead/.teamlead-33333333-3333-4333-8333-333333333333.tmp";
+      const linked = ".teamlead/.teamlead-44444444-4444-4444-8444-444444444444.tmp";
+      const alias = ".teamlead/.teamlead-55555555-5555-4555-8555-555555555555.tmp";
+      const unrelated = ".teamlead/.teamlead-notes.tmp";
+      yield* seed(rules, "published");
+      yield* fs.link(file(rules), file(stage));
+      yield* seed(fresh, "in progress");
+      const nowSeconds = 2 * 24 * 60 * 60;
+      yield* TestClock.setTime(nowSeconds * 1000);
+      yield* fs.utimes(file(fresh), nowSeconds - 1, nowSeconds - 1);
+      for (const name of [old, unrelated, "other"]) {
+        yield* seed(name, "old");
+        yield* fs.utimes(file(name), 0, 0);
+      }
+      yield* fs.link(file("other"), file(linked));
+      if (symlinksSupported) yield* fs.symlink(file(unrelated), file(alias));
+      assert.deepStrictEqual(yield* files.list(projectId), [rules]);
+      assert.strictEqual((yield* read(rules))?.text, "published");
+      assert.isFalse(yield* fs.exists(file(stage)));
+      assert.isFalse(yield* fs.exists(file(old)));
+      assert.isTrue(yield* fs.exists(file(fresh)));
+      assert.isTrue(yield* fs.exists(file(unrelated)));
+      assert.isTrue(yield* fs.exists(file(linked)));
+      if (symlinksSupported)
+        assert.strictEqual((yield* fs.lstat(file(alias))).type, "SymbolicLink");
+    }),
+  );
+
+  it.effect("creates files with the normal umask", () =>
+    Effect.gen(function* () {
+      const { fs, file, seed, write } = yield* fixture("create-mode");
+      yield* seed(rules, "default");
+      yield* write(config, "workers = 3", null);
+      assert.strictEqual((yield* fs.stat(file(config))).mode, (yield* fs.stat(file(rules))).mode);
+    }),
+  );
+
+  it.effect("preserves group write permission on replacement", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const { fs, file, seed, read, write } = yield* fixture("edit-mode");
+      yield* seed(rules, "original");
+      yield* fs.chmod(file(rules), 0o664);
+      const original = yield* read(rules);
+      assert.isNotNull(original);
+      yield* write(rules, "updated", original.sha256);
+      assert.strictEqual((yield* fs.stat(file(rules))).mode & 0o777, 0o664);
+    }),
+  );
+
+  it.effect("anchors operations at the registered root's real path", () =>
+    Effect.gen(function* () {
+      if (!symlinksSupported) return;
+      const { fs, path, root, base, files, projectId, read, write, seed } = yield* fixture("root");
+      yield* seed(rules, "original");
+      const real = path.join(base, "real");
+      yield* fs.rename(root, real);
+      yield* fs.symlink(real, root);
+      assert.deepStrictEqual(yield* files.list(projectId), [rules]);
+      const original = yield* read(rules);
+      assert.isNotNull(original);
+      yield* write(rules, "updated", original.sha256);
+      assert.strictEqual(yield* fs.readFileString(path.join(real, rules)), "updated");
+      yield* fs.symlink(base, path.join(real, ".teamlead/memory"));
+      assert.strictEqual((yield* Effect.flip(write(memory, "unsafe", null))).reason, "denied");
+    }),
+  );
+
+  it.effect("rejects hard links and symlinks inside the project", () =>
+    Effect.gen(function* () {
+      const { fs, path, base, file, seed, read, write } = yield* fixture("links");
       const other = path.join(base, "other");
       yield* fs.makeDirectory(other);
       const outside = path.join(other, "rules.md");
@@ -299,9 +454,6 @@ it.layer(Files.layer.pipe(Layer.provideMerge(dependencies)))("TeamleadProjectFil
         yield* refused();
         yield* fs.rename(file(".teamlead"), file("saved"));
         yield* fs.symlink(other, file(".teamlead"));
-        yield* refused();
-        yield* fs.rename(root, path.join(base, "saved-repo"));
-        yield* fs.symlink(other, root);
         yield* refused();
       }
       assert.strictEqual(yield* fs.readFileString(outside), "outside");
