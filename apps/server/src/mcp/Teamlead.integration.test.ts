@@ -50,6 +50,7 @@ import {
   RuntimeRequestId,
   type TeamleadUpdate,
   type TeamleadCommand,
+  type TeamleadError,
   TeamleadAttemptId,
   TeamleadPlan,
   type TeamleadLandingTarget,
@@ -108,6 +109,7 @@ it.live.each([
   "takeover resend",
   "takeover follow-up",
   "restart disabled",
+  "stop retry",
   "landing",
 ] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
@@ -118,7 +120,8 @@ it.live.each([
       scenario === "halt restart" ||
       scenario === "takeover restart" ||
       scenario === "takeover resend" ||
-      scenario === "restart disabled";
+      scenario === "restart disabled" ||
+      scenario === "stop retry";
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
@@ -156,7 +159,10 @@ it.live.each([
       Layer.provideMerge(
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
-          settings: { continueThreadsAfterServerUpdate: scenario !== "restart disabled" },
+          settings: {
+            continueThreadsAfterServerUpdate:
+              scenario !== "restart disabled" && scenario !== "stop retry",
+          },
           adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
             [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
               ({ instanceId, driver }) => ({
@@ -750,7 +756,7 @@ it.live.each([
           scenario === "graceful restart" ||
           scenario === "halt restart" ||
           scenario === "takeover restart";
-        const continued = scenario !== "restart disabled";
+        const continued = scenario !== "restart disabled" && scenario !== "stop retry";
         const attempt = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
         const control = Effect.fn("Story.controlRestart")(function* (
           action: TeamleadCommand["action"],
@@ -815,6 +821,15 @@ it.live.each([
             dispatchMode: { type: "queue_after_active" },
           });
         }
+        if (scenario === "stop retry") {
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("stop-lead"),
+            threadId,
+            runId: lead.runs[0]!.id,
+            reason: "user_stop",
+          });
+        }
         // The server shutdown finalizer: prepare continuations while sessions are live, release
         // every session as stopped (ProviderSessionManager.shutdown), then reconcile.
         const shutdown = Effect.gen(function* () {
@@ -863,6 +878,57 @@ it.live.each([
             yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_type='provider-runtime.continue'`,
           );
           assert.equal((yield* readAttempt(0)).status, "interrupted");
+          if (scenario === "stop retry") {
+            const stopped = {
+              code: "forbidden" as const,
+              message: "The lead was stopped. Message the lead first.",
+            };
+            // Propose and Approve admit, Retry checks the plan and Assign reviewer attaches.
+            const admissions: Array<Parameters<typeof service.workers.validate>[2]> = [
+              "admit",
+              undefined,
+              {
+                task: plan.tasks[0]!,
+                policy: {
+                  providerInstanceId: reviewer.instanceId,
+                  model: reviewer.model,
+                  autoAccept: false,
+                },
+                driver,
+              },
+            ];
+            const refusal = (result: Result.Result<unknown, TeamleadError>) =>
+              Result.isFailure(result)
+                ? { code: result.failure.code, message: result.failure.message }
+                : result;
+            for (const review of admissions) {
+              assert.deepEqual(
+                refusal(yield* service.workers.validate(owner, plan, review).pipe(Effect.result)),
+                stopped,
+              );
+            }
+            const { revision } = (yield* store.getSession(owner))!;
+            const refused = yield* rpc("administrative-bootstrap")({
+              scope: owner,
+              expectedRevision: revision,
+              commandId: CommandId.make("retry-stopped"),
+              action: { _tag: "retry", attempt },
+            }).pipe(Effect.result);
+            assert.deepEqual(refusal(refused), stopped);
+            assert.equal((yield* store.getSession(owner))!.revision, revision);
+            assert.equal((yield* readAttempt(0)).attemptId, worker.attemptId);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("after-stop"),
+              threadId,
+              messageId: MessageId.make("after-stop"),
+              text: "Carry on",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+            });
+          }
           yield* control({ _tag: "retry", attempt });
           const retried = yield* readAttempt(0);
           assert.notEqual(retried.attemptId, worker.attemptId);

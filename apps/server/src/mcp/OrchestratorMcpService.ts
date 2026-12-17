@@ -2814,19 +2814,22 @@ const make = Effect.gen(function* () {
         "An available TeamLead thread in default mode is required.",
       );
     }
+    const { turnItems } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
+      turnItemRunIds: [run.id],
+      turnItemTypes: ["system_notice", "run_interrupt_request"],
+    }).pipe(Effect.mapError(workerFailure));
+    // Dispatch refuses a reservation under a lead run that a Stop reached.
+    if (
+      turnItems.some((item) => item.type === "run_interrupt_request" && item.status !== "cancelled")
+    )
+      return yield* TeamleadExecution.denied("The lead was stopped. Message the lead first.");
     // A queued restart continuation can leave its cancelled source as the latest executed run.
-    if (run.status === "cancelled") {
-      const { turnItems } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
-        turnItemRunIds: [run.id],
-        turnItemTypes: ["system_notice"],
-      }).pipe(Effect.mapError(workerFailure));
-      const recovery = IdAllocator.derive.runSignalTurnItem({
-        runId: run.id,
-        signal: "server-recovery",
-      });
-      if (!turnItems.some((item) => item.id === recovery))
-        return yield* TeamleadExecution.denied("TeamLead thread is unavailable.");
-    }
+    const recovery = IdAllocator.derive.runSignalTurnItem({
+      runId: run.id,
+      signal: "server-recovery",
+    });
+    if (run.status === "cancelled" && !turnItems.some((item) => item.id === recovery))
+      return yield* TeamleadExecution.denied("TeamLead thread is unavailable.");
     const project = yield* requireProject(parent.thread.projectId).pipe(
       Effect.mapError(workerFailure),
     );
