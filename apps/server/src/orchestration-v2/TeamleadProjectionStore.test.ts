@@ -1031,18 +1031,35 @@ it.effect(
       });
       yield* accept(12, built);
       assert.deepEqual((yield* task).acceptedResult, built);
-      // Acceptance of a result built on inputs that are no longer accepted is withdrawn.
-      yield* store.recordAttempt(scope, 14, { ...done, resultSha: "1".repeat(40) });
+      const target = {
+        result: built,
+        operation: "merge",
+        repositoryId: "repo",
+        destinationRef: "refs/heads/main",
+        destinationTipSha: baseSha,
+      } as const;
+      yield* store.commitCommand(command(14, { _tag: "checkLanding", target }), actor);
+      yield* store.recordLandingCheck(scope, 15, {
+        target,
+        status: "ready",
+        checkedAt: "2026-12-16T00:00:00Z",
+      });
+      yield* store.commitCommand(command(16, { _tag: "authorizeLanding", target }), actor);
+      assert.deepEqual((yield* task).landingAuthorization, target);
+      // Acceptance and landing permission built on inputs that are no longer accepted are withdrawn.
+      yield* store.recordAttempt(scope, 17, { ...done, resultSha: "1".repeat(40) });
       const stale = yield* task;
       assert.isNull(stale.acceptedResult);
+      assert.isNull(stale.landingCheck);
+      assert.isNull(stale.landingAuthorization);
       assert.isTrue(stale.inputsChanged);
       assert.equal(stale.review?.verdict, "approved");
       const refused = yield* Effect.flip(
-        store.commitCommand(command(15, { _tag: "accept", result: built }), actor),
+        store.commitCommand(command(18, { _tag: "accept", result: built }), actor),
       );
       assert.include(refused.message, "prerequisite results changed");
       yield* store.commitCommand(
-        command(15, {
+        command(18, {
           _tag: "retry",
           attempt: { planVersion: 1, taskId, attemptId: pinned.attemptId },
         }),
