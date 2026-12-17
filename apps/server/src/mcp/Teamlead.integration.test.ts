@@ -28,6 +28,7 @@ import { ProviderRuntimeRecoveryService } from "../orchestration-v2/ProviderRunt
 import * as SqlClient from "effect/sql/SqlClient";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import { OrchestrationEffectWorkerV2 } from "../orchestration-v2/EffectWorker.ts";
+import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -48,6 +49,7 @@ import {
   RunId,
   TurnItemId,
   RuntimeRequestId,
+  type TeamleadAttempt,
   type TeamleadUpdate,
   type TeamleadCommand,
   type TeamleadError,
@@ -80,6 +82,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
@@ -91,6 +94,307 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
+type RestartStep =
+  /** The lead and the worker have turns running when the server stops. */
+  | "turns"
+  /** Only the lead has a turn running; the provider never accepted the worker's assignment. */
+  | "lead turn"
+  /** The lead queues an unattended MCP follow-up for itself. */
+  | "follow-up"
+  /** The user queues a follow-up for the worker. */
+  | "later"
+  | "halt"
+  | "take control"
+  /** The user stops the lead's running turn. */
+  | "stop"
+  /** The user stops the held lead, as the client's Stop does. */
+  | "stop lead"
+  | "crash"
+  /** The shutdown finalizer prepares continuations and releases sessions, then the server starts. */
+  | "graceful"
+  /** The effect worker runs each pending restart continuation. */
+  | "continue"
+  /** The user sends the held thread a new instruction, which starts at once. */
+  | "redirect"
+  | "complete redirect"
+  /** The provider accepts the redirect on the thread's native thread. */
+  | "run redirect"
+  | "release"
+  /** The release commits, then the server exits before any queue moves. */
+  | "release cut"
+  /** The client retries the cut release after the restart. */
+  | "replay release";
+
+interface RestartRow {
+  readonly name: string;
+  readonly steps: ReadonlyArray<RestartStep>;
+  readonly continueAfterRestart?: false;
+  /** Runs by ordinal as `label ordinal status`; a held queue entry ends with `held`. */
+  readonly lead: ReadonlyArray<string>;
+  readonly worker: ReadonlyArray<string>;
+  /** Pending provider starts on the lead and on the worker. */
+  readonly starts: readonly [lead: number, worker: number];
+  readonly task: TeamleadAttempt["status"];
+  readonly retry?: "admitted" | "refused";
+}
+
+// t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
+const restartRows = [
+  {
+    name: "worker restart",
+    steps: ["turns", "crash", "crash", "continue"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  // t26 B1: a second shutdown before the continuation runs.
+  {
+    name: "graceful restart",
+    steps: ["turns", "graceful", "graceful", "continue"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "resend restarts",
+    steps: ["lead turn", "crash", "graceful", "continue"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "follow-up restart",
+    steps: ["turns", "follow-up", "graceful", "continue"],
+    lead: ["lead 1 cancelled", "step two 2 queued held", "continue lead 3 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "halt restart",
+    steps: ["turns", "halt", "later", "graceful", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "later 2 queued held", "continue assignment 3 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "halt crash",
+    steps: ["lead turn", "halt", "crash", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "halt resend",
+    steps: ["lead turn", "halt", "graceful", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  // Resume after a third restart still continues each cut turn once.
+  {
+    name: "halt restarts",
+    steps: ["turns", "halt", "crash", "continue", "crash", "crash", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover restart",
+    steps: ["turns", "take control", "graceful", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover crash",
+    steps: ["turns", "take control", "crash", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover resend",
+    steps: ["lead turn", "take control", "graceful", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover resend crash",
+    steps: ["lead turn", "take control", "crash", "continue", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  // t26 S2: the user's finished redirect supersedes the held cut turn.
+  {
+    name: "halt stale",
+    steps: ["turns", "halt", "graceful", "continue", "redirect", "complete redirect", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 cancelled", "redirect 3 completed"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [0, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover stale",
+    steps: [
+      "turns",
+      "take control",
+      "graceful",
+      "continue",
+      "redirect",
+      "complete redirect",
+      "release",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 cancelled", "redirect 3 completed"],
+    starts: [1, 0],
+    task: "completed",
+  },
+  // t32 B1: the unsent assignment keeps ordinal 1, and the user's finished redirect retires it.
+  {
+    name: "takeover redirect",
+    steps: [
+      "lead turn",
+      "take control",
+      "graceful",
+      "continue",
+      "redirect",
+      "complete redirect",
+      "release",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "redirect 2 completed"],
+    starts: [1, 0],
+    task: "completed",
+  },
+  // t32 B2: a second restart cuts the redirect, and only the redirect's continuation runs.
+  {
+    name: "halt redirect cut",
+    steps: [
+      "turns",
+      "halt",
+      "graceful",
+      "continue",
+      "redirect",
+      "run redirect",
+      "graceful",
+      "continue",
+      "release",
+    ],
+    lead: [
+      "lead 1 cancelled",
+      "continue lead 2 cancelled",
+      "redirect 3 cancelled",
+      "continue redirect 4 starting",
+    ],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover redirect cut",
+    steps: [
+      "turns",
+      "take control",
+      "graceful",
+      "continue",
+      "redirect",
+      "run redirect",
+      "graceful",
+      "continue",
+      "release",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 cancelled", "continue continue lead 3 starting"],
+    worker: [
+      "assignment 1 cancelled",
+      "continue assignment 2 cancelled",
+      "redirect 3 cancelled",
+      "continue redirect 4 starting",
+    ],
+    starts: [1, 1],
+    task: "starting",
+  },
+  // t32 B3: Resume continues the cut turn before the follow-up queued behind it.
+  {
+    name: "halt follow-up",
+    steps: ["turns", "follow-up", "halt", "graceful", "continue", "release"],
+    lead: ["lead 1 cancelled", "step two 2 queued held", "continue lead 3 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  // t32 S1: startup moves the queues of a release whose commit outlived its promotion.
+  {
+    name: "halt release cut",
+    steps: ["turns", "halt", "graceful", "continue", "release cut", "crash", "replay release"],
+    lead: ["lead 1 cancelled", "continue lead 2 starting"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  {
+    name: "takeover release cut",
+    steps: [
+      "lead turn",
+      "take control",
+      "graceful",
+      "continue",
+      "release cut",
+      "crash",
+      "continue",
+      "replay release",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 cancelled", "continue continue lead 3 starting"],
+    worker: ["assignment 1 starting"],
+    starts: [1, 1],
+    task: "starting",
+  },
+  // Stop while held ends the queued continuations, and the stopped lead refuses Retry.
+  {
+    name: "halt stop",
+    steps: ["turns", "halt", "graceful", "continue", "stop lead", "release"],
+    lead: ["lead 1 cancelled", "continue lead 2 cancelled"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 cancelled"],
+    starts: [0, 0],
+    task: "cancelled",
+    retry: "refused",
+  },
+  {
+    name: "restart disabled",
+    steps: ["turns", "crash"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    retry: "admitted",
+  },
+  // t26 S1: the user's Stop refuses Retry until the user messages the lead.
+  {
+    name: "stop retry",
+    steps: ["turns", "stop", "crash"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    retry: "refused",
+  },
+] as const satisfies ReadonlyArray<RestartRow>;
+
 it.live.each([
   "implementation",
   "review",
@@ -101,31 +405,15 @@ it.live.each([
   "review large diff",
   "review admission",
   "review restart",
+  "review resend crash",
   "review control",
-  "worker restart",
-  "graceful restart",
-  "halt restart",
-  "takeover restart",
-  "takeover resend",
-  "halt stale",
-  "takeover stale",
+  ...restartRows.map((row) => row.name),
   "takeover follow-up",
-  "restart disabled",
-  "stop retry",
   "landing",
 ] as const)(
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
-    const restarting =
-      scenario === "worker restart" ||
-      scenario === "graceful restart" ||
-      scenario === "halt restart" ||
-      scenario === "takeover restart" ||
-      scenario === "takeover resend" ||
-      scenario === "halt stale" ||
-      scenario === "takeover stale" ||
-      scenario === "restart disabled" ||
-      scenario === "stop retry";
+    const restart: RestartRow | undefined = restartRows.find((row) => row.name === scenario);
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
     const instanceId = ProviderInstanceId.make("codex");
     const driver = ProviderDriverKind.make("codex");
@@ -164,8 +452,7 @@ it.live.each([
         McpToolkitSupport.makeMcpTestBaseLayer({
           name: "teamlead-delegation",
           settings: {
-            continueThreadsAfterServerUpdate:
-              scenario !== "restart disabled" && scenario !== "stop retry",
+            continueThreadsAfterServerUpdate: restart?.continueAfterRestart !== false,
           },
           adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
             [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
@@ -264,7 +551,10 @@ it.live.each([
             ? "Implement the approved change."
             : `Review branch reviewed at ${proposed}.`,
         role:
-          scenario === "implementation" || gated || restarting || scenario === "takeover follow-up"
+          scenario === "implementation" ||
+          gated ||
+          restart !== undefined ||
+          scenario === "takeover follow-up"
             ? "implementation"
             : "review",
         mode: "async",
@@ -672,7 +962,7 @@ it.live.each([
       if (childThreadId === null) return assert.fail("Missing local worker");
       const sibling = scenario === "implementation" ? yield* readAttempt(1) : undefined;
       assert.equal(yield* head(workspaceRoot), expectedBaseSha);
-      if (!gated && !restarting && scenario !== "dependencies" && scenario !== "landing")
+      if (!gated && restart === undefined && scenario !== "dependencies" && scenario !== "landing")
         yield* run("commit", "--allow-empty", "-m", "after acceptance");
       assert.deepEqual(yield* approve("administrative-bootstrap"), receipt);
       const retry = yield* readAttempt(0);
@@ -720,7 +1010,23 @@ it.live.each([
       const first = child.runs[0]!;
       const events = yield* EventSinkV2;
       const recovery = yield* ProviderRuntimeRecoveryService;
-      const startTurn = Effect.fn("Story.startTurn")(function* (run: typeof first) {
+      const sql = yield* SqlClient.SqlClient;
+      const outbox = yield* EffectOutboxV2;
+      // What the effect worker records once an effect ran.
+      const succeeded = Effect.fn("Story.succeeded")(function* (effectIds: ReadonlyArray<string>) {
+        const now = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`UPDATE orchestration_v2_effect_outbox
+          SET status = 'succeeded', lease_owner = NULL, completed_at = ${now}, updated_at = ${now}
+          WHERE effect_id IN ${sql.in(effectIds)}`;
+      });
+      const settleStart = Effect.fn("Story.settleStart")(function* (runId: RunId) {
+        const effects = yield* sql<{ readonly effect_id: string }>`
+          SELECT effect_id FROM orchestration_v2_effect_outbox
+          WHERE effect_type = 'provider-turn.start' AND status IN ('pending', 'running')
+          AND json_extract(payload_json, '$.runId') = ${runId}`;
+        if (effects.length > 0) yield* succeeded(effects.map(({ effect_id }) => effect_id));
+      });
+      const startTurn = Effect.fn("Story.startTurn")(function* (run: typeof first, ordinal = 1) {
         yield* events.write({
           events: [
             {
@@ -742,7 +1048,7 @@ it.live.each([
                 nodeId: run.rootNodeId!,
                 runAttemptId: run.activeAttemptId,
                 nativeTurnRef: null,
-                ordinal: 1,
+                ordinal,
                 status: "running",
                 startedAt: run.requestedAt,
                 completedAt: null,
@@ -751,39 +1057,47 @@ it.live.each([
             },
           ],
         });
+        // The provider has the turn, so its start is done.
+        yield* settleStart(run.id);
       });
-      if (restarting) {
-        const halted = scenario === "halt restart" || scenario === "halt stale";
-        const taken =
-          scenario === "takeover restart" ||
-          scenario === "takeover resend" ||
-          scenario === "takeover stale";
-        const resend = scenario === "takeover resend";
-        const stale = scenario === "halt stale" || scenario === "takeover stale";
-        const graceful =
-          stale ||
-          scenario === "graceful restart" ||
-          scenario === "halt restart" ||
-          scenario === "takeover restart";
-        const continued = scenario !== "restart disabled" && scenario !== "stop retry";
+      if (restart !== undefined) {
         const attempt = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
-        const control = Effect.fn("Story.controlRestart")(function* (
+        const human = { kind: "user", id: "human" } as const;
+        const command = Effect.fn("Story.restartCommand")(function* (
           action: TeamleadCommand["action"],
         ) {
-          return yield* rpc("administrative-bootstrap")({
+          const expectedRevision = (yield* store.getSession(owner))!.revision;
+          return {
             scope: owner,
-            expectedRevision: (yield* store.getSession(owner))!.revision,
-            commandId: CommandId.make(action._tag),
+            expectedRevision,
+            commandId: CommandId.make(`${action._tag}-${expectedRevision}`),
             action,
-          });
+          } satisfies TeamleadCommand;
         });
-        if (halted) yield* control({ _tag: "halt", planVersion: 1 });
-        if (taken) yield* control({ _tag: "takeControl", attempt });
-        const lead = yield* orchestrator.getThreadProjection(threadId);
-        const sources = resend ? [lead] : [lead, child];
+        const control = (action: TeamleadCommand["action"]) =>
+          command(action).pipe(Effect.flatMap(rpc("administrative-bootstrap")));
+        const halted = restart.steps.includes("halt");
+        // A halted team resumes; a worker the user took over is released.
+        const release = halted
+          ? ({ _tag: "resume", planVersion: 1 } as const)
+          : ({ _tag: "releaseControl", attempt } as const);
+        const held = halted ? threadId : childThreadId;
+        const labels = new Map<string, string>([
+          ["lead-message", "lead"],
+          [first.userMessageId, "assignment"],
+          ["later", "later"],
+          ["redirect", "redirect"],
+        ]);
         const live: Array<OrchestrationV2ProviderSession & { threadId: ThreadId }> = [];
-        for (const source of sources) {
-          const run = source.runs[0]!;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const continuationMessage = "message:restart-continuation:";
+        const runTurn = Effect.fn("Story.runTurn")(function* (id: ThreadId, messageId: string) {
+          const source = yield* orchestrator.getThreadProjection(id);
+          const run = source.runs.find((candidate) => candidate.userMessageId === messageId)!;
+          const providerThread = source.providerThreads.find(
+            (candidate) => candidate.id === run.providerThreadId,
+          )!;
           const sessionId = ProviderSessionId.make("session-" + run.id);
           const session = makeProviderSession(sessionId, run.requestedAt, {
             driver,
@@ -791,54 +1105,48 @@ it.live.each([
             cwd: source.thread.worktreePath ?? workspaceRoot,
             model,
           });
-          live.push({ ...session, threadId: run.threadId });
+          live.push({ ...session, threadId: id });
           yield* events.write({
             events: [
               {
                 type: "provider-session.attached",
-                threadId: run.threadId,
+                threadId: id,
                 id: EventId.make("session-" + run.id),
                 occurredAt: run.requestedAt,
                 payload: session,
               },
               {
                 type: "provider-thread.updated",
-                threadId: run.threadId,
+                threadId: id,
                 id: EventId.make("native-" + run.id),
                 occurredAt: run.requestedAt,
                 payload: {
-                  ...source.providerThreads[0]!,
+                  ...providerThread,
                   providerSessionId: sessionId,
-                  nativeThreadRef: { driver, nativeId: "native-" + run.id, strength: "strong" },
+                  nativeThreadRef: providerThread.nativeThreadRef ?? {
+                    driver,
+                    nativeId: "native-" + run.id,
+                    strength: "strong",
+                  },
                   status: "active",
                 },
               },
             ],
           });
-          yield* startTurn(run);
-        }
-        if (scenario === "halt restart") {
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("later"),
-            threadId: childThreadId,
-            messageId: MessageId.make("later"),
-            text: "Follow up later",
-            attachments: [],
-            createdBy: "user",
-            creationSource: "web",
-            dispatchMode: { type: "queue_after_active" },
-          });
-        }
-        if (scenario === "stop retry") {
-          yield* orchestrator.dispatch({
-            type: "run.interrupt",
-            commandId: CommandId.make("stop-lead"),
-            threadId,
-            runId: lead.runs[0]!.id,
-            reason: "user_stop",
-          });
-        }
+          yield* startTurn(
+            run,
+            source.providerTurns.filter((turn) => turn.providerThreadId === run.providerThreadId)
+              .length + 1,
+          );
+        });
+        // The server's startup: recovery, delegated tasks, then TeamLead's own recovery. The
+        // effect worker runs nothing here; `continue` stands in for its restart continuations.
+        const startup = Effect.gen(function* () {
+          live.splice(0);
+          yield* recovery.reconcile("startup");
+          yield* orchestrator.recoverDelegatedTasks;
+          yield* execution.recover;
+        });
         // The server shutdown finalizer: prepare continuations while sessions are live, release
         // every session as stopped (ProviderSessionManager.shutdown), then reconcile.
         const shutdown = Effect.gen(function* () {
@@ -848,231 +1156,298 @@ it.live.each([
             events: live.splice(0).map(({ threadId: sessionThreadId, ...session }) => ({
               type: "provider-session.updated" as const,
               threadId: sessionThreadId,
-              id: EventId.make("released-" + session.id),
+              id: EventId.make("released-" + session.id + DateTime.formatIso(now)),
               occurredAt: now,
               payload: { ...session, status: "stopped" as const, updatedAt: now, lastError: null },
             })),
           });
           yield* recovery.reconcile("shutdown");
         });
-        if (graceful) yield* shutdown;
-        yield* recovery.reconcile("startup");
-        // A second restart before the continuation runs must not add work.
-        if (scenario === "worker restart") yield* recovery.reconcile("startup");
-        if (scenario === "graceful restart") {
-          yield* shutdown;
-          yield* recovery.reconcile("startup");
+        let cutRelease: TeamleadCommand | undefined;
+        for (const step of restart.steps) {
+          switch (step) {
+            case "turns":
+            case "lead turn":
+              yield* runTurn(threadId, "lead-message");
+              if (step === "turns") yield* runTurn(childThreadId, first.userMessageId);
+              break;
+            case "follow-up": {
+              const sent = yield* service.sendToThread(scope, {
+                threadId,
+                message: "Do step two",
+                mode: "queue",
+                clientRequestId: "followup",
+              });
+              assert.equal(sent.delivery, "queued");
+              labels.set(sent.messageId, "step two");
+              break;
+            }
+            case "later":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("later"),
+                threadId: childThreadId,
+                messageId: MessageId.make("later"),
+                text: "Follow up later",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "queue_after_active" },
+              });
+              break;
+            case "halt":
+              yield* control({ _tag: "halt", planVersion: 1 });
+              break;
+            case "take control":
+              yield* control({ _tag: "takeControl", attempt });
+              break;
+            case "stop":
+              yield* orchestrator.dispatch({
+                type: "run.interrupt",
+                commandId: CommandId.make("stop-lead"),
+                threadId,
+                runId: (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id,
+                reason: "user_stop",
+              });
+              break;
+            case "stop lead": {
+              // As the client's Stop sends it, so the effect worker then stops the lead's tasks.
+              const commandId = CommandId.make("stop-held-lead");
+              yield* orchestrator.dispatch({ type: "thread.stop", commandId, threadId });
+              const effectId = `effect:${commandId}:delegated-tasks.stop`;
+              assert.isTrue(Option.isSome(yield* outbox.get(effectId)));
+              yield* threads.stopDelegatedTasks({ threadId, commandId });
+              yield* succeeded([effectId]);
+              break;
+            }
+            case "crash":
+              yield* startup;
+              break;
+            case "graceful":
+              yield* shutdown;
+              yield* startup;
+              break;
+            case "continue": {
+              const pending = yield* sql<{ readonly effect_id: string }>`
+                SELECT effect_id FROM orchestration_v2_effect_outbox
+                WHERE effect_type = 'provider-runtime.continue' AND status = 'pending'
+                ORDER BY created_at, effect_id`;
+              assert.isNotEmpty(pending);
+              for (const { effect_id } of pending) {
+                const effect = Option.getOrThrow(yield* outbox.get(effect_id));
+                if (effect.request.type !== "provider-runtime.continue")
+                  return assert.fail(effect_id);
+                const { sourceRunId, processLossCount, cause } = effect.request;
+                const continuation = continueRestartedRun({
+                  threadId: effect.threadId,
+                  sourceRunId,
+                  ...(processLossCount === undefined ? {} : { processLossCount }),
+                  ...(cause === undefined ? {} : { cause }),
+                });
+                // A retried effect dispatches nothing more.
+                yield* continuation;
+                yield* continuation;
+                yield* succeeded([effect_id]);
+              }
+              break;
+            }
+            case "redirect":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("redirect"),
+                threadId: held,
+                messageId: MessageId.make("redirect"),
+                text: "Do it differently",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+              });
+              break;
+            case "complete redirect": {
+              const redirect = (yield* orchestrator.getThreadProjection(held)).runs.find(
+                (run) => run.userMessageId === "redirect",
+              )!;
+              assert.equal(redirect.status, "starting");
+              const now = yield* DateTime.now;
+              yield* projections.apply({
+                type: "run.updated",
+                threadId: held,
+                runId: redirect.id,
+                id: EventId.make("redirected"),
+                occurredAt: now,
+                payload: { ...redirect, status: "completed", startedAt: now, completedAt: now },
+              });
+              yield* settleStart(redirect.id);
+              break;
+            }
+            case "run redirect":
+              yield* runTurn(held, "redirect");
+              break;
+            case "release":
+              yield* control(release);
+              break;
+            case "release cut": {
+              const released = yield* command(release);
+              cutRelease = released;
+              const exit = yield* TeamleadExecution.pipe(
+                Effect.flatMap((cutShort) => cutShort.command(released, human)),
+                Effect.provide(
+                  Layer.fresh(executionLayer).pipe(
+                    Layer.provide(
+                      Layer.succeed(
+                        WorkerRuntime,
+                        WorkerRuntime.of({
+                          ...service.workers,
+                          environmentId: owner.environmentId,
+                          resumeQueue: () => Effect.interrupt,
+                        }),
+                      ),
+                    ),
+                  ),
+                ),
+                Effect.exit,
+              );
+              assert.isTrue(Exit.hasInterrupts(exit));
+              break;
+            }
+            case "replay release":
+              yield* rpc("administrative-bootstrap")(cutRelease!);
+              break;
+          }
         }
         yield* execution.recover;
-        for (const source of sources) {
-          const run = source.runs[0]!;
-          // A source that continues ends cancelled like an ordinary thread's, or the continuation skips it.
-          assert.equal(
-            (yield* orchestrator.getThreadProjection(run.threadId)).runs.find(
-              (r) => r.id === run.id,
-            )?.status,
-            run.threadId === childThreadId && resend
-              ? "queued"
-              : continued
-                ? "cancelled"
-                : "interrupted",
-          );
-        }
-        const sql = yield* SqlClient.SqlClient;
-        const starts = sql`SELECT 1 FROM orchestration_v2_effect_outbox
-          WHERE thread_id = ${childThreadId} AND effect_type = 'provider-turn.start'
-          AND status IN ('pending', 'running')`;
-        if (!continued) {
-          assert.isEmpty(
-            yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_type='provider-runtime.continue'`,
-          );
-          assert.equal((yield* readAttempt(0)).status, "interrupted");
-          if (scenario === "stop retry") {
-            const stopped = {
-              code: "forbidden" as const,
-              message: "The lead was stopped. Message the lead first.",
-            };
-            // Propose and Approve admit, Retry checks the plan and Assign reviewer attaches.
-            const admissions: Array<Parameters<typeof service.workers.validate>[2]> = [
-              "admit",
-              undefined,
-              {
-                task: plan.tasks[0]!,
-                policy: {
-                  providerInstanceId: reviewer.instanceId,
-                  model: reviewer.model,
-                  autoAccept: false,
-                },
-                driver,
-              },
-            ];
-            const refusal = (result: Result.Result<unknown, TeamleadError>) =>
-              Result.isFailure(result)
-                ? { code: result.failure.code, message: result.failure.message }
-                : result;
-            for (const review of admissions) {
-              assert.deepEqual(
-                refusal(yield* service.workers.validate(owner, plan, review).pipe(Effect.result)),
-                stopped,
-              );
-            }
-            const { revision } = (yield* store.getSession(owner))!;
-            const refused = yield* rpc("administrative-bootstrap")({
-              scope: owner,
-              expectedRevision: revision,
-              commandId: CommandId.make("retry-stopped"),
-              action: { _tag: "retry", attempt },
-            }).pipe(Effect.result);
-            assert.deepEqual(refusal(refused), stopped);
-            assert.equal((yield* store.getSession(owner))!.revision, revision);
-            assert.equal((yield* readAttempt(0)).attemptId, worker.attemptId);
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make("after-stop"),
-              threadId,
-              messageId: MessageId.make("after-stop"),
-              text: "Carry on",
-              attachments: [],
-              createdBy: "user",
-              creationSource: "web",
-              dispatchMode: { type: "start_immediately" },
-            });
-          }
-          yield* control({ _tag: "retry", attempt });
-          const retried = yield* readAttempt(0);
-          assert.notEqual(retried.attemptId, worker.attemptId);
-          assert.equal(retried.status, "starting");
-          assert.isNotNull(retried.child);
-          return;
-        }
-        if (resend) assert.isEmpty(yield* starts);
-        yield* service.workers.validate(owner, plan, "admit");
-        for (const source of sources) {
-          const run = source.runs[0]!;
-          assert.lengthOf(
-            yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
-            WHERE effect_id = ${"effect:restart-continuation:" + run.id} AND status='pending'`,
-            1,
-          );
-          const dispatch = continueRestartedRun({ threadId: run.threadId, sourceRunId: run.id });
-          yield* dispatch;
-          yield* dispatch;
-          const projection = yield* orchestrator.getThreadProjection(run.threadId);
-          const continuations = projection.runs.filter(
-            (r) => r.restartContinuationOfRunId === run.id,
-          );
-          assert.lengthOf(continuations, 1);
-          assert.equal(
-            continuations[0]?.status,
-            halted || (taken && run.threadId === childThreadId) ? "queued" : "starting",
-          );
-          assert.equal(continuations[0]?.providerThreadId, run.providerThreadId);
-          if (run.threadId === childThreadId)
-            assert.equal(continuations[0]?.delegatedTaskId, worker.delegationId);
-        }
-        if (halted || taken) {
-          yield* recovery.reconcile("startup");
-          yield* orchestrator.recoverDelegatedTasks;
-          yield* execution.recover;
-          yield* orchestrator.resumeQueuedRuns;
-          assert.isEmpty(yield* starts);
-          const release = halted
-            ? control({ _tag: "resume", planVersion: 1 })
-            : control({ _tag: "releaseControl", attempt });
-          if (stale) {
-            // The user redirects the held thread, so its cut turn is superseded.
-            const target = halted ? lead : child;
-            const source = target.runs[0]!;
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make("redirect"),
-              threadId: target.thread.id,
-              messageId: MessageId.make("redirect"),
-              text: "Do it differently",
-              attachments: [],
-              createdBy: "user",
-              creationSource: "web",
-              dispatchMode: { type: "start_immediately" },
-            });
-            const redirect = (yield* orchestrator.getThreadProjection(target.thread.id)).runs.find(
-              (r) => r.userMessageId === "redirect",
-            )!;
-            assert.equal(redirect.status, "starting");
-            yield* events.write({
-              events: [
-                {
-                  type: "run.updated",
-                  id: EventId.make("redirected"),
-                  threadId: target.thread.id,
-                  runId: redirect.id,
-                  occurredAt: redirect.requestedAt,
-                  payload: {
-                    ...redirect,
-                    status: "completed",
-                    startedAt: redirect.requestedAt,
-                    completedAt: redirect.requestedAt,
-                  },
-                },
-              ],
-            });
-            yield* release;
+        const describe = Effect.fn("Story.describeRuns")(function* (id: ThreadId) {
+          const { runs } = yield* orchestrator.getThreadProjection(id);
+          const label = (run: (typeof runs)[number]): string => {
+            const sourceRunId = run.userMessageId.startsWith(continuationMessage)
+              ? run.userMessageId.slice(continuationMessage.length)
+              : undefined;
+            const source = runs.find((candidate) => candidate.id === sourceRunId);
+            if (source !== undefined) return "continue " + label(source);
+            return labels.get(run.userMessageId) ?? run.userMessageId;
+          };
+          return runs
+            .toSorted((left, right) => left.ordinal - right.ordinal)
+            .map(
+              (run) =>
+                `${label(run)} ${run.ordinal} ${run.status}` +
+                (run.status === "queued" && run.queueHeld === true ? " held" : ""),
+            );
+        });
+        assert.deepEqual(
+          { lead: yield* describe(threadId), worker: yield* describe(childThreadId) },
+          { lead: restart.lead, worker: restart.worker },
+        );
+        // Every pending provider start belongs to a starting run, one each.
+        const starts = yield* sql<{ readonly thread_id: string; readonly run_id: string }>`
+          SELECT thread_id, json_extract(payload_json, '$.runId') AS run_id
+          FROM orchestration_v2_effect_outbox
+          WHERE effect_type = 'provider-turn.start' AND status IN ('pending', 'running')`;
+        const startCounts = yield* Effect.forEach([threadId, childThreadId], (id) =>
+          Effect.gen(function* () {
+            const { runs } = yield* orchestrator.getThreadProjection(id);
+            const pending = starts.filter((start) => start.thread_id === id);
             assert.deepEqual(
-              (yield* orchestrator.getThreadProjection(target.thread.id)).runs
-                .map((r) => [
-                  r.id === source.id
-                    ? "source"
-                    : r.restartContinuationOfRunId === source.id
-                      ? "continuation"
-                      : r.id === redirect.id
-                        ? "redirect"
-                        : r.id,
-                  r.status,
-                ])
-                .toSorted(),
-              [
-                ["continuation", "cancelled"],
-                ["redirect", "completed"],
-                ["source", "cancelled"],
-              ],
+              pending.map((start) => start.run_id).toSorted(),
+              runs.flatMap((run) => (run.status === "starting" ? [run.id] : [])).toSorted(),
             );
-            if (halted) {
-              // The worker was not redirected, so Resume continues its cut turn once.
-              const runs = (yield* orchestrator.getThreadProjection(childThreadId)).runs;
-              assert.deepEqual(
-                runs.map((r) => [r.restartContinuationOfRunId === first.id, r.status]),
-                [
-                  [false, "cancelled"],
-                  [true, "starting"],
-                ],
-              );
-            }
-            yield* execution.recover;
-            const after = yield* readAttempt(0);
-            assert.equal(after.attemptId, worker.attemptId);
-            assert.equal(after.status, halted ? "starting" : "completed");
-            return;
-          }
-          yield* release;
-          if (halted)
-            assert.equal(
-              (yield* orchestrator.getThreadProjection(threadId)).runs[1]?.status,
-              "starting",
-            );
-        }
+            return pending.length;
+          }),
+        );
+        assert.deepEqual(startCounts, [...restart.starts]);
+        const continuations = yield* sql<{ readonly status: string }>`
+          SELECT status FROM orchestration_v2_effect_outbox
+          WHERE effect_type = 'provider-runtime.continue'`;
+        assert.isEmpty(
+          continuations.filter(
+            ({ status }) => restart.continueAfterRestart === false || status === "pending",
+          ),
+        );
         const after = yield* orchestrator.getThreadProjection(childThreadId);
         assert.equal(after.thread.worktreePath, cwd);
-        if (scenario === "halt restart")
-          assert.isTrue(after.runs.find((r) => r.userMessageId === "later")?.queueHeld);
-        assert.lengthOf(after.runs, resend ? 1 : scenario === "halt restart" ? 3 : 2);
-        const started = after.runs.filter((r) => r.status === "starting");
-        assert.lengthOf(started, 1);
-        if (resend) assert.equal(started[0]?.id, first.id);
-        else assert.equal(started[0]?.restartContinuationOfRunId, first.id);
-        assert.equal(after.runs[0]?.activeAttemptId, first.activeAttemptId);
-        yield* execution.recover;
-        assert.equal((yield* readAttempt(0)).attemptId, worker.attemptId);
-        assert.equal((yield* readAttempt(0)).status, "starting");
-        assert.lengthOf(yield* starts, 1);
+        // The assignment keeps its run and attempt; every continuation keeps its source's thread.
+        assert.deepEqual(
+          [after.runs[0]?.id, after.runs[0]?.ordinal, after.runs[0]?.activeAttemptId],
+          [first.id, 1, first.activeAttemptId],
+        );
+        for (const run of after.runs.filter((candidate) =>
+          candidate.userMessageId.startsWith(continuationMessage),
+        )) {
+          assert.equal(run.providerThreadId, first.providerThreadId);
+          assert.equal(run.delegatedTaskId, worker.delegationId);
+        }
+        const settled = yield* readAttempt(0);
+        assert.equal(settled.attemptId, worker.attemptId);
+        assert.equal(settled.status, restart.task);
+        if (restart.retry === undefined) {
+          // A lead turn a restart cut does not block admission.
+          yield* service.workers.validate(owner, plan, "admit");
+          return;
+        }
+        if (restart.retry === "refused") {
+          const stopped = {
+            code: "forbidden" as const,
+            message: "The lead was stopped. Message the lead first.",
+          };
+          // Propose and Approve admit, Retry checks the plan and Assign reviewer attaches.
+          const admissions: Array<Parameters<typeof service.workers.validate>[2]> = [
+            "admit",
+            undefined,
+            {
+              task: plan.tasks[0]!,
+              policy: {
+                providerInstanceId: reviewer.instanceId,
+                model: reviewer.model,
+                autoAccept: false,
+              },
+              driver,
+            },
+          ];
+          const refusal = (result: Result.Result<unknown, TeamleadError>) =>
+            Result.isFailure(result)
+              ? { code: result.failure.code, message: result.failure.message }
+              : result;
+          for (const review of admissions) {
+            assert.deepEqual(
+              refusal(yield* service.workers.validate(owner, plan, review).pipe(Effect.result)),
+              stopped,
+            );
+          }
+          const { revision } = (yield* store.getSession(owner))!;
+          const refused = yield* rpc("administrative-bootstrap")({
+            scope: owner,
+            expectedRevision: revision,
+            commandId: CommandId.make("retry-stopped"),
+            action: { _tag: "retry", attempt },
+          }).pipe(Effect.result);
+          assert.deepEqual(refusal(refused), stopped);
+          assert.equal((yield* store.getSession(owner))!.revision, revision);
+          assert.equal((yield* readAttempt(0)).attemptId, worker.attemptId);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("after-stop"),
+            threadId,
+            messageId: MessageId.make("after-stop"),
+            text: "Carry on",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "start_immediately" },
+          });
+        }
+        yield* control({ _tag: "retry", attempt });
+        const retried = yield* readAttempt(0);
+        assert.notEqual(retried.attemptId, worker.attemptId);
+        assert.equal(retried.status, "starting");
+        assert.isNotNull(retried.child);
+        // The retried attempt's child may start no agent work again; the new one may.
+        const retired = (id: NodeId) =>
+          projections.getTeamleadControl(threadId, id).pipe(Effect.map((c) => c.retired));
+        assert.deepEqual(
+          [yield* retired(worker.delegationId), yield* retired(retried.delegationId)],
+          [true, false],
+        );
         return;
       }
       if (
@@ -1316,9 +1691,12 @@ it.live.each([
             assert.include(prompt, "inspect");
             assert.isBelow(prompt.length, 96 * 1024);
           }
-          if (scenario === "review restart" || scenario === "review control") {
+          if (
+            scenario === "review restart" ||
+            scenario === "review resend crash" ||
+            scenario === "review control"
+          ) {
             yield* startTurn(reviewRun);
-            const sql = yield* SqlClient.SqlClient;
             const held = scenario === "review control";
             const reviewerRef = { ...ref, attemptId: gate!.reviewer!.attemptId };
             if (held) {
@@ -1349,7 +1727,6 @@ it.live.each([
             for (const trigger of ["shutdown", "startup", "startup"] as const) {
               yield* recovery.reconcile(trigger);
               yield* execution.recover;
-              yield* orchestrator.resumeQueuedRuns;
               const restarted = yield* orchestrator.getThreadProjection(reviewId);
               assert.lengthOf(restarted.runs, 1);
               assert.equal(restarted.runs[0]!.id, reviewRun.id);
@@ -1371,6 +1748,71 @@ it.live.each([
                 gate!.reviewer!.attemptId,
               );
               assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 2);
+            }
+            if (scenario === "review resend crash") {
+              // The resend reaches the provider start's running write, then the server exits before
+              // the provider accepts it. The cut turn of the earlier delivery accepted nothing.
+              const resent = yield* orchestrator.getThreadProjection(reviewId);
+              const run = resent.runs[0]!;
+              const attempt = resent.attempts.find(
+                (candidate) => candidate.id === run.activeAttemptId,
+              )!;
+              const node = resent.nodes.find((candidate) => candidate.id === run.rootNodeId)!;
+              const now = yield* DateTime.now;
+              const resendCommandId = "command:restart-resend:" + reviewRun.id;
+              yield* sql`UPDATE orchestration_v2_effect_outbox
+                SET status = 'running', lease_owner = 'cut', attempt_count = attempt_count + 1
+                WHERE command_id = ${resendCommandId} AND status = 'pending'`;
+              yield* events.write({
+                events: [
+                  {
+                    type: "run.updated",
+                    id: EventId.make("resend-running"),
+                    threadId: reviewId,
+                    runId: run.id,
+                    occurredAt: now,
+                    payload: { ...run, status: "running", startedAt: run.startedAt ?? now },
+                  },
+                  {
+                    type: "run-attempt.updated",
+                    id: EventId.make("resend-attempt-running"),
+                    threadId: reviewId,
+                    runId: run.id,
+                    nodeId: attempt.rootNodeId,
+                    occurredAt: now,
+                    payload: { ...attempt, status: "running", startedAt: now },
+                  },
+                  {
+                    type: "node.updated",
+                    id: EventId.make("resend-node-running"),
+                    threadId: reviewId,
+                    runId: run.id,
+                    nodeId: node.id,
+                    occurredAt: now,
+                    payload: { ...node, status: "running", startedAt: now },
+                  },
+                ],
+              });
+              yield* recovery.reconcile("startup");
+              yield* execution.recover;
+              assert.deepEqual(
+                (yield* orchestrator.getThreadProjection(reviewId)).runs.map((r) => [
+                  r.id,
+                  r.status,
+                  r.activeAttemptId,
+                  r.outputSchema,
+                ]),
+                [[reviewRun.id, "starting", reviewRun.activeAttemptId, reviewRun.outputSchema]],
+              );
+              assert.deepEqual(
+                yield* sql`SELECT status, attempt_count FROM orchestration_v2_effect_outbox
+                  WHERE command_id = ${resendCommandId} AND (status = 'pending' OR attempt_count > 0)
+                  ORDER BY status`,
+                [
+                  { status: "cancelled", attempt_count: 1 },
+                  { status: "pending", attempt_count: 0 },
+                ],
+              );
             }
             if (held) {
               yield* control({ _tag: "resume", planVersion: 1 });
@@ -1461,7 +1903,12 @@ it.live.each([
                   nodeId: submitted.rootNodeId!,
                   runAttemptId: submitted.activeAttemptId,
                   nativeTurnRef: null,
-                  ordinal: scenario === "review restart" || scenario === "review control" ? 2 : 1,
+                  ordinal:
+                    scenario === "review restart" ||
+                    scenario === "review resend crash" ||
+                    scenario === "review control"
+                      ? 2
+                      : 1,
                   status: "completed",
                   startedAt: submitted.requestedAt,
                   completedAt: submitted.requestedAt,
