@@ -145,6 +145,7 @@ export function createProjectEnvironmentAtoms<R, E>(
           );
           return overlay ? AsyncResult.success(overlay.data) : result;
         };
+        // Keep precedence in sync with T3ProjectFileLoader and readGitProjectFile.
         const current = read(T3_PROJECT_FILE_NAME, primary);
         if (!AsyncResult.isSuccess(current) || current.value.exists !== false) return current;
         const fallback = read(LEGACY_T3_PROJECT_FILE_NAME, legacy);

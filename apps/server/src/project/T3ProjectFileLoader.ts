@@ -55,6 +55,7 @@ const make = Effect.gen(function* () {
 
   const load: T3ProjectFileLoader["Service"]["load"] = Effect.fn("T3ProjectFileLoader.load")(
     function* (workspaceRoot) {
+      // Keep precedence in sync with readGitProjectFile and the client's projectConfig atom.
       for (const fileName of T3_PROJECT_FILE_NAMES) {
         const filePath = path.join(workspaceRoot, fileName);
         const readError = (cause: unknown) =>

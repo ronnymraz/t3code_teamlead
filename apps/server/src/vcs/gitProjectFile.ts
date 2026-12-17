@@ -17,6 +17,7 @@ export const readGitProjectFile = Effect.fn("readGitProjectFile")(function* <E>(
   const tree = yield* git(["ls-tree", "-z", "--full-tree", ref, "--", ...T3_PROJECT_FILE_NAMES]);
   if (tree.exitCode !== 0 || tree.stdoutTruncated) return null;
   const entries = tree.stdout.split("\0");
+  // Keep precedence in sync with T3ProjectFileLoader and the client's projectConfig atom.
   for (const fileName of T3_PROJECT_FILE_NAMES) {
     const entry = entries.find((line) => line.endsWith(`\t${fileName}`));
     if (!entry) continue;
