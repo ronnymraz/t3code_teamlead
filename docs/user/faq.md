@@ -9,7 +9,7 @@ Bring your own: Claude Code, Codex, Grok Build, OpenCode, Google Antigravity, Ki
 ## Why use T3 Code instead of Claude Code or the Codex app?
 
 - **Bring your own subscription**: Use Claude, Codex, and every other agent you already have installed in one place.
-- **Remote-first**: Run `t3 up` on any box and drive it from anywhere.
+- **Remote-first**: Pair devices with a host on your LAN or Tailscale network.
 - **Native mobile app**: Approve steps, review PRs, and steer threads from iOS and Android.
 - **Open source (MIT)**: Fork the source code under your own branding if you ever want something different.
 
@@ -19,15 +19,11 @@ Yes.
 
 ## How much does T3 Code cost?
 
-Nothing. You pay your own model/agent providers. T3 Connect is free for up to 3 connected host machines per account (phones and browsers don't count). You can also self-host or use LAN/Tailscale.
+TeamLead is free to use. Your model or agent provider may charge subscription or usage fees.
 
 ## Can I fork or redistribute T3 Code?
 
-Yes, for the source code. The [MIT License](https://github.com/pingdotgg/t3code/blob/main/LICENSE) covers source code only—not T3 Code's trademarks, name, wordmark, logos, or icons. Any public fork or build must use its own branding and clearly state that it is unofficial and not affiliated with T3 Tools, Inc. See [TRADEMARK.md](https://github.com/pingdotgg/t3code/blob/main/TRADEMARK.md).
-
-## Can I connect more than 3 machines with T3 Connect?
-
-Yes. Link a paid T3 Chat account from your account menu → **T3 Chat → Link T3 Chat**: T3 Chat Pro raises the limit to 10 machines, and Premier raises it to 100. See [More machines with T3 Chat](./remote-access.md#more-machines-with-t3-chat).
+Yes. The [MIT License](https://github.com/ronnymraz/t3code_teamlead/blob/main/LICENSE) covers the source code only. Public forks must use their own branding and clearly state that they are unofficial and independent of T3 Tools, Inc. See [TRADEMARK.md](https://github.com/ronnymraz/t3code_teamlead/blob/main/TRADEMARK.md).
 
 ## Why is my Claude 5-hour limit draining so fast?
 
@@ -35,15 +31,11 @@ Since v0.1.7, Claude in T3 Code drains your 5-hour limit at the same rate as Cla
 
 ## How do I use T3 Code remotely?
 
-Your agents run wherever the T3 Code server runs (desktop, server, or VPS). Run `t3 up` on that machine and connect via T3 Connect, LAN, Tailscale, or [app.t3.codes](https://app.t3.codes). See [Remote access](./remote-access.md).
+Enable network access on the host and pair your other device over your LAN or Tailscale network. See [Remote access](./remote-access.md).
 
 ## How do I use T3 Code on my phone?
 
-Install the [iOS](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Android](https://play.google.com/store/apps/details?id=com.t3tools.t3code) app and connect it to your computer with T3 Connect or a pairing link. The phone is a remote control—your host computer runs the agents and must stay on. See [Mobile app](./install.md#mobile-app) and [Remote access](./remote-access.md).
-
-## Why does T3 Connect keep disconnecting?
-
-Open **Settings → Environments**, select the machine, and choose **Details**—the first failed check identifies the cause. See [T3 Connect troubleshooting](./t3-connect-troubleshooting.md). Tailscale also works great as a direct fallback.
+Open a one-time pairing link in your phone’s browser or a [TeamLead mobile build](./install.md#mobile-app). Your computer runs the agents and must stay on. See [Remote access](./remote-access.md).
 
 ## Will I get banned for using my subscription?
 
@@ -63,7 +55,7 @@ No. T3 Code focuses on frontier coding agents.
 
 ## Does my code go to T3 servers?
 
-No. Code and prompts go directly from your machine to your chosen provider. With T3 Connect, traffic travels over a Cloudflare tunnel (`cloudflared` on your machine); T3's relay coordinates the link without proxying your HTTP/WebSocket sessions.
+Code and prompts go from your host to your chosen provider. Direct pairing connects your devices to your host over your own network.
 
 TeamLead ships with product analytics and relay tracing off. See [Product usage data](./telemetry.md).
 

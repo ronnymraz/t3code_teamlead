@@ -1,6 +1,8 @@
 # T3 Connect troubleshooting
 
-A T3 Connect connection passes through four stages:
+This guide applies to builds configured with a self-hosted relay. For the default TeamLead setup, see [direct pairing](./remote-access.md#pair-over-a-lan-or-private-network).
+
+A T3 Connect connection passes through four stages.
 
 1. **This device** reaches T3 Connect over the internet.
 2. **T3 Connect** verifies your sign-in and host link.
@@ -52,8 +54,8 @@ The issue is on the client device's network:
 - **T3 Connect disabled on host**: Turn on **Settings → Sharing & access → T3 Connect** or run `t3 connect`.
 - **Link not yet applied**: Restart T3 Code on the host (`t3 service restart` or restart desktop app).
 - **Expired session**: Sign out of T3 Connect and sign back in.
-- **Waiting for device approval**: Approve the displayed code from an existing device or run `t3 auth connect-device approve <code>` on the host ([Approve new devices](./remote-access.md#approve-new-devices)).
-- **Machine limit reached**: Deregister an unused host or [link a paid T3 Chat account](./remote-access.md#more-machines-with-t3-chat), then restart the host.
+- **Waiting for device approval**: Approve the displayed code from an existing device or run `t3 auth connect-device approve <code>` on the host.
+- **Machine limit reached**: Deregister an unused host or contact the relay operator, then restart the host.
 
 ## The clock is off
 
@@ -77,7 +79,7 @@ After fixing a permanent error, restart the host (`t3 service restart` or restar
 
 ## Report a problem
 
-Open an issue on [GitHub](https://github.com/pingdotgg/t3code/issues) with:
+Open an issue on [GitHub](https://github.com/ronnymraz/t3code_teamlead/issues) with:
 
 - **Copy diagnostics** from the environment's **Details**
 - Output of `t3 connect status` on the host

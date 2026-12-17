@@ -1,4 +1,6 @@
-# Updating T3 Code
+# Updating TeamLead
+
+Desktop updates are off by default. Check [TeamLead releases](https://github.com/ronnymraz/t3code_teamlead/releases) for published builds. The desktop update controls below apply when the updater is enabled and a release is available.
 
 T3 Code clients and servers can run on different machines and must share a compatible orchestration protocol. When a server or provider is behind, the sidebar update button and **Settings → Environments** handle updates.
 
@@ -47,7 +49,7 @@ Turn on **Automatically update provider CLIs** in **Settings → Providers → A
 ## Mobile updates
 
 - Update connected environments and providers from **Settings → Environments** on mobile.
-- Update the mobile app via the App Store or Google Play (background over-the-air updates apply on next app switch and preserve drafts/queued messages).
+- Install the latest TeamLead mobile build from the same source as your current build.
 
 ## Troubleshooting
 
