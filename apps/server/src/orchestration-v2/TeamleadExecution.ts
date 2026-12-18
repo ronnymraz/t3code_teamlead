@@ -36,7 +36,6 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as Schema from "effect/Schema";
-import * as Struct from "effect/Struct";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   active,
@@ -46,12 +45,14 @@ import {
   authorityError,
   dependencyInputs,
   eligibleTask,
+  inputsCurrent,
   launchConfirmed,
   occupied,
   permits,
   reviewing,
   reviewAssignment,
   reviewAssessment,
+  restartOf,
   reviewTarget,
   userControlled,
 } from "./TeamleadProjection.ts";
@@ -217,9 +218,8 @@ const make = Effect.gen(function* () {
         if (!results?.every((r) => NodeUtil.isDeepStrictEqual(verified?.get(r.taskId), r)))
           continue;
         inputs = prepared?.get(task.taskId);
-        if (inputs === null) continue;
-        // A dependent keeps its place in plan order until it is prepared.
-        if (!inputs || !NodeUtil.isDeepStrictEqual(inputs.inputs.results, results)) break;
+        // A held dependent, or one that could not be prepared for these inputs, waits without a slot.
+        if (!inputs || !NodeUtil.isDeepStrictEqual(inputs.inputs.results, results)) continue;
       }
       const key = [scope.environmentId, scope.leadThreadId, plan.version, task.taskId, revision]
         .map((value) => encodeURIComponent(value))
@@ -228,8 +228,9 @@ const make = Effect.gen(function* () {
         Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(key))),
       );
       const pending = byId.get(task.taskId)?.correction;
-      const correction =
-        inputs?.restart && pending ? Struct.omit(pending, ["resultSha", "branch"]) : pending;
+      // Without dependencies, a rejected commit built on prerequisites is not continued.
+      const restart = inputs ? inputs.restart : !!pending?.inputs;
+      const correction = restart && pending ? restartOf(pending) : pending;
       revision = yield* store.reserveLaunch(scope, revision, {
         taskId: task.taskId,
         planVersion: plan.version,
@@ -263,9 +264,9 @@ const make = Effect.gen(function* () {
     results: readonly TeamleadResultRef[],
     correction: TeamleadTask["correction"],
   ) {
-    // A correction continues on its rejected commit only while its inputs are unchanged and
-    // that commit still contains them.
-    if (correction?.resultSha) {
+    // A correction continues on its rejected commit only while that commit's prerequisite
+    // results are still the required ones and the commit still contains them.
+    if (correction?.resultSha && NodeUtil.isDeepStrictEqual(correction.inputs, results)) {
       const prior = yield* store.getAttempt(scope, correction.from);
       if (
         prior?.inputs &&
@@ -317,9 +318,10 @@ const make = Effect.gen(function* () {
           const ready = yield* boundary(
             readyInputs(scope, plan, spec, results, task?.correction),
           ).pipe(Effect.result);
+          // Other ready work proceeds; this task is retried with the deferred pass.
           if (ready._tag === "Failure") {
             failure ??= ready.failure;
-            break;
+            continue;
           }
           if (ready.success._tag === "conflict") {
             const held = yield* boundary(
@@ -381,6 +383,30 @@ const make = Effect.gen(function* () {
     yield* store.recordAttempt(scope, latest.revision, next);
     if (active(next) && next.child) owners.set(next.child.threadId, scope);
     return next;
+  });
+
+  // Observes the workers whose accepted results a task was built on, and theirs in turn. A moved
+  // prerequisite is recorded first, which withdraws whatever was built on it.
+  const refreshPrerequisites = Effect.fn("TeamleadExecution.refreshPrerequisites")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    taskId: TeamleadTaskId,
+  ) {
+    const seen = new Set([taskId]);
+    const queue = [taskId];
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const session = yield* store.getSession(scope);
+      const inputs = session?.tasks.find((t) => t.taskId === next)?.currentAttempt?.inputs;
+      for (const { taskId: id } of inputs?.results ?? []) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        queue.push(id);
+        const attempt = session?.tasks.find((t) => t.taskId === id)?.currentAttempt;
+        const spec = plan.tasks.find((t) => t.taskId === id);
+        if (attempt && spec) yield* refreshResult(scope, plan, spec, attempt);
+      }
+    }
+    return (yield* store.getSession(scope))?.tasks.find((t) => t.taskId === taskId);
   });
 
   const reconcileReviews = Effect.fn("TeamleadExecution.reconcileReviews")(function* (
@@ -482,15 +508,38 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
-      // A commit cannot change, so its prerequisites need checking once, before review starts.
-      if (!gate.reviewer && !stopping && attempt.inputs) {
-        const contained = yield* workers.verifyResult(scope, attempt).pipe(Effect.result);
-        if (contained._tag === "Failure") {
+      // Review starts only for a result built on the current accepted prerequisites. A commit
+      // cannot change, so containing them needs checking once, before review starts.
+      if (!gate.reviewer && !stopping) {
+        const refreshed = yield* boundary(refreshPrerequisites(scope, plan, row.taskId)).pipe(
+          Effect.result,
+        );
+        if (refreshed._tag === "Failure") {
+          if (!retry(refreshed.failure))
+            yield* save({
+              ...reviewAssignment(gate),
+              status: "blocked",
+              reasonCode: "verification",
+            });
+          continue;
+        }
+        if (refreshed.success?.inputsChanged) {
+          yield* save({
+            ...reviewAssignment(gate),
+            status: "blocked",
+            reasonCode: "prerequisites",
+          });
+          continue;
+        }
+        const contained = attempt.inputs
+          ? yield* workers.verifyResult(scope, attempt).pipe(Effect.result)
+          : undefined;
+        if (contained?._tag === "Failure") {
           if (contained.failure.code === "stale-result" || !retry(contained.failure))
             yield* save({
               ...reviewAssignment(gate),
               status: "blocked",
-              reasonCode: "unverified-result",
+              reasonCode: "prerequisites",
             });
           continue;
         }
@@ -585,9 +634,11 @@ const make = Effect.gen(function* () {
       ) {
         yield* save({ ...running, reviewer: next });
       } else {
-        const verified = yield* boundary(refreshResult(scope, plan, spec, attempt)).pipe(
-          Effect.result,
-        );
+        const verified = yield* boundary(
+          refreshResult(scope, plan, spec, attempt).pipe(
+            Effect.tap(() => refreshPrerequisites(scope, plan, row.taskId)),
+          ),
+        ).pipe(Effect.result);
         if (verified._tag === "Failure" && retry(verified.failure)) continue;
         if (verified._tag === "Success" && verified.success?.resultSha !== target.resultSha) {
           const latest = (yield* store.getSession(scope))?.tasks.find(
@@ -603,10 +654,15 @@ const make = Effect.gen(function* () {
           advanced = true;
           continue;
         }
+        const stale = (yield* store.getSession(scope))?.tasks.find(
+          (task) => task.taskId === row.taskId,
+        )?.inputsChanged;
         const assessment =
           verified._tag === "Failure"
             ? ({ status: "blocked", reasonCode: "verification" } as const)
-            : reviewAssessment(plan, attempt, target, next);
+            : stale
+              ? ({ status: "blocked", reasonCode: "prerequisites" } as const)
+              : reviewAssessment(plan, attempt, target, next);
         if (
           assessment.status === "settled" &&
           gate.policy.autoAccept &&
@@ -768,16 +824,14 @@ const make = Effect.gen(function* () {
         WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId}
           AND a.attempt_id=${attempt.attemptId}
           AND a.active=1 AND a.is_current=1`.pipe(Effect.map((rows) => rows[0]));
-      const inputsCurrent = Effect.map(store.getSession(scope), (latest) => {
-        const inputs = latest && dependencyInputs(latest, task);
-        return (
-          !task.dependsOn.length || NodeUtil.isDeepStrictEqual(attempt.inputs?.results, inputs)
-        );
-      });
+      const pinnedCurrent = Effect.map(
+        store.getSession(scope),
+        (latest) => !!latest && inputsCurrent(latest, task, attempt),
+      );
       const canLaunch = boundary(
         permission.pipe(
           Effect.flatMap((row) =>
-            !!row && !row.cancel_requested && !row.held ? inputsCurrent : Effect.succeed(false),
+            !!row && !row.cancel_requested && !row.held ? pinnedCurrent : Effect.succeed(false),
           ),
         ),
       );
@@ -791,15 +845,20 @@ const make = Effect.gen(function* () {
             AND child_thread_id=${childId} AND origin='app_owned'`;
         if (!child.length) continue;
       }
-      if (!cancelled && !state.held && !attempt.actualBaseSha && task.dependsOn.length) {
+      if (
+        !cancelled &&
+        !state.held &&
+        !attempt.actualBaseSha &&
+        (task.dependsOn.length || attempt.inputs)
+      ) {
         yield* refreshSignoffs(task.dependsOn);
         if (task.dependsOn.some((id) => unavailable.has(id))) continue;
         const latest = yield* store.getSession(scope);
         if (!latest) return;
         const inputs = dependencyInputs(latest, task);
         // A crash can leave a dispatched, preparing child behind a reservation with no child id.
-        // A reservation without pinned inputs, or with changed ones, must not start.
-        cancelled = !inputs || !NodeUtil.isDeepStrictEqual(attempt.inputs?.results, inputs);
+        // A reservation pinned to anything but the required inputs must not start.
+        cancelled = !inputsCurrent(latest, task, attempt);
         if (
           !cancelled &&
           !inputs?.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
@@ -994,10 +1053,21 @@ const make = Effect.gen(function* () {
         const spec = plan.tasks.find((t) => t.taskId === ref.taskId);
         const attempt = session?.tasks.find((t) => t.taskId === ref.taskId)?.currentAttempt;
         if (spec && attempt && attempt.attemptId === ref.attemptId) {
-          const verified = yield* lock.withLock(
+          const signoff = action._tag !== "review" || action.review.verdict === "approved";
+          const [verified, task] = yield* lock.withLock(
             scope.leadThreadId,
-            refreshResult(scope, plan, spec, attempt, action._tag === "attachReviewer"),
+            Effect.all([
+              refreshResult(scope, plan, spec, attempt, action._tag === "attachReviewer"),
+              signoff ? refreshPrerequisites(scope, plan, spec.taskId) : Effect.undefined,
+            ]),
           );
+          // A success receipt is never committed for a result built on superseded prerequisites.
+          if (signoff && task?.inputsChanged)
+            return yield* new TeamleadError({
+              code: "stale-result",
+              message:
+                "Its prerequisite results changed after this attempt started. Retry the task.",
+            });
           const latest = (yield* store.getSession(scope))?.tasks.find(
             (t) => t.taskId === ref.taskId,
           )?.currentAttempt;

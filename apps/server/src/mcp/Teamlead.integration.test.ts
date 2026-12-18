@@ -3135,6 +3135,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
   tasks: ReadonlyArray<{
     readonly taskId: string;
     readonly dependsOn?: readonly string[];
+    readonly reviewed?: boolean;
   }>,
   maxParallelism: number,
 ) {
@@ -3210,12 +3211,13 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     limits: { workers: [worker], reviewers: [review], maxTasks: 5, requireReview: false },
     baseSha,
     maxParallelism,
-    tasks: tasks.map(({ taskId, dependsOn = [] }) => ({
+    tasks: tasks.map(({ taskId, dependsOn = [], reviewed }) => ({
       taskId,
       title: taskId,
       brief: `Write ${taskId}.`,
       dependsOn,
       worker,
+      ...(reviewed && { reviewer: review }),
     })),
   });
   const session = store.getSession(owner).pipe(Effect.map((s) => s!));
@@ -3251,7 +3253,12 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
       );
       yield* command(
         execution,
-        { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
+        {
+          _tag: "approveAndStart",
+          planVersion: 1,
+          confirmedBaseSha: baseSha,
+          ...(tasks.some((t) => t.reviewed) && { confirmReviewers: true }),
+        },
         human,
       );
     });
@@ -3319,6 +3326,72 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     yield* command(execution, { _tag: "accept", result });
     assert.deepEqual((yield* task(result.taskId)).acceptedResult, result);
   });
+  // The running reviewer submits its verdict on the task's result, then its run completes.
+  const settleReview = Effect.fn("Story.settleReview")(function* (
+    execution: TeamleadExecution["Service"],
+    taskId: string,
+    resultSha: string,
+    verdict: "approved" | "changes-requested",
+    summary: string,
+  ) {
+    const server = yield* McpServer.McpServer;
+    const reviewId = (yield* task(taskId)).reviewGate!.reviewer!.child!.threadId;
+    const reviewRun = (yield* preparedChild(reviewId)).runs[0]!;
+    const submittedVerdict = yield* server
+      .callTool({
+        name: "t3_submit_output",
+        arguments: { json: JSON.stringify({ verdict, summary, resultSha }) },
+      })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          environmentId: owner.environmentId,
+          requestNamespace: `session:review-${taskId}`,
+          thread: {
+            threadId: reviewId,
+            providerSessionId: `review-${taskId}`,
+            providerInstanceId: reviewer.instanceId,
+            subagent: true,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"] as const),
+          issuedAt: 1,
+        }),
+        Effect.provideService(McpSchema.McpServerClient, stackedClient),
+      );
+    assert.isNotTrue(submittedVerdict.isError, JSON.stringify(submittedVerdict));
+    const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
+    yield* (yield* EventSinkV2).write({
+      events: [
+        {
+          type: "provider-turn.updated",
+          id: EventId.make(`${taskId}-review-turn`),
+          threadId: reviewId,
+          occurredAt: reviewRun.requestedAt,
+          payload: {
+            id: ProviderTurnId.make(`${taskId}-review-turn`),
+            providerThreadId: submitted.providerThreadId!,
+            nodeId: submitted.rootNodeId!,
+            runAttemptId: submitted.activeAttemptId,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "completed",
+            startedAt: reviewRun.requestedAt,
+            completedAt: reviewRun.requestedAt,
+            model: reviewer.model,
+          },
+        },
+        {
+          type: "run.updated",
+          id: EventId.make(`${taskId}-review-done`),
+          threadId: reviewId,
+          runId: submitted.id,
+          occurredAt: reviewRun.requestedAt,
+          payload: { ...submitted, status: "completed", completedAt: reviewRun.requestedAt },
+        },
+      ],
+    });
+    yield* execution.observe(reviewId)!;
+  });
   const contains = (cwd: string, sha: string) =>
     git_(cwd, "merge-base", "--is-ancestor", sha, "HEAD").pipe(Effect.map((r) => r.exitCode === 0));
   const launches = orchestrator
@@ -3335,6 +3408,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     put,
     write,
     accept,
+    settleReview,
     worktree,
     preparedChild,
     prompt,
@@ -3473,9 +3547,7 @@ it.live(
   () =>
     Effect.gen(function* () {
       const execution = yield* TeamleadExecution;
-      const server = yield* McpServer.McpServer;
       const store = yield* Store.TeamleadProjectionStore;
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
       const team = yield* stackedTeam(
         [
           { taskId: "left" },
@@ -3552,67 +3624,13 @@ it.live(
         yield* team.prompt(reviewId),
         `builds on accepted prerequisite results left (${left.resultSha}). ${left.resultSha} already contains them`,
       );
-      const reviewRun = (yield* team.preparedChild(reviewId)).runs[0]!;
-      const verdict = yield* server
-        .callTool({
-          name: "t3_submit_output",
-          arguments: {
-            json: JSON.stringify({
-              verdict: "approved",
-              summary: "Both sides are kept.",
-              resultSha: resolved.resultSha,
-            }),
-          },
-        })
-        .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, {
-            environmentId: team.owner.environmentId,
-            requestNamespace: "session:review",
-            thread: {
-              threadId: reviewId,
-              providerSessionId: "review",
-              providerInstanceId: reviewer.instanceId,
-              subagent: true,
-            },
-            client: undefined,
-            capabilities: new Set(["orchestration"] as const),
-            issuedAt: 1,
-          }),
-          Effect.provideService(McpSchema.McpServerClient, stackedClient),
-        );
-      assert.isNotTrue(verdict.isError, JSON.stringify(verdict));
-      const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
-      yield* (yield* EventSinkV2).write({
-        events: [
-          {
-            type: "provider-turn.updated",
-            id: EventId.make("resolve-review-turn"),
-            threadId: reviewId,
-            occurredAt: reviewRun.requestedAt,
-            payload: {
-              id: ProviderTurnId.make("resolve-review-turn"),
-              providerThreadId: submitted.providerThreadId!,
-              nodeId: submitted.rootNodeId!,
-              runAttemptId: submitted.activeAttemptId,
-              nativeTurnRef: null,
-              ordinal: 1,
-              status: "completed",
-              startedAt: reviewRun.requestedAt,
-              completedAt: reviewRun.requestedAt,
-              model: reviewer.model,
-            },
-          },
-          {
-            type: "run.updated",
-            id: EventId.make("resolve-review-done"),
-            threadId: reviewId,
-            runId: submitted.id,
-            occurredAt: reviewRun.requestedAt,
-            payload: { ...submitted, status: "completed", completedAt: reviewRun.requestedAt },
-          },
-        ],
-      });
-      yield* execution.observe(reviewId)!;
+      yield* team.settleReview(
+        execution,
+        "resolve",
+        resolved.resultSha,
+        "approved",
+        "Both sides are kept.",
+      );
       assert.deepEqual((yield* team.task("resolve")).acceptedResult, resolved);
       const next = (yield* team.task("next")).currentAttempt!;
       assert.deepEqual(next.inputs?.results, [left, right, resolved]);
@@ -3621,6 +3639,75 @@ it.live(
       assert.isTrue(yield* team.contains(cwd, resolved.resultSha));
       assert.equal(yield* team.read(cwd, "shared.txt"), "left and right\n");
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live(
+  "restarts a rejected dependent from the plan base after its last dependency is removed",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const rejected = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      yield* team.command(
+        execution,
+        {
+          _tag: "review",
+          review: { result: rejected, verdict: "changes-requested", summary: "Work without a." },
+        },
+        human,
+      );
+      yield* team.command(execution, {
+        _tag: "revise",
+        edits: [{ _tag: "update", taskId: TeamleadTaskId.make("b"), dependsOn: [] }],
+      });
+      assert.isTrue((yield* team.task("b")).inputsChanged);
+      yield* team.command(execution, {
+        _tag: "retry",
+        attempt: { planVersion: 1, taskId: rejected.taskId, attemptId: rejected.attemptId },
+      });
+      const retried = (yield* team.task("b")).currentAttempt!;
+      assert.equal(retried.baseSha, team.plan.baseSha);
+      assert.isUndefined(retried.inputs);
+      assert.isUndefined(retried.correction?.resultSha);
+      assert.equal(retried.correction?.findings, "Work without a.");
+      const cwd = yield* team.worktree("b");
+      assert.equal(yield* team.head(cwd), team.plan.baseSha);
+      assert.isFalse(yield* team.contains(cwd, a.resultSha));
+      const prompt = yield* team.prompt(retried.child!.threadId);
+      assert.include(
+        prompt,
+        "Its prerequisites changed, so your worktree starts from the plan base",
+      );
+      assert.include(prompt, "Work without a.");
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("blocks an automatic review approval when a prerequisite moves before the verdict", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const team = yield* stackedTeam(
+      [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: true }],
+      1,
+    );
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+    assert.equal((yield* team.task("b")).reviewGate?.status, "running");
+    yield* team.write("later.txt", "later\n")(yield* team.worktree("a"));
+    yield* team.settleReview(execution, "b", b.resultSha, "approved", "Looks right.");
+    const stale = yield* team.task("b");
+    assert.isNull(stale.acceptedResult);
+    assert.isNull(stale.review);
+    assert.isTrue(stale.inputsChanged);
+    assert.deepInclude(stale.reviewGate, { status: "blocked", reasonCode: "prerequisites" });
+    assert.equal(stale.reviewGate?.reviewer?.verdict?.summary, "Looks right.");
+    assert.isNull((yield* team.task("a")).acceptedResult);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 const stackedClient = McpSchema.McpServerClient.of({

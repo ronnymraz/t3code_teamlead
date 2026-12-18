@@ -18846,6 +18846,7 @@
   "9c7925256c2a1faf": "Återkalla tillstånd",
   "dce5da85ae6bf08a": "Implementeringen har ändrats. Bekräfta en ny granskning.",
   "7af993be4f5334cf": "Implementeringens arbetskopia saknas eller innehåller lokala ändringar.",
+  "25da78d32419d8db": "Resultatet bygger inte på de aktuella godkända resultaten från dess förutsättningar.",
   "346a76588a978632": "Den godkända planen tillåter inte att modellen granskar sitt eget arbete.",
   "5e07e83975b04ba1": "Den godkända planen kräver att en modell från en annan leverantör granskar arbetet.",
   "00cf5b0cbc39b81f": "Leverantören eller modellen som krävs för granskningen är inte tillgänglig.",

@@ -464,6 +464,7 @@ export function projectCommand(
     case "attachReviewer": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (task.inputsChanged) return inputsChanged();
       const spec = plan.tasks.find((t) => t.taskId === task.taskId);
       if (
         !session.startApproval ||
@@ -569,7 +570,7 @@ export function projectCommand(
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
         const notes = action.notes ? { notes: action.notes } : {};
         const prior = failed(attempt) ? attempt.correction : undefined;
-        const context: TeamleadCorrection =
+        const recorded: TeamleadCorrection =
           prior && !launchConfirmed(attempt)
             ? { ...prior, ...notes }
             : {
@@ -580,9 +581,12 @@ export function projectCommand(
                 ...(correction && {
                   resultSha: task.review!.result.resultSha,
                   ...(attempt.resultIdentity && { branch: attempt.resultIdentity.branch }),
+                  ...(attempt.inputs && { inputs: attempt.inputs.results }),
                   ...(findings && { findings }),
                 }),
               };
+        // Work built on prerequisites the task no longer requires restarts from the current ones.
+        const context: TeamleadCorrection = task.inputsChanged ? restartOf(recorded) : recorded;
         return replace(session, {
           ...resetTask(task),
           correction: context,
@@ -618,6 +622,7 @@ export function projectCommand(
       if (isTeamleadError(task)) return task;
       if (task.reviewGate) return invalid("Only the assigned reviewer may submit this verdict.");
       if (task.acceptedResult) return invalid("Result already accepted.");
+      if (task.inputsChanged && action.review.verdict === "approved") return inputsChanged();
       const reviewer = action.review.reviewerDelegationId;
       if (reviewer !== undefined) {
         const source = session.tasks.find(
@@ -723,6 +728,23 @@ export function dependencyInputs(session: TeamleadSession, spec: TeamleadTaskSpe
   return results;
 }
 
+/**
+ * Whether an attempt was built on exactly the accepted results its task requires now, in order.
+ * An attempt without pinned results matches only a task without dependencies.
+ */
+export function inputsCurrent(
+  session: TeamleadSession,
+  spec: TeamleadTaskSpec,
+  attempt: TeamleadAttempt,
+) {
+  return Equal.equals(attempt.inputs?.results ?? [], dependencyInputs(session, spec));
+}
+
+/** A correction that starts again from current inputs keeps its findings and notes only. */
+export function restartOf(correction: TeamleadCorrection) {
+  return Struct.omit(correction, ["resultSha", "branch", "inputs"]);
+}
+
 export function eligibleTask(session: TeamleadSession) {
   const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
   return (spec: TeamleadStoredPlan["tasks"][number]) => {
@@ -737,10 +759,10 @@ export function eligibleTask(session: TeamleadSession) {
 }
 
 /**
- * Keeps derived input state true after every change. A result built on inputs that are no
- * longer the accepted results of exactly its dependencies loses its acceptance and landing
- * permission, which in turn invalidates its own dependents. A conflict hold lasts only while
- * the dependent would be prepared from the same inputs.
+ * Keeps derived input state true after every change. A result not built on exactly the
+ * accepted results its task requires now loses its approval, acceptance and landing permission,
+ * which in turn invalidates its own dependents. The reviewer's verdict stays as evidence. A
+ * conflict hold lasts only while the dependent would be prepared from the same inputs.
  */
 export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan) {
   const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
@@ -751,13 +773,36 @@ export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan)
     const tasks = before.tasks.map((task) => {
       const spec = specs.get(task.taskId);
       const inputs = spec && dependencyInputs(before, spec);
-      const pinned = task.currentAttempt?.inputs;
-      const stale = !!pinned && !Equal.equals(pinned.results, inputs);
+      const attempt = task.currentAttempt;
+      const stale = !!attempt && !!spec && !inputsCurrent(before, spec, attempt);
+      const gate = task.reviewGate;
+      const approved =
+        task.review?.verdict === "approved" ||
+        gate?.status === "waived" ||
+        (gate?.status === "settled" && gate.reviewer?.verdict?.verdict === "approved");
       let next = task;
       // Clearing an acceptance can make another task's inputs stale, so repeat until stable.
-      if (stale && (task.acceptedResult || task.landingCheck || task.landingAuthorization)) {
+      if (
+        stale &&
+        (approved || task.acceptedResult || task.landingCheck || task.landingAuthorization)
+      ) {
         changed = true;
-        next = { ...next, acceptedResult: null, landingCheck: null, landingAuthorization: null };
+        next = {
+          ...next,
+          acceptedResult: null,
+          landingCheck: null,
+          landingAuthorization: null,
+          ...(task.review?.verdict === "approved" && { review: null }),
+          ...(gate &&
+            (gate.status === "settled" || gate.status === "waived") &&
+            approved && {
+              reviewGate: {
+                ...reviewAssignment(gate),
+                status: "blocked" as const,
+                reasonCode: "prerequisites" as const,
+              },
+            }),
+        };
       }
       if (stale !== !!task.inputsChanged)
         next = stale ? { ...next, inputsChanged: true } : Struct.omit(next, ["inputsChanged"]);
@@ -815,7 +860,8 @@ export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
 }
 
 // A dependent starts from the commit prepared from exactly its accepted dependencies. A correction
-// whose inputs changed since its rejected attempt starts there too, instead of at the rejected commit.
+// continues from its rejected commit only while that commit's prerequisite results are still the
+// required ones. Otherwise it starts like a fresh attempt, keeping its findings and notes.
 function reservedInputs(
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
@@ -823,17 +869,20 @@ function reservedInputs(
   task: TeamleadTask,
   attempt: TeamleadAttempt,
 ) {
+  const required = dependencyInputs(session, spec);
+  if (!required) return false;
   const pinned = attempt.inputs;
-  const sameCorrection = Equal.equals(task.correction, attempt.correction);
-  if (!spec.dependsOn.length) return !pinned && attempt.baseSha === plan.baseSha && sameCorrection;
+  const pending = task.correction;
+  const correction = attempt.correction?.resultSha
+    ? Equal.equals(pending, attempt.correction) && Equal.equals(pending?.inputs ?? [], required)
+    : Equal.equals(attempt.correction, pending && restartOf(pending));
+  if (!required.length) return !pinned && attempt.baseSha === plan.baseSha && correction;
   return (
     !!pinned &&
     !!attempt.baseSha &&
     pinned.planBaseSha === plan.baseSha &&
-    Equal.equals(pinned.results, dependencyInputs(session, spec)) &&
-    (sameCorrection ||
-      (!!task.correction?.resultSha &&
-        Equal.equals(Struct.omit(task.correction, ["resultSha", "branch"]), attempt.correction)))
+    Equal.equals(pinned.results, required) &&
+    correction
   );
 }
 

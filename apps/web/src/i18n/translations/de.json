@@ -19014,6 +19014,7 @@
   "9c7925256c2a1faf": "Freigabe widerrufen",
   "dce5da85ae6bf08a": "Die Implementierung wurde geändert. Bestätige eine neue Prüfung.",
   "7af993be4f5334cf": "Die Arbeitskopie der Implementierung fehlt oder enthält lokale Änderungen.",
+  "25da78d32419d8db": "Das Ergebnis baut nicht auf den aktuellen akzeptierten Ergebnissen seiner Voraussetzungen auf.",
   "346a76588a978632": "Der freigegebene Plan erlaubt es dem Modell nicht, seine eigene Arbeit zu prüfen.",
   "5e07e83975b04ba1": "Der freigegebene Plan erfordert eine Prüfung durch einen anderen Anbieter.",
   "00cf5b0cbc39b81f": "Der erforderliche Anbieter oder das Modell für die Prüfung ist nicht verfügbar.",

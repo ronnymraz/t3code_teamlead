@@ -8,6 +8,7 @@ import {
   CommandId,
   EnvironmentId,
   NodeId,
+  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   TEAMLEAD_HISTORY_MAX_BYTES,
@@ -36,7 +37,7 @@ import * as Queue from "effect/Queue";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as TeamleadSync from "./TeamleadSync.ts";
-import { applyEdits, projectCommand } from "./TeamleadProjection.ts";
+import { applyEdits, projectCommand, settleInputs } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 
 const actor = { kind: "user", id: "owner" } as const;
@@ -1053,7 +1054,7 @@ it.effect(
       assert.isNull(stale.landingCheck);
       assert.isNull(stale.landingAuthorization);
       assert.isTrue(stale.inputsChanged);
-      assert.equal(stale.review?.verdict, "approved");
+      assert.isNull(stale.review);
       const refused = yield* Effect.flip(
         store.commitCommand(command(18, { _tag: "accept", result: built }), actor),
       );
@@ -1223,4 +1224,173 @@ it.effect.each(editCases)(
         );
       }
     }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "holds every started attempt to the prerequisites its task requires now, across dependency edits and corrections",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      const lead = { kind: "agent", id: scope.leadThreadId } as const;
+      const task = (taskId: string) =>
+        Effect.map(store.getSession(scope), (s) => s!.tasks.find((t) => t.taskId === taskId)!);
+      const review = (
+        revision: number,
+        reviewed: typeof result,
+        verdict: "approved" | "changes-requested",
+      ) =>
+        store.commitCommand(
+          command(revision, {
+            _tag: "review",
+            review: {
+              result: reviewed,
+              verdict,
+              ...(verdict !== "approved" && { summary: "Fix it." }),
+            },
+          }),
+          actor,
+        );
+      const dependsOn = (revision: number, taskId: string, ids: string[]) =>
+        store.commitCommand(
+          command(revision, {
+            _tag: "revise",
+            edits: [
+              {
+                _tag: "update",
+                taskId: TeamleadTaskId.make(taskId),
+                dependsOn: ids.map((id) => TeamleadTaskId.make(id)),
+              },
+            ],
+          }),
+          lead,
+        );
+      const finish = (revision: number, attempt: TeamleadAttempt, sha: string) =>
+        store.recordAttempt(scope, revision, {
+          ...attempt,
+          child: { ...child, threadId: ThreadId.make(`child-${attempt.attemptId}`) },
+          childRunId: RunId.make(`run-${attempt.attemptId}`),
+          status: "completed",
+          workState: "result_available",
+          actualBaseSha: attempt.baseSha!,
+          resultSha: sha,
+        });
+      const start = (taskId: string, attemptId: string, planVersion: number) => ({
+        ...queued,
+        planVersion,
+        taskId: TeamleadTaskId.make(taskId),
+        attemptId: TeamleadAttemptId.make(attemptId),
+        delegationId: NodeId.make(attemptId),
+      });
+      yield* store.reserveLaunch(scope, 2, queued);
+      yield* store.recordAttempt(scope, 3, done);
+      yield* review(4, result, "approved");
+      yield* store.commitCommand(command(5, { _tag: "accept", result }), actor);
+
+      // Adding the first dependency makes a result built without it stale.
+      const independent = start("third", "third-1", 1);
+      yield* store.reserveLaunch(scope, 6, independent);
+      yield* finish(7, independent, "3".repeat(40));
+      const thirdResult = {
+        ...ref,
+        taskId: independent.taskId,
+        attemptId: independent.attemptId,
+        resultSha: "3".repeat(40),
+      };
+      yield* review(8, thirdResult, "changes-requested");
+      yield* dependsOn(9, "third", ["first"]);
+      assert.isTrue((yield* task("third")).inputsChanged);
+      assert.deepInclude(yield* review(10, thirdResult, "approved").pipe(Effect.flip), {
+        code: "stale-result",
+      });
+      yield* store.commitCommand(
+        command(10, {
+          _tag: "retry",
+          attempt: { planVersion: 1, taskId: independent.taskId, attemptId: independent.attemptId },
+        }),
+        lead,
+      );
+      const restarted = (yield* task("third")).correction;
+      assert.equal(restarted?.findings, "Fix it.");
+      assert.notProperty(restarted, "resultSha");
+      assert.notProperty(restarted, "branch");
+
+      // A correction recorded while its prerequisites were current cannot continue from the
+      // rejected commit once its dependencies are removed.
+      const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
+      const dependent = { ...start("second", "second-1", 2), baseSha: "c".repeat(40), inputs };
+      yield* store.reserveLaunch(scope, 11, dependent);
+      yield* finish(12, dependent, "4".repeat(40));
+      const secondResult = {
+        planVersion: 2,
+        taskId: dependent.taskId,
+        attemptId: dependent.attemptId,
+        resultSha: "4".repeat(40),
+      };
+      yield* review(13, secondResult, "changes-requested");
+      yield* store.commitCommand(
+        command(14, {
+          _tag: "retry",
+          attempt: { planVersion: 2, taskId: dependent.taskId, attemptId: dependent.attemptId },
+        }),
+        lead,
+      );
+      const continued = (yield* task("second")).correction!;
+      assert.deepInclude(continued, { resultSha: "4".repeat(40), inputs: [result] });
+      yield* dependsOn(15, "second", []);
+      const retried = start("second", "second-2", 3);
+      const refused = yield* store
+        .reserveLaunch(scope, 16, { ...retried, correction: continued })
+        .pipe(Effect.flip);
+      assert.include(refused.message, "does not match the approved task");
+      const { resultSha: _sha, inputs: _inputs, ...fresh } = continued;
+      yield* store.reserveLaunch(scope, 16, { ...retried, correction: fresh });
+      assert.deepEqual((yield* task("second")).currentAttempt?.correction, fresh);
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect("withdraws a settled approval once the result's prerequisites change", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const policy = {
+      providerInstanceId: ProviderInstanceId.make("claude"),
+      model: "model",
+      autoAccept: true,
+    };
+    const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
+    const built = {
+      ...ref,
+      taskId: TeamleadTaskId.make("second"),
+      attemptId: TeamleadAttemptId.make("next"),
+      resultSha: "f".repeat(40),
+    };
+    const reviewer = {
+      ...done,
+      taskId: built.taskId,
+      attemptId: TeamleadAttemptId.make("review"),
+      verdict: { verdict: "approved", resultSha: built.resultSha, summary: "Good." },
+    };
+    const session = (yield* store.getSession(scope))!;
+    const second: (typeof session.tasks)[number] = {
+      ...session.tasks[1]!,
+      currentAttempt: { ...done, ...built, inputs, baseSha: "c".repeat(40) },
+      review: { result: built, verdict: "approved" },
+      reviewGate: {
+        policy,
+        status: "settled",
+        independence: "cross-provider",
+        reviewer: reviewer as TeamleadAttempt,
+      },
+      acceptedResult: built,
+    };
+    const settled = settleInputs(
+      { ...session, tasks: [session.tasks[0]!, second, session.tasks[2]!] },
+      plan,
+    );
+    const task = settled.tasks[1]!;
+    assert.isTrue(task.inputsChanged);
+    assert.isNull(task.acceptedResult);
+    assert.isNull(task.review);
+    assert.deepInclude(task.reviewGate, { status: "blocked", reasonCode: "prerequisites" });
+    assert.equal(task.reviewGate?.reviewer?.verdict?.summary, "Good.");
+  }).pipe(Effect.provide(memory)),
 );

@@ -521,6 +521,7 @@ function ReviewReason({ gate }: { gate: TeamleadReviewGate }) {
   const reasons = {
     "result-changed": gt`The implementation changed. Confirm a new review.`,
     "unverified-result": gt`The implementation checkout is missing or not clean.`,
+    prerequisites: gt`The result is not built on the current accepted results of its prerequisites.`,
     provider:
       gate.independence === "same-model"
         ? gt`The approved plan does not allow the same model to review its own work.`
@@ -766,10 +767,12 @@ function Review({ row }: { row: Task }) {
               action={{ _tag: "review", review: { ...details, verdict: "changes-requested" } }}
               onSuccess={() => setSummary("")}
             >{gt`Request changes`}</Command>
-            <Command
-              action={{ _tag: "review", review: { ...details, verdict: "approved" } }}
-              onSuccess={() => setSummary("")}
-            >{gt`Approve review`}</Command>
+            {!row.task.inputsChanged && (
+              <Command
+                action={{ _tag: "review", review: { ...details, verdict: "approved" } }}
+                onSuccess={() => setSummary("")}
+              >{gt`Approve review`}</Command>
+            )}
             {review?.verdict === "approved" && !row.task.inputsChanged && (
               <Command
                 primary

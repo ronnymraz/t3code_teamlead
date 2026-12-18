@@ -684,7 +684,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
         baseSha: left.resultSha,
         inputs: { results: [ref("left", "e")], planBaseSha: baseSha, digest: "f".repeat(64) },
       },
-      review: { result: docs, verdict: "approved" },
+      review: null,
       acceptedResult: null,
       landingCheck: null,
       landingAuthorization: null,
@@ -755,6 +755,8 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
     .toBeVisible();
   await expect.element(screen.getByText(`left · ${"e".repeat(40)}`)).toBeVisible();
   await expect.element(button("Accept result")).not.toBeInTheDocument();
+  await expect.element(button("Approve review")).not.toBeInTheDocument();
+  await expect.element(button("Request changes")).toBeVisible();
   await screen.getByText("History", { exact: true }).click();
   await expect.element(screen.getByText("web · Prerequisites conflict")).toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);

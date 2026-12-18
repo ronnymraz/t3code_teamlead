@@ -242,17 +242,6 @@ export const TeamleadAttemptRef = Schema.Struct({
 });
 export type TeamleadAttemptRef = typeof TeamleadAttemptRef.Type;
 
-const notes = Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(4096)));
-export const TeamleadCorrection = Schema.Struct({
-  from: TeamleadAttemptRef,
-  resultSha: Schema.optionalKey(TeamleadSha),
-  branch: Schema.optionalKey(GitRefName),
-  findings: Schema.optionalKey(Text),
-  notes,
-  by: Schema.Literals(["lead", "user"]),
-});
-export type TeamleadCorrection = typeof TeamleadCorrection.Type;
-
 export const TeamleadResultRef = Schema.Struct({
   ...TeamleadAttemptRef.fields,
   resultSha: TeamleadSha,
@@ -263,6 +252,20 @@ const inputResults = Schema.Array(TeamleadResultRef).check(
   Schema.isMinLength(1),
   Schema.isMaxLength(maxTasks),
 );
+
+const notes = Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(4096)));
+// resultSha and branch continue the rejected commit. inputs are the prerequisite results that
+// commit was built on; it is continued only while they are still the task's required results.
+export const TeamleadCorrection = Schema.Struct({
+  from: TeamleadAttemptRef,
+  resultSha: Schema.optionalKey(TeamleadSha),
+  branch: Schema.optionalKey(GitRefName),
+  inputs: Schema.optionalKey(inputResults),
+  findings: Schema.optionalKey(Text),
+  notes,
+  by: Schema.Literals(["lead", "user"]),
+});
+export type TeamleadCorrection = typeof TeamleadCorrection.Type;
 
 // A dependent's accepted prerequisite results, in dependsOn order. The attempt's baseSha is the
 // candidate commit built from them on planBaseSha. The digest also binds the local repository.
@@ -352,6 +355,7 @@ export type TeamleadReviewTarget = typeof TeamleadReviewTarget.Type;
 
 const ReviewBlockReason = Schema.Literals([
   "result-changed",
+  "prerequisites",
   "unverified-result",
   "provider",
   "lead-unavailable",

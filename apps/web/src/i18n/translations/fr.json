@@ -19052,6 +19052,7 @@
   "9c7925256c2a1faf": "Révoquer l’autorisation",
   "dce5da85ae6bf08a": "L’implémentation a changé. Confirmez un nouvel examen.",
   "7af993be4f5334cf": "La copie de travail de l’implémentation est absente ou contient des modifications locales.",
+  "25da78d32419d8db": "Le résultat ne repose pas sur les résultats acceptés actuels de ses prérequis.",
   "346a76588a978632": "Le plan approuvé ne permet pas au même modèle de relire son propre travail.",
   "5e07e83975b04ba1": "Le plan approuvé exige une relecture par un modèle d’un autre fournisseur.",
   "00cf5b0cbc39b81f": "Le fournisseur ou le modèle requis pour l’examen est indisponible.",

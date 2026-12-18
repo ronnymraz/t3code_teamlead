@@ -20421,6 +20421,7 @@
   "9c7925256c2a1faf": "Cofnij zgodę",
   "dce5da85ae6bf08a": "Implementacja się zmieniła. Potwierdź ponowną weryfikację.",
   "7af993be4f5334cf": "Brakuje kopii roboczej implementacji lub zawiera ona lokalne zmiany.",
+  "25da78d32419d8db": "Wynik nie opiera się na bieżących zaakceptowanych wynikach jego wymagań wstępnych.",
   "346a76588a978632": "Zatwierdzony plan nie pozwala modelowi weryfikować własnej pracy.",
   "5e07e83975b04ba1": "Zatwierdzony plan wymaga weryfikacji przez model innego dostawcy.",
   "00cf5b0cbc39b81f": "Wymagany dostawca lub model recenzenta jest niedostępny.",

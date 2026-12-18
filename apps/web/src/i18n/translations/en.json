@@ -18735,6 +18735,7 @@
   "9c7925256c2a1faf": "Revoke authorization",
   "dce5da85ae6bf08a": "The implementation changed. Confirm a new review.",
   "7af993be4f5334cf": "The implementation checkout is missing or not clean.",
+  "25da78d32419d8db": "The result is not built on the current accepted results of its prerequisites.",
   "346a76588a978632": "The approved plan does not allow the same model to review its own work.",
   "5e07e83975b04ba1": "The approved plan requires a reviewer from a different provider.",
   "00cf5b0cbc39b81f": "The required reviewer provider or model is unavailable.",

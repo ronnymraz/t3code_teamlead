@@ -759,10 +759,10 @@ function retryBrief(
   const lines = [brief, ""];
   const previous = predecessors[0];
   const moved = !!previous && !Equal.equals(previous.inputs?.results, inputs?.results);
-  // A rejected dependent restarts from its prerequisites when they changed or its commit lost them.
+  // A rejected result restarts when its prerequisites changed or its commit lost them.
   if (!resultSha && (moved || findings)) {
     lines.push(
-      `Retry of attempt ${from.attemptId}. ${moved ? "Its prerequisite results changed" : "Its result lost its prerequisite results"}, so your worktree starts from the current prerequisites, not from its work. Redo the task${findings ? " and fix every finding" : ""}.`,
+      `Retry of attempt ${from.attemptId}. ${moved ? "Its prerequisites changed" : "Its result lost its prerequisite results"}, so your worktree starts from ${inputs ? "the current prerequisites" : "the plan base"}, not from its work. Redo the task${findings ? " and fix every finding" : ""}.`,
     );
     if (findings) lines.push("Findings", findings);
   } else if (resultSha) {
