@@ -4008,18 +4008,14 @@ it.live.each(["started without a provider turn", "refused before the prompt"] as
   },
 );
 
-// Two results land while the lead's queue is held, so one wake carries both decisions.
+// Two results land before one reconciliation while the lead's first turn runs, so one wake
+// carries both decisions.
 const sharedWake = Effect.fn("Story.sharedWake")(function* (
   leadTurns: Ref.Ref<readonly CapturedTurn[]>,
   takeOverA = false,
 ) {
   const story = yield* leadWakeStory(leadTurns, ["a", "b"]);
   const { team } = story;
-  // With the setting off, the restart cuts the lead's first turn and holds its queue.
-  const restarted = yield* story.restart;
-  const a = yield* story.settle(restarted, "a");
-  const b = yield* story.settle(restarted, "b");
-  assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
   const current = (yield* team.task("a")).currentAttempt!;
   const attempt = {
     taskId: current.taskId,
@@ -4029,7 +4025,7 @@ const sharedWake = Effect.fn("Story.sharedWake")(function* (
   let takeover = takeOverA
     ? team.command(story.execution, { _tag: "takeControl", attempt }, story.human)
     : Effect.void;
-  // The person takes control of a after the pass claimed both and before it dispatches.
+  // The person takes control of a after the pass chose the wake and before it is dispatched.
   const sender = takeOverA
     ? yield* story.execute({
         wake: (scope, plan, wake) => {
@@ -4038,11 +4034,9 @@ const sharedWake = Effect.fn("Story.sharedWake")(function* (
           return first.pipe(Effect.orDie, Effect.andThen(story.workers.wake(scope, plan, wake)));
         },
       })
-    : restarted;
-  yield* story.personSays("Check the tests first");
-  yield* story.effects.drain();
-  // The person's turn started, so the lead is no longer parked. This pass claims both.
-  yield* sender.recover;
+    : story.execution;
+  const a = yield* story.settle({ ...sender, recover: Effect.void }, "a");
+  const b = yield* story.settle(sender, "b");
   return {
     story,
     attempt,
@@ -4056,7 +4050,7 @@ it.live("keeps a rebuilt wake behind the lead's held queue", () => {
   return Effect.gen(function* () {
     const { story, a, b } = yield* sharedWake(leadTurns);
     const { team } = story;
-    // The restart cuts the person's turn and holds the wake that carries both reviews.
+    // With the setting off, the restart cuts the lead's turn and holds the wake for both.
     const restarted = yield* story.restart;
     yield* team.command(
       restarted,
@@ -4064,11 +4058,11 @@ it.live("keeps a rebuilt wake behind the lead's held queue", () => {
       story.human,
     );
     yield* story.quiet;
-    assert.deepEqual(yield* story.sent, ["Plan stacked work", "Check the tests first"]);
+    assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
     yield* story.releaseQueue;
     yield* restarted.observe(team.threadId) ?? Effect.void;
     yield* story.quiet;
-    // Released, the cut turns run again and only the decision still owed reaches the lead.
+    // Released, the cut turn runs again and only the decision still owed reaches the lead.
     assert.deepEqual(
       (yield* story.sent).filter((text) => text.startsWith("- ")),
       [b.decision],
