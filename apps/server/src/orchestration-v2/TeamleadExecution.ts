@@ -213,6 +213,14 @@ const wakeHeader = "TeamLead needs your decision. Check teamlead_status, then ac
 const wakeText = (decisions: readonly TeamleadLeadDecision[]) =>
   [wakeHeader, ...decisions.map((decision) => `- ${wakeLine(decision)}`)].join("\n");
 
+type QueueMessage = Pick<
+  OrchestrationV2ConversationMessage,
+  "createdBy" | "creationSource" | "notification" | "delegatedCompletion" | "scheduledTaskId"
+>;
+
+export const sentByPerson = (message: QueueMessage | undefined) =>
+  message?.createdBy === "user" && message.scheduledTaskId === undefined;
+
 /** Commands of the run updates that put a TeamLead turn start back so the queue moves on. */
 export const personFirstPutBack = "command:teamlead-person-first:";
 
@@ -235,19 +243,19 @@ export type WakeAtStart =
   | { readonly _tag: "start"; readonly keys: readonly string[]; readonly text: string };
 
 /**
- * What a lead's wake does at turn start, from what the lead owes at that moment. Nothing owed: it
- * is retired. Plan mode: it waits. The lead's last run was cut, failed or stopped by a person and
- * nothing released this wake since: it is held, as work queued at that cut is, until Resume or a
- * person's message. Otherwise it names exactly what is owed.
+ * What a lead's wake does at turn start, from what the lead owes then: retired when nothing is
+ * owed, waiting in plan mode, held after a Stop until a person's message, held after a cut or
+ * failed run until a release, as work queued at that cut is, and otherwise naming what is owed.
  */
 export function teamleadWakeAtStart(input: {
   readonly owed: readonly TeamleadLeadDecision[];
   readonly planMode: boolean;
+  /** A person stopped the lead, and no person's message reached it since. */
+  readonly stopped: boolean;
   /** Resume or a person's message released this wake from a held queue. */
   readonly released: boolean;
   readonly previous: {
     readonly status: OrchestrationV2Run["status"];
-    readonly stopped: boolean;
     /** A restart cancelled the run and queued its continuation. */
     readonly continued: boolean;
   } | null;
@@ -256,12 +264,12 @@ export function teamleadWakeAtStart(input: {
   if (input.planMode) return { _tag: "wait" };
   const { previous } = input;
   if (
-    !input.released &&
-    previous !== null &&
-    (previous.stopped ||
-      previous.status === "interrupted" ||
-      previous.status === "failed" ||
-      (previous.status === "cancelled" && !previous.continued))
+    input.stopped ||
+    (!input.released &&
+      previous !== null &&
+      (previous.status === "interrupted" ||
+        previous.status === "failed" ||
+        (previous.status === "cancelled" && !previous.continued)))
   )
     return { _tag: "hold" };
   return { _tag: "start", keys: input.owed.map((d) => d.key), text: wakeText(input.owed) };

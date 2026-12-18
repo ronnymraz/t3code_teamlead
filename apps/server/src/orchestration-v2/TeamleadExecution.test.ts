@@ -78,6 +78,7 @@ const recordingLead = () => {
         const decision = Execution.teamleadWakeAtStart({
           owed: yield* store.owedDecisions(owner),
           planMode: false,
+          stopped: false,
           released: false,
           previous: null,
         });

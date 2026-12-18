@@ -1184,6 +1184,7 @@ it.live.each([
           const next = teamleadWakeAtStart({
             owed: yield* store.owedDecisions(owner),
             planMode: false,
+            stopped: false,
             released: true,
             previous: null,
           });
@@ -4239,6 +4240,8 @@ describe("lead wakes, counted at the lead's provider", () => {
       const a = yield* story.finish("a");
       yield* story.stop;
       yield* story.restart;
+      // The lead cannot act after a Stop until a person messages it, so Resume does not send it.
+      yield* story.releaseQueue;
       assert.deepEqual(yield* story.sent, [plan]);
       yield* story.personSays("Check the tests first");
       yield* story.endTurn;
@@ -4258,6 +4261,7 @@ describe("lead wakes, counted at the lead's provider", () => {
       assert.equal(status, "interrupted");
       const retry = `- a: attempt ${attemptId} interrupted. Retry with notes, or revise.`;
       yield* story.restart;
+      yield* story.releaseQueue;
       assert.deepEqual(yield* story.sent, [plan]);
       yield* story.personSays("Check the tests first");
       yield* story.endTurn;

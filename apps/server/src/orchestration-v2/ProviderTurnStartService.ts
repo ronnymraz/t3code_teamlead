@@ -2,6 +2,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   isLeadWake,
   personFirstPutBack,
+  sentByPerson,
   teamleadControlTarget,
   teamleadWakeAtStart,
 } from "./TeamleadExecution.ts";
@@ -115,6 +116,7 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
+  cancelledBeforeStart,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   stoppedRunIdsOnProviderThread,
@@ -1187,16 +1189,39 @@ export const layer: Layer.Layer<
         const scope = yield* teamleadStore.leadScope(leadThreadId);
         const owed = scope === null ? [] : yield* teamleadStore.owedDecisions(scope);
         const thread = yield* projectionStore.getThreadShell(leadThreadId);
-        const previous = latestExecutedRun(
-          projection.runs.filter((candidate) => candidate.id !== runId),
-        );
+        const others = projection.runs.filter((candidate) => candidate.id !== runId);
+        const previous = latestExecutedRun(others);
         const { turnItems } =
           previous === null
             ? { turnItems: [] }
             : yield* projectionStore.getThreadRecords(leadThreadId, ["turnItems"], {
                 turnItemRunIds: [previous.id],
-                turnItemTypes: ["system_notice", "run_interrupt_request"],
+                turnItemTypes: ["system_notice"],
               });
+        // As admission does: a Stop holds until a person's message was sent after every Stop.
+        const { turnItems: stops } = yield* projectionStore.getThreadRecords(
+          leadThreadId,
+          ["turnItems"],
+          { turnItemTypes: ["run_interrupt_request"] },
+        );
+        const stoppedAt = stops.flatMap((item) =>
+          item.type === "run_interrupt_request" && item.status !== "cancelled"
+            ? [item.startedAt ?? item.updatedAt]
+            : [],
+        );
+        const since = others.filter(
+          (candidate) =>
+            !cancelledBeforeStart(candidate) &&
+            stoppedAt.every((at) => !DateTime.isLessThan(candidate.requestedAt, at)),
+        );
+        const messagedSince =
+          since.length > 0 &&
+          [
+            ...(yield* projectionStore.getMessagesById(
+              leadThreadId,
+              since.map((candidate) => candidate.userMessageId),
+            )).values(),
+          ].some(sentByPerson);
         const recovery =
           previous === null
             ? undefined
@@ -1209,16 +1234,13 @@ export const layer: Layer.Layer<
           decision: teamleadWakeAtStart({
             owed,
             planMode: thread?.interactionMode === "plan",
+            stopped: stoppedAt.length > 0 && !messagedSince,
             released: run.queueHeld === false,
             previous:
               previous === null
                 ? null
                 : {
                     status: previous.status,
-                    stopped: turnItems.some(
-                      (item) =>
-                        item.type === "run_interrupt_request" && item.status !== "cancelled",
-                    ),
                     continued: turnItems.some((item) => item.id === recovery),
                   },
           }),
