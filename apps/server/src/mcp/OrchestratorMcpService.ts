@@ -133,6 +133,7 @@ import type {
   ProjectionRecordFilter,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
+  cancelledBeforeStart,
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
   delegatedTaskRuns,
@@ -3299,7 +3300,8 @@ const make = Effect.gen(function* () {
       resultSha &&
       lastRun &&
       lastRun.status === "completed" &&
-      controls.runs.every((r) => r.ordinal <= lastRun.ordinal) &&
+      // Work a restart queued and newer work then retired never ran, so it changed nothing.
+      controls.runs.every((r) => r.ordinal <= lastRun.ordinal || cancelledBeforeStart(r)) &&
       lastRun.providerInstanceId === attempt.providerInstanceId &&
       lastRun.modelSelection.instanceId === attempt.providerInstanceId &&
       resultProvider?.providerInstanceId === attempt.providerInstanceId &&
