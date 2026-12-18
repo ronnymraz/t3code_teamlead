@@ -16,10 +16,19 @@ export default Effect.gen(function* () {
   // The session revision when a wake attempt's running write committed. A later resend lists the
   // lead's actions after it; rows recorded before this migration start no list.
   yield* sql`ALTER TABLE teamlead_wakes ADD COLUMN revision INTEGER`;
-  // A worker's completion that reached the lead before TeamLead sent its own wakes told the lead
-  // about the result it had then, and only that result: a later commit is still sent. The keys are
-  // those `teamleadProgress` gives a review, retry or limit of that attempt.
-  yield* sql`INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
+  // A completion sent to the lead before TeamLead wakes names no commit. It counts as telling the
+  // lead of the current result only if the attempt's history records that commit and no other (none
+  // for a failure), so a commit refreshed in since is still sent. The keys are those
+  // `teamleadProgress` gives a review, retry or limit of the attempt.
+  yield* sql`WITH results AS (
+      SELECT environment_id, lead_id,
+        json_extract(entry_json, '$.change.attempt.attemptId') AS attempt_id,
+        json_extract(entry_json, '$.change.attempt.resultSha') AS result_sha
+      FROM teamlead_history
+      WHERE json_extract(entry_json, '$.change._tag') = 'attempt'
+        AND json_extract(entry_json, '$.change.attempt.resultSha') IS NOT NULL
+    )
+    INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
     SELECT a.environment_id, a.lead_id,
       a.task_id || ':' || known.kind || ':' || a.plan_version || ':' || a.attempt_id
         || CASE WHEN known.kind = 'review'
@@ -36,5 +45,12 @@ export default Effect.gen(function* () {
     ) known ON known.status = json_extract(a.attempt_json, '$.status')
     WHERE a.is_current = 1
       AND s.completion_delivery_state IN ('claimed', 'delivered', 'acknowledged')
-      AND (known.kind <> 'review' OR json_extract(a.attempt_json, '$.resultSha') IS NOT NULL)`;
+      AND (known.kind <> 'review' OR EXISTS (SELECT 1 FROM results r
+        WHERE r.environment_id = a.environment_id AND r.lead_id = a.lead_id
+          AND r.attempt_id = a.attempt_id
+          AND r.result_sha = json_extract(a.attempt_json, '$.resultSha')))
+      AND NOT EXISTS (SELECT 1 FROM results r
+        WHERE r.environment_id = a.environment_id AND r.lead_id = a.lead_id
+          AND r.attempt_id = a.attempt_id
+          AND r.result_sha IS NOT json_extract(a.attempt_json, '$.resultSha'))`;
 });

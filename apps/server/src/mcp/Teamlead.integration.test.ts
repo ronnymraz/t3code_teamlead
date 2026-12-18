@@ -4991,6 +4991,46 @@ describe("lead wakes, counted at the lead's provider", () => {
     }),
   );
 
+  // The database as a server before TeamLead wakes left it, with a's completion sent to the lead.
+  const upgradedFromBeforeWakes = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
+      yield* story.restartWith(
+        Effect.gen(function* () {
+          yield* sql`DROP TABLE teamlead_wakes`;
+          yield* sql`DROP TABLE IF EXISTS teamlead_receipts`;
+          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
+          yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
+          yield* sql`UPDATE orchestration_v2_projection_subagents
+            SET completion_delivery_state = 'delivered',
+              payload_json = json_set(payload_json, '$.completionDelivery',
+                json_object('state', 'delivered', 'observedByRunId', NULL))
+            WHERE subagent_id = ${delegationId}`;
+          assert.deepEqual((yield* runMigrations())[0], [154, "TeamleadWakes"]);
+        }),
+      );
+    });
+  // The worker commits again; a person's approval of the older commit finds the newer one.
+  const committedAgain = Effect.fn("Story.committedAgain")(function* (
+    story: Effect.Success<ReturnType<typeof wakeStory>>,
+    a: TeamleadResultRef,
+  ) {
+    const cwd = yield* story.team.worktree("a");
+    yield* story.team.write("new.txt", "new result\n")(cwd);
+    const newer = { ...a, resultSha: yield* story.team.head(cwd) };
+    const stale = yield* Effect.flip(
+      story.team.command(
+        story.server().execution,
+        { _tag: "review", review: { result: a, verdict: "approved" } },
+        story.human,
+      ),
+    );
+    assert.isTrue(isTeamleadError(stale) && stale.code === "stale-result");
+    yield* story.quiet;
+    return newer;
+  });
+
   // t69-1: an upgrade from before TeamLead wakes knew one result of a's attempt, and only that one.
   wakeRow(
     "sends a review of a later commit after an upgrade that knew an earlier one",
@@ -4999,38 +5039,29 @@ describe("lead wakes, counted at the lead's provider", () => {
         const a = yield* story.finish("a");
         yield* story.endTurn;
         assert.deepEqual(yield* story.sent, [plan]);
-        const sql = yield* SqlClient.SqlClient;
-        const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
-        // The database as a server before TeamLead wakes left it: a's completion reached the lead.
-        yield* story.restartWith(
-          Effect.gen(function* () {
-            yield* sql`DROP TABLE teamlead_wakes`;
-            yield* sql`DROP TABLE IF EXISTS teamlead_receipts`;
-            yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
-            yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
-            yield* sql`UPDATE orchestration_v2_projection_subagents
-              SET completion_delivery_state = 'delivered',
-                payload_json = json_set(payload_json, '$.completionDelivery',
-                  json_object('state', 'delivered', 'observedByRunId', NULL))
-              WHERE subagent_id = ${delegationId}`;
-            assert.deepEqual((yield* runMigrations())[0], [154, "TeamleadWakes"]);
-          }),
-        );
+        yield* upgradedFromBeforeWakes(story);
         yield* story.releaseQueue;
         assert.deepEqual(yield* story.sent, [plan]);
-        // The worker commits again; a person's approval of the older commit finds the newer one.
-        const cwd = yield* story.team.worktree("a");
-        yield* story.team.write("new.txt", "new result\n")(cwd);
-        const newer = { ...a, resultSha: yield* story.team.head(cwd) };
-        const stale = yield* Effect.flip(
-          story.team.command(
-            story.server().execution,
-            { _tag: "review", review: { result: a, verdict: "approved" } },
-            story.human,
-          ),
-        );
-        assert.isTrue(isTeamleadError(stale) && stale.code === "stale-result");
-        yield* story.quiet;
+        const newer = yield* committedAgain(story, a);
+        yield* story.restart;
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
+      }),
+    { stopsBeforeWake: true },
+  );
+
+  // t72-1: the commit changed before the upgrade, so the completion the lead was sent named another.
+  wakeRow(
+    "sends a review of a commit made before an upgrade whose lead was sent an earlier one",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        yield* story.endTurn;
+        const newer = yield* committedAgain(story, a);
+        assert.deepEqual(yield* story.sent, [plan]);
+        yield* upgradedFromBeforeWakes(story);
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
         yield* story.restart;
         yield* story.releaseQueue;
         assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
