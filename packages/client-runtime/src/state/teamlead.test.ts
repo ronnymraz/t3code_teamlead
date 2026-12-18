@@ -790,6 +790,11 @@ describe("Teamlead attention", () => {
       ["lead", "review"],
     ]);
     const released = { ...wake, queueHeld: false } as const;
+    // Resume lets the queue go, but the Stop still holds the wake until a person's message.
+    expect(shown({}, { turnItems: [stop], runs: [released] })).toEqual([
+      "stopped",
+      ["lead", "review"],
+    ]);
     expect(shown({}, { runs: [released], interactionMode: "plan" })).toEqual([
       "plan",
       ["lead", "review"],

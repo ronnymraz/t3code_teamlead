@@ -427,8 +427,11 @@ export function teamleadThreadHold(lead: TeamleadLeadThread): TeamleadLeadHold |
   const wakes = lead.runs.filter(
     (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
   );
-  if (wakes.some((run) => run.queueHeld === true)) return stopHolds(lead) ? "stopped" : "held";
-  return wakes.length > 0 && lead.interactionMode === "plan" ? "plan" : undefined;
+  if (!wakes.length) return undefined;
+  // A Stop holds a queued wake until a person's message, also one Resume let go.
+  if (stopHolds(lead)) return "stopped";
+  if (wakes.some((run) => run.queueHeld === true)) return "held";
+  return lead.interactionMode === "plan" ? "plan" : undefined;
 }
 
 // As at turn start: a Stop holds until a person's message is sent after the last Stop.
