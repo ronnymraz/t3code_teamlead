@@ -426,13 +426,13 @@ export const TeamleadLandingCheck = Schema.Struct({
   reason: Schema.optionalKey(Text),
   checkedAt: IsoDateTime,
   /**
-   * TeamLead's own local landing of the target: claimed with the destination's new tip before Git
-   * is written, then landed, or incomplete when Git changed something the landing did not finish.
+   * TeamLead's landing of the target: claimed before the destination is written, with the commit
+   * it lands (the new local tip, or the pushed or reviewed head), then landed.
    */
   landing: Schema.optionalKey(
     Schema.Struct({
       sha: TeamleadSha,
-      state: Schema.Literals(["claimed", "landed", "incomplete"]),
+      state: Schema.Literals(["claimed", "landed"]),
     }),
   ),
 });

@@ -60,11 +60,8 @@ function taskView(task: TeamleadTask) {
   const accepted = !!(result && task.acceptedResult && sameResult(result, task.acceptedResult));
   function signoffStatus() {
     if (!check) return authorization ? "stale" : null;
-    // TeamLead's own landing: claimed, done, or left for the user to finish.
-    if (check.landing)
-      return ({ claimed: "landing", landed: "landed", incomplete: "incomplete" } as const)[
-        check.landing.state
-      ];
+    // TeamLead's own landing: claimed while its write runs, then done.
+    if (check.landing) return check.landing.state === "claimed" ? "landing" : "landed";
     if (!result || !sameResult(result, check.target.result) || check.status === "stale")
       return "stale";
     if (check.status === "blocked" || !settled || !accepted) return "blocked";
@@ -109,7 +106,7 @@ type Attention =
     }
   | { kind: "conflict"; taskId: TeamleadTaskId; conflict: TeamleadInputConflict }
   | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
-  | { kind: "stale" | "blocked" | "requested" | "incomplete"; target: TeamleadLandingTarget };
+  | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget };
 
 export type TeamleadAttention = Attention &
   Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };

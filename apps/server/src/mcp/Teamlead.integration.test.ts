@@ -5669,6 +5669,7 @@ it.live.each(["approval", "landing"] as const)(
         yield* team.accept(execution, b);
         yield* team.command(execution, { _tag: "checkLanding", target }, human);
         yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+        yield* team.git(root, "switch", "-c", "work");
       }
       // Git status shows a's checkout clean at its accepted commit.
       const aCwd = yield* team.worktree("a");
@@ -5685,19 +5686,20 @@ it.live.each(["approval", "landing"] as const)(
       }
       const landed = yield* landByLead(team, target);
       assert.isTrue(landed.isError, JSON.stringify(landed));
-      assert.equal(yield* team.head(root), tip);
+      assert.equal((yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim(), tip);
       assert.isNull((yield* team.task("b")).landingAuthorization);
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-// t60.5: TeamLead lands a local merge or cherry-pick itself, from the authorized tip to the exact
-// result, and changes nothing when the destination or its checkout does not allow it.
+// t60.5, t70.1-2: TeamLead lands a local merge or cherry-pick itself, from the authorized tip to the
+// exact result, onto a branch no worktree holds. It refuses a branch a worktree has checked out or
+// is rebasing, and changes nothing then.
 it.live.each([
-  ["cherry-pick", "moves main and its checkout"],
-  ["merge", "moves main and its checkout"],
+  ["cherry-pick", "moves main"],
+  ["merge", "moves main"],
   ["cherry-pick", "refuses a main that moved"],
-  ["merge", "refuses to overwrite a file"],
-  ["cherry-pick", "refuses uncommitted tracked changes"],
+  ["merge", "refuses a main a worktree has checked out"],
+  ["merge", "refuses a main a worktree is rebasing"],
 ] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -5714,37 +5716,46 @@ it.live.each([
     const target = { ...landingTarget(team, a), operation, destinationTipSha: tip } as const;
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-    if (situation === "refuses a main that moved") yield* team.write("later.txt", "later\n")(root);
-    if (situation === "refuses to overwrite a file")
-      yield* fs.writeFileString(`${root}/a.txt`, "my own work\n");
-    if (situation === "refuses uncommitted tracked changes")
-      yield* fs.writeFileString(`${root}/shared.txt`, "my own work\n");
-    const before = yield* team.head(root);
+    // An unfinished rebase of main leaves HEAD detached, as it stops at its failing exec step.
+    if (situation === "refuses a main a worktree is rebasing")
+      yield* team.git(root, "rebase", "--exec", "false", "HEAD~1");
+    // The user works on another branch there, so no worktree has main checked out.
+    else if (situation !== "refuses a main a worktree has checked out")
+      yield* team.git(root, "switch", "-c", "work");
+    if (situation === "refuses a main that moved") {
+      yield* team.write("later.txt", "later\n")(root);
+      yield* team.git(root, "branch", "-f", "main", "HEAD");
+    }
+    const branches = () =>
+      team
+        .git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+        .pipe(Effect.map((r) => r.stdout));
+    const before = yield* branches();
     const landed = yield* landByLead(team, target);
-    if (situation !== "moves main and its checkout") {
-      assert.isTrue(landed.isError, JSON.stringify(landed));
-      assert.include(
-        JSON.stringify(landed),
-        situation === "refuses a main that moved"
-          ? "Destination tip changed"
-          : situation === "refuses to overwrite a file"
-            ? "would overwrite"
-            : "uncommitted changes to tracked files",
-      );
-      // Nothing changed: main, the checkout's files and the user's work stay as they were.
-      assert.equal(yield* team.head(root), before);
+    const text = JSON.stringify(landed);
+    if (situation !== "moves main") {
+      assert.isTrue(landed.isError, text);
+      // main and every other branch stay where they were.
+      assert.equal(yield* branches(), before);
       if (situation === "refuses a main that moved") {
+        assert.include(text, "Destination tip changed");
         assert.isNull((yield* team.task("a")).landingAuthorization);
         return;
       }
-      const mine = situation === "refuses to overwrite a file" ? "a.txt" : "shared.txt";
-      assert.equal(yield* team.read(root, mine), "my own work\n");
+      assert.include(
+        text,
+        situation === "refuses a main a worktree has checked out"
+          ? `main is checked out in the worktree at ${root}. Check out another branch there and land again`
+          : `main is being rebased in the worktree at ${root}. Finish or abort the rebase there and land again`,
+      );
+      assert.include(text, "or land the result by push or pull request.");
+      assert.isFalse(yield* fs.exists(`${root}/a.txt`));
       assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
       return;
     }
-    assert.isNotTrue(landed.isError, JSON.stringify(landed));
-    const main = yield* team.head(root);
-    assert.include(JSON.stringify(landed), main);
+    assert.isNotTrue(landed.isError, text);
+    const main = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
+    assert.include(text, main);
     if (operation === "merge") {
       // A merge commit of the authorized tip and the exact result.
       const parents = (yield* team.git(root, "rev-list", "--parents", "-n", "1", main)).stdout;
@@ -5757,30 +5768,39 @@ it.live.each([
         "write a.txt",
       );
     }
-    // The checkout that has main moved with it and stays clean.
-    assert.equal(yield* team.read(root, "a.txt"), "from a\n");
+    // Only main moved. The user's checkout on the other branch is as the user left it.
     assert.equal(
-      (yield* team.git(root, "status", "--porcelain", "--untracked-files=no")).stdout,
-      "",
+      yield* branches(),
+      before.replace(`refs/heads/main ${tip}`, `refs/heads/main ${main}`),
     );
+    assert.equal(
+      (yield* team.git(root, "status", "--porcelain", "--branch")).stdout.trim(),
+      "## work",
+    );
+    assert.isFalse(yield* fs.exists(`${root}/a.txt`));
     const used = (yield* team.task("a")).landingCheck;
-    assert.equal(used?.status, "stale");
-    assert.include(used?.reason ?? "", main);
+    assert.deepEqual(used?.landing, { sha: main, state: "landed" });
+    assert.equal(used?.reason, `Landed as ${main}.`);
     assert.isNull((yield* team.task("a")).landingAuthorization);
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-// t66.1-4: a local landing is claimed in one revision-checked step after its final observation,
-// before Git is written, and a checkout that holds the destination moves only by Git's own
-// fast-forward. Nothing the claim does not cover reaches main, and what Git did is reported.
+// t66.1-4, t70.1-2, t70.6-7: a local landing is claimed in one revision-checked step after its final
+// observation, before Git is written, and moves only a branch no worktree holds, by Git's own
+// compare-and-swap from the authorized tip. Nothing the claim does not cover reaches main, no other
+// branch moves, TeamLead writes nothing in a checkout, and no receipt names a tip that moved.
 it.live.each([
   "a stopped team",
   "an authorization revoked while it prepares",
   "a prerequisite withdrawn while it prepares",
   "a prerequisite that moves unrecorded while it prepares",
-  "a checkout that switches branches while it prepares",
-  "a commit in the checkout just before the write",
-  "a filter that fails while the checkout is updated",
+  "main moved to a's result just before the write",
+  "a checked-out main fast-forwarded to a's result just before the write",
+  "a checked-out main whose checkout switches to another branch just before the write",
+  "a checked-out main whose checkout detaches just before the write",
+  "a checkout that switches to main just before the write",
+  "a checked-out main where a filter fails for b.txt and a.txt is a link",
+  "a checked-out main that a sparse checkout narrows to shared.txt",
 ] as const)("lands nothing its claim does not cover: %s", (situation) => {
   const { tap, layer } = tappedTeamlead();
   return Effect.gen(function* () {
@@ -5790,13 +5810,27 @@ it.live.each([
     const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
     const human = { kind: "user", id: "human" } as const;
     yield* team.start(execution);
-    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    const link =
+      situation === "a checked-out main where a filter fails for b.txt and a.txt is a link";
+    const a = yield* team.finish(
+      execution,
+      "a",
+      link
+        ? (cwd) =>
+            fs
+              .symlink("shared.txt", `${cwd}/a.txt`)
+              .pipe(
+                Effect.andThen(team.git(cwd, "add", "a.txt")),
+                Effect.andThen(team.git(cwd, "commit", "-m", "link a.txt")),
+                Effect.asVoid,
+              )
+        : team.write("a.txt", "from a\n"),
+    );
     yield* team.accept(execution, a);
     const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
     yield* team.accept(execution, b);
-    // main moved on since the base, so b lands as a merge commit adding a.txt and b.txt.
+    // main is at the base, so b lands as itself: a fast-forward adding a.txt and b.txt.
     const root = team.workspaceRoot;
-    yield* team.write("main.txt", "main\n")(root);
     const tip = yield* team.head(root);
     const target = {
       ...landingTarget(team, b),
@@ -5805,68 +5839,118 @@ it.live.each([
     } as const;
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+    const checkedOut = situation.startsWith("a checked-out main");
+    // The user works on another branch there, so no worktree has main checked out.
+    if (!checkedOut) yield* team.git(root, "switch", "-c", "work");
     // Acts once, when the landing first runs a matching Git command.
     let armed = false;
     const at = <E>(
-      match: (args: ReadonlyArray<string>) => boolean,
+      match: (input: Parameters<typeof git.execute>[0]) => boolean,
       act: Effect.Effect<unknown, E>,
       when: "before" | "after",
     ) => {
       const run = Effect.orDie(act);
       armed = true;
       tap.execute = (input) => {
-        if (!armed || !match(input.args)) return git.execute(input);
+        if (!armed || !match(input)) return git.execute(input);
         armed = false;
         return when === "before"
           ? Effect.andThen(run, git.execute(input))
           : git.execute(input).pipe(Effect.tap(() => run));
       };
     };
-    const prepared = (args: ReadonlyArray<string>) =>
-      args.includes("worktree") && args.includes("list");
-    if (situation === "a stopped team")
-      yield* team.command(execution, { _tag: "halt", planVersion: 1 }, human);
-    if (situation === "an authorization revoked while it prepares")
-      at(prepared, team.command(execution, { _tag: "revokeLanding", target }, human), "after");
-    if (situation === "a prerequisite withdrawn while it prepares") {
-      const aCwd = yield* team.worktree("a");
-      at(
-        prepared,
-        Effect.andThen(team.write("later.txt", "later\n")(aCwd), execution.reconcile(team.owner)),
-        "after",
-      );
+    const prepared = (input: Parameters<typeof git.execute>[0]) =>
+      input.args.includes("worktree") && input.args.includes("list");
+    const write = (input: Parameters<typeof git.execute>[0]) =>
+      input.operation === "TeamleadLanding.land";
+    switch (situation) {
+      case "a stopped team":
+        yield* team.command(execution, { _tag: "halt", planVersion: 1 }, human);
+        break;
+      case "an authorization revoked while it prepares":
+        at(prepared, team.command(execution, { _tag: "revokeLanding", target }, human), "after");
+        break;
+      case "a prerequisite withdrawn while it prepares": {
+        const aCwd = yield* team.worktree("a");
+        at(
+          prepared,
+          Effect.andThen(team.write("later.txt", "later\n")(aCwd), execution.reconcile(team.owner)),
+          "after",
+        );
+        break;
+      }
+      // a's worker commits and no pass records it: the final observation reads it.
+      case "a prerequisite that moves unrecorded while it prepares":
+        at(prepared, team.write("later.txt", "later\n")(yield* team.worktree("a")), "after");
+        break;
+      // After every check and the claim: main moves to the start of what TeamLead lands.
+      case "main moved to a's result just before the write":
+        at(write, team.git(root, "update-ref", "refs/heads/main", a.resultSha), "before");
+        break;
+      case "a checked-out main fast-forwarded to a's result just before the write":
+        at(write, team.git(root, "merge", "--ff-only", a.resultSha), "before");
+        break;
+      case "a checked-out main whose checkout switches to another branch just before the write":
+        at(write, team.git(root, "switch", "-c", "unrelated"), "before");
+        break;
+      case "a checked-out main whose checkout detaches just before the write":
+        at(write, team.git(root, "switch", "--detach"), "before");
+        break;
+      case "a checkout that switches to main just before the write":
+        at(write, team.git(root, "switch", "main"), "before");
+        break;
+      case "a checked-out main where a filter fails for b.txt and a.txt is a link":
+        yield* fs.writeFileString(`${root}/.git/info/attributes`, "b.txt filter=simulated\n");
+        yield* team.git(root, "config", "filter.simulated.clean", "cat");
+        yield* team.git(root, "config", "filter.simulated.smudge", "false");
+        yield* team.git(root, "config", "filter.simulated.required", "true");
+        break;
+      case "a checked-out main that a sparse checkout narrows to shared.txt":
+        yield* team.git(root, "sparse-checkout", "set", "--no-cone", "/shared.txt");
+        break;
     }
-    // a's worker commits and no pass records it: the final observation reads it.
-    if (situation === "a prerequisite that moves unrecorded while it prepares")
-      at(prepared, team.write("later.txt", "later\n")(yield* team.worktree("a")), "after");
-    if (situation === "a checkout that switches branches while it prepares")
-      at(prepared, team.git(root, "switch", "-c", "unrelated"), "after");
-    // A file in b.txt's way and a commit of the user's own, after every check and the claim, just
-    // before the checkout is written.
-    if (situation === "a commit in the checkout just before the write")
-      at(
-        (args) => args.includes("--ff-only") || args.includes("read-tree"),
-        Effect.andThen(
-          fs.writeFileString(`${root}/b.txt`, "mine\n"),
-          team.write("concurrent.txt", "concurrent\n")(root),
-        ),
-        "before",
-      );
-    if (situation === "a filter that fails while the checkout is updated") {
-      yield* fs.writeFileString(`${root}/.git/info/attributes`, "b.txt filter=simulated\n");
-      yield* team.git(root, "config", "filter.simulated.clean", "cat");
-      yield* team.git(root, "config", "filter.simulated.smudge", "false");
-      yield* team.git(root, "config", "filter.simulated.required", "true");
-    }
+    const branches = () =>
+      team
+        .git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+        .pipe(Effect.map((r) => r.stdout));
+    const before = yield* branches();
+    const status = (yield* team.git(root, "status", "--porcelain", "--branch")).stdout;
     const landed = yield* landByLead(team, target);
     const text = JSON.stringify(landed);
-    assert.isTrue(landed.isError, text);
-    assert.isFalse(armed, "the landing never reached the barrier");
-    // b's result never reached main.
     const main = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
+    const task = yield* team.task("b");
+    if (situation === "a checkout that switches to main just before the write") {
+      // main still held the authorized tip at the write, so it moved, and only main moved. The
+      // checkout switched after TeamLead's last check of the worktrees, and TeamLead wrote nothing
+      // in it: its files are the old tip's.
+      assert.isNotTrue(landed.isError, text);
+      assert.equal(main, b.resultSha);
+      assert.include(text, b.resultSha);
+      assert.equal(
+        yield* branches(),
+        before.replace(`refs/heads/main ${tip}`, `refs/heads/main ${b.resultSha}`),
+      );
+      assert.isFalse(yield* fs.exists(`${root}/a.txt`));
+      assert.deepEqual(task.landingCheck?.landing, { sha: b.resultSha, state: "landed" });
+      return;
+    }
+    assert.isTrue(landed.isError, text);
+    // b's result never reached main.
     const carried = yield* team.git(root, "merge-base", "--is-ancestor", b.resultSha, main);
     assert.equal(carried.exitCode, 1, "b's result reached main");
-    const task = yield* team.task("b");
+    if (checkedOut) {
+      // Refused before any write: no branch moved and the checkout is as the user left it.
+      assert.include(
+        text,
+        `TeamLead did not land this result because main is checked out in the worktree at ${root}. Check out another branch there and land again, or land the result by push or pull request.`,
+      );
+      assert.equal(yield* branches(), before);
+      assert.equal((yield* team.git(root, "status", "--porcelain", "--branch")).stdout, status);
+      assert.isUndefined(task.landingCheck?.landing);
+      assert.deepEqual(task.landingAuthorization, target);
+      return;
+    }
+    assert.isFalse(armed, "the landing never reached the barrier");
     switch (situation) {
       case "a stopped team":
         assert.include(text, "Resume the team first.");
@@ -5878,40 +5962,23 @@ it.live.each([
       case "a prerequisite withdrawn while it prepares":
       case "a prerequisite that moves unrecorded while it prepares":
         assert.equal(main, tip);
-        assert.isFalse(yield* fs.exists(`${root}/b.txt`));
         assert.isNull(task.landingAuthorization);
         if (situation === "a prerequisite withdrawn while it prepares")
           assert.isTrue(task.inputsChanged);
         return;
-      case "a checkout that switches branches while it prepares": {
-        assert.include(text, "no longer has main checked out");
-        assert.equal(main, tip);
-        // The checkout on the other branch is left exactly as the user left it.
-        const status = (yield* team.git(root, "status", "--porcelain", "--branch")).stdout;
-        assert.equal(status.trim(), "## unrelated");
-        assert.deepEqual(task.landingAuthorization, target);
-        return;
-      }
-      case "a commit in the checkout just before the write":
-        // main keeps the user's commit and the user keeps b.txt. Nothing of the landing is left.
-        assert.include(text, "Nothing was landed");
-        assert.equal(main, yield* team.head(root));
-        assert.notEqual(main, tip);
-        assert.equal(yield* team.read(root, "b.txt"), "mine\n");
-        assert.isFalse(yield* fs.exists(`${root}/a.txt`));
+      case "main moved to a's result just before the write":
+        // Git's compare-and-swap refused it: main keeps the move, and the claim used the
+        // authorization.
+        assert.include(
+          text,
+          `refs/heads/main is now at ${a.resultSha}, not ${tip}. Nothing was landed.`,
+        );
+        assert.equal(main, a.resultSha);
+        assert.equal(
+          yield* branches(),
+          before.replace(`refs/heads/main ${tip}`, `refs/heads/main ${a.resultSha}`),
+        );
         assert.isUndefined(task.landingCheck?.landing);
-        assert.isNull(task.landingAuthorization);
-        return;
-      case "a filter that fails while the checkout is updated":
-        // Git stopped after writing a.txt. TeamLead names it and changes nothing itself.
-        assert.include(text, "refs/heads/main was not moved");
-        assert.include(text, "a.txt");
-        assert.equal(main, tip);
-        assert.equal(yield* team.read(root, "a.txt"), "from a\n");
-        assert.deepEqual(task.landingCheck?.landing, {
-          sha: task.landingCheck!.landing!.sha,
-          state: "incomplete",
-        });
         assert.isNull(task.landingAuthorization);
         return;
     }
@@ -5942,7 +6009,10 @@ it.live.each(["could not record the outcome", "stopped before the write"] as con
       } as const;
       yield* team.command(execution, { _tag: "checkLanding", target }, human);
       yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-      const write = (input: Parameters<typeof git.execute>[0]) => input.args.includes("--ff-only");
+      // The user works on another branch there, so no worktree has main checked out.
+      yield* team.git(root, "switch", "-c", "work");
+      const write = (input: Parameters<typeof git.execute>[0]) =>
+        input.operation === "TeamleadLanding.land";
       if (situation === "could not record the outcome") {
         // Storage refuses every TeamLead write once Git has landed.
         tap.execute = (input) =>
@@ -5955,7 +6025,7 @@ it.live.each(["could not record the outcome", "stopped before the write"] as con
               )
             : git.execute(input);
         const landed = yield* landByLead(team, target);
-        const main = yield* team.head(root);
+        const main = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
         assert.notEqual(main, tip);
         // Reported as a landing, not a refusal.
         assert.isTrue(landed.isError);
@@ -5971,15 +6041,18 @@ it.live.each(["could not record the outcome", "stopped before the write"] as con
       // The server stops after the claim, before Git is written.
       tap.execute = (input) => (write(input) ? Effect.interrupt : git.execute(input));
       const stopped = yield* execution.landing.land(team.owner, target).pipe(Effect.exit);
+      const main = team
+        .git(root, "rev-parse", "refs/heads/main")
+        .pipe(Effect.map((r) => r.stdout.trim()));
       assert.isTrue(Exit.isFailure(stopped));
-      assert.equal(yield* team.head(root), tip);
+      assert.equal(yield* main, tip);
       assert.equal((yield* team.task("a")).landingCheck?.landing?.state, "claimed");
       yield* execution.recover;
       const check = (yield* team.task("a")).landingCheck;
       assert.isUndefined(check?.landing);
       assert.include(check?.reason, "TeamLead stopped before it recorded this landing.");
       assert.include(check?.reason, "refs/heads/main was not moved. Nothing was landed.");
-      assert.equal(yield* team.head(root), tip);
+      assert.equal(yield* main, tip);
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
 );

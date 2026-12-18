@@ -467,9 +467,7 @@ function Landing({ row }: { row: Task }) {
     <div className="space-y-2 border-t pt-2">
       <strong
         className={
-          signoff === "stale" || signoff === "blocked" || signoff === "incomplete"
-            ? "text-warning-foreground"
-            : undefined
+          signoff === "stale" || signoff === "blocked" ? "text-warning-foreground" : undefined
         }
       >
         {
@@ -480,7 +478,6 @@ function Landing({ row }: { row: Task }) {
             authorized: gt`Authorized`,
             landing: gt({ context: "landing status" })`Landing`,
             landed: gt({ context: "landing status" })`Landed`,
-            incomplete: gt`Landing incomplete`,
           }[signoff]
         }
       </strong>
@@ -495,7 +492,7 @@ function Landing({ row }: { row: Task }) {
       )}
       {check &&
         !revoke &&
-        (signoff === "blocked" || signoff === "stale" || signoff === "incomplete") &&
+        (signoff === "blocked" || signoff === "stale") &&
         row.accepted &&
         row.result &&
         sameLandingTarget({ ...check.target, result: row.result }, check.target) && (
@@ -1114,7 +1111,6 @@ function Attention({
     stale: gt`Target changed`,
     blocked: gt`Blocked`,
     requested: gt`Ready for authorization`,
-    incomplete: gt`Landing incomplete`,
     conflict: gt({ context: "task status" })`Prerequisites conflict`,
     "inputs-changed": gt({ context: "task status" })`Prerequisites changed`,
   }[item.kind];
@@ -1214,7 +1210,6 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
             ? {
                 claimed: gt({ context: "landing status" })`Landing`,
                 landed: gt({ context: "landing status" })`Landed`,
-                incomplete: gt`Landing incomplete`,
               }[change.check.landing.state]
             : {
                 ready: gt`Ready for authorization`,

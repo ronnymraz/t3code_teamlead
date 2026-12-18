@@ -34,7 +34,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { GitVcsDriver, ObjectsAsStored } from "../vcs/GitVcsDriver.ts";
-import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import {
   accepted as isAccepted,
   pendingLanding,
@@ -94,9 +93,10 @@ export class TeamleadLanding extends Context.Service<
       authorizeAtRevision?: number,
     ) => Effect.Effect<{ readonly confirm: Effect.Effect<void, TeamleadError> }, TeamleadError>;
     /**
-     * Prepares an authorized local merge or cherry-pick: the new tip and the destination's checkout.
-     * `land` then takes the final observation, claims the landing and moves the destination from the
-     * authorized tip to the new one; run it under the locks TeamLead's state changes commit under.
+     * Prepares an authorized local merge or cherry-pick: the new tip, for a destination no worktree
+     * has checked out. `land` then takes the final observation, claims the landing and moves the
+     * destination from the authorized tip to the new one; run it under the locks TeamLead's state
+     * changes commit under.
      */
     readonly prepareLanding: (
       scope: TeamleadScope,
@@ -124,11 +124,16 @@ export class TeamleadLanding extends Context.Service<
 const blocked = (message = "Cannot verify TeamLead landing. Stop and refresh.") =>
   new TeamleadError({ code: "landing-blocked", message });
 const isSha = Schema.is(TeamleadSha);
-const listed = (files: ReadonlyArray<string>) =>
-  files.slice(0, 5).join(", ") + (files.length > 5 ? ` and ${files.length - 5} more` : "");
 const isTeamleadError = Schema.is(TeamleadError);
 const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError((e) => (isTeamleadError(e) ? e : blocked())));
+const firstLine = (text: string) =>
+  (text.split("\n").find((line) => line.trim()) ?? "unknown error").trim().slice(0, 300);
+// Git's own report of why a write failed, without its hints.
+const gitFailure = (stderr: string) => {
+  const said = stderr.split("\n").filter((line) => line.trim() && !line.startsWith("hint:"));
+  return firstLine(said.find((line) => /^(?:fatal|error): /u.test(line)) ?? said[0] ?? "");
+};
 
 const make = Effect.gen(function* () {
   const store = yield* Store.TeamleadProjectionStore;
@@ -604,151 +609,56 @@ const make = Effect.gen(function* () {
   }, boundary);
   const verify = (scope: TeamleadScope, target: Target, authorizeAtRevision?: number) =>
     inspect(scope, target, authorizeAtRevision).pipe(Effect.flatMap(({ confirm }) => confirm));
-  // The one worktree that has the destination checked out, if any.
-  const destinationCheckout = Effect.fn("TeamleadLanding.destinationCheckout")(function* (
+  // A worktree that has the destination checked out, or is rebasing it, as Git's own branch
+  // commands count it. TeamLead never moves a branch one of them holds.
+  const destinationHolder = Effect.fn("TeamleadLanding.destinationHolder")(function* (
     repository: string,
     ref: string,
   ) {
-    const [holder, ...others] = (yield* run(repository, "worktree", "list", "--porcelain"))
-      .split("\n\n")
-      .map((entry) => entry.split("\n"))
-      .filter((lines) => lines.includes("branch " + ref));
-    if (!holder) return undefined;
-    const cwd = holder.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
-    if (others.length || !cwd || holder.some((line) => line.split(" ")[0] === "prunable"))
-      return yield* blocked(
-        `TeamLead cannot find the one checkout that has ${ref} checked out, so nothing was landed. Run git worktree prune or check out ${ref} in a single worktree, then land again.`,
+    for (const entry of (yield* run(repository, "worktree", "list", "--porcelain")).split("\n\n")) {
+      const lines = entry.split("\n");
+      const cwd = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
+      if (!cwd) continue;
+      const missing = lines.some((line) => line.split(" ")[0] === "prunable");
+      if (lines.includes("branch " + ref))
+        return { cwd, holds: missing ? "missing" : "checked-out" } as const;
+      if (missing || !lines.includes("detached")) continue;
+      // A rebase detaches HEAD until it moves the branch it rebases.
+      const names = yield* run(
+        cwd,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "rebase-merge/head-name",
+        "--git-path",
+        "rebase-apply/head-name",
       );
-    return cwd;
-  });
-  // A checkout that has the destination checked out moves with it. It must hold exactly the
-  // authorized tip on that branch, change no tracked file, hide nothing from Git status and have no
-  // file where the landing adds one. Its other untracked files stay as they are.
-  const checkoutIssue = Effect.fn("TeamleadLanding.checkoutIssue")(function* (
-    cwd: string,
-    target: Target,
-    tip: string,
-    added: ReadonlyArray<string>,
-  ) {
-    const branch = target.destinationRef.slice("refs/heads/".length);
-    const mismatch = yield* checkoutMismatch(git, cwd, { sha: tip, branch, untracked: "allowed" });
-    switch (mismatch?._tag) {
-      case "head":
-        return { stale: "Destination tip changed or disappeared." };
-      case "branch":
-        return {
-          refusal: `The checkout at ${cwd} no longer has ${branch} checked out, so nothing was landed. Check the target again.`,
-        };
-      case "hidden":
-        return {
-          refusal: `The checkout at ${cwd} hides tracked files with a sparse checkout, skip-worktree or assume-unchanged, so nothing was landed. Restore a full checkout, then land again.`,
-        };
-      case "tracked":
-      case "untracked":
-        return {
-          refusal: `The checkout at ${cwd} has uncommitted changes to tracked files, so nothing was landed. Commit or stash them, then land again.`,
-        };
+      for (const file of names.split("\n")) {
+        const name = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+        if (name.trim() === ref) return { cwd, holds: "rebasing" } as const;
+      }
     }
-    const existing = yield* Effect.filter(
-      added,
-      (file) => fs.exists(path.join(cwd, file)).pipe(Effect.orElseSucceed(() => true)),
-      { concurrency: 16 },
-    );
-    if (existing.length)
-      return {
-        refusal: `The checkout at ${cwd} has files the landing would overwrite: ${listed(existing)}. Commit or move them, then land again.`,
-      };
     return undefined;
   });
-  // Files the landing adds, the first ones only: Git itself refuses any this cannot list.
-  const addedPaths = Effect.fn("TeamleadLanding.addedPaths")(function* (
-    repository: string,
-    tip: string,
-    landed: string,
-  ) {
-    const diff = yield* git.execute({
-      operation: "TeamleadLanding.paths",
-      cwd: repository,
-      args: [
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        "--no-renames",
-        "--diff-filter=A",
-        tip,
-        landed,
-      ],
-      maxOutputBytes: 256 * 1024,
-    });
-    const paths = diff.stdout.split("\0").filter(Boolean);
-    return diff.stdoutTruncated ? paths.slice(0, -1) : paths;
-  });
-  // The landing's files the checkout now has as the landing has them, which Git wrote there: an
-  // added or changed file with the landed content, or a deleted one that is gone. The user's own
-  // files and edits differ from the landed content and are never listed.
-  const leftByLanding = Effect.fn("TeamleadLanding.leftByLanding")(function* (
-    repository: string,
-    holder: string,
-    tip: string,
-    landed: string,
-  ) {
-    const [changes, edited] = yield* Effect.all(
-      [
-        git.execute({
-          operation: "TeamleadLanding.paths",
-          cwd: repository,
-          args: ["diff-tree", "-r", "-z", "--no-renames", "--name-status", tip, landed],
-          maxOutputBytes: 256 * 1024,
-        }),
-        git.execute({
-          operation: "TeamleadLanding.paths",
-          cwd: holder,
-          args: [
-            ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-            "diff",
-            "--no-ext-diff",
-            "--name-only",
-            "-z",
-            tip,
-          ],
-          maxOutputBytes: 256 * 1024,
-        }),
-      ],
-      { concurrency: "unbounded" },
+  const unheld = Effect.fn("TeamleadLanding.unheld")(function* (repository: string, ref: string) {
+    const holder = yield* destinationHolder(repository, ref);
+    if (!holder) return;
+    const branch = ref.slice("refs/heads/".length);
+    const otherwise = "or land the result by push or pull request.";
+    return yield* blocked(
+      holder.holds === "missing"
+        ? `TeamLead did not land this result because ${branch} is checked out in a worktree at ${holder.cwd} that no longer exists. Run git worktree prune and land again, ${otherwise}`
+        : holder.holds === "rebasing"
+          ? `TeamLead did not land this result because ${branch} is being rebased in the worktree at ${holder.cwd}. Finish or abort the rebase there and land again, ${otherwise}`
+          : `TeamLead did not land this result because ${branch} is checked out in the worktree at ${holder.cwd}. Check out another branch there and land again, ${otherwise}`,
     );
-    const fields = changes.stdout.split("\0");
-    const tracked = new Set(edited.stdout.split("\0"));
-    const removed: string[] = [];
-    const present: string[] = [];
-    for (let i = 0; i + 1 < fields.length && present.length < 200; i += 2) {
-      const [status, file] = [fields[i]!, fields[i + 1]!];
-      const exists = yield* fs.exists(path.join(holder, file));
-      if (status === "D") {
-        if (!exists && tracked.has(file)) removed.push(file);
-      } else if (exists && (status === "A" || tracked.has(file))) present.push(file);
-    }
-    if (!present.length) return removed;
-    const [hashed, wanted] = yield* Effect.all(
-      [
-        run(holder, "hash-object", "--", ...present),
-        run(repository, "rev-parse", ...present.map((file) => `${landed}:${file}`)),
-      ],
-      { concurrency: "unbounded" },
-    );
-    const want = wanted.split("\n");
-    return [
-      ...removed,
-      ...hashed.split("\n").flatMap((id, i) => (id === want[i] ? [present[i]!] : [])),
-    ];
   });
-  // What Git did for a landing: the destination's tip and, in the checkout that held it, its branch
-  // and what the landing left there.
+  // What a claimed local landing did, read from the destination: landed when the branch is at the
+  // new tip or has moved on from it, and otherwise nothing was landed.
   const outcome = Effect.fn("TeamleadLanding.outcome")(function* (
     repository: string,
     target: Target & { readonly destinationTipSha: TeamleadSha },
     landed: TeamleadSha,
-    holder: string | undefined,
     failure: string | undefined,
   ) {
     const ref = target.destinationRef;
@@ -765,33 +675,13 @@ const make = Effect.gen(function* () {
       })).exitCode === 0;
     if (now === landed || descends)
       return { state: "landed", reason: `Landed as ${landed}.` } as const;
-    const stopped = failure ? ` Git stopped: ${failure}` : "";
     const moved =
       now === tip ? `${ref} was not moved.` : `${ref} is now at ${now ?? "nothing"}, not ${tip}.`;
-    const [head, branch, left] =
-      holder === undefined
-        ? (["", "", []] as const)
-        : yield* Effect.all(
-            [
-              run(holder, "rev-parse", "--verify", "HEAD").pipe(Effect.orElseSucceed(() => "")),
-              run(holder, "symbolic-ref", "--quiet", "HEAD").pipe(Effect.orElseSucceed(() => "")),
-              leftByLanding(repository, holder, tip, landed),
-            ],
-            { concurrency: "unbounded" },
-          );
-    const switched =
-      holder !== undefined && branch !== ref && head.toLowerCase() === landed
-        ? ` The checkout at ${holder} switched to ${branch.replace(/^refs\/heads\//u, "") || "a detached HEAD"} during the landing, and Git moved it to ${landed}. Check that branch before you continue.`
-        : "";
-    if (!switched && !left.length)
-      return {
-        state: "unchanged",
-        reason: `${moved} Nothing was landed.${stopped} Check the target again.`,
-      } as const;
-    const files = left.length
-      ? ` Git left ${left.length === 1 ? "a file" : `${left.length} files`} from the landing in the checkout at ${holder}: ${listed(left)}. Restore each one to ${tip} or keep it, then check the target again.`
-      : "";
-    return { state: "incomplete", reason: `${moved}${switched}${files}${stopped}` } as const;
+    const stopped = failure ? ` Git stopped: ${failure}` : "";
+    return {
+      state: "unchanged",
+      reason: `${moved} Nothing was landed.${stopped} Check the target again.`,
+    } as const;
   });
   const refTip = (repository: string, ref: string) =>
     run(repository, "for-each-ref", "--format=%(objectname) %(refname)", ref).pipe(
@@ -805,15 +695,43 @@ const make = Effect.gen(function* () {
     );
   const outcomeCheck = (
     claim: TeamleadLandingCheck,
-    result: { readonly state: "landed" | "unchanged" | "incomplete"; readonly reason: string },
+    result: { readonly state: "landed" | "unchanged"; readonly reason: string },
     checkedAt: string,
   ): TeamleadLandingCheck => ({
     target: claim.target,
     status: "stale",
     reason: result.reason,
     checkedAt,
-    ...(result.state !== "unchanged" &&
-      claim.landing && { landing: { sha: claim.landing.sha, state: result.state } }),
+    ...(result.state === "landed" &&
+      claim.landing && { landing: { sha: claim.landing.sha, state: "landed" } }),
+  });
+  // One revision-checked step at the revision the final observation was taken at. It uses the
+  // authorization, and refuses a stopped team, a worker the user controls, a revoked authorization
+  // and a result that is no longer accepted on current prerequisites.
+  const claimAt = (scope: TeamleadScope, revision: number, claim: TeamleadLandingCheck) =>
+    store
+      .claimLanding(scope, revision, claim)
+      .pipe(
+        Effect.mapError((error) =>
+          !isTeamleadError(error)
+            ? blocked("TeamLead could not record its claim on this landing, so nothing was landed.")
+            : error.code === "stale-revision"
+              ? blocked(
+                  "TeamLead changed while it checked this landing, so nothing was landed. Land again.",
+                )
+              : error,
+        ),
+      );
+  // Checks a claim against the session as it stands, before any write is attempted.
+  const claimable = Effect.fn("TeamleadLanding.claimable")(function* (
+    scope: TeamleadScope,
+    claim: TeamleadLandingCheck,
+  ) {
+    const latest = yield* store.getSession(scope);
+    const ready = latest && projectLandingClaim(latest, claim);
+    if (!latest || !ready) return yield* blocked();
+    if (isTeamleadError(ready)) return yield* ready;
+    return latest;
   });
   const prepareLanding = Effect.fn("TeamleadLanding.prepareLanding")(function* (
     scope: TeamleadScope,
@@ -838,7 +756,8 @@ const make = Effect.gen(function* () {
       return yield* blocked(
         "A matching ready check and separate human authorization are required.",
       );
-    // The slow part comes first: the target's checkout, the new tip and the destination's checkout.
+    yield* unheld(repository, target.destinationRef);
+    // The slow part comes first: the target's checkout and the new tip.
     const final = yield* inspectTarget(scope, yield* plan(scope, session), target);
     const attempt = yield* store.getAttempt(scope, target.result);
     const landed = yield* dependencyInputs
@@ -859,18 +778,6 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-    const added = yield* addedPaths(repository, tip, landed);
-    const destination = Effect.fn("TeamleadLanding.destination")(function* (
-      latest: TeamleadSession,
-    ) {
-      const holder = yield* destinationCheckout(repository, target.destinationRef);
-      const issue =
-        holder === undefined ? undefined : yield* checkoutIssue(holder, target, tip, added);
-      if (issue?.stale) return yield* invalidate(latest, target, issue.stale);
-      if (issue?.refusal) return yield* blocked(issue.refusal);
-      return holder;
-    });
-    yield* destination(session);
     const land = Effect.gen(function* () {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
       const claim: TeamleadLandingCheck = {
@@ -882,80 +789,37 @@ const make = Effect.gen(function* () {
       };
       // Everything a claim needs is checked before Git is read again: a stopped team, a worker the
       // user controls, a revoked authorization or a withdrawn result refuses here.
-      const latest = yield* store.getSession(scope);
-      const ready = latest && projectLandingClaim(latest, claim);
-      if (!latest || !ready) return yield* blocked();
-      if (isTeamleadError(ready)) return yield* ready;
+      const latest = yield* claimable(scope, claim);
       const observed = yield* final;
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
-      const holder = yield* destination(latest);
-      yield* store
-        .claimLanding(scope, latest.revision, claim)
-        .pipe(
-          Effect.mapError((error) =>
-            !isTeamleadError(error)
-              ? blocked(
-                  "TeamLead could not record its claim on this landing, so nothing was landed.",
-                )
-              : error.code === "stale-revision"
-                ? blocked(
-                    "TeamLead changed while it checked this landing, so nothing was landed. Land again.",
-                  )
-                : error,
-          ),
-        );
+      yield* unheld(repository, target.destinationRef);
+      yield* claimAt(scope, latest.revision, claim);
       // From here on Git may change, so a failure is never reported as a refusal.
       const unread = blocked(
         `TeamLead claimed this landing as ${landed} but could not read what Git did. Check ${target.destinationRef} before you continue; TeamLead reads it again when this landing is checked again or the server restarts.`,
       );
-      // The destination moves only from the authorized tip, and a checkout that holds it only by
-      // Git's own fast-forward, which moves the branch after the checkout is updated.
+      // Git's compare-and-swap moves the destination only while it is at the authorized tip.
       const written = yield* git
         .execute({
           operation: "TeamleadLanding.land",
+          cwd: repository,
           allowNonZeroExit: true,
-          ...(holder === undefined
-            ? {
-                cwd: repository,
-                args: [
-                  "update-ref",
-                  "-m",
-                  `TeamLead landing of ${target.result.taskId}`,
-                  target.destinationRef,
-                  landed,
-                  tip,
-                ],
-              }
-            : {
-                cwd: holder,
-                args: [
-                  ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-                  "merge",
-                  "--ff-only",
-                  "--no-overwrite-ignore",
-                  "--no-autostash",
-                  "--no-verify-signatures",
-                  "--quiet",
-                  landed,
-                ],
-                env: { GIT_REFLOG_ACTION: `TeamLead landing of ${target.result.taskId}` },
-              }),
+          args: [
+            "update-ref",
+            "-m",
+            `TeamLead landing of ${target.result.taskId}`,
+            target.destinationRef,
+            landed,
+            tip,
+          ],
         })
         .pipe(Effect.mapError(() => unread));
-      const said = written.stderr
-        .split("\n")
-        .filter((line) => line.trim() && !line.startsWith("hint:"));
-      const failure =
+      const result =
         written.exitCode === 0
-          ? undefined
-          : (
-              said.find((line) => /^(?:fatal|error): /u.test(line)) ??
-              said[0] ??
-              "unknown error"
-            ).slice(0, 300);
-      const result = yield* outcome(repository, local, landed, holder, failure).pipe(
-        Effect.mapError(() => unread),
-      );
+          ? ({ state: "landed", reason: `Landed as ${landed}.` } as const)
+          : yield* outcome(repository, local, landed, gitFailure(written.stderr)).pipe(
+              Effect.mapError(() => unread),
+            );
       yield* store
         .recordLandingOutcome(scope, claim, outcomeCheck(claim, result, checkedAt))
         .pipe(
@@ -978,27 +842,23 @@ const make = Effect.gen(function* () {
     for (const task of (yield* store.getSession(scope))?.tasks ?? []) {
       const claim = pendingLanding(task);
       const sha = claim?.landing?.sha;
-      if (!claim || !sha || claim.target.operation === "push") continue;
-      const target = { ...claim.target, destinationTipSha: claim.target.destinationTipSha };
-      const repository = target.repositoryId.slice("local:".length);
-      const holder = yield* destinationCheckout(repository, target.destinationRef).pipe(
-        Effect.orElseSucceed(() => undefined),
+      if (!claim || !sha) continue;
+      const { target } = claim;
+      if (target.operation === "push" || !target.repositoryId.startsWith("local:")) continue;
+      const read = yield* outcome(
+        target.repositoryId.slice("local:".length),
+        target,
+        sha,
+        undefined,
       );
-      const result = yield* outcome(repository, target, sha, holder, undefined);
-      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      const result =
+        read.state === "landed"
+          ? read
+          : { ...read, reason: `TeamLead stopped before it recorded this landing. ${read.reason}` };
       yield* store.recordLandingOutcome(
         scope,
         claim,
-        outcomeCheck(
-          claim,
-          result.state === "landed"
-            ? result
-            : {
-                ...result,
-                reason: `TeamLead stopped before it recorded this landing. ${result.reason}`,
-              },
-          checkedAt,
-        ),
+        outcomeCheck(claim, result, DateTime.formatIso(yield* DateTime.now)),
       );
     }
   }, boundary);
