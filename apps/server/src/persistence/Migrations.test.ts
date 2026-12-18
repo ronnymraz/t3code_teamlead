@@ -39,6 +39,29 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("matches a fresh TeamLead schema after upgrading from control to stable tasks", () =>
+    Effect.gen(function* () {
+      const snapshot = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const applied = yield* runMigrations({ toMigrationInclusive: 153 });
+        const schema = yield* sql`SELECT type, name, sql FROM sqlite_schema
+          WHERE tbl_name GLOB 'teamlead_*' ORDER BY type, name`;
+        return { applied, schema };
+      });
+      const fresh = yield* snapshot.pipe(
+        Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+      );
+      yield* runMigrations({ toMigrationInclusive: 152 });
+      const upgraded = yield* snapshot;
+      assert.deepStrictEqual(fresh.applied.slice(-2), [
+        [152, "TeamleadControl"],
+        [153, "TeamleadStableTasks"],
+      ]);
+      assert.deepStrictEqual(upgraded.applied, [[153, "TeamleadStableTasks"]]);
+      assert.deepStrictEqual(upgraded.schema, fresh.schema);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
