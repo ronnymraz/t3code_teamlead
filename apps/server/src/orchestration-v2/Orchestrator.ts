@@ -6,7 +6,9 @@ import {
   reservedWorker,
   restartWorkSuperseded,
   restartWorkWaits,
+  sentByPerson,
   teamleadControlTarget,
+  waitsForPerson,
 } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
@@ -1212,9 +1214,13 @@ function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
   held?: (run: OrchestrationV2Run) => boolean,
 ): OrchestrationV2Run | undefined {
+  const waits = waitsForPerson(projection);
   return queuedRunsInDeliveryOrder(projection).find(
     (run) =>
-      run.queueHeld !== true && !held?.(run) && !pullRequestWatchWakeAwaitsRead(projection, run),
+      run.queueHeld !== true &&
+      !held?.(run) &&
+      !waits(projection.messages.find((message) => message.id === run.userMessageId)) &&
+      !pullRequestWatchWakeAwaitsRead(projection, run),
   );
 }
 
@@ -2932,12 +2938,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           projection = yield* readCommandProjection(threadId, recentRuns);
         }
-        if (next !== undefined && options?.queuedRunId === undefined) {
-          const sentByPerson = (run: OrchestrationV2Run) => {
-            const message = projection.messages.find((m) => m.id === run.userMessageId);
-            return message?.createdBy === "user" && message.scheduledTaskId === undefined;
-          };
-          if (restartWorkWaits(runs, sentByPerson, next)) return;
+        // Waiting work leaves the person's message to the selection below, which starts it if released.
+        if (
+          next !== undefined &&
+          options?.queuedRunId === undefined &&
+          !restartWorkWaits(
+            runs,
+            (run) => sentByPerson(projection.messages.find((m) => m.id === run.userMessageId)),
+            next,
+          )
+        ) {
           resumedRunId = next.id;
         }
       }
@@ -9287,11 +9297,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.steerFollowUpOfRunId === undefined
         ? undefined
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
+    // On a TeamLead thread, work a person did not send queues behind a person's queued message.
+    const waitsBehindPerson =
+      command.restartContinuationOfRunId === undefined &&
+      waitsForPerson(projection)({ ...command, delegatedCompletion });
     const queueBehindRun =
       activeRun ??
       worktreeMissingRun ??
       steerFollowUpSource ??
-      (held ? (latestRun ?? undefined) : undefined);
+      (held || waitsBehindPerson ? (latestRun ?? undefined) : undefined);
     if (held && !queueBehindRun)
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -18901,7 +18915,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
-        const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
+        const waits = waitsForPerson(projection);
+        const nextRun =
+          selectedRun ??
+          queuedRunsInDeliveryOrder(projection).find(
+            (run) =>
+              !waits(projection.messages.find((message) => message.id === run.userMessageId)),
+          );
         const nextInstanceId =
           nextRun === undefined
             ? projection.thread.providerInstanceId

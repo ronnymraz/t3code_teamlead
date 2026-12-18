@@ -6,7 +6,9 @@ import {
   CommandId,
   type EnvironmentId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   type ThreadId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -46,6 +48,7 @@ import {
   userControlled,
 } from "./TeamleadProjection.ts";
 import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
+import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { cancelledBeforeStart, supersedesRestartSource } from "./RestartBackgroundNote.ts";
 
 type Operation<A> = Effect.Effect<A, TeamleadError>;
@@ -172,7 +175,7 @@ export function restartWorkSuperseded(
   );
 }
 
-/** A person's message sent after the cut and still held in the queue goes before the work. */
+/** A person's message sent after the cut and still queued goes before the work. */
 export function restartWorkWaits(
   runs: ReadonlyArray<OrchestrationV2Run>,
   sentByPerson: (run: OrchestrationV2Run) => boolean,
@@ -184,11 +187,36 @@ export function restartWorkWaits(
     runs.some(
       (run) =>
         run.status === "queued" &&
-        run.queueHeld === true &&
         sentByPerson(run) &&
         DateTime.isGreaterThan(run.requestedAt, cutAt),
     )
   );
+}
+
+type QueueMessage = Pick<
+  OrchestrationV2ConversationMessage,
+  "createdBy" | "creationSource" | "notification" | "delegatedCompletion" | "scheduledTaskId"
+>;
+
+export const sentByPerson = (message: QueueMessage | undefined) =>
+  message?.createdBy === "user" && message.scheduledTaskId === undefined;
+
+/**
+ * On a TeamLead thread, work a person did not send waits while a person's message is queued,
+ * held or not. A buffered provider wake does not: it carries output the provider already produced.
+ */
+export function waitsForPerson(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+): (message: QueueMessage | undefined) => boolean {
+  const messageOf = (run: OrchestrationV2Run) =>
+    projection.messages.find((message) => message.id === run.userMessageId);
+  const personQueued =
+    teamleadControlTarget(projection.thread) !== undefined &&
+    projection.runs.some((run) => run.status === "queued" && sentByPerson(messageOf(run)));
+  return (message) =>
+    personQueued &&
+    !sentByPerson(message) &&
+    !(message !== undefined && isBufferedProviderNotification(message));
 }
 
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(
