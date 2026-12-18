@@ -592,6 +592,82 @@ const make = Effect.gen(function* () {
     });
   }, sql.withTransaction);
 
+  // A wake sent again after a cut can make the lead act twice on one decision. Its latest action
+  // of the same kind on the same target, saying the same, is that action already recorded.
+  const repeatsLead = Effect.fn("TeamleadProjectionStore.repeatsLead")(function* (
+    command: TeamleadCommand,
+    actor: TeamleadActor,
+    session: TeamleadSession,
+  ) {
+    const { scope, action } = command;
+    if (actor.kind !== "agent" || actor.id !== scope.leadThreadId) return false;
+    if (action._tag === "accept")
+      return Equal.equals(
+        session.tasks.find((t) => t.taskId === action.result.taskId)?.acceptedResult,
+        action.result,
+      );
+    if (
+      action._tag !== "review" &&
+      action._tag !== "decide" &&
+      action._tag !== "retry" &&
+      action._tag !== "cancel" &&
+      action._tag !== "attachReviewer"
+    )
+      return false;
+    // A decision repeats only while its task keeps the attempt and result it was made about.
+    let since = 0;
+    if (action._tag === "decide" && action.decision.taskId !== undefined) {
+      const { taskId } = action.decision;
+      const attempt = session.tasks.find((t) => t.taskId === taskId)?.currentAttempt;
+      if (attempt) {
+        const [row] = yield* sql<{ first: number | null }>`SELECT MIN(revision) AS first
+          FROM teamlead_history WHERE ${owned(scope)}
+            AND json_extract(entry_json,'$.change._tag')='attempt'
+            AND json_extract(entry_json,'$.change.attempt.taskId')=${taskId}
+            AND json_extract(entry_json,'$.change.attempt.attemptId')=${attempt.attemptId}
+            AND json_extract(entry_json,'$.change.attempt.resultSha') IS ${attempt.resultSha ?? null}`;
+        since = row?.first ?? Number.MAX_SAFE_INTEGER;
+      }
+    }
+    const rows = yield* sql<{ revision: number; entry_json: string }>`SELECT revision, entry_json
+      FROM teamlead_history WHERE ${owned(scope)} AND revision > ${since}
+        AND json_extract(entry_json,'$.change._tag')='command'
+        AND json_extract(entry_json,'$.change.actor.kind')='agent'
+        AND json_extract(entry_json,'$.change.actor.id')=${scope.leadThreadId}
+        AND json_extract(entry_json,'$.change.action._tag')=${action._tag}
+      ORDER BY revision DESC`;
+    for (const row of rows) {
+      const { change } = yield* decodeEntry(row.entry_json);
+      if (change._tag !== "command") continue;
+      const earlier = change.action;
+      switch (action._tag) {
+        case "review":
+          if (
+            earlier._tag === "review" &&
+            Equal.equals(earlier.review.result, action.review.result)
+          )
+            return earlier.review.verdict === action.review.verdict;
+          break;
+        case "decide":
+          if (earlier._tag === "decide" && earlier.decision.taskId === action.decision.taskId)
+            return (
+              earlier.decision.summary === action.decision.summary &&
+              earlier.decision.rationale === action.decision.rationale
+            );
+          break;
+        case "retry":
+        case "cancel":
+          if (earlier._tag === action._tag && Equal.equals(earlier.attempt, action.attempt))
+            return true;
+          break;
+        case "attachReviewer":
+          if (earlier._tag === "attachReviewer" && Equal.equals(earlier.result, action.result))
+            return Equal.equals(earlier.policy, action.policy);
+      }
+    }
+    return false;
+  });
+
   const commitCommand = Effect.fn("TeamleadProjectionStore.commitCommand")(function* (
     command: TeamleadCommand,
     actor: TeamleadActor,
@@ -601,6 +677,8 @@ const make = Effect.gen(function* () {
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
+    if (previous && (yield* repeatsLead(command, actor, previous)))
+      return { scope, commandId, revision: previous.revision };
     if (action._tag === "propose") {
       if (action.plan.version <= (yield* latestVersion(scope)))
         return yield* new TeamleadError({

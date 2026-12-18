@@ -929,6 +929,68 @@ it.effect(
     }).pipe(Effect.provide(memory)),
 );
 
+it.effect("records a lead's repeated action once and keeps a person's later verdict", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const lead = { kind: "agent", id: scope.leadThreadId } as const;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, done);
+    let step = 0;
+    const send = (action: TeamleadCommand["action"], by: typeof lead | typeof actor = lead) =>
+      Effect.flatMap(store.getSession(scope), (session) =>
+        store.commitCommand(
+          {
+            scope,
+            commandId: CommandId.make(`repeat-${++step}`),
+            expectedRevision: session!.revision,
+            action,
+          },
+          by,
+        ),
+      );
+    const recorded = Effect.map(store.getSession(scope), (session) => session!.revision);
+    // A repeat succeeds at the current revision and records nothing.
+    const repeat = Effect.fn("repeat")(function* (action: TeamleadCommand["action"]) {
+      const before = yield* recorded;
+      assert.equal((yield* send(action)).revision, before);
+      assert.equal(yield* recorded, before);
+    });
+    const decide = {
+      _tag: "decide",
+      decision: { taskId: ref.taskId, summary: "Repair the tests", rationale: "Required." },
+    } as const;
+    const changes = { _tag: "review", review: { result, verdict: "changes-requested" } } as const;
+    yield* send(decide);
+    yield* repeat(decide);
+    yield* send(changes);
+    yield* repeat(changes);
+    yield* send({ _tag: "review", review: { result, verdict: "approved" } }, actor);
+    yield* repeat(changes);
+    assert.equal((yield* store.getSession(scope))!.tasks[0]!.review?.verdict, "approved");
+    // The lead changing its verdict is a new action.
+    yield* send({ _tag: "review", review: { result, verdict: "pending" } });
+    yield* send(changes);
+    assert.equal((yield* store.getSession(scope))!.tasks[0]!.review?.verdict, "changes-requested");
+    yield* send({ _tag: "retry", attempt: ref, notes: "Fix it." });
+    yield* repeat({ _tag: "retry", attempt: ref, notes: "Fix it again." });
+    // The same words about the next attempt are a new decision.
+    const { correction } = (yield* store.getSession(scope))!.tasks[0]!;
+    const next = {
+      ...queued,
+      attemptId: TeamleadAttemptId.make("two"),
+      delegationId: NodeId.make("two"),
+      ...(correction && { correction }),
+    };
+    yield* store.reserveLaunch(scope, yield* recorded, next);
+    const before = yield* recorded;
+    yield* send(decide);
+    assert.equal(yield* recorded, before + 1);
+    const cancel = { _tag: "cancel", attempt: { ...ref, attemptId: next.attemptId } } as const;
+    yield* send(cancel);
+    yield* repeat(cancel);
+  }).pipe(Effect.provide(memory)),
+);
+
 it.effect("replaces only the notes when retrying a launched correction after a failure", () =>
   Effect.gen(function* () {
     const store = yield* ready;
