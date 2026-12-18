@@ -15,6 +15,7 @@ import {
 import * as Ref from "effect/Ref";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Quiescence from "@t3tools/shared/Quiescence";
+import { teamleadOutcome, teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as QuietServer from "../../testkit/QuietServer.ts";
 import * as Queue from "effect/Queue";
@@ -90,6 +91,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -3989,16 +3991,22 @@ const wakeRow = <E>(
   body: (
     story: Effect.Success<ReturnType<typeof wakeStory>>,
   ) => Effect.Effect<void, E, WakeServices>,
-  options: { readonly continueThreads?: boolean; readonly tasks?: readonly string[] } = {},
+  options: {
+    readonly continueThreads?: boolean;
+    readonly tasks?: readonly string[];
+    /** Sees every span the server opens, from its layers' first fiber on. */
+    readonly tracer?: Tracer.Tracer;
+  } = {},
 ) =>
   it.live(name, () => {
     const held = heldProvider();
     const setup = teamleadLayer(options.continueThreads ?? false, false, held);
-    return wakeStory(setup, held, options.tasks).pipe(
+    const story = wakeStory(setup, held, options.tasks).pipe(
       Effect.flatMap(body),
       Effect.provide(setup.layer),
       Effect.scoped,
     );
+    return options.tracer ? story.pipe(Effect.withTracer(options.tracer)) : story;
   });
 
 describe("lead wakes, counted at the lead's provider", () => {
@@ -4563,6 +4571,214 @@ describe("lead wakes, counted at the lead's provider", () => {
         2,
       );
     }),
+  );
+
+  // t55-1: a wake the queue passed over while a person held another task.
+  const passedOver = [
+    "held task open",
+    "plan mode ended first",
+    "held task approved",
+    "held task rejected",
+  ] as const;
+  for (const variant of passedOver)
+    wakeRow(
+      `sends a decision owed while a person held another task: ${variant}`,
+      (story) =>
+        Effect.gen(function* () {
+          const a = yield* story.finish("a");
+          if (variant === "plan mode ended first") yield* story.setMode("plan");
+          yield* story.command({ _tag: "takeControl", attempt: story.attempt(a) });
+          yield* story.endTurn;
+          if (variant === "plan mode ended first") yield* story.setMode("default");
+          if (variant === "held task approved" || variant === "held task rejected")
+            yield* story.command({
+              _tag: "review",
+              review: {
+                result: a,
+                verdict: variant === "held task approved" ? "approved" : "changes-requested",
+              },
+            });
+          assert.deepEqual(yield* story.sent, [plan]);
+          const b = yield* story.finish("b");
+          assert.deepEqual(yield* story.sent, [plan, story.review(b)]);
+        }),
+      { tasks: ["a", "b"] },
+    );
+
+  wakeRow(
+    "sends a correction a person asked for after Resume while they held another task",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        const b = yield* story.finish("b");
+        yield* story.command({ _tag: "review", review: { result: b, verdict: "approved" } });
+        yield* story.restart;
+        yield* story.command({ _tag: "takeControl", attempt: story.attempt(a) });
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan]);
+        yield* story.command({
+          _tag: "review",
+          review: { result: b, verdict: "changes-requested" },
+        });
+        assert.deepEqual(yield* story.sent, [
+          plan,
+          `- b: changes were requested on attempt ${b.attemptId}. Retry with notes, or revise.`,
+        ]);
+      }),
+    { tasks: ["a", "b"] },
+  );
+
+  // t55-2: a command that failed after its check committed a newer result.
+  const staleCommands = [
+    "a person approves",
+    "a person accepts after approving",
+    "the lead requests changes",
+    "a person assigns a reviewer",
+  ] as const;
+  for (const variant of staleCommands)
+    wakeRow(`sends the newer result a stale command found: ${variant}`, (story) =>
+      Effect.gen(function* () {
+        yield* story.endTurn;
+        const a = yield* story.finish("a");
+        yield* story.endTurn;
+        assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+        if (variant === "a person accepts after approving")
+          yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+        // The worker commits again after its run ended, which no event announces.
+        const cwd = yield* story.team.worktree("a");
+        yield* story.team.write("new.txt", "new result\n")(cwd);
+        const newer = { ...a, resultSha: yield* story.team.head(cwd) };
+        const action: TeamleadCommand["action"] =
+          variant === "a person approves"
+            ? { _tag: "review", review: { result: a, verdict: "approved" } }
+            : variant === "a person accepts after approving"
+              ? { _tag: "accept", result: a }
+              : variant === "the lead requests changes"
+                ? { _tag: "review", review: { result: a, verdict: "changes-requested" } }
+                : { _tag: "attachReviewer", result: a, policy: story.team.review };
+        const failure = yield* Effect.flip(
+          story.team.command(
+            story.server().execution,
+            action,
+            variant === "the lead requests changes"
+              ? { kind: "agent", id: story.team.threadId }
+              : story.human,
+          ),
+        );
+        assert.isTrue(isTeamleadError(failure) && failure.code === "stale-result");
+        yield* story.quiet;
+        assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(newer)]);
+      }),
+    );
+
+  // t55-3: a pending verdict leaves the review to a person.
+  const pendingBy = ["the lead before its wake", "the lead after its wake", "a person"] as const;
+  for (const by of pendingBy)
+    wakeRow(`keeps a result with a pending verdict for a person: ${by}`, (story) =>
+      Effect.gen(function* () {
+        const told = by === "the lead after its wake";
+        if (told) yield* story.endTurn;
+        const a = yield* story.finish("a");
+        yield* story.command(
+          {
+            _tag: "review",
+            review: { result: a, verdict: "pending", summary: "Please check this result." },
+          },
+          by === "a person" ? story.human : { kind: "agent", id: story.team.threadId },
+        );
+        yield* story.endTurn;
+        yield* story.restart;
+        yield* story.restart;
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, told ? [plan, story.review(a)] : [plan]);
+        const session = yield* story.team.session;
+        const task = session.tasks.find((t) => t.taskId === a.taskId)!;
+        const { plan: stored } = story.team;
+        // Needs you shows the person's Review item; the lead is not asked again.
+        assert.equal(teamleadOutcome(task, stored.tasks[0], stored.limits)?.kind, "review");
+        assert.deepEqual(teamleadProgress(session, stored).tasks.get(task.taskId), {
+          kind: "user",
+        });
+      }),
+    );
+
+  // t55-4: the lead acts twice on one decision sent twice.
+  wakeRow("records the lead's repeated actions once after its wake was sent again", (story) =>
+    Effect.gen(function* () {
+      const store = yield* Store.TeamleadProjectionStore;
+      yield* story.endTurn;
+      story.held.hooks.lose = (event) =>
+        event.type === "provider_turn.updated" && event.providerTurn.status === "running";
+      const a = yield* story.finish("a");
+      story.held.hooks.lose = () => false;
+      yield* story.restart;
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+      const lead = { kind: "agent", id: story.team.threadId } as const;
+      const decide = {
+        _tag: "decide",
+        decision: {
+          taskId: a.taskId,
+          summary: "Repair the failing tests",
+          rationale: "Required before approval.",
+        },
+      } as const;
+      const changes = {
+        _tag: "review",
+        review: { result: a, verdict: "changes-requested", summary: "Tests fail." },
+      } as const;
+      yield* story.command(decide, lead);
+      yield* story.command(decide, lead);
+      yield* story.command(changes, lead);
+      yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+      yield* story.command(changes, lead);
+      const task = yield* story.team.task("a");
+      assert.equal(task.review?.verdict, "approved");
+      assert.equal(task.rejectionCount, 1);
+      const actions = (yield* store.history({ scope: story.team.owner, limit: 50 })).entries
+        .flatMap(({ change }) => (change._tag === "command" ? [change.action._tag] : []))
+        .filter((tag) => tag === "decide" || tag === "review");
+      assert.deepEqual(actions.toSorted(), ["decide", "review", "review"]);
+      yield* story.endTurn;
+      yield* story.restart;
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+    }),
+  );
+
+  // t55-5: the turn start of a wake reads earlier messages only after a Stop.
+  const readsAtWakeStart: Tracer.AnySpan[] = [];
+  const underWakeDecision = (span: Tracer.AnySpan | undefined): boolean =>
+    span?._tag === "Span" &&
+    (span.name === "ProviderTurnStartService.decideWake" ||
+      underWakeDecision(Option.getOrUndefined(span.parent)));
+  wakeRow(
+    "reads no earlier messages to start a wake for a lead nobody stopped",
+    (story) =>
+      Effect.gen(function* () {
+        yield* story.endTurn;
+        for (const turn of [1, 2, 3, 4, 5, 6]) {
+          yield* story.personSays(`Turn ${turn}`);
+          yield* story.endTurn;
+        }
+        readsAtWakeStart.length = 0;
+        const a = yield* story.finish("a");
+        assert.deepEqual((yield* story.sent).slice(-2), ["Turn 6", story.review(a)]);
+        assert.lengthOf(readsAtWakeStart, 0);
+      }),
+    {
+      tracer: Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          if (
+            options.name === "ProjectionStore.getMessagesById" &&
+            underWakeDecision(Option.getOrUndefined(options.parent))
+          )
+            readsAtWakeStart.push(span);
+          return span;
+        },
+      }),
+    },
   );
 });
 
