@@ -31,7 +31,7 @@ import {
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type { TeamleadLeadDecision } from "@t3tools/shared/teamleadProgress";
+import { type TeamleadLeadDecision, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -59,7 +59,7 @@ import {
   reviewTarget,
   userControlled,
 } from "./TeamleadProjection.ts";
-import { TeamleadProjectionStore, wakePrefix } from "./TeamleadProjectionStore.ts";
+import { type LeadQueue, TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 
 type Operation<A> = Effect.Effect<A, TeamleadError>;
 
@@ -101,6 +101,8 @@ export interface Workers {
    * decides what it says, or retires it when nothing is owed (`teamleadWakeAtStart`).
    */
   readonly wake: (scope: TeamleadScope, id: string) => Operation<void>;
+  /** Starts the lead's next queued run as a run end would. Holds and ordering still apply. */
+  readonly moveQueue: (threadId: ThreadId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -148,8 +150,11 @@ export class TeamleadExecution extends Context.Service<
     ) => Operation<TeamleadReceipt>;
     readonly status: (scope: TeamleadScope) => Operation<TeamleadSession | null>;
     readonly recover: Operation<void>;
-    readonly observe: (childThreadId: ThreadId) => Operation<void> | undefined;
+    /** Follows a worker's thread, or a lead's while it owes or waits on a decision. */
+    readonly observe: (threadId: ThreadId) => Operation<void> | undefined;
     readonly reconcile: (scope: TeamleadScope) => Operation<void>;
+    /** Applies `teamleadWakeDue` after a commit to the lead's session. */
+    readonly keepWakeLive: (scope: TeamleadScope) => Operation<void>;
   }
 >()("t3/orchestration-v2/TeamleadExecution") {}
 
@@ -228,7 +233,7 @@ export const personFirstPutBack = "command:teamlead-person-first:";
 export const isLeadWake = (
   message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
 ) =>
-  message.id.startsWith(wakePrefix) &&
+  message.id.startsWith(teamleadWakePrefix) &&
   message.createdBy === "agent" &&
   message.creationSource === "server";
 
@@ -238,6 +243,18 @@ export const wakeWaits = (
   message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
   withheld: boolean,
 ) => (thread.interactionMode === "plan" || withheld) && isLeadWake(message);
+
+/**
+ * What keeps a lead's owed decisions on their way to it, re-evaluated after every change that can
+ * affect it. With no wake pending one is queued. A wake the queue passed over while the lead was
+ * idle, such as one that waited on another task's hold, starts as a run end would start it. A
+ * held wake waits for a person, which the panel shows (`teamleadLeadHold`).
+ */
+export function teamleadWakeDue(owed: boolean, queue: LeadQueue): "dispatch" | "move" | undefined {
+  if (!owed) return undefined;
+  if (queue.wake === undefined) return "dispatch";
+  return queue.wake === "queued" && queue.idle ? "move" : undefined;
+}
 
 export type WakeAtStart =
   | { readonly _tag: "retire" | "wait" | "hold" }
@@ -288,7 +305,7 @@ const make = Effect.gen(function* () {
   const lock = yield* KeyedLock.make<ThreadId>();
   // Wake passes for one lead run one at a time, apart from the reconciliation lock.
   const wakeLock = yield* KeyedLock.make<ThreadId>();
-  // Leads owed a decision. Their own thread events drive the next wake pass.
+  // Leads with a decision owed, withheld or in flight, whose own thread events can change its wake.
   const waking = new Set<ThreadId>();
   const owners = new Map<ThreadId, TeamleadScope>();
   const serverScope = yield* Effect.scope;
@@ -971,36 +988,27 @@ const make = Effect.gen(function* () {
       }
     }
   });
-  // Keeps one wake pending while the lead owes a decision. What a wake says is decided when it
-  // starts, so nothing here cancels, rebuilds or resends one. Questions wake the lead on their own.
-  const ensureWake = (scope: TeamleadScope) =>
+  // What a wake says is decided when it starts, so nothing here cancels, rebuilds or resends one.
+  // Questions wake the lead on their own.
+  const wakePass = (scope: TeamleadScope) =>
     wakeLock.withLock(
       scope.leadThreadId,
       Effect.gen(function* () {
         const { owed, withheld, inFlight } = yield* store.owedDecisions(scope);
-        // Until every decision is told, the lead's run events decide whether a wake is due.
         if (!owed.length && !withheld.length && !inFlight) {
           waking.delete(scope.leadThreadId);
           return;
         }
         waking.add(scope.leadThreadId);
-        if (!owed.length || (yield* store.pendingWake(scope))) return;
-        yield* workers.wake(scope, yield* Effect.sync(() => SecureRandom.uuidV4Unsafe()));
+        const due = teamleadWakeDue(owed.length > 0, yield* store.leadQueue(scope));
+        if (due === "dispatch")
+          yield* workers.wake(scope, yield* Effect.sync(() => SecureRandom.uuidV4Unsafe()));
+        else if (due === "move") yield* workers.moveQueue(scope.leadThreadId);
       }).pipe(boundary),
     );
 
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
-    lock.withLock(
-      scope.leadThreadId,
-      Effect.gen(function* () {
-        const reconciled = yield* reconcileUnlocked(scope, changedChild, exhausted).pipe(
-          Effect.result,
-        );
-        // A failed pass still committed what it observed, and the lead may need to act on it.
-        yield* ensureWake(scope);
-        if (reconciled._tag === "Failure") return yield* reconciled.failure;
-      }).pipe(boundary),
-    );
+    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)));
 
   // A deferred dependency may be the last event for this lead. Re-read durable state on
   // each retry, never replay the command or hold the lead lock across the delay.
@@ -1017,6 +1025,7 @@ const make = Effect.gen(function* () {
       for (const [index, delay] of delays.entries()) {
         yield* Effect.sleep(delay);
         const result = yield* runPass(scope, undefined, index === delays.length - 1).pipe(
+          Effect.andThen(wakePass(scope)),
           Effect.result,
         );
         if (result._tag === "Success") return;
@@ -1031,12 +1040,14 @@ const make = Effect.gen(function* () {
 
   const reconcile = (scope: TeamleadScope, changedChild?: ThreadId) =>
     runPass(scope, changedChild).pipe(Effect.tapError((error) => defer(scope, error)));
+  const keepWakeLive = (scope: TeamleadScope) =>
+    wakePass(scope).pipe(Effect.tapError((error) => defer(scope, error)));
   const observe = (threadId: ThreadId) => {
     const scope = owners.get(threadId);
     if (scope) return reconcile(scope, threadId);
-    // A wake of this lead ended: if it never reached the provider, the next one names its decisions.
+    // The lead's queue, turn or mode changed, or a wake's delivery settled.
     if (waking.has(threadId))
-      return ensureWake({ environmentId: workers.environmentId, leadThreadId: threadId });
+      return keepWakeLive({ environmentId: workers.environmentId, leadThreadId: threadId });
   };
 
   const command = Effect.fn("TeamleadExecution.command")(
@@ -1244,12 +1255,6 @@ const make = Effect.gen(function* () {
       }
       if (schedules || action._tag === "resume" || action._tag === "releaseControl")
         yield* reconcile(scope).pipe(Effect.ignore);
-      // Outside the lead lock, so a person's command never waits for a reconciliation pass.
-      else
-        yield* ensureWake(scope).pipe(
-          Effect.tapError((error) => defer(scope, error)),
-          Effect.ignore,
-        );
       if (releases) {
         const latest = yield* store.getSession(scope);
         if (latest && !latest.halted) {
@@ -1292,6 +1297,10 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {
       discard: true,
     });
+    // Commits before this start were never followed. Commits from here on are.
+    yield* Effect.forEach(scopes.values(), (scope) => keepWakeLive(scope).pipe(Effect.ignore), {
+      discard: true,
+    });
   });
   const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
@@ -1304,6 +1313,7 @@ const make = Effect.gen(function* () {
     recover: boundary(recover),
     reconcile,
     observe,
+    keepWakeLive,
   });
 });
 

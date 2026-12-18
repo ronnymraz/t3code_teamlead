@@ -510,6 +510,8 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeTeamleadQueue: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
+  /** Starts a TeamLead lead's next queued run as its run end would, without a failure's hold. */
+  readonly moveTeamleadQueue: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
@@ -19350,18 +19352,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
-    // A TeamLead wake waits in its lead's queue during plan mode, so leaving it starts the queue.
-    if (command.type === "thread.interaction-mode.set" && command.interactionMode === "default") {
-      const shell = yield* projectionStore
-        .getThreadShell(command.threadId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-          ),
-        );
-      if (shell?.teamleadRole === "lead")
-        yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
-    }
     if (
       command.type === "notification.delivery.accept" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
@@ -20216,6 +20206,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     resumeTeamleadQueue: Effect.fn("OrchestratorV2.resumeTeamleadQueue")(function* (threadId) {
       yield* threadDispatch
         .withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true }))
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
+    moveTeamleadQueue: Effect.fn("OrchestratorV2.moveTeamleadQueue")(function* (threadId) {
+      yield* threadDispatch
+        .withLock(threadId, startNextQueuedRun(threadId))
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     }),
     resumeQueuedRuns,

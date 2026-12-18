@@ -17,6 +17,9 @@ import * as Schema from "effect/Schema";
 // Pure TeamLead progress over a committed session and its plan. The server acts on it and the
 // panel shows it, so both read the same answer to "who moves this task next".
 
+/** The id of every message TeamLead queues on a lead's thread to wake it starts with this. */
+export const teamleadWakePrefix = "message:teamlead-wake:";
+
 const terminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
 
 export function active(attempt: TeamleadAttempt) {

@@ -59,7 +59,10 @@ const pinnedInputs = {
   verifyResult: () => Effect.void,
 } satisfies Pick<Execution.Workers, "prepare" | "verifyResult">;
 // Tests that do not count lead wakes queue none.
-const quietLead = { wake: () => Effect.void } satisfies Pick<Execution.Workers, "wake">;
+const quietLead = {
+  wake: () => Effect.void,
+  moveQueue: () => Effect.void,
+} satisfies Pick<Execution.Workers, "wake" | "moveQueue">;
 // Stands in for a lead wake from its dispatch to its acceptance: the turn start names what is owed,
 // and the provider takes the prompt at once, recorded as a completed run. `accept` binds it to the
 // test's database; the integration tests start real wakes.
@@ -69,7 +72,9 @@ const recordingLead = () => {
   let runs = 0;
   const lead = {
     wake: (owner, id) => Effect.suspend(() => bound.deliver?.(owner, id) ?? Effect.void),
-  } satisfies Pick<Execution.Workers, "wake">;
+    // Each wake is taken at once, so none waits in a queue.
+    moveQueue: () => Effect.void,
+  } satisfies Pick<Execution.Workers, "wake" | "moveQueue">;
   const accept = Effect.gen(function* () {
     const store = yield* Store.TeamleadProjectionStore;
     const sql = yield* SqlClient.SqlClient;
@@ -1883,16 +1888,21 @@ it.effect.each(wakeScenarios)(
       const task = (taskId: string) =>
         read.pipe(Effect.map((s) => s.tasks.find((t) => t.taskId === taskId)!));
       let step = 0;
+      // The server's TeamLead worker applies the wake rule after each commit, which these steps do.
+      const followed = <A, E>(change: Effect.Effect<A, E>) =>
+        change.pipe(Effect.ensuring(execution.keepWakeLive(scope).pipe(Effect.ignore)));
       const send = (action: TeamleadCommand["action"], actor: TeamleadActor = human) =>
-        Effect.flatMap(store.getSession(scope), (session) =>
-          execution.command(
-            {
-              scope,
-              commandId: CommandId.make(`wake-${++step}`),
-              expectedRevision: session?.revision ?? 0,
-              action,
-            },
-            actor,
+        followed(
+          Effect.flatMap(store.getSession(scope), (session) =>
+            execution.command(
+              {
+                scope,
+                commandId: CommandId.make(`wake-${++step}`),
+                expectedRevision: session?.revision ?? 0,
+                action,
+              },
+              actor,
+            ),
           ),
         );
       const restart = Execution.TeamleadExecution.pipe(
@@ -1909,11 +1919,11 @@ it.effect.each(wakeScenarios)(
         for (const t of (yield* read).tasks) {
           for (const attempt of [t.currentAttempt, t.reviewGate?.reviewer]) {
             if (!attempt?.child) continue;
-            yield* execution.observe(attempt.child.threadId) ?? Effect.void;
-            yield* execution.observe(attempt.child.threadId) ?? Effect.void;
+            yield* followed(execution.observe(attempt.child.threadId) ?? Effect.void);
+            yield* followed(execution.observe(attempt.child.threadId) ?? Effect.void);
           }
         }
-        yield* execution.reconcile(scope);
+        yield* followed(execution.reconcile(scope));
         yield* execution.recover;
         yield* restart;
         assert.lengthOf(wakes, before.wakes);
@@ -1963,7 +1973,9 @@ it.effect.each(wakeScenarios)(
           "first",
           scenario === "duplicate observations" ? "changes-requested" : "approved",
         );
-        yield* execution.observe((yield* task("first")).reviewGate!.reviewer!.child!.threadId)!;
+        yield* followed(
+          execution.observe((yield* task("first")).reviewGate!.reviewer!.child!.threadId)!,
+        );
         yield* replay;
         if (scenario === "duplicate observations") {
           const rejected = (yield* task("first")).currentAttempt!.attemptId;
@@ -2016,7 +2028,7 @@ it.effect.each(wakeScenarios)(
         assert.isTrue(accepted(yield* task("dependent")));
         assert.isEmpty(wakes);
         shas.set("first", "f".repeat(40));
-        yield* execution.reconcile(scope);
+        yield* followed(execution.reconcile(scope));
         const moved = yield* task("first");
         assert.equal(moved.reviewGate?.reasonCode, "result-changed");
         assert.isTrue((yield* task("dependent")).inputsChanged);
@@ -2183,6 +2195,8 @@ it.effect(
         lead,
       );
       yield* execution.command(start, human);
+      // As the server's TeamLead worker does after the commit.
+      yield* execution.keepWakeLive(scope);
       assert.lengthOf(wakes, 1);
       const session = (yield* store.getSession(scope))!;
       const result = resultOf(session.tasks[0]!.currentAttempt!);

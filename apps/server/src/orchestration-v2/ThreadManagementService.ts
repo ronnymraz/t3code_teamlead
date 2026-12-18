@@ -621,6 +621,7 @@ export interface ThreadManagementServiceShape {
   >;
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly resumeTeamleadQueue: Orchestrator.OrchestratorV2["Service"]["resumeTeamleadQueue"];
+  readonly moveTeamleadQueue: Orchestrator.OrchestratorV2["Service"]["moveTeamleadQueue"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
@@ -2444,6 +2445,7 @@ const make = Effect.gen(function* () {
     awaitBackgroundTasks,
     getThreadEventSequence: orchestrator.getThreadEventSequence,
     resumeTeamleadQueue: orchestrator.resumeTeamleadQueue,
+    moveTeamleadQueue: orchestrator.moveTeamleadQueue,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
     cancelDelegatedTask: orchestrator.cancelDelegatedTask,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,

@@ -3647,6 +3647,10 @@ const make = Effect.gen(function* () {
         threadManagement
           .resumeTeamleadQueue(threadId)
           .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
+      moveQueue: (threadId) =>
+        threadManagement
+          .moveTeamleadQueue(threadId)
+          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
       wake: Effect.fn("OrchestratorMcpService.wakeLead")(function* (scope, id) {
         const { thread } = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
           runStatuses: [],

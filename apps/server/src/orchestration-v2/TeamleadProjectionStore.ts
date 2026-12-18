@@ -30,13 +30,16 @@ import {
   type TeamleadLeadDecision,
   type TeamleadProgress,
   teamleadProgress,
+  teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -74,9 +77,8 @@ const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
 
-export const wakePrefix = "message:teamlead-wake:";
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
-  MessageId.make(`${wakePrefix}${leadThreadId}:${wakeId}`);
+  MessageId.make(`${teamleadWakePrefix}${leadThreadId}:${wakeId}`);
 
 /** What a lead has not been told of its decisions. */
 export interface LeadOwed {
@@ -85,6 +87,13 @@ export interface LeadOwed {
   readonly withheld: readonly TeamleadLeadDecision[];
   /** A wake's run that named some decision is still running, so its delivery is not settled. */
   readonly inFlight: boolean;
+}
+
+/** A lead's pending wake and whether a turn of the lead is under way. */
+export interface LeadQueue {
+  /** `held` waits for a person's release; `queued` starts when the lead's queue next moves. */
+  readonly wake: "starting" | "queued" | "held" | undefined;
+  readonly idle: boolean;
 }
 
 /**
@@ -106,6 +115,15 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly subscribe: (
       scope: TeamleadScope,
     ) => Stream.Stream<TeamleadUpdate, SqlError.SqlError | Schema.SchemaError>;
+    /**
+     * Each session that committed a new revision, once the commit is visible. It subscribes when
+     * it runs, so what a later recovery pass commits is not missed.
+     */
+    readonly commits: Effect.Effect<
+      Stream.Stream<TeamleadScope, SqlError.SqlError>,
+      never,
+      Scope.Scope
+    >;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
     readonly latestVersion: (scope: TeamleadScope) => Read<number>;
@@ -168,8 +186,8 @@ export class TeamleadProjectionStore extends Context.Service<
       runAttemptId: RunAttemptId,
       keys: readonly string[],
     ) => Read<void>;
-    /** A wake of this lead is queued or starting, and names what is owed once it starts. */
-    readonly pendingWake: (scope: TeamleadScope) => Read<boolean>;
+    /** The lead's wake that is queued or starting, which names what is owed once it starts. */
+    readonly leadQueue: (scope: TeamleadScope) => Read<LeadQueue>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
@@ -206,6 +224,7 @@ const make = Effect.gen(function* () {
   });
 
   const watchers = new Map<string, Set<Queue.Queue<void>>>();
+  const saved = yield* PubSub.unbounded<TeamleadScope>();
   const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
   const subscribe = (scope: TeamleadScope) =>
     Stream.unwrap(
@@ -492,7 +511,30 @@ const make = Effect.gen(function* () {
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
     const group = watchers.get(key(scope));
     if (group) for (const wake of group) Queue.offerUnsafe(wake, undefined);
+    yield* PubSub.publish(saved, scope);
     return revision;
+  });
+
+  const commits = Effect.gen(function* () {
+    const subscription = yield* PubSub.subscribe(saved);
+    const seen = new Map<string, number>();
+    return Stream.fromSubscription(subscription).pipe(
+      // A save publishes before its transaction ends. A read on the writer waits for the commit.
+      Stream.mapEffect((scope) =>
+        sql<{
+          revision: number;
+        }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`.pipe(
+          Effect.map(([row]) => ({ scope, revision: row?.revision ?? 0 })),
+        ),
+      ),
+      Stream.filter(({ scope, revision }) => {
+        const id = key(scope);
+        if (revision <= (seen.get(id) ?? 0)) return false;
+        seen.set(id, revision);
+        return true;
+      }),
+      Stream.map(({ scope }) => scope),
+    );
   });
 
   const updateAttempt = Effect.fn("TeamleadProjectionStore.updateAttempt")(function* (
@@ -788,16 +830,27 @@ const make = Effect.gen(function* () {
           VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId})`;
   }, sql.withTransaction);
 
-  const pendingWake = Effect.fn("TeamleadProjectionStore.pendingWake")(function* (
+  const leadQueue = Effect.fn("TeamleadProjectionStore.leadQueue")(function* (
     scope: TeamleadScope,
   ) {
     const prefix = wakeMessageId(scope.leadThreadId, "");
-    const [row] = yield* sql<{ pending: number }>`SELECT EXISTS (
-      SELECT 1 FROM orchestration_v2_projection_runs
-      WHERE thread_id=${scope.leadThreadId} AND status IN ('queued','preparing','starting')
-        AND substr(json_extract(payload_json,'$.userMessageId'),1,${prefix.length})=${prefix}
-    ) AS pending`;
-    return row?.pending === 1;
+    const runs = yield* sql<{ status: string; held: number; wake: number }>`SELECT status,
+        COALESCE(json_extract(payload_json,'$.queueHeld'),0)=1 AS held,
+        substr(json_extract(payload_json,'$.userMessageId'),1,${prefix.length})=${prefix} AS wake
+      FROM orchestration_v2_projection_runs
+      WHERE thread_id=${scope.leadThreadId}
+        AND status IN ('queued','preparing','starting','running','waiting')`;
+    const wakes = runs.filter((run) => run.wake === 1);
+    return {
+      wake: wakes.some((run) => run.status !== "queued")
+        ? "starting"
+        : wakes.some((run) => run.held !== 1)
+          ? "queued"
+          : wakes.length
+            ? "held"
+            : undefined,
+      idle: runs.every((run) => run.status === "queued"),
+    } satisfies LeadQueue;
   });
 
   return TeamleadProjectionStore.of({
@@ -805,8 +858,9 @@ const make = Effect.gen(function* () {
     owedDecisions,
     stillOwed,
     carryWake,
-    pendingWake,
+    leadQueue,
     subscribe,
+    commits,
     getSession,
     getPlan,
     latestVersion,
