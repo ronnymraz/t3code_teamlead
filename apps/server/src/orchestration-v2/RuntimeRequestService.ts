@@ -113,32 +113,6 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          // The TeamLead delivery gate: control can hold the lead's answer after it was accepted.
-          if (input.fromLead === true) {
-            const thread = yield* projections.getThreadShell(input.threadId);
-            const target = thread === null ? undefined : teamleadControlTarget(thread);
-            if (thread !== null && target !== undefined) {
-              const verdict = yield* dispatch.withLock(
-                input.threadId,
-                projections.getTeamleadControl(target.leadId, target.workerId).pipe(
-                  Effect.map((control) =>
-                    teamleadDelivery({
-                      control,
-                      thread,
-                      runs: [],
-                      messages: [],
-                      message: {
-                        id: MessageId.make(`async-answer:${input.requestId}`),
-                        createdBy: "agent",
-                        creationSource: "mcp",
-                      },
-                    }),
-                  ),
-                ),
-              );
-              if (verdict !== undefined) return "withheld" as const;
-            }
-          }
           const session = yield* sessions.get(input.providerSessionId);
           if (Option.isNone(session)) {
             return yield* new RuntimeRequestResponseExecutionError({
@@ -148,12 +122,38 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          yield* session.value.respondToRuntimeRequest({
+          // The TeamLead delivery gate for the lead's answer: the decision and the submission hold
+          // the delivery lock, which Halt and Take control wait for.
+          const thread =
+            input.fromLead === true ? yield* projections.getThreadShell(input.threadId) : null;
+          const target = thread === null ? undefined : teamleadControlTarget(thread);
+          const respond = session.value.respondToRuntimeRequest({
             requestId: input.requestId,
             ...(input.decision === undefined ? {} : { decision: input.decision }),
             ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
             ...(input.answers === undefined ? {} : { answers: input.answers }),
           });
+          if (thread === null || target === undefined) return yield* respond;
+          return yield* dispatch.withDeliveryLock(
+            input.threadId,
+            projections.getTeamleadControl(target.leadId, target.workerId).pipe(
+              Effect.flatMap((control) =>
+                teamleadDelivery({
+                  control,
+                  thread,
+                  runs: [],
+                  messages: [],
+                  message: {
+                    id: MessageId.make(`async-answer:${input.requestId}`),
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                  },
+                }) === undefined
+                  ? respond
+                  : Effect.succeed("withheld" as const),
+              ),
+            ),
+          );
         },
         (effect, input) =>
           effect.pipe(

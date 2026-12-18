@@ -1095,6 +1095,27 @@ const make = Effect.gen(function* () {
         }
       }
       commit = dispatch.withLock(scope.leadThreadId, commit);
+      // Halt and Take control wait for a delivery in flight on the threads they hold, so each
+      // delivery is either submitted before the hold or refused by its gate. Stop does not wait.
+      if (action._tag === "halt" || action._tag === "takeControl") {
+        const held = [
+          scope.leadThreadId,
+          ...(session?.tasks ?? []).flatMap((task) =>
+            "attempt" in action && action.attempt.taskId !== task.taskId
+              ? []
+              : [task.currentAttempt, task.reviewGate?.reviewer].flatMap((attempt) =>
+                  attempt
+                    ? [
+                        IdAllocator.derive.delegatedTaskThread({
+                          commandId: workerCommandId(attempt.attemptId),
+                        }),
+                      ]
+                    : [],
+                ),
+          ),
+        ];
+        for (const id of held.toReversed()) commit = dispatch.withDeliveryLock(id, commit);
+      }
       const changesAssignment =
         action._tag === "acceptWithoutReview" ||
         action._tag === "revokeReviewer" ||
