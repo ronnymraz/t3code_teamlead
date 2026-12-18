@@ -24,6 +24,8 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { teamleadControlTarget, teamleadDelivery } from "./TeamleadExecution.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const INTERRUPT_CONFIRMATION_TIMEOUT = "2 seconds";
 
@@ -117,6 +119,7 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -430,6 +433,31 @@ export const layer: Layer.Layer<
               cause: "The persisted steering message or target run is missing.",
             });
           }
+          // The TeamLead delivery gate: control can change between accepting a steer and sending it.
+          // A held steer is declined, and its message goes back to the queue until release.
+          const thread = yield* projections.getThreadShell(input.threadId);
+          const target = thread === null ? undefined : teamleadControlTarget(thread);
+          if (thread !== null && target !== undefined) {
+            const verdict = yield* dispatch.withLock(
+              input.threadId,
+              projections
+                .getTeamleadControl(target.leadId, target.workerId)
+                .pipe(
+                  Effect.map((control) =>
+                    teamleadDelivery({ control, thread, runs: [], messages: [], message }),
+                  ),
+                ),
+            );
+            if (verdict !== undefined) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "steer",
+                providerTurnId: input.providerTurnId,
+                steerDeclined: true,
+                cause: "TeamLead control holds this message until release.",
+              });
+            }
+          }
           const appContext = yield* McpAppModelContext.forProvider(
             mcpAppModelContext,
             input.threadId,
@@ -512,4 +540,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(ThreadCommandExecutor.layer));
