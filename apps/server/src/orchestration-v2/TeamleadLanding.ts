@@ -145,6 +145,8 @@ const blocked = (message = "Cannot verify TeamLead landing. Stop and refresh.") 
   new TeamleadError({ code: "landing-blocked", message });
 const isSha = Schema.is(TeamleadSha);
 const isTeamleadError = Schema.is(TeamleadError);
+// Names a case-insensitive filesystem can treat as one, final sigma included.
+const fold = (name: string) => name.normalize("NFC").toUpperCase().toLowerCase();
 /**
  * A pull request merge: the host merges the reviewed head onto its base branch as the base stands
  * then, with its own out-of-date and conflict checks.
@@ -686,7 +688,7 @@ const make = Effect.gen(function* () {
       if (!cwd) continue;
       const missing = lines.some((line) => line.split(" ")[0] === "prunable");
       // A loose ref resolves under another spelling on a case-insensitive filesystem.
-      const named = (name: string) => name.toLowerCase() === ref.toLowerCase();
+      const named = (name: string) => fold(name) === fold(ref);
       if (lines.some((line) => line.startsWith("branch ") && named(line.slice("branch ".length))))
         return { cwd, holds: missing ? "missing" : "checked-out" } as const;
       if (missing || !lines.includes("detached")) continue;
@@ -981,6 +983,18 @@ const make = Effect.gen(function* () {
     // A destination that already contains the result needs no write; one whose replay of the
     // result is empty, or whose ancestry Git cannot confirm, is refused. Both are decided in the
     // locked step, from its current read of the destination.
+    if (target.operation === "cherry-pick") {
+      const shallow = yield* git.execute({
+        operation: "TeamleadLanding.ancestry",
+        cwd: repository,
+        args: ["rev-parse", "--is-shallow-repository"],
+        allowNonZeroExit: true,
+      });
+      if (shallow.exitCode !== 0 || shallow.stdout.trim() !== "false")
+        return yield* blocked(
+          "The repository is a shallow clone, so TeamLead cannot confirm what the destination already has and did not cherry-pick the result. Fetch the full history, for example with git fetch --unshallow, then land again.",
+        );
+    }
     const ancestry = yield* git.execute({
       operation: "TeamleadLanding.ancestry",
       cwd: repository,
@@ -1061,7 +1075,16 @@ const make = Effect.gen(function* () {
           operation: "TeamleadLanding.land",
           cwd: repository,
           allowNonZeroExit: true,
-          args: ["update-ref", "--create-reflog", "-m", claimTag(claim), ref, landed, tip],
+          args: [
+            "update-ref",
+            "--no-deref",
+            "--create-reflog",
+            "-m",
+            claimTag(claim),
+            ref,
+            landed,
+            tip,
+          ],
         })
         .pipe(Effect.mapError(() => unread));
       if (written.exitCode === 0) {

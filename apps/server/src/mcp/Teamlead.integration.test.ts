@@ -6041,6 +6041,8 @@ it.live.each([
   ["merge", "refuses a main that is a symbolic ref"],
   ["cherry-pick", "refuses a main that reverted the result"],
   ["cherry-pick", "reports a main already at a result that adds and removes a file"],
+  ["cherry-pick", "refuses a shallow repository"],
+  ["merge", "refuses a branch held under a final sigma"],
 ] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -6082,7 +6084,15 @@ it.live.each([
       yield* team.git(root, "update-ref", "refs/heads/main", a.resultSha);
     } else if (operation === "merge") yield* team.write("main.txt", "main\n")(root);
     const tip = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
-    const target = { ...landingTarget(team, a), operation, destinationTipSha: tip } as const;
+    // t89.2: the destination σ is held as ς, which Unicode case folding treats as the same name.
+    const sigma = situation === "refuses a branch held under a final sigma";
+    if (sigma) yield* team.git(root, "branch", "σ", tip);
+    const target = {
+      ...landingTarget(team, a),
+      operation,
+      destinationTipSha: tip,
+      ...(sigma ? { destinationRef: "refs/heads/σ" } : {}),
+    } as const;
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
     // An unfinished rebase of main leaves HEAD detached, as it stops at its failing exec step.
@@ -6102,6 +6112,10 @@ it.live.each([
     // resolves to the same branch.
     if (situation === "refuses a main checked out as Main")
       yield* team.git(root, "symbolic-ref", "HEAD", "refs/heads/Main");
+    if (sigma) yield* team.git(root, "symbolic-ref", "HEAD", "refs/heads/ς");
+    // t89.1: a shallow clone cannot confirm what main already has.
+    if (situation === "refuses a shallow repository")
+      yield* fs.writeFileString(`${root}/.git/shallow`, `${team.plan.baseSha}\n`);
     // t84.3: main becomes an alias of the branch the root has checked out.
     if (situation === "refuses a main that is a symbolic ref")
       yield* team.git(root, "symbolic-ref", "refs/heads/main", "refs/heads/work");
@@ -6140,6 +6154,16 @@ it.live.each([
         assert.notInclude(text, "landedSha");
         assert.equal(yield* reflog(), logged);
         assert.isUndefined((yield* team.task("a")).landingCheck?.landing);
+        assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+        return;
+      }
+      if (situation === "refuses a shallow repository") {
+        assert.include(text, "The repository is a shallow clone");
+        assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+        return;
+      }
+      if (sigma) {
+        assert.include(text, `σ is checked out in the worktree at ${root}.`);
         assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
         return;
       }
@@ -6222,6 +6246,7 @@ it.live.each([
   "a checked-out main whose checkout switches to another branch just before the write",
   "a checked-out main whose checkout detaches just before the write",
   "a checkout that switches to main just before the write",
+  "main made a symbolic ref to the checkout's branch just before the write",
   "a checked-out main where a filter fails for b.txt and a.txt is a link",
   "a checked-out main that a sparse checkout narrows to shared.txt",
 ] as const)("lands nothing its claim does not cover: %s", (situation) => {
@@ -6339,6 +6364,10 @@ it.live.each([
       case "a checkout that switches to main just before the write":
         at(write, team.git(root, "switch", "main"), "before");
         break;
+      // t89.3: the write must not follow it to work, which the root has checked out.
+      case "main made a symbolic ref to the checkout's branch just before the write":
+        at(write, team.git(root, "symbolic-ref", "refs/heads/main", "refs/heads/work"), "before");
+        break;
       case "a checked-out main where a filter fails for b.txt and a.txt is a link":
         yield* fs.writeFileString(`${root}/.git/info/attributes`, "b.txt filter=simulated\n");
         yield* team.git(root, "config", "filter.simulated.clean", "cat");
@@ -6359,6 +6388,12 @@ it.live.each([
     const text = JSON.stringify(landed);
     const main = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
     const task = yield* team.task("b");
+    if (situation === "main made a symbolic ref to the checkout's branch just before the write") {
+      const work = (yield* team.git(root, "rev-parse", "refs/heads/work")).stdout.trim();
+      assert.equal(work, tip, "the write followed the symbolic ref to work");
+      assert.isFalse(yield* fs.exists(`${root}/a.txt`));
+      return;
+    }
     if (situation === "a checkout that switches to main just before the write") {
       // main still held the authorized tip at the write, so it moved, and only main moved. The
       // checkout switched after TeamLead's last check of the worktrees, and TeamLead wrote nothing
