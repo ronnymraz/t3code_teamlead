@@ -86,6 +86,8 @@ export class TeamleadProjectionStore extends Context.Service<
       ref: TeamleadAttemptRef,
     ) => Read<TeamleadAttempt | null>;
     readonly listLaunchable: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
+    /** Records what reading derives for state written before its prerequisites were pinned. */
+    readonly settle: (environmentId: EnvironmentId) => Write<void>;
     readonly listActive: (
       environmentId: EnvironmentId,
     ) => Read<
@@ -128,10 +130,17 @@ const make = Effect.gen(function* () {
   const owned = (scope: TeamleadScope) =>
     sql`environment_id = ${scope.environmentId} AND lead_id = ${scope.leadThreadId}`;
 
-  const load = Effect.fn("TeamleadProjectionStore.load")(function* (scope: TeamleadScope) {
+  const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
+  // Plans are immutable per version, so each lead keeps its last decoded plan.
+  const plans = new Map<string, { json: string; plan: TeamleadStoredPlan }>();
+  const read = Effect.fn("TeamleadProjectionStore.read")(function* (scope: TeamleadScope) {
     const [row] = yield* sql<{
       state_json: string;
-    }>`SELECT state_json FROM teamlead_sessions WHERE ${owned(scope)}`;
+      plan_json: string | null;
+    }>`SELECT s.state_json, p.plan_json FROM teamlead_sessions s
+      LEFT JOIN teamlead_plans p ON p.environment_id = s.environment_id AND p.lead_id = s.lead_id
+        AND p.version = s.plan_version
+      WHERE s.environment_id = ${scope.environmentId} AND s.lead_id = ${scope.leadThreadId}`;
     if (!row) return null;
     const state = yield* decodeSession(row.state_json);
     const rows = yield* sql<{ attempt_json: string }>`SELECT attempt_json FROM teamlead_attempts
@@ -141,14 +150,30 @@ const make = Effect.gen(function* () {
       const attempt = yield* decodeAttempt(row.attempt_json);
       attempts.set(attempt.taskId, attempt);
     }
-    return {
+    const session = {
       ...state,
       tasks: state.tasks.map((task) => ({
         ...task,
         currentAttempt: attempts.get(task.taskId) ?? null,
       })),
     };
+    if (row.plan_json === null) return { session, plan: null };
+    const id = key(scope);
+    let cached = plans.get(id);
+    if (cached?.json !== row.plan_json) {
+      cached = { json: row.plan_json, plan: yield* decodePlan(row.plan_json) };
+      plans.set(id, cached);
+    }
+    return { session, plan: cached.plan };
   });
+  // Signoffs are trusted only against the plan: state recorded before a dependency was pinned,
+  // or with its pins missing, reads as changed and is written that way with the next change.
+  const load = (scope: TeamleadScope) =>
+    Effect.map(
+      read(scope),
+      (stored) =>
+        stored && (stored.plan ? settleInputs(stored.session, stored.plan) : stored.session),
+    );
   const getSession = Effect.fn("TeamleadProjectionStore.getSession")(function* (
     scope: TeamleadScope,
   ) {
@@ -156,7 +181,6 @@ const make = Effect.gen(function* () {
   });
 
   const watchers = new Map<string, Set<Queue.Queue<void>>>();
-  const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
   const subscribe = (scope: TeamleadScope) =>
     Stream.unwrap(
       Effect.gen(function* () {
@@ -245,6 +269,31 @@ const make = Effect.gen(function* () {
         yield* sql`UPDATE teamlead_sessions SET launchable=0 WHERE ${owned(scope)} AND revision=${session.revision}`;
     }
     return scopes;
+  });
+
+  const settle = Effect.fn("TeamleadProjectionStore.settle")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
+      SELECT lead_id FROM teamlead_sessions WHERE environment_id = ${environmentId}`;
+    for (const { lead_id: leadThreadId } of rows) {
+      const scope = { environmentId, leadThreadId };
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const stored = yield* read(scope);
+          if (!stored?.plan) return;
+          const settled = settleInputs(stored.session, stored.plan);
+          if (settled === stored.session) return;
+          const taskIds = settled.tasks
+            .filter((task, index) => task !== stored.session.tasks[index])
+            .map((task) => task.taskId);
+          yield* save({ ...settled, revision: settled.revision + 1 }, stored.plan, {
+            _tag: "inputsChanged",
+            taskIds,
+          });
+        }),
+      );
+    }
   });
 
   const listActive = Effect.fn("TeamleadProjectionStore.listActive")(function* (
@@ -628,6 +677,7 @@ const make = Effect.gen(function* () {
     getAttempt,
     listActive,
     listLaunchable,
+    settle,
     history,
     getReceipt,
     commitCommand,

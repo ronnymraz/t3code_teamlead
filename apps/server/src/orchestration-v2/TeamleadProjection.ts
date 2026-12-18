@@ -734,6 +734,19 @@ export function dependencyInputs(session: TeamleadSession, spec: TeamleadTaskSpe
   return results;
 }
 
+/** The tasks whose accepted results a task requires now, and theirs in turn. */
+export function requiredBy(plan: TeamleadStoredPlan, taskId: TeamleadTaskId) {
+  const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
+  const required = new Set<TeamleadTaskId>();
+  const queue = [...(specs.get(taskId)?.dependsOn ?? [])];
+  for (let id = queue.shift(); id; id = queue.shift()) {
+    if (required.has(id)) continue;
+    required.add(id);
+    queue.push(...(specs.get(id)?.dependsOn ?? []));
+  }
+  return [...required];
+}
+
 /**
  * Whether an attempt was built on exactly the accepted results its task requires now, in order.
  * An attempt without pinned results matches only a task without dependencies.
@@ -768,7 +781,7 @@ export function eligibleTask(session: TeamleadSession) {
  * Keeps derived input state true after every change. A result not built on exactly the
  * accepted results its task requires now loses its approval, acceptance and landing permission,
  * which in turn invalidates its own dependents. The reviewer's verdict stays as evidence. A
- * conflict hold lasts only while the dependent would be prepared from the same inputs.
+ * conflict hold lasts only while the dependent would be prepared from the same inputs and base.
  */
 export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan) {
   const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
@@ -813,7 +826,12 @@ export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan)
       if (stale !== !!task.inputsChanged)
         next = stale ? { ...next, inputsChanged: true } : Struct.omit(next, ["inputsChanged"]);
       const conflict = task.inputConflict;
-      if (conflict && (task.currentAttempt || !Equal.equals(conflict.inputs, inputs)))
+      if (
+        conflict &&
+        (task.currentAttempt ||
+          conflict.planBaseSha !== plan.baseSha ||
+          !Equal.equals(conflict.inputs, inputs))
+      )
         next = Struct.omit(next, ["inputConflict"]);
       return next;
     });
@@ -837,6 +855,7 @@ export function projectHold(
     task?.currentAttempt !== null ||
     session.halted ||
     session.startApproval?.planVersion !== plan.version ||
+    conflict.planBaseSha !== plan.baseSha ||
     !conflict.inputs.some((input) => input.taskId === conflict.inputTaskId) ||
     !Equal.equals(conflict.inputs, dependencyInputs(session, spec))
   )

@@ -657,6 +657,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
   const right = ref("right", "c");
   const conflict = {
     inputs: [left, right],
+    planBaseSha: baseSha,
     inputTaskId: "right",
     reason: "conflict" as const,
     files: [
@@ -700,6 +701,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
       landingAuthorization: null,
       inputConflict: {
         inputs: [left],
+        planBaseSha: baseSha,
         inputTaskId: "left",
         reason: "incomplete-history",
         files: [],
@@ -720,6 +722,11 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
                 revision: 8,
                 at: "2026-06-17T00:00:00.000Z",
                 change: { _tag: "inputConflict", taskId: "web", conflict },
+              },
+              {
+                revision: 7,
+                at: "2026-06-17T00:00:00.000Z",
+                change: { _tag: "inputsChanged", taskIds: ["docs", "site"] },
               },
             ],
             nextBeforeRevision: null,
@@ -781,6 +788,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
   await expect.element(button("Request changes")).toBeVisible();
   await screen.getByText("History", { exact: true }).click();
   await expect.element(screen.getByText("web · Prerequisites conflict")).toBeVisible();
+  await expect.element(screen.getByText("docs, site · Prerequisites changed")).toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   await button("Retry").click();
   publish(10);

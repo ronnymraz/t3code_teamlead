@@ -1184,6 +1184,12 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
         <InputConflict conflict={change.conflict} />
       </>
     );
+  if (change._tag === "inputsChanged")
+    return (
+      <strong>
+        {change.taskIds.join(", ")} · {gt({ context: "task status" })`Prerequisites changed`}
+      </strong>
+    );
   if (change._tag === "landingCheck")
     return (
       <>

@@ -987,6 +987,7 @@ it.effect(
       yield* accept(4, result);
       const conflict = {
         inputs: [result],
+        planBaseSha: baseSha,
         inputTaskId: result.taskId,
         reason: "conflict",
         files: ["shared.txt"],
@@ -1407,7 +1408,13 @@ it.effect("rechecks a dependent held on incomplete history once the user asks", 
     );
     yield* store.commitCommand(command(5, { _tag: "accept", result }), actor);
     const taskId = TeamleadTaskId.make("second");
-    const held = { inputs: [result], inputTaskId: result.taskId, files: [], fileCount: 0 };
+    const held = {
+      inputs: [result],
+      planBaseSha: baseSha,
+      inputTaskId: result.taskId,
+      files: [],
+      fileCount: 0,
+    };
     yield* store.holdTask(scope, taskId, { ...held, reason: "conflict" });
     const recheck = (revision: number) => command(revision, { _tag: "recheckInputs", taskId });
     assert.include(

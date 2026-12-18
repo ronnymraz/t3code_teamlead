@@ -152,6 +152,7 @@ import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTit
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -3175,6 +3176,7 @@ const make = Effect.gen(function* () {
         _tag: "conflict",
         conflict: {
           inputs: [...results],
+          planBaseSha: plan.baseSha,
           inputTaskId: input.taskId,
           reason: error.reason,
           files: error.files ?? [],
@@ -3318,7 +3320,9 @@ const make = Effect.gen(function* () {
               .execute({
                 operation: "TeamleadReview",
                 cwd: project.workspaceRoot,
+                // The reviewer sees the commits TeamLead verified, never Git replacements.
                 args: [
+                  "--no-replace-objects",
                   "diff",
                   "--no-ext-diff",
                   "--no-textconv",
@@ -3571,7 +3575,10 @@ const make = Effect.gen(function* () {
         .execute({
           operation: "TeamleadResult",
           cwd,
+          // The worker's repository config must not run anything while TeamLead verifies it.
           args: [
+            ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+            "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "--branch",

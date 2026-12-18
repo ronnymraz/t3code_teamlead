@@ -579,6 +579,7 @@ describe("Teamlead attention", () => {
         { ...result, taskId: "left" },
         { ...result, taskId: "right", resultSha: baseSha },
       ],
+      planBaseSha: baseSha,
       inputTaskId: "right",
       reason: "conflict",
       files: ["shared.txt"],

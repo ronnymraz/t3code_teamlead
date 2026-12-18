@@ -15,8 +15,8 @@ import {
   type TeamleadReceipt,
   type TeamleadScope,
   type TeamleadSession,
-  type TeamleadAttempt,
   type TeamleadAttemptId,
+  type TeamleadTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
@@ -25,12 +25,12 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
-import { accepted } from "./TeamleadProjection.ts";
+import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
+import { accepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import type { MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
 
@@ -84,6 +84,14 @@ const make = Effect.gen(function* () {
   const columns = sql`a.lead_id AS lead, t.thread_id AS child, a.attempt_id AS attempt,
     json_extract(t.payload_json,'$.worktreePath') AS cwd`;
   const rows = sql`SELECT ${columns} ${attempts} WHERE ${owned}`;
+  // A worker shows a result while its latest run completed and nothing else runs or waits there.
+  const lastRun = sql`JOIN orchestration_v2_projection_runs last ON last.thread_id=t.thread_id
+        AND last.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)`;
+  const settled = sql`a.is_current=1 AND a.active=0 AND last.status='completed' AND t.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id=t.thread_id AND r.status IN ('queued','preparing','starting','running','waiting'))
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+          WHERE q.thread_id=t.thread_id AND q.status='pending')`;
   const publication = (repositoryId: string) => sql`LEFT JOIN teamlead_publications pub
     ON pub.environment_id=a.environment_id AND pub.lead_id=a.lead_id AND pub.attempt_id=a.attempt_id
     AND pub.result_sha=json_extract(a.attempt_json,'$.resultSha') AND pub.repository_id=${repositoryId}`;
@@ -149,6 +157,7 @@ const make = Effect.gen(function* () {
   ) {
     const status = (yield* run(
       cwd,
+      ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
       "--no-optional-locks",
       "status",
       "--porcelain=v2",
@@ -163,31 +172,38 @@ const make = Effect.gen(function* () {
     if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
     return null;
   });
-  // A result lands only while every prerequisite it was built on, and theirs in turn, is still
-  // accepted with the pinned commit and its worker is still at that commit.
+  // A result lands only while every result its task requires now, and theirs in turn, is still
+  // accepted and its worker shows it as TeamLead verified it: the same commit on the same branch
+  // after the same completed run, with nothing uncommitted.
   const prerequisiteIssue = Effect.fn("TeamleadLanding.prerequisites")(function* (
     session: TeamleadSession,
-    attempt: TeamleadAttempt,
+    taskId: TeamleadTaskId,
   ) {
-    const seen = new Set<string>();
-    const queue = [...(attempt.inputs?.results ?? [])];
-    for (let ref = queue.shift(); ref; ref = queue.shift()) {
-      if (seen.has(ref.taskId)) continue;
-      seen.add(ref.taskId);
-      const task = session.tasks.find((t) => t.taskId === ref.taskId);
-      if (!accepted(task) || !Equal.equals(task?.acceptedResult, ref))
-        return `Prerequisite ${ref.taskId} is no longer accepted with the result this task was built on.`;
-      const [row] = yield* sql<{ cwd: string | null }>`
-        SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd FROM teamlead_attempts a
+    const plan = yield* store.getPlan({ scope: session.scope, planVersion: session.planVersion });
+    if (!plan) return yield* blocked();
+    for (const id of requiredBy(plan, taskId)) {
+      const task = session.tasks.find((t) => t.taskId === id);
+      const result = task?.acceptedResult;
+      const identity = task?.currentAttempt?.resultIdentity;
+      if (!task || !result || !identity || !accepted(task))
+        return `Prerequisite ${id} is no longer accepted with the result this task was built on.`;
+      const [row] = yield* sql<{ cwd: string | null; branch: string | null }>`
+        SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,
+          json_extract(t.payload_json,'$.branch') AS branch
+        FROM teamlead_attempts a
         JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
-        WHERE a.environment_id=${environmentId} AND a.lead_id=${session.scope.leadThreadId}
-          AND a.attempt_id=${ref.attemptId} AND a.is_current=1 AND t.deleted_at IS NULL`;
-      const head = row?.cwd
-        ? yield* run(row.cwd, "rev-parse", "--verify", "HEAD").pipe(Effect.option)
-        : Option.none();
-      if (Option.getOrUndefined(head) !== ref.resultSha)
-        return `The worker of prerequisite ${ref.taskId} is missing or no longer at its accepted commit.`;
-      queue.push(...(task?.currentAttempt?.inputs?.results ?? []));
+        ${lastRun}
+        WHERE a.environment_id=${environmentId} AND a.child_environment_id=${environmentId}
+          AND a.lead_id=${session.scope.leadThreadId} AND a.attempt_id=${result.attemptId}
+          AND last.run_id=${identity.runId} AND ${settled}`;
+      const issue =
+        row?.cwd && row.branch === identity.branch
+          ? yield* workerStatus(row.cwd, identity.branch, result.resultSha).pipe(
+              Effect.orElseSucceed(() => "unreadable"),
+            )
+          : "missing";
+      if (issue)
+        return `The worker of prerequisite ${id} is missing or no longer at its accepted commit.`;
     }
     return null;
   });
@@ -212,16 +228,10 @@ const make = Effect.gen(function* () {
       JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
       JOIN orchestration_v2_projection_threads lead ON lead.thread_id=a.lead_id AND lead.project_id=t.project_id
       JOIN projection_projects p ON p.project_id=lead.project_id
-      JOIN orchestration_v2_projection_runs last ON last.thread_id=t.thread_id
-        AND last.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)
+      ${lastRun}
       WHERE a.environment_id=${environmentId} AND a.child_environment_id=${environmentId}
         AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${target.result.attemptId}
-        AND a.is_current=1 AND a.active=0 AND last.status='completed'
-        AND t.deleted_at IS NULL AND lead.deleted_at IS NULL AND p.deleted_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
-          WHERE r.thread_id=t.thread_id AND r.status IN ('queued','preparing','starting','running','waiting'))
-        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
-          WHERE q.thread_id=t.thread_id AND q.status='pending')`;
+        AND ${settled} AND lead.deleted_at IS NULL AND p.deleted_at IS NULL`;
     const [row] = yield* checkout;
     if (!row?.cwd || !row.branch) return "Worker checkout is missing or work has not completed.";
     const cwd = row.cwd;
@@ -389,9 +399,11 @@ const make = Effect.gen(function* () {
   ) {
     const { session, task } = yield* current(input.scope, target);
     const inspection =
-      (yield* prerequisiteIssue(session, task.currentAttempt!)) ??
-      (yield* inspect(input.scope, target));
-    return yield* record(input, actor, target, typeof inspection === "string" ? inspection : null);
+      (yield* prerequisiteIssue(session, task.taskId)) ?? (yield* inspect(input.scope, target));
+    // A prerequisite can move while the destination is read.
+    const issue =
+      typeof inspection === "string" ? inspection : yield* prerequisiteIssue(session, task.taskId);
+    return yield* record(input, actor, target, issue);
   }, boundary);
 
   const verify = Effect.fn("TeamleadLanding.verifyTarget")(function* (
@@ -410,10 +422,13 @@ const make = Effect.gen(function* () {
       return yield* blocked(
         "A matching ready check and separate human authorization are required.",
       );
-    const issue = yield* prerequisiteIssue(session, task.currentAttempt!);
+    const issue = yield* prerequisiteIssue(session, task.taskId);
     if (issue) return yield* invalidate(session, target, issue);
     const inspection = yield* inspect(scope, target);
     if (typeof inspection === "string") return yield* invalidate(session, target, inspection);
+    // A prerequisite can move while the destination is read.
+    const moved = yield* prerequisiteIssue(session, task.taskId);
+    if (moved) return yield* invalidate(session, target, moved);
     if ((yield* current(scope, target)).session.revision !== session.revision)
       return yield* blocked("TeamLead changed during verification. Check again.");
     return inspection;

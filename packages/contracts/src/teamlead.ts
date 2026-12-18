@@ -277,10 +277,11 @@ export const TeamleadAttemptInputs = Schema.Struct({
 export type TeamleadAttemptInputs = typeof TeamleadAttemptInputs.Type;
 
 export const TEAMLEAD_CONFLICT_MAX_FILES = 20;
-// The ordered inputs a dependent was held at, and the input whose merge failed. Incomplete
-// history (a shallow clone) can be rechecked once the history is fetched.
+// The ordered inputs and plan base a dependent was held at, and the input whose merge failed.
+// Incomplete history (a shallow clone) can be rechecked once the history is fetched.
 export const TeamleadInputConflict = Schema.Struct({
   inputs: inputResults,
+  planBaseSha: TeamleadSha,
   inputTaskId: TeamleadTaskId,
   reason: Schema.Literals(["conflict", "unrelated-history", "incomplete-history"]),
   files: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))).check(
@@ -558,6 +559,10 @@ export const TeamleadHistoryEntry = Schema.Struct({
       conflict: TeamleadInputConflict,
     }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
+    // Results not built on the accepted results their tasks require, recorded on startup.
+    Schema.TaggedStruct("inputsChanged", {
+      taskIds: Schema.Array(TeamleadTaskId).check(Schema.isMinLength(1)),
+    }),
   ]),
 });
 export type TeamleadHistoryEntry = typeof TeamleadHistoryEntry.Type;

@@ -1122,6 +1122,28 @@ const make = Effect.gen(function* () {
             `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
           );
         }
+        if (reused !== undefined) return;
+        // A Git replacement can check out other files under the same commit id.
+        const checkout = yield* gitDriver
+          .execute({
+            operation: "ThreadLaunch.verifyBaseCheckout",
+            cwd: worktreePath,
+            args: [
+              "--no-replace-objects",
+              "diff-index",
+              "--cached",
+              "--quiet",
+              input.expectedBaseSha,
+              "--",
+            ],
+            allowNonZeroExit: true,
+          })
+          .pipe(Effect.mapError(fail));
+        if (checkout.exitCode !== 0) {
+          return yield* fail(
+            `Teamlead worker checkout differs from its base commit ${input.expectedBaseSha}.`,
+          );
+        }
       });
       yield* verifyBase;
 

@@ -49,6 +49,7 @@ import {
   launchConfirmed,
   occupied,
   permits,
+  requiredBy,
   reviewing,
   reviewAssignment,
   reviewAssessment,
@@ -149,6 +150,21 @@ export const denied = (message: string) => new TeamleadError({ code: "forbidden"
 const isTeamleadError = Schema.is(TeamleadError);
 const invalid = (message: string) => new TeamleadError({ code: "invalid-transition", message });
 
+// A stored acceptance is not proof that Git was readable during this pass. Every result a task
+// requires, and each of theirs, must have been shown by its worker in this pass.
+const proven = (
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  taskId: TeamleadTaskId,
+  verified: ReadonlyMap<TeamleadTaskId, TeamleadResultRef>,
+) =>
+  requiredBy(plan, taskId).every((id) => {
+    const task = session.tasks.find((t) => t.taskId === id);
+    return (
+      !!task?.acceptedResult && NodeUtil.isDeepStrictEqual(verified.get(id), task.acceptedResult)
+    );
+  });
+
 export const workerCommandId = (attemptId: TeamleadAttemptId) =>
   CommandId.make(`teamlead:${attemptId}`);
 
@@ -215,8 +231,7 @@ const make = Effect.gen(function* () {
       let inputs: Ready | null | undefined;
       if (task.dependsOn.length) {
         const results = dependencyInputs(session, task);
-        if (!results?.every((r) => NodeUtil.isDeepStrictEqual(verified?.get(r.taskId), r)))
-          continue;
+        if (!results || !verified || !proven(session, plan, task.taskId, verified)) continue;
         inputs = prepared?.get(task.taskId);
         // A held dependent, or one that could not be prepared for these inputs, waits without a slot.
         if (!inputs || !NodeUtil.isDeepStrictEqual(inputs.inputs.results, results)) continue;
@@ -307,12 +322,7 @@ const make = Effect.gen(function* () {
       for (const spec of plan.tasks) {
         if (slots <= 0) break;
         const results = dependencyInputs(session, spec);
-        if (
-          !eligible(spec) ||
-          !results ||
-          !results.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
-        )
-          continue;
+        if (!eligible(spec) || !results || !proven(session, plan, spec.taskId, verified)) continue;
         if (results.length) {
           const task = session.tasks.find((t) => t.taskId === spec.taskId);
           const ready = yield* boundary(
@@ -385,26 +395,25 @@ const make = Effect.gen(function* () {
     return next;
   });
 
-  // Observes the workers whose accepted results a task was built on, and theirs in turn. A moved
-  // prerequisite is recorded first, which withdraws whatever was built on it.
+  // Observes the workers of the accepted results a task requires now, and theirs in turn. A moved
+  // result is recorded first, which withdraws whatever was built on it. A result its worker can
+  // no longer show fails the check without undoing its acceptance.
   const refreshPrerequisites = Effect.fn("TeamleadExecution.refreshPrerequisites")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     taskId: TeamleadTaskId,
   ) {
-    const seen = new Set([taskId]);
-    const queue = [taskId];
-    for (let next = queue.shift(); next; next = queue.shift()) {
-      const session = yield* store.getSession(scope);
-      const inputs = session?.tasks.find((t) => t.taskId === next)?.currentAttempt?.inputs;
-      for (const { taskId: id } of inputs?.results ?? []) {
-        if (seen.has(id)) continue;
-        seen.add(id);
-        queue.push(id);
-        const attempt = session?.tasks.find((t) => t.taskId === id)?.currentAttempt;
-        const spec = plan.tasks.find((t) => t.taskId === id);
-        if (attempt && spec) yield* refreshResult(scope, plan, spec, attempt);
-      }
+    for (const id of requiredBy(plan, taskId)) {
+      const spec = plan.tasks.find((t) => t.taskId === id);
+      const task = (yield* store.getSession(scope))?.tasks.find((t) => t.taskId === id);
+      // A task built on a result that is not accepted is already withdrawn.
+      if (!spec || !task?.currentAttempt || userControlled(task) || !accepted(task)) continue;
+      if (!(yield* refreshResult(scope, plan, spec, task.currentAttempt)))
+        return yield* new TeamleadError({
+          code: "invalid-transition",
+          message: `Cannot verify the accepted result of prerequisite ${id}. Check its worker and retry.`,
+          reviewReason: "verification",
+        });
     }
     return (yield* store.getSession(scope))?.tasks.find((t) => t.taskId === taskId);
   });
@@ -531,8 +540,9 @@ const make = Effect.gen(function* () {
       }
       if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
       // Review starts only for a result built on the current accepted prerequisites. A commit
-      // cannot change, so containing them needs checking once, before review starts.
-      if (!gate.reviewer && !stopping) {
+      // cannot change, so containing them needs checking before the reviewer launches, also for a
+      // reservation recovered after a restart.
+      if (!gate.reviewer?.child && !stopping) {
         const refreshed = yield* boundary(refreshPrerequisites(scope, plan, row.taskId)).pipe(
           Effect.result,
         );
@@ -599,6 +609,7 @@ const make = Effect.gen(function* () {
               !session?.halted &&
               task?.reviewGate?.status === "running" &&
               !userControlled(task) &&
+              !task.inputsChanged &&
               task.reviewGate.reviewer?.attemptId === id &&
               !!task.currentAttempt &&
               NodeUtil.isDeepStrictEqual(reviewTarget(task.currentAttempt), target)
@@ -758,7 +769,6 @@ const make = Effect.gen(function* () {
       if (checked._tag === "Failure") failure ??= checked.failure;
       else if (attempt.control === "lead" && checked.success) owners.delete(id);
     }
-    // A stored acceptance is not proof that Git was readable during this pass.
     const verified = new Map<TeamleadTaskId, TeamleadResultRef>();
     const unavailable = new Set<TeamleadTaskId>();
     const refreshSignoffs = Effect.fn("TeamleadExecution.refreshSignoffs")(function* (
@@ -794,9 +804,14 @@ const make = Effect.gen(function* () {
         } else verified.delete(task.taskId);
       }
     });
+    // Each pass schedules whatever is ready, whatever failed before it.
+    const scheduleReady = Effect.gen(function* () {
+      const scheduled = yield* schedule(scope, plan, verified);
+      failure ??= scheduled;
+    });
     if (!changedChild) {
       yield* refreshSignoffs();
-      failure ??= yield* schedule(scope, plan, verified);
+      yield* scheduleReady;
     }
     const deferred = new Map<TeamleadTaskId, TeamleadError>();
     const seen = new Set<TeamleadAttemptId>();
@@ -824,7 +839,7 @@ const make = Effect.gen(function* () {
                 (t.reviewGate?.status === "blocked" && reviewing(t)),
             );
             yield* refreshSignoffs();
-            failure ??= yield* schedule(scope, plan, verified);
+            yield* scheduleReady;
             continue;
           }
         }
@@ -873,18 +888,15 @@ const make = Effect.gen(function* () {
         !attempt.actualBaseSha &&
         (task.dependsOn.length || attempt.inputs)
       ) {
-        yield* refreshSignoffs(task.dependsOn);
-        if (task.dependsOn.some((id) => unavailable.has(id))) continue;
+        const required = requiredBy(plan, task.taskId);
+        yield* refreshSignoffs(required);
+        if (required.some((id) => unavailable.has(id))) continue;
         const latest = yield* store.getSession(scope);
         if (!latest) return;
-        const inputs = dependencyInputs(latest, task);
         // A crash can leave a dispatched, preparing child behind a reservation with no child id.
         // A reservation pinned to anything but the required inputs must not start.
         cancelled = !inputsCurrent(latest, task, attempt);
-        if (
-          !cancelled &&
-          !inputs?.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
-        ) {
+        if (!cancelled && !proven(latest, plan, task.taskId, verified)) {
           failure ??= invalid("Dependency acceptance changed during verification.");
           continue;
         }
@@ -936,11 +948,10 @@ const make = Effect.gen(function* () {
                 q.ownership,
             })),
           });
-          if (!active(next)) yield* reserve(scope, plan, verified);
           return prior.control === "user" && next.status === "completed";
         }),
       );
-      if (!active(next)) failure ??= yield* schedule(scope, plan, verified);
+      if (!active(next)) yield* scheduleReady;
       if (!active(next) && seen.has(attempt.attemptId)) {
         if (!keepWatching) owners.delete(childId);
         reviewsChecked = false;
@@ -1239,6 +1250,7 @@ const make = Effect.gen(function* () {
   );
 
   const recover = Effect.gen(function* () {
+    yield* store.settle(workers.environmentId);
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
     const controlled = yield* sql<{
