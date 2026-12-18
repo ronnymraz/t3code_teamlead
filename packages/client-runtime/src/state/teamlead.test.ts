@@ -5,7 +5,7 @@ import {
   EnvironmentId,
   TEAMLEAD_HISTORY_MAX_ROWS,
   TeamleadHistoryPage,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
   ThreadId,
@@ -41,7 +41,7 @@ const scope = Schema.decodeSync(TeamleadScope)({
   leadThreadId: "lead",
 });
 const baseSha = "a".repeat(40);
-const decodePlan = Schema.decodeSync(TeamleadPlan);
+const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
 const plan = decodePlan({
   version: 1,
   brief: "Plan",
@@ -535,6 +535,44 @@ function view(changes: Partial<Record<keyof TeamleadTask, unknown>>, revision = 
   );
 }
 describe("Teamlead attention", () => {
+  it("replaces only the current exhausted failure or rejection with a single correction limit item", () => {
+    const bounded = decodePlan({
+      ...plan,
+      limits: {
+        workers: [plan.tasks[0]!.worker],
+        reviewers: [],
+        maxTasks: 1,
+        requireReview: false,
+        correctionCycles: 1,
+      },
+    });
+    const kinds = (changes: Parameters<typeof view>[0]) =>
+      selectTeamlead(view(changes).session, bounded).needsYou.map((i) => i.kind);
+    for (const status of ["failed", "interrupted", "cancelled"]) {
+      const currentAttempt = { ...attempt, status };
+      expect(kinds({ currentAttempt, failureCount: 2 })).toEqual(["limit"]);
+      expect(kinds({ currentAttempt, failureCount: 1, rejectionCount: 2 })).toEqual(
+        status === "cancelled" ? [] : ["failure"],
+      );
+    }
+    const review = { result, verdict: "changes-requested" };
+    expect(kinds({ review, rejectionCount: 2 })).toEqual(["limit"]);
+    const cancelled = decodePlan({
+      ...bounded,
+      tasks: [{ ...bounded.tasks[0]!, cancelled: true }],
+    });
+    expect(selectTeamlead(view({ review, rejectionCount: 2 }).session, cancelled).needsYou).toEqual(
+      [],
+    );
+    expect(selectTeamlead(view({}).session, cancelled).needsYou).toEqual([]);
+    expect(kinds({ review, rejectionCount: 1, failureCount: 2 })).toEqual(["changes-requested"]);
+    expect(
+      kinds({ review: { ...review, result: { ...result, attemptId: "old" } }, rejectionCount: 2 }),
+    ).toEqual(["review"]);
+    expect(view({ review, rejectionCount: 2 }).needsYou.map((i) => i.kind)).toEqual([
+      "changes-requested",
+    ]);
+  });
   it("keeps earlier attempts and their verdicts, but only requests attention for a newer proposal", () => {
     const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
     const old = view({

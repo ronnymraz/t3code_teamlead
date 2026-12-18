@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import {
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadPlanInput,
+  TeamleadLeadAction,
   TeamleadCommand,
   TeamleadHistoryPage,
   TeamleadPlan,
@@ -18,6 +19,7 @@ const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeStoredPlan = Schema.decodeUnknownSync(TeamleadStoredPlan);
 const decodePlanInput = Schema.decodeUnknownSync(TeamleadPlanInput);
 const decodeCommand = Schema.decodeUnknownSync(TeamleadCommand);
+const decodeLeadAction = Schema.decodeUnknownSync(TeamleadLeadAction);
 const encodeCommand = Schema.encodeSync(TeamleadCommand);
 const encodeHistoryPage = Schema.encodeSync(TeamleadHistoryPage);
 const decodeHistoryPage = Schema.decodeUnknownSync(TeamleadHistoryPage);
@@ -37,6 +39,15 @@ const task = {
     model: "model",
     role: "implementation",
   },
+};
+const limits = {
+  workers: [{ providerInstanceId: "codex", model: "model" }],
+  reviewers: [],
+  maxTasks: 4,
+  requireReview: false,
+  correctionCycles: 1,
+  reviewIndependence: "cross-provider",
+  autoAccept: true,
 };
 const plan = { version: 1, brief: "Supervision", baseSha, tasks: [task], maxParallelism: 1 };
 const result = {
@@ -113,7 +124,7 @@ describe("Teamlead supervision", () => {
 
   it("rejects plans that could strand tasks, including cycles across forward references", () => {
     const next = { ...task, taskId: "next", dependsOn: [task.taskId] };
-    expect(decodePlan({ ...plan, tasks: [next, task] }).tasks).toEqual([next, task]);
+    expect(decodePlan({ ...plan, limits, tasks: [next, task] }).tasks).toEqual([next, task]);
     for (const tasks of [
       [
         {
@@ -124,14 +135,16 @@ describe("Teamlead supervision", () => {
       ],
       [task, task],
       [next],
+      [next, { ...task, cancelled: true }],
       [next, { ...task, dependsOn: ["next"] }],
       [{ ...task, taskId: "bad id" }],
     ]) {
-      expect(() => decodePlan({ ...plan, tasks })).toThrow();
+      expect(() => decodePlan({ ...plan, limits, tasks })).toThrow();
     }
   });
 
   it("decodes M2 plans and sessions without new authority or implied approval limits", () => {
+    expect(() => decodePlan(plan)).toThrow();
     const old = decodeStoredPlan(plan);
     expect(old.limits).toBeUndefined();
     expect(reviewMinimum(old)).toBe("cross-provider");
@@ -221,6 +234,7 @@ describe("Teamlead supervision", () => {
         _tag: "propose",
         plan: {
           ...plan,
+          limits,
           tasks: Array.from({ length: 4 }, (_, i) => ({ ...task, taskId: String(i), brief })),
         },
       },
@@ -249,6 +263,21 @@ describe("Teamlead supervision", () => {
     expect(() => decodeHistoryPage(page(small.action))).toThrow();
     const compact = { _tag: "propose", planVersion: plan.version };
     expect(encodeHistoryPage(decodeHistoryPage(page({ ...compact, plan })))).toEqual(page(compact));
+  });
+
+  it("bounds the aggregate UTF-8 bytes of repeated revisions even when the last edit is small", () => {
+    const revise = (text: string) => ({
+      _tag: "revise",
+      edits: [
+        ...Array.from({ length: 4 }, () => ({ _tag: "update", taskId: task.taskId, brief: text })),
+        { _tag: "update", taskId: task.taskId, brief: "Final" },
+      ],
+    });
+    const small = revise("a".repeat(12_000));
+    expect(decodeCommand({ ...command, action: small }).action).toEqual(small);
+    const large = revise("界".repeat(12_000));
+    expect(() => decodeCommand({ ...command, action: large })).toThrow();
+    expect(() => decodeLeadAction(large)).toThrow();
   });
 
   it("retains prior attempts, child ownership and delegate metadata across history and reconnect", () => {

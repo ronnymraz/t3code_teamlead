@@ -23,7 +23,7 @@ import {
   type TeamleadCommand,
   type TeamleadHistoryEntry,
   type TeamleadLandingTarget,
-  type TeamleadPlan,
+  type TeamleadStoredPlan,
   type TeamleadQuestion,
   type TeamleadScope,
   type ThreadId,
@@ -175,8 +175,8 @@ function ScopeDetails({
   plan,
   current,
 }: {
-  plan: TeamleadPlan;
-  current: TeamleadPlan | undefined;
+  plan: TeamleadStoredPlan;
+  current: TeamleadStoredPlan | undefined;
 }) {
   const gt = useGT();
   const { limits } = plan;
@@ -254,9 +254,9 @@ function Proposal({
   state,
   current,
 }: {
-  plan: TeamleadPlan;
+  plan: TeamleadStoredPlan;
   state: PlanState;
-  current: TeamleadPlan | undefined;
+  current: TeamleadStoredPlan | undefined;
 }) {
   const { scope } = use(Panel)!;
   const providers = useAtomValue(serverEnvironment.providersValueAtom(scope.environmentId));
@@ -284,10 +284,11 @@ function Proposal({
     <div className="space-y-2 pb-2">
       <ScopeDetails plan={plan} current={current} />
       <ol className="divide-y divide-border/60">
-        {plan.tasks.map(({ taskId, title, worker, brief, dependsOn, reviewer }) => (
+        {plan.tasks.map(({ taskId, title, worker, brief, dependsOn, reviewer, cancelled }) => (
           <li key={taskId} className="space-y-1 py-2">
             <strong>
               {taskId} · {title}
+              {cancelled && <> · {gt`Cancelled`}</>}
             </strong>
             <p className="text-muted-foreground">
               {roles[worker.role]} · {worker.providerInstanceId} · {worker.model} ·{" "}
@@ -366,6 +367,12 @@ function Attempt({ attempt }: { attempt: TeamleadAttempt }) {
         ) : null}{" "}
         {attempt.child?.environmentId}
       </p>
+      {attempt.correction && (
+        <p>{gt`Correction of attempt ${{ attemptId: attempt.correction.from.attemptId }}`}</p>
+      )}
+      {attempt.supersededBy && (
+        <p>{gt`Superseded by attempt ${{ attemptId: attempt.supersededBy }}`}</p>
+      )}
       {attempt.branchProvenance && <code>{attempt.branchProvenance}</code>}
       {attempt.actualBaseSha && <Field label={gt`Base commit`}>{attempt.actualBaseSha}</Field>}
       {attempt.resultIdentity && <Field label={gt`Branch`}>{attempt.resultIdentity.branch}</Field>}
@@ -677,7 +684,6 @@ function Reviewer({ row }: { row: Task }) {
           )}
         </>
       )}
-      {!!task.rejectionCount && <Field label={gt`Changes requested`}>{task.rejectionCount}</Field>}
       {canAssign && gate && (
         <Command
           action={{ _tag: "acceptWithoutReview", result }}
@@ -802,7 +808,57 @@ function QuestionControls({
   );
 }
 
-function TeamTask({ row, id }: { row: Task; id: string }) {
+function Retry({
+  attempt,
+  rejected,
+  disabled,
+}: {
+  attempt: TeamleadAttempt;
+  rejected: boolean;
+  disabled: boolean;
+}) {
+  const gt = useGT();
+  const [notes, setNotes] = useState("");
+  const { taskId, attemptId, planVersion } = attempt;
+  const label = gt`Notes for the next attempt`;
+  return (
+    <div className="space-y-1.5">
+      <Textarea
+        size="sm"
+        rows={2}
+        maxLength={4096}
+        value={notes}
+        aria-label={label}
+        placeholder={label}
+        onChange={(event) => setNotes(event.target.value)}
+      />
+      <Command
+        disabled={disabled}
+        primary={rejected}
+        action={{
+          _tag: "retry",
+          attempt: { taskId, attemptId, planVersion },
+          ...(notes.trim() && { notes: notes.trim() }),
+        }}
+        onSuccess={() => setNotes("")}
+      >
+        {rejected ? gt`Request correction` : gt`Retry`}
+      </Command>
+    </div>
+  );
+}
+
+function TeamTask({
+  row,
+  id,
+  limit,
+  halted,
+}: {
+  row: Task;
+  id: string;
+  limit: number | undefined;
+  halted: boolean;
+}) {
   const gt = useGT();
   const { task, attempt, spec, review, accepted } = row;
   const [expanded, setExpanded] = useState(false);
@@ -830,10 +886,12 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
-        {spec?.title ?? task.taskId}{" "}
+        <span className={spec?.cancelled ? "text-muted-foreground" : undefined}>
+          {spec?.title ?? task.taskId}
+        </span>{" "}
         <span className={accepted ? "text-success-foreground" : "text-muted-foreground"}>
           {" "}
-          · {verdict}
+          · {spec?.cancelled ? gt`Cancelled` : verdict}
         </span>
         {task.reviewGate?.status === "settled" && (
           <>
@@ -853,6 +911,20 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
                 <Field label={gt`Depends on`}>{spec.dependsOn.join(", ")}</Field>
               )}
             </>
+          )}
+          {limit !== undefined ? (
+            <div className="flex flex-wrap gap-x-3 text-muted-foreground">
+              {!!task.failureCount && (
+                <span>{gt`Failures ${{ count: task.failureCount }} of ${{ limit }}`}</span>
+              )}
+              {!!task.rejectionCount && (
+                <span>{gt`Rejections ${{ count: task.rejectionCount }} of ${{ limit }}`}</span>
+              )}
+            </div>
+          ) : (
+            !!task.rejectionCount && (
+              <Field label={gt`Changes requested`}>{task.rejectionCount}</Field>
+            )
           )}
           {attempt && (
             <>
@@ -879,24 +951,38 @@ function TeamTask({ row, id }: { row: Task; id: string }) {
                     />
                   </div>
                 ))}
-              <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
-              {!accepted &&
-                task.reviewGate?.status !== "running" &&
-                !reviewActive(task.reviewGate) && (
-                  <Command
-                    action={{
-                      _tag: active ? "cancel" : "retry",
-                      attempt: {
-                        taskId: attempt.taskId,
-                        attemptId: attempt.attemptId,
-                        planVersion: attempt.planVersion,
-                      },
-                    }}
-                  >
-                    {active ? gt`Cancel attempt` : gt`Retry`}
-                  </Command>
-                )}
-              {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
+              {!spec?.cancelled && (
+                <>
+                  <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
+                  {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
+                  {!accepted &&
+                    task.reviewGate?.status !== "running" &&
+                    !reviewActive(task.reviewGate) &&
+                    (active ? (
+                      <Command
+                        action={{
+                          _tag: "cancel",
+                          attempt: {
+                            taskId: attempt.taskId,
+                            attemptId: attempt.attemptId,
+                            planVersion: attempt.planVersion,
+                          },
+                        }}
+                      >{gt`Cancel attempt`}</Command>
+                    ) : (
+                      <Retry
+                        key={attempt.attemptId}
+                        attempt={attempt}
+                        rejected={review?.verdict === "changes-requested"}
+                        disabled={
+                          halted ||
+                          attempt.control === "user" ||
+                          task.reviewGate?.reviewer?.control === "user"
+                        }
+                      />
+                    ))}
+                </>
+              )}
             </>
           )}
           <Landing row={row} />
@@ -931,6 +1017,7 @@ function Attention({
     permission: gt`Needs approval`,
     question: gt`Question`,
     setup: gt`Setup`,
+    limit: gt`Correction limit reached`,
     failure:
       "attempt" in item && item.attempt.status === "interrupted" ? gt`Interrupted` : gt`Failed`,
     review: gt`Review`,
@@ -1030,7 +1117,8 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const { action, actor } = change;
   const title = {
     propose: gt`Plan`,
-    declineProposal: gt`Decline`,
+    revise: gt`Task list revised`,
+    declineProposal: gt`Proposal declined`,
     halt: gt`Halt`,
     resume: gt`Resume`,
     takeControl: gt`Take control`,
@@ -1056,6 +1144,27 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
       {"policy" in action && <ReviewerPolicy policy={action.policy} />}
       {"target" in action && <Target target={action.target} />}
       {"planVersion" in action && <> · v{action.planVersion}</>}
+      {action._tag === "revise" && (
+        <p className="whitespace-pre-line">
+          {action.edits
+            .map((edit) => {
+              const label = {
+                add: gt`Added`,
+                update: gt`Updated`,
+                cancel: gt`Cancelled`,
+                restore: gt`Restored`,
+              }[edit._tag];
+              const taskId = edit._tag === "add" ? edit.task.taskId : edit.taskId;
+              return [label, taskId].join(" · ");
+            })
+            .join("\n")}
+        </p>
+      )}
+      {action._tag === "retry" && action.notes && (
+        <p className="whitespace-pre-wrap" dir="auto">
+          {action.notes}
+        </p>
+      )}
       {"confirmedBaseSha" in action && <code>{action.confirmedBaseSha}</code>}
       {"attempt" in action && (
         <p>
@@ -1137,10 +1246,10 @@ function Session() {
   const gt = useGT();
   const { leads, scope } = use(Panel)!;
   const team = useAtomValue(leads.teamAtom(scope));
-  const attention = useAtomValue(leads.needsYouAtom(scope));
   const [history, setHistory] = useState(false);
   const prefix = useId();
   if (!team) return null;
+  const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
   return (
@@ -1191,7 +1300,13 @@ function Session() {
               {gt`Team`} · {team.tasks.length}
             </h3>
             {team.tasks.map((row) => (
-              <TeamTask key={row.task.taskId} id={prefix + row.task.taskId} row={row} />
+              <TeamTask
+                key={row.task.taskId}
+                id={prefix + row.task.taskId}
+                row={row}
+                limit={team.limits?.correctionCycles}
+                halted={!!team.session.halted}
+              />
             ))}
           </section>
         )}
@@ -1212,7 +1327,7 @@ function PlanContent({
 }: {
   version: number;
   state: PlanState;
-  current?: TeamleadPlan | undefined;
+  current?: TeamleadStoredPlan | undefined;
 }) {
   const gt = useGT();
   const { leads, scope } = use(Panel)!;

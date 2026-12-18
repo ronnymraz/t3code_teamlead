@@ -596,6 +596,10 @@ export interface ThreadManagementServiceShape {
   readonly forceStopThread: (
     input: OrchestrationV2ForceStopThreadInput,
   ) => Effect.Effect<OrchestrationV2ForceStopThreadResult, OrchestrationV2ForceStopThreadError>;
+  readonly retireThread: (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+  }) => Effect.Effect<void, OrchestrationV2ForceStopThreadError>;
   readonly awaitBackgroundTasks: (input: {
     readonly threadId: ThreadId;
     readonly taskIds: ReadonlyArray<string>;
@@ -1778,6 +1782,130 @@ const make = Effect.gen(function* () {
     return { type: "interrupt_requested", run: interruptibleRun, dispatch } as const;
   });
 
+  const releaseSessions = Effect.fn("ThreadManagementService.releaseSessions")(function* (
+    threadId: ThreadId,
+    providerThreads: ProjectionRecords<"providerThreads">["providerThreads"],
+    throughRunOrdinal: number,
+    detail: string,
+  ) {
+    const sessionIds = new Set(
+      providerThreads.flatMap((providerThread) =>
+        providerThread.appThreadId === threadId && providerThread.providerSessionId !== null
+          ? [providerThread.providerSessionId]
+          : [],
+      ),
+    );
+    const ownProviderThreadIds = providerThreads.flatMap((providerThread) =>
+      providerThread.appThreadId === threadId ? [providerThread.id] : [],
+    );
+    // Settling the target can promote a queued follow-up onto the same session; that run is
+    // not Force stop's to end. Only a newer run bound to a provider thread on this session
+    // counts. An unreadable thread counts as one, so its sessions are kept.
+    const laterRunActive = (providerSessionId: ProviderSessionId) =>
+      orchestrator
+        .getThreadRecords(threadId, ["runs", "providerThreads"], {
+          runStatuses: ACTIVE_RUN_STATUSES,
+        })
+        .pipe(
+          Effect.map(({ runs, providerThreads }) => {
+            const onSession = new Set(
+              providerThreads.flatMap((providerThread) =>
+                providerThread.providerSessionId === providerSessionId ? [providerThread.id] : [],
+              ),
+            );
+            return runs.some(
+              (run) =>
+                run.ordinal > throughRunOrdinal &&
+                isActiveRun(run) &&
+                run.providerThreadId !== null &&
+                onSession.has(run.providerThreadId),
+            );
+          }),
+          Effect.orElseSucceed(() => true),
+        );
+    const detach = (providerSessionId: ProviderSessionId) =>
+      sessions.detach({ providerSessionId, threadId, detail }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("orchestration-v2.force-stop-detach-failed", { threadId, cause }),
+        ),
+        Effect.forkIn(layerScope),
+        Effect.asVoid,
+      );
+    let shared = false;
+    const sharedWith = new Set<ThreadId>();
+    const releases: Array<{
+      readonly providerSessionId: ProviderSessionId;
+      readonly fiber: Fiber.Fiber<boolean, ProviderSessionManager.ProviderSessionManagerV2Error>;
+    }> = [];
+    for (const providerSessionId of sessionIds) {
+      if (!(yield* sessions.isLive(providerSessionId))) continue;
+      // Decided just before teardown, so the reply matches what happens to the process.
+      const others = yield* sessions.otherWorkingThreads({
+        providerSessionId,
+        threadId: threadId,
+      });
+      for (const threadId of others) sharedWith.add(threadId);
+      if (others.length > 0) {
+        shared = true;
+        yield* detach(providerSessionId);
+        continue;
+      }
+      // The session manager re-checks atomically with turn starts and keeps a session a
+      // sibling began using in the meantime.
+      const fiber = yield* sessions
+        .releaseUnlessBusy({
+          providerSessionId,
+          ownProviderThreadIds,
+          throughRunOrdinal,
+          // A promoted follow-up may not have marked its turn busy yet.
+          keepIf: laterRunActive(providerSessionId),
+          reason: "manual_shutdown",
+          detail,
+        })
+        .pipe(Effect.forkIn(layerScope));
+      releases.push({ providerSessionId, fiber });
+    }
+    // Teardown waits on the provider's own exit paths; past this bound it keeps going on its own.
+    let releasing = false;
+    for (const release of releases) {
+      const released = yield* Effect.timeoutOption(
+        Fiber.join(release.fiber),
+        FORCE_STOP_RELEASE_WAIT,
+      );
+      if (Option.isNone(released)) {
+        releasing = true;
+      } else if (!released.value && !(yield* laterRunActive(release.providerSessionId))) {
+        shared = true;
+        yield* detach(release.providerSessionId);
+      }
+    }
+    return { shared, releasing, sharedWith };
+  });
+
+  const retireThread: ThreadManagementServiceShape["retireThread"] = Effect.fn(
+    "ThreadManagementService.retireThread",
+  )(
+    function* ({ threadId, commandId }) {
+      yield* orchestrator.dispatch({ type: "thread.stop", threadId, commandId });
+      const { providerThreads, runs } = yield* orchestrator.getThreadRecords(threadId, [
+        "runs",
+        "providerThreads",
+      ]);
+      const ordinal = runs.reduce((max, run) => Math.max(max, run.ordinal), 0);
+      yield* releaseSessions(
+        threadId,
+        providerThreads,
+        ordinal,
+        "Superseded by a new TeamLead attempt",
+      );
+    },
+    (effect, input) =>
+      Effect.mapError(
+        effect,
+        (cause) => new OrchestrationV2ForceStopThreadError({ threadId: input.threadId, cause }),
+      ),
+  );
+
   const forceStopThread: ThreadManagementServiceShape["forceStopThread"] = Effect.fn(
     "ThreadManagementService.forceStopThread",
   )(
@@ -1836,13 +1964,6 @@ const make = Effect.gen(function* () {
           return { providerThreads: records.providerThreads, providerTurn, target, killed };
         }),
       );
-      const sessionIds = new Set(
-        providerThreads.flatMap((providerThread) =>
-          providerThread.appThreadId === input.threadId && providerThread.providerSessionId !== null
-            ? [providerThread.providerSessionId]
-            : [],
-        ),
-      );
       // A run that already ended may still hold background work; settling it is a no-op otherwise.
       const run = target;
       if (run !== undefined) {
@@ -1870,94 +1991,12 @@ const make = Effect.gen(function* () {
                 reason: FORCE_STOP_REASON,
               });
       }
-      const ownProviderThreadIds = providerThreads.flatMap((providerThread) =>
-        providerThread.appThreadId === input.threadId ? [providerThread.id] : [],
+      const { shared, releasing, sharedWith } = yield* releaseSessions(
+        input.threadId,
+        providerThreads,
+        target?.ordinal ?? 0,
+        FORCE_STOP_REASON,
       );
-      // Settling the target can promote a queued follow-up onto the same session; that run is
-      // not Force stop's to end. Only a newer run bound to a provider thread on this session
-      // counts. An unreadable thread counts as one, so its sessions are kept.
-      const throughRunOrdinal = target?.ordinal ?? 0;
-      const laterRunActive = (providerSessionId: ProviderSessionId) =>
-        orchestrator
-          .getThreadRecords(input.threadId, ["runs", "providerThreads"], {
-            runStatuses: ACTIVE_RUN_STATUSES,
-          })
-          .pipe(
-            Effect.map(({ runs, providerThreads }) => {
-              const onSession = new Set(
-                providerThreads.flatMap((providerThread) =>
-                  providerThread.providerSessionId === providerSessionId ? [providerThread.id] : [],
-                ),
-              );
-              return runs.some(
-                (run) =>
-                  run.ordinal > throughRunOrdinal &&
-                  isActiveRun(run) &&
-                  run.providerThreadId !== null &&
-                  onSession.has(run.providerThreadId),
-              );
-            }),
-            Effect.orElseSucceed(() => true),
-          );
-      const detach = (providerSessionId: ProviderSessionId) =>
-        sessions
-          .detach({ providerSessionId, threadId: input.threadId, detail: FORCE_STOP_REASON })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.force-stop-detach-failed", {
-                threadId: input.threadId,
-                cause,
-              }),
-            ),
-            Effect.forkIn(layerScope),
-          );
-      let shared = false;
-      const sharedWith = new Set<ThreadId>();
-      const releases: Array<{
-        readonly providerSessionId: ProviderSessionId;
-        readonly fiber: Fiber.Fiber<boolean, ProviderSessionManager.ProviderSessionManagerV2Error>;
-      }> = [];
-      for (const providerSessionId of sessionIds) {
-        if (!(yield* sessions.isLive(providerSessionId))) continue;
-        // Decided just before teardown, so the reply matches what happens to the process.
-        const others = yield* sessions.otherWorkingThreads({
-          providerSessionId,
-          threadId: input.threadId,
-        });
-        for (const threadId of others) sharedWith.add(threadId);
-        if (others.length > 0) {
-          shared = true;
-          yield* detach(providerSessionId);
-          continue;
-        }
-        // The session manager re-checks atomically with turn starts and keeps a session a
-        // sibling began using in the meantime.
-        const fiber = yield* sessions
-          .releaseUnlessBusy({
-            providerSessionId,
-            ownProviderThreadIds,
-            throughRunOrdinal,
-            // A promoted follow-up may not have marked its turn busy yet.
-            keepIf: laterRunActive(providerSessionId),
-            reason: "manual_shutdown",
-            detail: FORCE_STOP_REASON,
-          })
-          .pipe(Effect.forkIn(layerScope));
-        releases.push({ providerSessionId, fiber });
-      }
-      // Teardown waits on the provider's own exit paths; past this bound it keeps going on its own.
-      let releasing = false;
-      for (const release of releases) {
-        const released = yield* Fiber.join(release.fiber).pipe(
-          Effect.timeoutOption(FORCE_STOP_RELEASE_WAIT),
-        );
-        if (Option.isNone(released)) {
-          releasing = true;
-        } else if (!released.value && !(yield* laterRunActive(release.providerSessionId))) {
-          shared = true;
-          yield* detach(release.providerSessionId);
-        }
-      }
       return {
         outcome: killed ? "killed" : shared ? "shared" : releasing ? "releasing" : "released",
         sharedWithThreadIds: [...sharedWith],
@@ -2403,6 +2442,7 @@ const make = Effect.gen(function* () {
     stopDelegatedTasks,
     stopWorkflow,
     forceStopThread,
+    retireThread,
     awaitBackgroundTasks,
     getThreadEventSequence: orchestrator.getThreadEventSequence,
     resumeTeamleadQueue: orchestrator.resumeTeamleadQueue,

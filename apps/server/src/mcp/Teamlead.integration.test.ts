@@ -6,6 +6,8 @@ import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ChildProcessSpawner } from "effect/process";
 import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.ts";
+import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -2947,7 +2949,11 @@ const alternate = {
 };
 const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
 
-const teamleadLayer = (continueThreadsAfterServerUpdate = true, capture = false) => {
+const teamleadLayer = (
+  continueThreadsAfterServerUpdate = true,
+  correction = false,
+  capture = false,
+) => {
   const capturedTurns = Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]);
   const providerHooks: CapturingHooks = {};
   // Holds a worker's turn start at its final TeamLead gate: a start reads its control once per
@@ -3138,7 +3144,15 @@ const teamleadLayer = (continueThreadsAfterServerUpdate = true, capture = false)
                     driver,
                     getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
                     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-                    openSession: () => Effect.die("Provider execution is disabled in this test."),
+                    openSession: (input) =>
+                      correction
+                        ? Effect.flatMap(Ref.make<readonly CapturedTurn[]>([]), (turns) =>
+                            makeCapturingCodexAdapter(turns, {
+                              response: "Ready",
+                              modelSelection: { instanceId: id, model },
+                            }).openSession(input),
+                          )
+                        : Effect.die("Provider execution is disabled in this test."),
                   },
           ),
         ),
@@ -3184,6 +3198,7 @@ it.live.each([
   "review moved HEAD",
   "review large diff",
   "review admission",
+  "review correction",
   "review same-provider",
   "review same-model",
   "review execution drift",
@@ -3209,7 +3224,7 @@ it.live.each([
     const limits = {
       workers: [{ providerInstanceId: instanceId, model }],
       reviewers: [{ providerInstanceId: selected.instanceId, model: selected.model }],
-      maxTasks: 3,
+      maxTasks: 4,
       correctionCycles: 1,
       requireReview: false,
       autoAccept: true,
@@ -3226,7 +3241,11 @@ it.live.each([
       answerReads,
       leadDeliveries,
       steerDecisions,
-    } = teamleadLayer(restart?.continueAfterRestart !== false, restart?.provider !== undefined);
+    } = teamleadLayer(
+      restart?.continueAfterRestart !== false,
+      scenario === "review correction",
+      restart?.provider !== undefined,
+    );
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
@@ -3356,6 +3375,7 @@ it.live.each([
         decodePlan({
           version: 1,
           brief: "Team",
+          limits: { ...limits, workers: [{ providerInstanceId, model }] },
           baseSha,
           maxParallelism: 2,
           tasks: [
@@ -3516,6 +3536,63 @@ it.live.each([
           ],
         });
         yield* service.workers.validate(owner, allowed, "admit");
+        const noIndependentReviewer = decodePlan({
+          ...allowed,
+          version: 2,
+          limits: { ...allowed.limits, workers: [pair, limits.reviewers[0]] },
+        });
+        const priorPairs = decodePlan({
+          ...allowed,
+          limits: { ...noIndependentReviewer.limits, reviewers: [...limits.reviewers, pair] },
+        });
+        yield* service.workers.validate(owner, priorPairs, "admit");
+        for (const previous of [allowed, priorPairs]) {
+          const error = yield* service.workers
+            .validate(owner, noIndependentReviewer, "admit", {
+              plan: previous,
+              started: new Set([allowed.tasks[0]!.taskId]),
+            })
+            .pipe(Effect.flip);
+          assert.include(error.message, "independence");
+        }
+        const sameDriver = { providerInstanceId: same.instanceId, model: same.model };
+        const sameDriverPlan = decodePlan({
+          ...plan,
+          limits: {
+            ...limits,
+            reviewers: [sameDriver, ...limits.reviewers],
+            reviewIndependence: "same-provider",
+          },
+          tasks: [{ ...plan.tasks[0]!, reviewer: { ...sameDriver, autoAccept: true } }],
+        });
+        yield* service.workers.validate(owner, sameDriverPlan, "admit");
+        const stricterPlan = decodePlan({
+          ...sameDriverPlan,
+          version: 2,
+          limits: { ...sameDriverPlan.limits, reviewIndependence: "cross-provider" },
+        });
+        yield* service.workers
+          .validate(owner, stricterPlan, "admit", {
+            plan: sameDriverPlan,
+            started: new Set([plan.tasks[0]!.taskId]),
+          })
+          .pipe(Effect.flip);
+        const gone = planAt(expectedBaseSha, ProviderInstanceId.make("removed-instance"));
+        const prior = { plan: gone, started: new Set([gone.tasks[0]!.taskId]) };
+        const expanded = decodePlan({
+          ...gone,
+          version: 2,
+          limits: { ...gone.limits, workers: [...gone.limits.workers, pair] },
+          tasks: [...gone.tasks, { ...candidate.tasks[0], taskId: "unrelated" }],
+        });
+        yield* service.workers.validate(owner, expanded, "admit", prior);
+        for (const task of [
+          { ...gone.tasks[0], title: "edited" },
+          { ...gone.tasks[0], taskId: "added" },
+        ])
+          yield* service.workers
+            .validate(owner, decodePlan({ ...expanded, tasks: [task] }), "admit", prior)
+            .pipe(Effect.flip);
         for (const change of [
           { workers: [pair, limits.reviewers[0]] },
           { reviewers: [...limits.reviewers, { ...pair, model: "unavailable" }] },
@@ -3535,7 +3612,7 @@ it.live.each([
           arguments: {
             commandId: "propose",
             expectedRevision: 0,
-            plan: { ...plan, tasks, maxParallelism: 4, ...(selected !== reviewer && { limits }) },
+            plan: { ...plan, tasks, maxParallelism: 4, limits },
           },
         })
         .pipe(
@@ -5493,6 +5570,43 @@ it.live.each([
           yield* fs.writeFileString(cwd + "/large.txt", "changed line\n".repeat(10000));
           yield* run("-C", cwd, "add", "large.txt");
         }
+        const sessionId = ProviderSessionId.make("correction-worker");
+        if (scenario === "review correction") {
+          const sessions = yield* ProviderSessionManagerV2;
+          yield* sessions.open({
+            threadId: childThreadId,
+            providerSessionId: sessionId,
+            modelSelection: first.modelSelection,
+            runtimePolicy: { cwd, runtimeMode, interactionMode: "default" },
+          });
+          yield* events.write({
+            events: [
+              {
+                type: "provider-session.attached",
+                threadId: childThreadId,
+                id: EventId.make("worker-session"),
+                occurredAt: first.requestedAt,
+                payload: makeProviderSession(sessionId, first.requestedAt, {
+                  driver,
+                  providerInstanceId: instanceId,
+                  cwd,
+                  model,
+                }),
+              },
+              {
+                type: "provider-thread.updated",
+                threadId: childThreadId,
+                id: EventId.make("worker-native"),
+                occurredAt: first.requestedAt,
+                payload: {
+                  ...child.providerThreads[0]!,
+                  providerSessionId: sessionId,
+                  status: "active",
+                },
+              },
+            ],
+          });
+        }
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "result");
         yield* events.write({
           events: [
@@ -5644,10 +5758,26 @@ it.live.each([
             },
             actor,
           );
+          const leadAction = Effect.fn("Story.leadAction")(function* ({
+            commandId,
+            expectedRevision,
+            action,
+          }: TeamleadCommand) {
+            const response = yield* server
+              .callTool({
+                name: "teamlead_action",
+                arguments: { commandId, expectedRevision, action },
+              })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+            assert.isNotTrue(response.isError, JSON.stringify(response));
+          });
           const attach = Effect.fn("Story.attachReviewer")(function* (
             providerInstanceId: ProviderInstanceId,
           ) {
-            return yield* humanAction({
+            const command = {
               ...approval,
               commandId: CommandId.make("attach-" + providerInstanceId),
               expectedRevision: (yield* session).revision,
@@ -5660,7 +5790,9 @@ it.live.each([
                   autoAccept: true,
                 },
               },
-            });
+            } as const;
+            if (scenario === "review correction") return yield* leadAction(command);
+            yield* humanAction(command);
           });
           if (scenario === "cross-provider") {
             for (const id of [same.instanceId, alias.instanceId]) {
@@ -5898,7 +6030,7 @@ it.live.each([
               1,
             );
           }
-          const submit = (json: string) =>
+          const submit = (json: string, reviewId: ThreadId = reviewChild.thread.id) =>
             server.callTool({ name: "t3_submit_output", arguments: { json } }).pipe(
               Effect.provideService(McpInvocationContext.McpInvocationContext, {
                 ...scope,
@@ -5923,8 +6055,9 @@ it.live.each([
           );
           const submission = yield* submit(
             JSON.stringify({
-              verdict: "approved",
-              summary: "Checked the diff.",
+              verdict: scenario === "review correction" ? "changes-requested" : "approved",
+              summary:
+                scenario === "review correction" ? "Fix the missing test." : "Checked the diff.",
               resultSha: result.resultSha,
             }),
           );
@@ -5940,44 +6073,177 @@ it.live.each([
           );
           yield* execution.recover;
           assert.isNull((yield* session).tasks[0]!.acceptedResult);
-          const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
-          yield* events.write({
-            events: [
-              {
-                type: "provider-turn.updated",
-                id: EventId.make("review-turn"),
-                threadId: reviewId,
-                occurredAt: submitted.requestedAt,
-                payload: {
-                  id: ProviderTurnId.make("review-turn"),
-                  providerThreadId: submitted.providerThreadId!,
-                  nodeId: submitted.rootNodeId!,
-                  runAttemptId: submitted.activeAttemptId,
-                  nativeTurnRef: null,
-                  ordinal:
-                    scenario === "review restart" ||
-                    scenario === "review resend crash" ||
-                    scenario === "review control"
-                      ? 2
-                      : 1,
-                  status: "completed",
-                  startedAt: submitted.requestedAt,
-                  completedAt: submitted.requestedAt,
-                  model: scenario === "review execution drift" ? model : selected.model,
+          const finishReview = Effect.fn("Story.finishReview")(function* (reviewId: ThreadId) {
+            const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
+            yield* events.write({
+              events: [
+                {
+                  type: "provider-turn.updated",
+                  id: EventId.make("review-turn-" + reviewId),
+                  threadId: reviewId,
+                  occurredAt: submitted.requestedAt,
+                  payload: {
+                    id: ProviderTurnId.make("review-turn-" + reviewId),
+                    providerThreadId: submitted.providerThreadId!,
+                    nodeId: submitted.rootNodeId!,
+                    runAttemptId: submitted.activeAttemptId,
+                    nativeTurnRef: null,
+                    ordinal:
+                      scenario === "review restart" ||
+                      scenario === "review resend crash" ||
+                      scenario === "review control"
+                        ? 2
+                        : 1,
+                    status: "completed",
+                    startedAt: submitted.requestedAt,
+                    completedAt: submitted.requestedAt,
+                    model: scenario === "review execution drift" ? model : selected.model,
+                  },
                 },
-              },
-              {
-                type: "run.updated",
-                id: EventId.make("review-done"),
-                threadId: reviewId,
-                runId: submitted.id,
-                occurredAt: submitted.requestedAt,
-                payload: { ...submitted, status: "completed", completedAt: submitted.requestedAt },
-              },
-            ],
+                {
+                  type: "run.updated",
+                  id: EventId.make("review-done-" + reviewId),
+                  threadId: reviewId,
+                  runId: submitted.id,
+                  occurredAt: submitted.requestedAt,
+                  payload: {
+                    ...submitted,
+                    status: "completed",
+                    completedAt: submitted.requestedAt,
+                  },
+                },
+              ],
+            });
+            yield* execution.observe(reviewId)!;
           });
-          yield* execution.observe(reviewId)!;
+          yield* finishReview(reviewId);
           const settled = (yield* session).tasks[0]!;
+          if (scenario === "review correction") {
+            assert.equal(settled.review?.verdict, "changes-requested");
+            const sessions = yield* ProviderSessionManagerV2;
+            assert.isTrue(yield* sessions.isLive(sessionId));
+            const correct = Effect.fn("Story.correct")(function* (
+              attempt: typeof ref,
+              notes?: string,
+              by: "lead" | "user" = "lead",
+            ) {
+              const command = {
+                ...approval,
+                commandId: CommandId.make("correct-" + attempt.attemptId),
+                expectedRevision: (yield* session).revision,
+                action: { _tag: "retry", attempt, ...(notes && { notes }) },
+              } as const;
+              if (by === "lead") yield* leadAction(command);
+              else yield* humanAction(command);
+              const next = yield* readAttempt(0);
+              assert.isNotNull(next.childThreadId, JSON.stringify(next));
+              const replacement = yield* preparedChild(next.childThreadId!);
+              yield* execution.recover;
+              return replacement;
+            });
+            const replacement = yield* correct(ref, "Cover both cases.");
+            const successor = yield* readAttempt(0);
+            assert.equal(successor.actualBaseSha, result.resultSha);
+            assert.equal(successor.baseSha, expectedBaseSha);
+            const initialTree = replacement.thread.worktreePath!;
+            assert.notEqual(initialTree, cwd);
+            assert.equal(yield* head(initialTree), result.resultSha);
+            assert.include(replacement.messages[0]!.text, request.task);
+            assert.include(replacement.messages[0]!.text, "Fix the missing test.");
+            assert.include(replacement.messages[0]!.text, "Cover both cases.");
+            assert.equal((yield* store.getAttempt(owner, ref))?.supersededBy, successor.attemptId);
+            assert.isFalse(yield* sessions.isLive(sessionId));
+            const receipts = yield* CommandReceiptStoreV2;
+            const stopped = yield* receipts.getByCommandId(
+              CommandId.make("teamlead-supersede:" + ref.attemptId),
+            );
+            assert.equal(Option.getOrThrow(stopped).commandType, "thread.stop");
+            assert.equal(yield* head(cwd), result.resultSha);
+            assert.equal(
+              (yield* run("-C", cwd, "branch", "--show-current")).stdout.trim(),
+              child.thread.branch,
+            );
+            assert.equal(
+              (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]?.status,
+              "completed",
+            );
+            const crashed = replacement.runs[0]!;
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  threadId: crashed.threadId,
+                  runId: crashed.id,
+                  id: EventId.make("correction-crash"),
+                  occurredAt: crashed.requestedAt,
+                  payload: { ...crashed, status: "failed", completedAt: crashed.requestedAt },
+                },
+              ],
+            });
+            yield* execution.observe(crashed.threadId)!;
+            assert.equal((yield* session).tasks[0]?.failureCount, 1);
+            const failedRef = { ...ref, attemptId: successor.attemptId };
+            const resumed = yield* correct(failedRef);
+            const retried = yield* readAttempt(0);
+            const worktree = resumed.thread.worktreePath!;
+            assert.equal(yield* head(worktree), result.resultSha);
+            const context = (yield* session).tasks[0]!.currentAttempt!.correction!;
+            assert.deepEqual(context.from, failedRef);
+            assert.equal(context.by, "lead");
+            assert.equal(context.branch, child.thread.branch);
+            assert.equal(context.findings, "Fix the missing test.");
+            assert.equal(context.notes, "Cover both cases.");
+            assert.include(resumed.messages[0]!.text, "Fix the missing test.");
+            assert.include(resumed.messages[0]!.text, "Cover both cases.");
+            assert.include(resumed.messages[0]!.text, "Retry of attempt " + successor.attemptId);
+            assert.equal(
+              (yield* store.getAttempt(owner, failedRef))?.supersededBy,
+              retried.attemptId,
+            );
+            assert.equal((yield* session).tasks[0]?.reviewGate?.status, "pending");
+            yield* run("-C", worktree, "commit", "--allow-empty", "-m", "correction");
+            yield* run("-C", worktree, "merge-base", "--is-ancestor", result.resultSha, "HEAD");
+            const corrected = resumed.runs[0]!;
+            yield* events.write({
+              events: [
+                {
+                  type: "run.updated",
+                  threadId: corrected.threadId,
+                  runId: corrected.id,
+                  id: EventId.make("corrected"),
+                  occurredAt: corrected.requestedAt,
+                  payload: {
+                    ...corrected,
+                    status: "completed",
+                    completedAt: corrected.requestedAt,
+                  },
+                },
+              ],
+            });
+            yield* execution.observe(corrected.threadId)!;
+            const correctedRef = { ...ref, attemptId: retried.attemptId };
+            const fresh = (yield* session).tasks[0]!.reviewGate!.reviewer!;
+            assert.notEqual(fresh.attemptId, gate!.reviewer!.attemptId);
+            const reviewerId = fresh.child!.threadId;
+            yield* preparedChild(reviewerId);
+            assert.isNotTrue(
+              (yield* submit(
+                JSON.stringify({
+                  verdict: "changes-requested",
+                  summary: "One more case.",
+                  resultSha: yield* head(worktree),
+                }),
+                reviewerId,
+              )).isError,
+            );
+            yield* finishReview(reviewerId);
+            const second = yield* correct(correctedRef, "Add an edge case.", "user");
+            assert.include(second.messages[0]!.text, "Cover both cases.");
+            assert.include(second.messages[0]!.text, ref.attemptId + " · Fix the missing test.");
+            assert.lengthOf(second.messages[0]!.text.match(/Fix the missing test\./g) ?? [], 1);
+            assert.include(second.messages[0]!.text, "One more case.");
+            return;
+          }
           if (scenario === "review execution drift") {
             assert.equal(settled.reviewGate?.status, "blocked");
             assert.equal(settled.reviewGate?.reasonCode, "provider");
@@ -7555,6 +7821,7 @@ it.live.fails("starts a dependent worker from its accepted prerequisite result",
     const plan = decodePlan({
       version: 1,
       brief: "Stacked",
+      limits: { workers: [worker], reviewers: [], maxTasks: 2, requireReview: false },
       baseSha,
       maxParallelism: 2,
       tasks: [
