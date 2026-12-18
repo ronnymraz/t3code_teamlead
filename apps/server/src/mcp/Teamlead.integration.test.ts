@@ -4083,6 +4083,44 @@ it.live("refuses to land a result when a replacement hides a prerequisite's stag
 );
 
 it.live(
+  "keeps a reviewer attached to a rejected result when its correction restarts from new prerequisites",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const rejected = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      yield* team.command(
+        execution,
+        { _tag: "attachReviewer", result: rejected, policy: team.review },
+        human,
+      );
+      yield* team.settleReview(
+        execution,
+        "b",
+        rejected.resultSha,
+        "changes-requested",
+        "Must fix.",
+      );
+      yield* team.command(execution, {
+        _tag: "revise",
+        edits: [{ _tag: "update", taskId: TeamleadTaskId.make("b"), dependsOn: [] }],
+      });
+      yield* team.command(execution, {
+        _tag: "retry",
+        attempt: { planVersion: 1, taskId: rejected.taskId, attemptId: rejected.attemptId },
+      });
+      const retried = yield* team.task("b");
+      assert.isUndefined(retried.currentAttempt?.correction?.resultSha);
+      assert.equal(retried.currentAttempt?.correction?.findings, "Must fix.");
+      assert.deepInclude(retried.reviewGate, { status: "pending", policy: team.review });
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live(
   "prepares, checks out and verifies dependents in a repository with clean and smudge filters",
   () =>
     Effect.gen(function* () {

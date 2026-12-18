@@ -601,10 +601,11 @@ export function projectCommand(
                 reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
               }
             : task.reviewGate &&
-                context.resultSha &&
+                recorded.resultSha &&
                 !plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer
               ? {
-                  // A reviewer attached to the rejected result is absent from the original task spec.
+                  // A reviewer attached to the rejected result is absent from the task spec. It
+                  // stays assigned whether or not the correction continues from that result.
                   reviewGate: { policy: task.reviewGate.policy, status: "pending" },
                 }
               : {}),
