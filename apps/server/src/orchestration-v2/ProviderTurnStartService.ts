@@ -1,4 +1,5 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { checkoutMismatch, pinnedStart } from "./TeamleadCheckout.ts";
 import { teamleadControlTarget } from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
@@ -41,6 +42,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
@@ -53,6 +55,7 @@ import {
 } from "./Adapters/ClaudeAdapterSupport.ts";
 import { withTurnStartLease, withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
@@ -456,6 +459,7 @@ export const layer: Layer.Layer<
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
   | GitWorkflowService.GitWorkflowService
+  | GitVcsDriver.GitVcsDriver
   | ProjectService.ProjectService
   | ProjectStore.ProjectStoreV2
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
@@ -491,6 +495,7 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const gitDriver = yield* GitVcsDriver.GitVcsDriver;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -3136,13 +3141,38 @@ export const layer: Layer.Layer<
           }
         }
       }
+      // A TeamLead checkout still holds its pinned commit when the provider first gets it, after
+      // every wait: a hold, the queue, the outbox and the session opening.
+      const pinned = pinnedStart(run);
+      const { worktreePath } = projection.thread;
       const runningWrite = yield* unlessHeld(
-        eventSink.writeIfRunCurrent({
-          threadId: projection.thread.id,
-          runId: run.id,
-          activeAttemptId: attempt.id,
-          expectedStatus: "starting",
-          events,
+        Effect.gen(function* () {
+          if (pinned !== undefined) {
+            const read =
+              worktreePath === null
+                ? Result.succeed("The checkout is missing.")
+                : yield* Effect.result(checkoutMismatch(gitDriver, worktreePath, pinned));
+            if (Result.isFailure(read) && input.willRetry === true) return yield* read.failure;
+            const mismatch = Result.isFailure(read)
+              ? `Could not read the checkout: ${read.failure.message}`
+              : read.success;
+            if (mismatch !== undefined) {
+              yield* settleStartFailure({
+                signal: "pinned-checkout",
+                title: "Checkout changed before the agent started",
+                error: new Error(mismatch),
+                message: mismatch,
+              });
+              return undefined;
+            }
+          }
+          return yield* eventSink.writeIfRunCurrent({
+            threadId: projection.thread.id,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "starting",
+            events,
+          });
         }),
       );
       if (!runningWrite?.committed) {

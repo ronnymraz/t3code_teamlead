@@ -1,3 +1,4 @@
+import { checkoutMismatch } from "./TeamleadCheckout.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -62,7 +63,6 @@ import {
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -1114,41 +1114,18 @@ const make = Effect.gen(function* () {
           : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
-      // A TeamLead worker starts from exactly its pinned commit: HEAD, the index and every tracked
-      // file, on a new or reused checkout. Untracked setup output is allowed.
-      const verifyBase = Effect.gen(function* () {
-        if (input.expectedBaseSha === undefined) return;
-        const expected = input.expectedBaseSha.toLowerCase();
+      // A new or reused TeamLead checkout must hold its pinned commit before setup runs in it.
+      // Turn start checks it again right before the provider gets it.
+      if (input.expectedBaseSha !== undefined) {
         const fail = mapError(input, "provision-worktree", threadId);
         if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
-        const status = yield* gitDriver
-          .execute({
-            operation: "ThreadLaunch.verifyBaseCheckout",
-            cwd: worktreePath,
-            args: [
-              ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-              "--no-optional-locks",
-              "status",
-              "--porcelain=v2",
-              "--branch",
-              "--untracked-files=no",
-              "--ignore-submodules=none",
-            ],
-            maxOutputBytes: 8192,
-          })
-          .pipe(Effect.mapError(fail));
-        const lines = status.stdout.trimEnd().split("\n");
-        const head = lines.find((line) => line.startsWith("# branch.oid "))?.slice(13);
-        if (status.stdoutTruncated || head !== expected) {
-          return yield* fail(
-            `Teamlead worker expectedBaseSha ${expected} differs from worktree HEAD ${head ?? "unknown"}.`,
-          );
-        }
-        if (lines.some((line) => !line.startsWith("# "))) {
-          return yield* fail(`Teamlead worker checkout differs from its base commit ${expected}.`);
-        }
-      });
-      yield* verifyBase;
+        const mismatch = yield* checkoutMismatch(
+          gitDriver,
+          worktreePath,
+          input.expectedBaseSha,
+        ).pipe(Effect.mapError(fail));
+        if (mismatch !== undefined) return yield* fail(mismatch);
+      }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.
       if (reused === undefined) {
@@ -1390,7 +1367,6 @@ const make = Effect.gen(function* () {
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
-      yield* verifyBase;
       if (input.canRelease && !(yield* input.canRelease))
         return yield* mapError(
           input,

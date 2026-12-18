@@ -132,6 +132,8 @@ interface TeamleadHooks {
   ) => GitVcsDriver.GitVcsDriver["Service"];
   /** Runs after each worktree is created, before its launch continues. */
   readonly afterCreateWorktree?: (path: string) => Effect.Effect<void>;
+  /** Runs as a provider gets each turn. With it, every provider turn runs and completes at once. */
+  readonly startTurn?: (threadId: ThreadId) => Effect.Effect<void>;
 }
 
 const teamleadLayer = (
@@ -221,12 +223,23 @@ const teamleadLayer = (
               getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
               planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
               openSession: (input) =>
-                correction
+                correction || hooks.startTurn
                   ? Effect.flatMap(Ref.make<readonly CapturedTurn[]>([]), (turns) =>
                       makeCapturingCodexAdapter(turns, {
                         response: "Ready",
                         modelSelection: { instanceId, model },
                       }).openSession(input),
+                    ).pipe(
+                      Effect.map((session) => {
+                        const started = hooks.startTurn;
+                        return started === undefined
+                          ? session
+                          : {
+                              ...session,
+                              startTurn: (turn: Parameters<typeof session.startTurn>[0]) =>
+                                Effect.andThen(started(turn.threadId), session.startTurn(turn)),
+                            };
+                      }),
                     )
                   : Effect.die("Provider execution is disabled in this test."),
             }),
@@ -4961,6 +4974,75 @@ it.live.each(["dependent", "reviewer"] as const)(
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
 );
+
+// t53.1: a pinned checkout is read again right before its provider starts, after every wait.
+it.live.each([
+  ["dependent", "tracked edit", "its release"],
+  ["reviewer", "commit", "its release"],
+  ["dependent", "commit", "a halt queued it"],
+  ["reviewer", "tracked edit", "a halt queued it"],
+] as const)("starts no %s whose pinned checkout gets a %s after %s", ([worker, change, timing]) => {
+  const started: ThreadId[] = [];
+  const { layer } = teamleadLayer(true, false, {
+    startTurn: (threadId) => Effect.sync(() => void started.push(threadId)),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const effects = yield* OrchestrationEffectWorkerV2;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam(
+      [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+      1,
+    );
+    const human = { kind: "user", id: "human" } as const;
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    if (worker === "reviewer") yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+    const task = yield* team.task("b");
+    const pinned = worker === "dependent" ? task.currentAttempt! : task.reviewGate!.reviewer!;
+    const child = pinned.child!.threadId;
+    const cwd = (yield* team.preparedChild(child)).thread.worktreePath!;
+    const firstRun = orchestrator.getThreadProjection(child).pipe(Effect.map((p) => p.runs[0]!));
+    const halted = timing === "a halt queued it";
+    if (halted) {
+      // The outbox takes the released start and the hold queues it again.
+      yield* team.command(execution, { _tag: "halt", planVersion: 1 }, human);
+      yield* effects.drain();
+      assert.equal((yield* firstRun).status, "queued");
+    }
+    if (change === "commit") yield* team.write("later.txt", "later\n")(cwd);
+    else yield* fs.writeFileString(`${cwd}/shared.txt`, "edited\n");
+    if (halted) yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
+    yield* effects.drain();
+    // The start is refused before the provider gets a turn.
+    assert.equal((yield* firstRun).status, "failed");
+    assert.notInclude(started, child);
+    yield* execution.reconcile(team.owner);
+    if (worker === "reviewer") {
+      // Restoring the file changes nothing: the review failed and b is not accepted.
+      if (change === "tracked edit") yield* fs.writeFileString(`${cwd}/shared.txt`, "base\n");
+      yield* execution.reconcile(team.owner);
+      assert.deepInclude((yield* team.task("b")).reviewGate, {
+        status: "blocked",
+        reasonCode: "review-failed",
+      });
+      assert.isNull((yield* team.task("b")).acceptedResult);
+      return;
+    }
+    const failed = (yield* team.task("b")).currentAttempt!;
+    assert.equal(failed.status, "failed");
+    // A retry starts from a new checkout of a's accepted result.
+    const { planVersion, taskId, attemptId } = failed;
+    yield* team.command(execution, { _tag: "retry", attempt: { planVersion, taskId, attemptId } });
+    const retried = (yield* team.task("b")).currentAttempt!;
+    assert.notEqual(retried.attemptId, attemptId);
+    assert.isTrue(yield* team.contains(yield* team.worktree("b"), a.resultSha));
+    yield* effects.drain();
+    assert.include(started, retried.child!.threadId);
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
 
 it.live("refuses to land a result when a replacement hides a prerequisite's staged change", () =>
   Effect.gen(function* () {
