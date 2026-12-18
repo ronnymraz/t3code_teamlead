@@ -2482,15 +2482,17 @@ it.live.each([
             "cannot tie a rebase merge to the reviewed commit",
           );
           assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
-          // t66.9: a host that pins no merge refuses with that reason, also when it names no
-          // source repository, and one that identifies the source as this repository merges it.
-          headRepositoryNameWithOwner = null;
+          // t66.9: a host that pins no merge refuses a TeamLead pull request with that reason, one
+          // that names no source repository refuses it, and one that identifies the source as this
+          // repository merges it.
           pinnedMergeMethods.splice(0, Infinity);
           const unpinned = yield* wsMerge(42, "squash").pipe(Effect.result);
           assert.include(
             Result.isFailure(unpinned) ? unpinned.failure.message : "",
             "This host cannot tie a merge to the reviewed commit, so TeamLead does not run it. Land the result with an authorized push instead.",
           );
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          headRepositoryNameWithOwner = null;
           pinnedMergeMethods.splice(0, Infinity, "merge", "squash");
           const unnamed = yield* wsMerge(42, "squash").pipe(Effect.result);
           assert.include(
@@ -2513,7 +2515,18 @@ it.live.each([
           headSha = expectedBaseSha;
           yield* wsMerge(44, "rebase");
           assert.deepEqual(merges.at(-1), { mergeMethod: "rebase", expectedHeadSha: undefined });
+          // t70.3: on a host that pins no merge, an ordinary pull request from a fork, at another
+          // commit, on a branch named like the worker's, reaches the host as before, from the user
+          // and from the lead.
+          pinnedMergeMethods.splice(0, Infinity);
+          headRepositoryNameWithOwner = "fork/app";
           headBranch = child.thread.branch!;
+          yield* wsMerge(43);
+          assert.isNotTrue((yield* leadMerge(43)).isError);
+          assert.deepEqual(writes.slice(-2), [43, 43]);
+          assert.deepEqual(merges.at(-2), { mergeMethod: undefined, expectedHeadSha: undefined });
+          pinnedMergeMethods.splice(0, Infinity, "merge", "squash");
+          headRepositoryNameWithOwner = "acme/app";
           headSha = result.resultSha;
           // Git drops the destination remote's prefix when publishing this local branch.
           const local = "origin/feature";

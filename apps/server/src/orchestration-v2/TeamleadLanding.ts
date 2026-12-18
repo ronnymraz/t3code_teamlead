@@ -1123,8 +1123,6 @@ const make = Effect.gen(function* () {
         const supervisedBranch = (branch: string) =>
           branch === row.branch || branch === row.published;
         const candidate = bound || supervisedBranch(pr.headBranch) || carriesResult(pr.headSha);
-        // A host that cannot tie this merge to the reviewed head never merges a TeamLead result.
-        if (candidate && input.unpinned) return yield* blocked(input.unpinned);
         if (pr.layers?.some((layer) => layer.number === row.created))
           return yield* blocked("A supervised PR cannot land in a stack.");
         const layers =
@@ -1166,6 +1164,8 @@ const make = Effect.gen(function* () {
         return yield* blocked(
           "TeamLead requires an immediate single-PR merge with a verifiable head.",
         );
+      // A host that cannot tie this merge to the reviewed head never merges a TeamLead result.
+      if (input.unpinned) return yield* blocked(input.unpinned);
       const { session, target } = yield* authorized(match);
       if (target.operation !== "merge")
         return yield* blocked("A separate merge authorization is required.");
