@@ -78,8 +78,9 @@ export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${wakePrefix}${leadThreadId}:${wakeId}`);
 
 /**
- * A wake message and where its run stands. `accepted` means a provider turn of one of its
- * attempts exists: the only proof the lead's provider took the prompt.
+ * A wake message and where its run stands. `accepted` means the lead's provider took the prompt:
+ * a provider turn of one of its attempts exists, or the run completed. A start time is no proof,
+ * because the server writes it before calling the provider.
  */
 export interface LeadWake {
   readonly id: string;
@@ -817,15 +818,13 @@ const make = Effect.gen(function* () {
         run:
           row.status === null
             ? "unsent"
-            : row.accepted
+            : row.accepted || row.status === "completed"
               ? "accepted"
               : row.status === "queued"
                 ? "queued"
                 : row.status === "cancelled"
                   ? "cancelled"
-                  : row.status === "interrupted" ||
-                      row.status === "failed" ||
-                      row.status === "completed"
+                  : row.status === "interrupted" || row.status === "failed"
                     ? "ended"
                     : "inflight",
       })),

@@ -3681,13 +3681,17 @@ const wakeHeader = "TeamLead needs your decision.";
 
 const leadWakeStory = Effect.fn("Story.leadWake")(function* (
   leadTurns: Ref.Ref<readonly CapturedTurn[]>,
+  taskIds: readonly string[] = ["a"],
 ) {
   const execution = yield* TeamleadExecution;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const events = yield* EventSinkV2;
   const recovery = yield* ProviderRuntimeRecoveryService;
   const effects = yield* OrchestrationEffectWorkerV2;
-  const team = yield* stackedTeam([{ taskId: "a" }], 1);
+  const team = yield* stackedTeam(
+    taskIds.map((taskId) => ({ taskId })),
+    taskIds.length,
+  );
   const workers = {
     ...(yield* OrchestratorMcpService.OrchestratorMcpService).workers,
     environmentId: team.owner.environmentId,
@@ -3746,8 +3750,8 @@ const leadWakeStory = Effect.fn("Story.leadWake")(function* (
     yield* effects.drain();
     return restarted;
   });
-  const settle = (by: TeamleadExecution["Service"]) =>
-    team.finish(by, "a", team.write("a.txt", "from a\n"));
+  const settle = (by: TeamleadExecution["Service"], taskId = "a") =>
+    team.finish(by, taskId, team.write(`${taskId}.txt`, `from ${taskId}\n`));
   let messages = 0;
   const personSays = (text: string) =>
     orchestrator.dispatch({
@@ -3767,8 +3771,25 @@ const leadWakeStory = Effect.fn("Story.leadWake")(function* (
     commandId: CommandId.make("resume-queue"),
     threadId: team.threadId,
   });
-  const review = (attemptId: string, resultSha: string) =>
-    `- a: attempt ${attemptId} settled at ${resultSha} without a review gate. Review it.`;
+  const review = (attemptId: string, resultSha: string, taskId = "a") =>
+    `- ${taskId}: attempt ${attemptId} settled at ${resultSha} without a review gate. Review it.`;
+  const setMode = (interactionMode: "plan" | "default") =>
+    orchestrator.dispatch({
+      type: "thread.interaction-mode.set",
+      commandId: CommandId.make(`lead-${interactionMode}-mode-${++messages}`),
+      threadId: team.threadId,
+      interactionMode,
+    });
+  // The lead's wake runs that are still queued.
+  const queuedWakes = lead.pipe(
+    Effect.map((projection) =>
+      projection.runs.filter(
+        (run) =>
+          run.status === "queued" &&
+          run.userMessageId.startsWith(Store.wakeMessageId(team.threadId, "")),
+      ),
+    ),
+  );
   return {
     team,
     execution,
@@ -3784,7 +3805,10 @@ const leadWakeStory = Effect.fn("Story.leadWake")(function* (
     human,
     releaseQueue,
     review,
+    setMode,
+    queuedWakes,
     effects,
+    events,
   };
 });
 
@@ -3937,6 +3961,185 @@ it.live.each(leadWakeRows)(
         (yield* sent).filter((text) => text === decision),
         [decision],
       );
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
+// Only a provider turn of the wake's run proves the lead's provider took the prompt.
+it.live.each(["started without a provider turn", "refused before the prompt"] as const)(
+  "keeps a decision owed until the lead's provider takes its wake: %s",
+  (row) => {
+    const { layer, leadTurns } = teamleadLayer(false);
+    return Effect.gen(function* () {
+      const story = yield* leadWakeStory(leadTurns);
+      const { team } = story;
+      yield* story.endTurn;
+      const result = yield* story.settle(story.execution);
+      const decision = story.review(result.attemptId, result.resultSha);
+      const wake = (yield* story.lead).runs.find((run) =>
+        run.userMessageId.startsWith(Store.wakeMessageId(team.threadId, "")),
+      )!;
+      yield* story.events.write({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make(`lead-wake-${wake.id}`),
+            threadId: team.threadId,
+            runId: wake.id,
+            occurredAt: wake.requestedAt,
+            payload:
+              row === "started without a provider turn"
+                ? { ...wake, status: "running", startedAt: wake.requestedAt }
+                : { ...wake, status: "failed", completedAt: wake.requestedAt },
+          },
+        ],
+      });
+      yield* story.execution.observe(team.threadId) ?? Effect.void;
+      const restarted = yield* story.restart;
+      yield* story.quiet;
+      // The lead's last run was cut or failed, so the decision waits for its next turn.
+      assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
+      yield* story.personSays("Check the tests first");
+      yield* story.effects.drain();
+      yield* restarted.observe(team.threadId) ?? Effect.void;
+      yield* story.quiet;
+      assert.deepEqual(yield* story.sent, ["Plan stacked work", "Check the tests first", decision]);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
+// Two results land while the lead's queue is held, so one wake carries both decisions.
+const sharedWake = Effect.fn("Story.sharedWake")(function* (
+  leadTurns: Ref.Ref<readonly CapturedTurn[]>,
+  takeOverA = false,
+) {
+  const story = yield* leadWakeStory(leadTurns, ["a", "b"]);
+  const { team } = story;
+  // With the setting off, the restart cuts the lead's first turn and holds its queue.
+  const restarted = yield* story.restart;
+  const a = yield* story.settle(restarted, "a");
+  const b = yield* story.settle(restarted, "b");
+  assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
+  const current = (yield* team.task("a")).currentAttempt!;
+  const attempt = {
+    taskId: current.taskId,
+    planVersion: current.planVersion,
+    attemptId: current.attemptId,
+  };
+  let takeover = takeOverA
+    ? team.command(story.execution, { _tag: "takeControl", attempt }, story.human)
+    : Effect.void;
+  // The person takes control of a after the pass claimed both and before it dispatches.
+  const sender = takeOverA
+    ? yield* story.execute({
+        wake: (scope, plan, wake) => {
+          const first = takeover;
+          takeover = Effect.void;
+          return first.pipe(Effect.orDie, Effect.andThen(story.workers.wake(scope, plan, wake)));
+        },
+      })
+    : restarted;
+  yield* story.personSays("Check the tests first");
+  yield* story.effects.drain();
+  // The person's turn started, so the lead is no longer parked. This pass claims both.
+  yield* sender.recover;
+  return {
+    story,
+    attempt,
+    a: { result: a, decision: story.review(a.attemptId, a.resultSha, "a") },
+    b: { result: b, decision: story.review(b.attemptId, b.resultSha, "b") },
+  };
+});
+
+it.live("keeps a rebuilt wake behind the lead's held queue", () => {
+  const { layer, leadTurns } = teamleadLayer(false);
+  return Effect.gen(function* () {
+    const { story, a, b } = yield* sharedWake(leadTurns);
+    const { team } = story;
+    // The restart cuts the person's turn and holds the wake that carries both reviews.
+    const restarted = yield* story.restart;
+    yield* team.command(
+      restarted,
+      { _tag: "review", review: { result: a.result, verdict: "approved" } },
+      story.human,
+    );
+    yield* story.quiet;
+    assert.deepEqual(yield* story.sent, ["Plan stacked work", "Check the tests first"]);
+    yield* story.releaseQueue;
+    yield* restarted.observe(team.threadId) ?? Effect.void;
+    yield* story.quiet;
+    // Released, the cut turns run again and only the decision still owed reaches the lead.
+    assert.deepEqual(
+      (yield* story.sent).filter((text) => text.startsWith("- ")),
+      [b.decision],
+    );
+    assert.lengthOf(yield* story.queuedWakes, 0);
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
+
+it.live("never names a decision a person took over in the lead's prompt", () => {
+  const { layer, leadTurns } = teamleadLayer(false);
+  return Effect.gen(function* () {
+    const { story, attempt, a, b } = yield* sharedWake(leadTurns, true);
+    const { team } = story;
+    yield* story.quiet;
+    yield* story.execution.observe(team.threadId) ?? Effect.void;
+    yield* story.quiet;
+    assert.notInclude((yield* story.sent).join("\n"), a.decision);
+    yield* team.command(story.execution, { _tag: "releaseControl", attempt }, story.human);
+    yield* story.quiet;
+    assert.deepEqual(
+      (yield* story.sent).filter((text) => text.startsWith("- ")),
+      [b.decision, a.decision],
+    );
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
+
+it.live("does not start a queued wake while the lead is in plan mode", () => {
+  const { layer, leadTurns } = teamleadLayer(false);
+  return Effect.gen(function* () {
+    const story = yield* leadWakeStory(leadTurns);
+    const { team } = story;
+    // The wake queues behind the lead's busy turn in default mode.
+    const result = yield* story.settle(story.execution);
+    const decision = story.review(result.attemptId, result.resultSha);
+    yield* story.setMode("plan");
+    yield* story.execution.observe(team.threadId) ?? Effect.void;
+    yield* story.quiet;
+    assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
+    yield* story.setMode("default");
+    yield* story.execution.observe(team.threadId) ?? Effect.void;
+    yield* story.quiet;
+    assert.deepEqual(yield* story.sent, ["Plan stacked work", decision]);
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
+
+it.live.each(["queued, with the pass cut", "starting"] as const)(
+  "cancels the wake of a decision resolved while it was %s",
+  (row) => {
+    const { layer, leadTurns } = teamleadLayer(false);
+    return Effect.gen(function* () {
+      const story = yield* leadWakeStory(leadTurns);
+      const { team } = story;
+      if (row === "starting") yield* story.endTurn;
+      const result = yield* story.settle(story.execution);
+      const approve = { _tag: "review", review: { result, verdict: "approved" } } as const;
+      if (row === "starting") {
+        yield* team.command(story.execution, approve, story.human);
+        // The provider start finds the wake obsolete and puts it back in the queue.
+        yield* story.effects.drain();
+        yield* story.execution.observe(team.threadId) ?? Effect.void;
+      } else {
+        const crash = new TeamleadError({ code: "not-found", message: "The server stopped." });
+        const cut = yield* story.execute({ cancelWake: () => Effect.fail(crash) });
+        yield* team.command(cut, approve, story.human).pipe(Effect.ignore);
+        assert.lengthOf(yield* story.queuedWakes, 1);
+        yield* story.restart;
+        yield* story.restart;
+      }
+      assert.lengthOf(yield* story.queuedWakes, 0);
+      yield* story.quiet;
+      assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
 );
