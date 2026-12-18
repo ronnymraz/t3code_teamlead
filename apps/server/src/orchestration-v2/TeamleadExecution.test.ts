@@ -1443,11 +1443,24 @@ it.effect(
   },
 );
 
-it.effect(
-  "cannot bypass the failure limit by cancelling and re-adding a task in one revision",
-  () =>
-    withExecution(
-      settle(() => "failed"),
+it.effect.each(["failed", "user retry"] as const)(
+  "cannot bypass the failure limit by cancelling and re-adding a task in one revision - %s",
+  (scenario) => {
+    const workers = settle(() => "failed");
+    return withExecution(
+      {
+        ...workers,
+        reconcile: (...args) =>
+          workers
+            .reconcile(...args)
+            .pipe(
+              Effect.map((attempt) =>
+                attempt.correction?.by === "user"
+                  ? { ...attempt, status: "running" as const, workState: "working" as const }
+                  : attempt,
+              ),
+            ),
+      },
       Effect.gen(function* () {
         const execution = yield* Execution.TeamleadExecution;
         const store = yield* Store.TeamleadProjectionStore;
@@ -1468,6 +1481,19 @@ it.effect(
         yield* execution.command(start, human);
         const read = store.getSession(scope).pipe(Effect.map((session) => session!));
         yield* send({ _tag: "retry", attempt: ref((yield* read).tasks[0]!.currentAttempt!) });
+        if (scenario === "user retry") {
+          const session = yield* read;
+          yield* execution.command(
+            {
+              scope,
+              expectedRevision: session.revision,
+              commandId: CommandId.make("user-retry"),
+              action: { _tag: "retry", attempt: ref(session.tasks[0]!.currentAttempt!) },
+            },
+            human,
+          );
+          assert.equal((yield* read).tasks[0]!.currentAttempt?.status, "running");
+        }
         const before = yield* read;
         assert.equal(before.tasks[0]!.failureCount, 2);
         const error = yield* send({
@@ -1481,7 +1507,8 @@ it.effect(
         assert.deepEqual(yield* read, before);
         assert.equal(yield* store.latestVersion(scope), 1);
       }),
-    ),
+    );
+  },
 );
 
 it.effect(

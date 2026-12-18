@@ -173,7 +173,8 @@ export function authorityError(
     for (const edit of action.edits) {
       if (edit._tag !== "cancel" && edit._tag !== "restore") continue;
       const task = session.tasks.find((t) => t.taskId === edit.taskId);
-      if (task && correctionLimitReached(task, plan.limits.correctionCycles))
+      const cycles = plan.limits.correctionCycles;
+      if ((task?.failureCount ?? 0) > cycles || (task?.rejectionCount ?? 0) > cycles)
         return invalid("Correction limit reached. Ask the user to retry or approve a new plan.");
     }
   }
