@@ -392,6 +392,7 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     target: Target,
+    destinationTip: "read" | "ignored" = "read",
   ) {
     const issue = (reason: string) => Effect.succeed<string | Ready>(reason);
     // Child activity and checkout changes can commit before the next TeamLead reconciliation.
@@ -485,27 +486,39 @@ const make = Effect.gen(function* () {
         return issue("TeamLead cannot merge with different fetch and push repositories.");
       if (target.operation === "push") pushUrl = url;
       // Origin's tip is read in the final observation, after any locks, from the URL read here.
-      destination = Effect.gen(function* () {
-        const advertised = yield* git.execute({
-          operation: "TeamleadLanding.destination",
-          cwd,
-          args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
-          allowNonZeroExit: true,
-        });
-        if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
-          return yield* blocked("Cannot read the destination. Check access to origin and retry.");
-        if ((yield* readUrl) !== url) return changedRepository;
-        if (advertised.exitCode === 2 && advertised.stdout === "") return tipIssue(null);
-        const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
-        if (
-          advertised.exitCode !== 0 ||
-          !isSha(sha) ||
-          ref !== target.destinationRef ||
-          extra.length
-        )
-          return yield* blocked("Cannot verify the advertised destination ref. Retry the check.");
-        return tipIssue(sha);
-      });
+      // Using an authorized pull request merge does not need the tip: the host merges the
+      // reviewed head onto its base branch as it stands then.
+      destination =
+        destinationTip === "ignored"
+          ? readUrl.pipe(Effect.map((now) => (now === url ? null : changedRepository)))
+          : Effect.gen(function* () {
+              const advertised = yield* git.execute({
+                operation: "TeamleadLanding.destination",
+                cwd,
+                args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
+                allowNonZeroExit: true,
+              });
+              if (
+                advertised.stdoutTruncated ||
+                (advertised.exitCode !== 0 && advertised.exitCode !== 2)
+              )
+                return yield* blocked(
+                  "Cannot read the destination. Check access to origin and retry.",
+                );
+              if ((yield* readUrl) !== url) return changedRepository;
+              if (advertised.exitCode === 2 && advertised.stdout === "") return tipIssue(null);
+              const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
+              if (
+                advertised.exitCode !== 0 ||
+                !isSha(sha) ||
+                ref !== target.destinationRef ||
+                extra.length
+              )
+                return yield* blocked(
+                  "Cannot verify the advertised destination ref. Retry the check.",
+                );
+              return tipIssue(sha);
+            });
       const tip = target.destinationTipSha;
       if (target.operation === "push" && tip !== null) {
         const ancestry = yield* git
@@ -614,6 +627,7 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
     target: Target,
     authorizeAtRevision?: number,
+    destinationTip: "read" | "ignored" = "read",
   ) {
     const { session, task } = yield* current(scope, target);
     if (
@@ -626,7 +640,7 @@ const make = Effect.gen(function* () {
       return yield* blocked(
         "A matching ready check and separate human authorization are required.",
       );
-    const final = yield* inspectTarget(scope, yield* plan(scope, session), target);
+    const final = yield* inspectTarget(scope, yield* plan(scope, session), target, destinationTip);
     const confirm = Effect.gen(function* () {
       const outcome = yield* final;
       if (typeof outcome === "string") return yield* invalidate(session, target, outcome);
@@ -636,8 +650,15 @@ const make = Effect.gen(function* () {
     }).pipe(boundary);
     return { confirm };
   }, boundary);
-  const verify = (scope: TeamleadScope, target: Target, authorizeAtRevision?: number) =>
-    inspect(scope, target, authorizeAtRevision).pipe(Effect.flatMap(({ confirm }) => confirm));
+  const verify = (
+    scope: TeamleadScope,
+    target: Target,
+    authorizeAtRevision?: number,
+    destinationTip: "read" | "ignored" = "read",
+  ) =>
+    inspect(scope, target, authorizeAtRevision, destinationTip).pipe(
+      Effect.flatMap(({ confirm }) => confirm),
+    );
   // A worktree that has the destination checked out, or is rebasing it, as Git's own branch
   // commands count it. TeamLead never moves a branch one of them holds.
   const destinationHolder = Effect.fn("TeamleadLanding.destinationHolder")(function* (
@@ -1169,7 +1190,9 @@ const make = Effect.gen(function* () {
         target.result.resultSha !== pr.headSha
       )
         return yield* invalidate(session, target, "Pull request target or head changed.");
-      const { sourceBranch } = yield* verify(session.scope, target);
+      // The user decided that a moved base branch does not stop an approved pull request merge:
+      // the host's own checks for an out-of-date or conflicting pull request apply.
+      const { sourceBranch } = yield* verify(session.scope, target, undefined, "ignored");
       if (sourceBranch !== pr.headBranch)
         return yield* invalidate(
           session,
@@ -1195,9 +1218,13 @@ const make = Effect.gen(function* () {
     request,
     prepareLanding,
     resolveLandings,
-    verify: Effect.fn("TeamleadLanding.verify")((...args) => verify(...args).pipe(Effect.asVoid)),
-    inspect: Effect.fn("TeamleadLanding.inspectForDecision")((...args) =>
-      inspect(...args).pipe(Effect.map(({ confirm }) => ({ confirm: Effect.asVoid(confirm) }))),
+    verify: Effect.fn("TeamleadLanding.verify")((scope, target, authorizeAtRevision) =>
+      verify(scope, target, authorizeAtRevision).pipe(Effect.asVoid),
+    ),
+    inspect: Effect.fn("TeamleadLanding.inspectForDecision")((scope, target, authorizeAtRevision) =>
+      inspect(scope, target, authorizeAtRevision).pipe(
+        Effect.map(({ confirm }) => ({ confirm: Effect.asVoid(confirm) })),
+      ),
     ),
     push,
     merge,

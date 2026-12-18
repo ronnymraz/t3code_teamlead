@@ -2050,6 +2050,9 @@ it.live.each([
             repositoryId: "github.com/acme/app",
           } as const;
           let onLookup = Effect.void;
+          // A merge's use reads origin's identity but not its tip, so a change during its
+          // verification is made at its first read of origin's URL, once.
+          let onIdentity = Effect.void;
           let pushRepository = "acme/app";
           let fetchRepository = "acme/app";
           let alias = false;
@@ -2090,6 +2093,13 @@ it.live.each([
                               ? "https://github.com/" + pushRepository + ".git"
                               : "https://github.com/" + fetchRepository + ".git",
                         })),
+                        Effect.tap(() =>
+                          Effect.suspend(() => {
+                            const once = onIdentity;
+                            onIdentity = Effect.void;
+                            return once;
+                          }),
+                        ),
                       )
                     : input.args[0] === "ls-remote"
                       ? git
@@ -2458,6 +2468,25 @@ it.live.each([
             sha: result.resultSha,
             state: "landed",
           });
+          // t75.3: using an approved pull request merge does not need main at the authorized tip;
+          // the host's own checks apply. Authorizing one still reads it (t53.2).
+          yield* signMerge;
+          const movedMain = (yield* run(
+            "--git-dir=" + bare,
+            "commit-tree",
+            "refs/heads/main^{tree}",
+            "-p",
+            "refs/heads/main",
+            "-m",
+            "moved",
+          )).stdout.trim();
+          yield* run("--git-dir=" + bare, "update-ref", "refs/heads/main", movedMain);
+          yield* wsMerge(42);
+          assert.deepEqual((yield* session).tasks[0]!.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "landed",
+          });
+          yield* run("--git-dir=" + bare, "update-ref", "refs/heads/main", expectedBaseSha);
           // Later steps count only their own merges.
           writes.splice(0);
           yield* signMerge;
@@ -2484,7 +2513,7 @@ it.live.each([
               ],
             });
           };
-          onLookup = followUp("running").pipe(Effect.orDie, Effect.asVoid);
+          onIdentity = followUp("running").pipe(Effect.orDie, Effect.asVoid);
           yield* wsMerge(42).pipe(Effect.flip);
           assert.deepEqual(writes, []);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
@@ -2745,12 +2774,11 @@ it.live.each([
           headSha = result.resultSha;
           yield* signMerge;
           const revoke = yield* command("revokeLanding", destination);
-          onLookup = human(revoke).pipe(Effect.orDie, Effect.asVoid);
+          onIdentity = human(revoke).pipe(Effect.orDie, Effect.asVoid);
           yield* wsMerge(46).pipe(Effect.flip);
-          onLookup = Effect.void;
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
-          onLookup = run("-C", cwd, "commit", "--allow-empty", "-m", "drift").pipe(
+          onIdentity = run("-C", cwd, "commit", "--allow-empty", "-m", "drift").pipe(
             Effect.orDie,
             Effect.asVoid,
           );
