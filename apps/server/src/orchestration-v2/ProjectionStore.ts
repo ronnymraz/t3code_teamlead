@@ -135,7 +135,6 @@ import {
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
 import { readableSearchText } from "./messageSearchIndex.ts";
-import { wakePrefix } from "./TeamleadProjectionStore.ts";
 import {
   isFoldableTurnItemCandidate,
   isFoldableWorkItem,
@@ -722,7 +721,6 @@ function teamleadControl(
   controlled: ReadonlySet<NodeId>,
   reserved: ReadonlySet<MessageId>,
   workerId?: NodeId,
-  readyWakes: ReadonlySet<string> = new Set(),
 ) {
   const heldWorker = workerId !== undefined && controlled.has(workerId);
   const holds = (
@@ -740,11 +738,7 @@ function teamleadControl(
       (source?.kind === "delegated_task" ? source.taskIds : []);
     return tasks.some((id) => controlled.has(id));
   };
-  // A lead wake waits in the queue until everything it names is still owed and the lead is out
-  // of plan mode. Unlike `holds`, this is never a reason to refuse or retire the message.
-  const waits = (messageId: MessageId) =>
-    messageId.startsWith(wakePrefix) && !readyWakes.has(messageId);
-  return { halted, controlled, heldWorker, holds, waits };
+  return { halted, controlled, heldWorker, holds };
 }
 
 export interface ProjectionStoreV2Shape {
@@ -8820,24 +8814,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
-    const readyWakes = (leadId: ThreadId) =>
-      sql<{ message_id: string }>`
-        SELECT ${wakePrefix} || m.lead_id || ':' || m.wake_id AS message_id
-        FROM teamlead_wake_messages m WHERE m.lead_id=${leadId} AND m.retired=0
-          AND NOT EXISTS (SELECT 1 FROM teamlead_wakes w WHERE w.environment_id=m.environment_id
-            AND w.lead_id=m.lead_id AND w.wake_id=m.wake_id AND w.state='withdrawn')
-          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t
-            WHERE t.thread_id=m.lead_id AND t.interaction_mode='plan')`.pipe(
-        Effect.map((rows) => new Set(rows.map((row) => row.message_id))),
-      );
     const getTeamleadControl: ProjectionStoreV2Shape["getTeamleadControl"] = (leadId, workerId) =>
-      Effect.zip(
-        sql<{
-          halted: number;
-          user_controlled: number;
-          delegation_id: NodeId;
-          reserved: string | null;
-        }>`
+      sql<{
+        halted: number;
+        user_controlled: number;
+        delegation_id: NodeId;
+        reserved: string | null;
+      }>`
         SELECT s.halted, a.user_controlled, a.delegation_id, json_extract(q.value,'$.requestId') AS reserved
         FROM teamlead_sessions s
         LEFT JOIN teamlead_attempts a ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
@@ -8852,10 +8835,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND a.is_current=1
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
         WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL
-          AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`,
-        workerId === undefined ? readyWakes(leadId) : Effect.undefined,
-      ).pipe(
-        Effect.map(([rows, wakes]) =>
+          AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`.pipe(
+        Effect.map((rows) =>
           teamleadControl(
             rows.some((row) => row.halted === 1),
             new Set(rows.flatMap((row) => (row.user_controlled ? [row.delegation_id] : []))),
@@ -8867,7 +8848,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ),
             ),
             workerId,
-            wakes,
           ),
         ),
         Effect.mapError(controlReadError(leadId)),

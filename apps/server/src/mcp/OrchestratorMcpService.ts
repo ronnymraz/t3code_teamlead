@@ -3647,49 +3647,35 @@ const make = Effect.gen(function* () {
         threadManagement
           .resumeTeamleadQueue(threadId)
           .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
-      wake: Effect.fn("OrchestratorMcpService.wakeLead")(function* (scope, plan, wake) {
-        // A lead the user stopped, archived or switched to plan mode is not woken.
-        const available = yield* leadCheckout(scope, plan, true).pipe(
-          Effect.as(true),
-          Effect.catchIf(
-            (error) => error.code === "forbidden",
-            () => Effect.succeed(false),
-          ),
-        );
-        if (!available) return false;
+      wake: Effect.fn("OrchestratorMcpService.wakeLead")(function* (scope, id) {
+        const { thread } = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
+          runStatuses: [],
+        });
+        if (
+          thread.teamleadRole !== "lead" ||
+          thread.archivedAt !== null ||
+          thread.deletedAt !== null
+        )
+          return;
+        // The turn start replaces this text with the decisions owed when the wake starts.
+        const text = "TeamLead needs your decision. Check teamlead_status, then act.";
         yield* threadManagement
           .dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make(`server:teamlead-wake:${scope.leadThreadId}:${wake.id}`),
+            commandId: CommandId.make(`server:teamlead-wake:${scope.leadThreadId}:${id}`),
             threadId: scope.leadThreadId,
-            messageId: TeamleadProjectionStore.wakeMessageId(scope.leadThreadId, wake.id),
-            text: wake.text,
+            messageId: TeamleadProjectionStore.wakeMessageId(scope.leadThreadId, id),
+            text,
             notification: {
               source: { kind: "system" },
               outcome: "updated",
               summary: "TeamLead needs a decision",
-              detail: wake.text,
+              detail: text,
             },
             attachments: [],
             dispatchMode: { type: "queue_after_active" },
             createdBy: "agent",
             creationSource: "server",
-          })
-          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-        return true;
-      }),
-      cancelWake: Effect.fn("OrchestratorMcpService.cancelLeadWake")(function* (scope, id) {
-        const { runs } = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
-          runForMessageId: TeamleadProjectionStore.wakeMessageId(scope.leadThreadId, id),
-        });
-        const queued = runs.find((run) => run.status === "queued");
-        if (!queued) return;
-        yield* threadManagement
-          .dispatch({
-            type: "queued-run.cancel",
-            commandId: CommandId.make(`server:teamlead-wake-cancel:${scope.leadThreadId}:${id}`),
-            threadId: scope.leadThreadId,
-            runId: queued.id,
           })
           .pipe(Effect.mapError(threadManagementFailure));
       }, Effect.mapError(workerFailure)),

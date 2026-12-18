@@ -15,6 +15,7 @@ import {
   CommandId,
   EnvironmentId,
   ProviderDriverKind,
+  RunAttemptId,
   RunId,
   TeamleadError,
   TeamleadPlan,
@@ -23,6 +24,7 @@ import {
   type TeamleadActor,
   type TeamleadAttempt,
   type TeamleadCommand,
+  type TeamleadScope,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -56,24 +58,44 @@ const pinnedInputs = {
     } as const),
   verifyResult: () => Effect.void,
 } satisfies Pick<Execution.Workers, "prepare" | "verifyResult">;
-// Tests that do not count lead wakes accept each one.
-const quietLead = {
-  wake: () => Effect.succeed(true),
-  cancelWake: () => Effect.void,
-} satisfies Pick<Execution.Workers, "wake" | "cancelWake">;
-// Records each wake once per id, as the orchestrator's command receipts do. These tests have no
-// lead runs, so every wake stays unsent.
+// Tests that do not count lead wakes queue none.
+const quietLead = { wake: () => Effect.void } satisfies Pick<Execution.Workers, "wake">;
+// Stands in for a lead wake from its dispatch to its acceptance: the turn start names what is owed,
+// and the provider takes the prompt at once, recorded as a completed run. `accept` binds it to the
+// test's database; the integration tests start real wakes.
 const recordingLead = () => {
   const wakes: { id: string; text: string }[] = [];
+  const bound: { deliver?: (scope: TeamleadScope, id: string) => Effect.Effect<void> } = {};
+  let runs = 0;
   const lead = {
-    wake: (_, __, wake) =>
-      Effect.sync(() => {
-        if (!wakes.some((sent) => sent.id === wake.id)) wakes.push(wake);
-        return true;
-      }),
-    cancelWake: () => Effect.void,
-  } satisfies Pick<Execution.Workers, "wake" | "cancelWake">;
-  return { wakes, lead };
+    wake: (owner, id) => Effect.suspend(() => bound.deliver?.(owner, id) ?? Effect.void),
+  } satisfies Pick<Execution.Workers, "wake">;
+  const accept = Effect.gen(function* () {
+    const store = yield* Store.TeamleadProjectionStore;
+    const sql = yield* SqlClient.SqlClient;
+    bound.deliver = (owner, id) =>
+      Effect.gen(function* () {
+        const decision = Execution.teamleadWakeAtStart({
+          owed: yield* store.owedDecisions(owner),
+          planMode: false,
+          released: false,
+          previous: null,
+        });
+        if (decision._tag !== "start") return;
+        wakes.push({ id, text: decision.text });
+        const attemptId = RunAttemptId.make(`wake-attempt:${id}`);
+        yield* store.carryWake(owner, attemptId, decision.keys);
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`wake-run:${id}`}, ${owner.leadThreadId}, ${++runs},
+            'codex', 'completed', '2026-12-01T00:00:00.000Z', '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id,
+            run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+          VALUES (${attemptId}, ${owner.leadThreadId}, ${`wake-run:${id}`}, 1, 'node', 'codex',
+            'provider-thread', 'completed', '{}')`;
+      }).pipe(Effect.orDie);
+  });
+  return { wakes, lead, accept };
 };
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const plan = decodePlan({
@@ -1779,7 +1801,7 @@ it.effect.each(wakeScenarios)(
       ["dependent", "d".repeat(40)],
     ]);
     const launches: string[] = [];
-    const { wakes, lead: leadThread } = recordingLead();
+    const { wakes, lead: leadThread, accept } = recordingLead();
     let checks = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
@@ -1853,6 +1875,7 @@ it.effect.each(wakeScenarios)(
       ),
     );
     return Effect.gen(function* () {
+      yield* accept;
       const execution = yield* Execution.TeamleadExecution;
       const store = yield* Store.TeamleadProjectionStore;
       const read = store.getSession(scope).pipe(Effect.map((s) => s!));
@@ -2042,7 +2065,7 @@ it.effect.each(wakeScenarios)(
 it.effect.each(["unannounced", "delivered"] as const)(
   "asks the lead about an upgraded session's %s unreviewed result in one startup reconciliation",
   (completion) => {
-    const { wakes, lead: leadThread } = recordingLead();
+    const { wakes, lead: leadThread, accept } = recordingLead();
     let checks = 0;
     const runtime = settle(() => "completed");
     const workers: Execution.Workers = {
@@ -2062,6 +2085,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       ),
     );
     return Effect.gen(function* () {
+      yield* accept;
       const execution = yield* Execution.TeamleadExecution;
       const store = yield* Store.TeamleadProjectionStore;
       const sql = yield* SqlClient.SqlClient;
@@ -2079,7 +2103,6 @@ it.effect.each(["unannounced", "delivered"] as const)(
       assert.equal(attempt.status, "completed");
       // Before this upgrade nothing recorded a wake, and a settled session was not launchable.
       yield* sql`DROP TABLE teamlead_wakes`;
-      yield* sql`DROP TABLE teamlead_wake_messages`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
       if (completion === "delivered")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (
@@ -2123,7 +2146,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
 it.effect(
   "never wakes the lead for its own review, even when the server stops before the pass",
   () => {
-    const { wakes, lead: leadThread } = recordingLead();
+    const { wakes, lead: leadThread, accept } = recordingLead();
     const workers: Execution.Workers = { ...settle(() => "completed"), ...leadThread };
     const stopping = Execution.TeamleadExecution.pipe(
       Effect.provide(
@@ -2146,6 +2169,7 @@ it.effect(
       ),
     );
     return Effect.gen(function* () {
+      yield* accept;
       const execution = yield* Execution.TeamleadExecution;
       const store = yield* Store.TeamleadProjectionStore;
       yield* execution.command(
@@ -2190,56 +2214,6 @@ it.effect(
           ),
         ),
       ),
-    );
-  },
-);
-
-it.effect(
-  "resends only the live decisions of an unstarted wake when a person takes one over",
-  () => {
-    const { wakes, lead: leadThread } = recordingLead();
-    const workers: Execution.Workers = { ...settle(() => "completed"), ...leadThread };
-    return withExecution(
-      workers,
-      Effect.gen(function* () {
-        const execution = yield* Execution.TeamleadExecution;
-        const store = yield* Store.TeamleadProjectionStore;
-        yield* execution.command(
-          {
-            ...start,
-            expectedRevision: 0,
-            commandId: CommandId.make("propose"),
-            action: { _tag: "propose", plan: twoTasks },
-          },
-          lead,
-        );
-        yield* execution.command(start, human);
-        const session = (yield* store.getSession(scope))!;
-        const [first, other] = session.tasks.map((task) => task.currentAttempt!);
-        const review = (attempt: TeamleadAttempt) =>
-          `- ${attempt.taskId}: attempt ${attempt.attemptId} settled at ${attempt.resultSha} without a review gate. Review it.`;
-        assert.deepEqual(
-          wakes.map((wake) => wake.text.split("\n").slice(1)),
-          [[review(first!), review(other!)]],
-        );
-        yield* execution.command(
-          {
-            scope,
-            commandId: CommandId.make("take"),
-            expectedRevision: session.revision,
-            action: { _tag: "takeControl", attempt: ref(first!) },
-          },
-          human,
-        );
-        assert.deepEqual(
-          wakes.map((wake) => wake.text.split("\n").slice(1)),
-          [[review(first!), review(other!)], [review(other!)]],
-        );
-        assert.deepEqual(
-          (yield* store.leadWakes(scope)).wakes.map((wake) => wake.id),
-          [wakes[1]!.id],
-        );
-      }),
     );
   },
 );

@@ -1,5 +1,11 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { teamleadControlTarget } from "./TeamleadExecution.ts";
+import {
+  isLeadWake,
+  personFirstPutBack,
+  teamleadControlTarget,
+  teamleadWakeAtStart,
+} from "./TeamleadExecution.ts";
+import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
@@ -24,6 +30,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type TeamleadScope,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   parseGoalCommand,
@@ -97,6 +104,7 @@ import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   ContextHandoffBackgroundWorkError,
@@ -466,6 +474,7 @@ export const layer: Layer.Layer<
   | RuntimePolicy.RuntimePolicyV2
   | TurnItemPositionStore.TurnItemPositionStoreV2
   | TaskFolders.TaskFolders
+  | TeamleadProjectionStore
   | ThreadWorktreeRestore
 > = Layer.effect(
   ProviderTurnStartServiceV2,
@@ -481,6 +490,7 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const teamleadStore = yield* TeamleadProjectionStore;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -1123,6 +1133,97 @@ export const layer: Layer.Layer<
       // A hold can land after the outbox committed a start or while its session opens.
       // Put the same unstarted run back under queue control before releasing the dispatch lock.
       const target = teamleadControlTarget(projection.thread);
+      const updateStartingRun = Effect.fn("ProviderTurnStartService.updateStartingRun")(function* (
+        payload: OrchestrationV2Run,
+        extra: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+        commandId?: CommandId,
+      ) {
+        return yield* eventSink.writeIfRunCurrent({
+          ...(commandId === undefined ? {} : { commandId }),
+          threadId,
+          runId,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.updated",
+              threadId,
+              runId,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: yield* DateTime.now,
+              payload,
+            },
+            ...extra,
+          ],
+        });
+      });
+      // Back in the queue, which moves on to whatever may start instead.
+      const putBack = Effect.fn("ProviderTurnStartService.putBack")(function* (held: boolean) {
+        const now = yield* DateTime.now;
+        return yield* updateStartingRun(
+          { ...run, status: "queued", queuePosition: 1, ...(held ? { queueHeld: true } : {}) },
+          [],
+          CommandId.make(`${personFirstPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
+        );
+      });
+      // A lead's wake names what the lead owes when it starts. The first check below fixes that
+      // set and the prompt; the running write commits only if exactly that set is still owed.
+      const wakeLead =
+        target !== undefined && target.workerId === undefined && isLeadWake(message)
+          ? target.leadId
+          : undefined;
+      const pinned: {
+        wake?: {
+          readonly scope: TeamleadScope;
+          readonly keys: readonly string[];
+          readonly text: string;
+        };
+      } = {};
+      const decideWake = Effect.fn("ProviderTurnStartService.decideWake")(function* (
+        leadThreadId: ThreadId,
+      ) {
+        const scope = yield* teamleadStore.leadScope(leadThreadId);
+        const owed = scope === null ? [] : yield* teamleadStore.owedDecisions(scope);
+        const thread = yield* projectionStore.getThreadShell(leadThreadId);
+        const previous = latestExecutedRun(
+          projection.runs.filter((candidate) => candidate.id !== runId),
+        );
+        const { turnItems } =
+          previous === null
+            ? { turnItems: [] }
+            : yield* projectionStore.getThreadRecords(leadThreadId, ["turnItems"], {
+                turnItemRunIds: [previous.id],
+                turnItemTypes: ["system_notice", "run_interrupt_request"],
+              });
+        const recovery =
+          previous === null
+            ? undefined
+            : idAllocator.derive.runSignalTurnItem({
+                runId: previous.id,
+                signal: "server-recovery",
+              });
+        return {
+          scope,
+          decision: teamleadWakeAtStart({
+            owed,
+            planMode: thread?.interactionMode === "plan",
+            released: run.queueHeld === false,
+            previous:
+              previous === null
+                ? null
+                : {
+                    status: previous.status,
+                    stopped: turnItems.some(
+                      (item) =>
+                        item.type === "run_interrupt_request" && item.status !== "cancelled",
+                    ),
+                    continued: turnItems.some((item) => item.id === recovery),
+                  },
+          }),
+        };
+      });
       const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
         !target
           ? effect
@@ -1133,26 +1234,58 @@ export const layer: Layer.Layer<
                   target.leadId,
                   target.workerId,
                 );
-                if (!control.holds(message.id, message) && !control.waits(message.id))
-                  return yield* effect;
-                yield* eventSink.writeIfRunCurrent({
-                  threadId,
-                  runId,
-                  activeAttemptId: attempt.id,
-                  expectedStatus: "starting",
-                  events: [
-                    {
-                      id: yield* idAllocator.allocate.event({ threadId }),
-                      type: "run.updated",
-                      threadId,
-                      runId,
-                      nodeId: rootNode.id,
-                      providerInstanceId: run.providerInstanceId,
-                      occurredAt: yield* DateTime.now,
-                      payload: { ...run, status: "queued", queuePosition: 1 },
-                    },
-                  ],
-                });
+                if (control.holds(message.id, message)) {
+                  yield* updateStartingRun({ ...run, status: "queued", queuePosition: 1 });
+                  return;
+                }
+                if (wakeLead !== undefined) {
+                  const { scope, decision } = yield* decideWake(wakeLead);
+                  if (decision._tag === "retire") {
+                    const now = yield* DateTime.now;
+                    yield* updateStartingRun(
+                      { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+                      [
+                        {
+                          id: yield* idAllocator.allocate.event({ threadId }),
+                          type: "run-attempt.updated",
+                          threadId,
+                          runId,
+                          nodeId: rootNode.id,
+                          providerInstanceId: run.providerInstanceId,
+                          occurredAt: now,
+                          payload: { ...attempt, status: "cancelled", completedAt: now },
+                        },
+                        {
+                          id: yield* idAllocator.allocate.event({ threadId }),
+                          type: "node.updated",
+                          threadId,
+                          runId,
+                          nodeId: rootNode.id,
+                          providerInstanceId: run.providerInstanceId,
+                          occurredAt: now,
+                          payload: { ...rootNode, status: "cancelled", completedAt: now },
+                        },
+                      ],
+                    );
+                    return;
+                  }
+                  if (decision._tag !== "start" || scope === null) {
+                    yield* putBack(decision._tag === "hold");
+                    return;
+                  }
+                  const { wake } = pinned;
+                  if (wake === undefined)
+                    pinned.wake = { scope, keys: decision.keys, text: decision.text };
+                  else if (
+                    wake.keys.length !== decision.keys.length ||
+                    wake.keys.some((key) => !decision.keys.includes(key))
+                  ) {
+                    // What the lead owes changed while the session opened: start again from it.
+                    yield* putBack(false);
+                    return;
+                  } else yield* teamleadStore.carryWake(scope, attempt.id, wake.keys);
+                }
+                return yield* effect;
               }),
             );
       const reviewer = isReviewer(threadId);
@@ -1198,7 +1331,19 @@ export const layer: Layer.Layer<
         resumeSource !== undefined
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
           : undefined;
-      const providerMessage = unsentResumeMessage ?? message;
+      // A lead's wake says what the gate above found owed.
+      const { wake } = pinned;
+      const startMessage =
+        wake === undefined
+          ? message
+          : {
+              ...message,
+              text: wake.text,
+              ...(message.notification === undefined
+                ? {}
+                : { notification: { ...message.notification, detail: wake.text } }),
+            };
+      const providerMessage = unsentResumeMessage ?? startMessage;
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -3137,6 +3282,36 @@ export const layer: Layer.Layer<
           }
         }
       }
+      // The wake's message and its row in the thread show the text the provider gets.
+      const wakeItem =
+        wake === undefined
+          ? undefined
+          : projection.turnItems.find(
+              (item) => item.type === "notification" && item.runId === runId,
+            );
+      if (wake !== undefined) {
+        events.push({
+          id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+          type: "message.updated",
+          threadId: projection.thread.id,
+          runId: run.id,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...startMessage, updatedAt: now },
+        });
+        if (wakeItem?.type === "notification")
+          events.push({
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "turn-item.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...wakeItem, detail: wake.text, updatedAt: now },
+          });
+      }
       const runningWrite = yield* unlessHeld(
         eventSink.writeIfRunCurrent({
           threadId: projection.thread.id,
@@ -3144,9 +3319,13 @@ export const layer: Layer.Layer<
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
           events,
+          ...(wake === undefined ? {} : { onlyIf: teamleadStore.stillOwed(wake.scope, wake.keys) }),
         }),
       );
       if (!runningWrite?.committed) {
+        // A commit took away something the wake names as it started: it starts again from what
+        // is owed then.
+        if (runningWrite !== undefined && wake !== undefined) yield* putBack(false);
         return;
       }
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.

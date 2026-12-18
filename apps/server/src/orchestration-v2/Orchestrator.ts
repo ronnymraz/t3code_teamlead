@@ -2,8 +2,10 @@ import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
 import {
   answeringLead,
   isReservedChild,
+  personFirstPutBack,
   reservedWorker,
   teamleadControlTarget,
+  wakeWaitsForMode,
 } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
@@ -2875,7 +2877,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const held = (run: OrchestrationV2Run) => {
         if (!hold) return false;
         const message = projection.messages.find((m) => m.id === run.userMessageId);
-        return !message || hold.holds(message.id, message) || hold.waits(message.id);
+        return (
+          !message ||
+          hold.holds(message.id, message) ||
+          wakeWaitsForMode(projection.thread, message)
+        );
       };
       let storedQueuedRun =
         options?.queuedRunId === undefined
@@ -19315,6 +19321,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    // A TeamLead wake waits in its lead's queue during plan mode, so leaving it starts the queue.
+    if (command.type === "thread.interaction-mode.set" && command.interactionMode === "default") {
+      const shell = yield* projectionStore
+        .getThreadShell(command.threadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
+      if (shell?.teamleadRole === "lead")
+        yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
+    }
     if (
       command.type === "notification.delivery.accept" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
@@ -19688,6 +19706,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
       }
+      // A TeamLead turn start put the run back, so the queue moves on to what may start now.
+      if (run.status === "queued" && String(stored.commandId).startsWith(personFirstPutBack)) {
+        yield* threadDispatch
+          .withLock(threadId, startNextQueuedRun(threadId))
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to start the next queued V2 run", { threadId, cause }),
+            ),
+          );
+      }
       yield* parentUpdates.run(threadId, updateDelegatedParentTask(threadId, run.id));
     },
     (effect, stored, _afterCaptureFailure?: boolean) =>
@@ -19749,6 +19777,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (stored.event.payload.status === "queued" ||
               stored.event.payload.status === "starting" ||
               stored.event.payload.status === "waiting")) ||
+            (stored.event.payload.status === "queued" &&
+              String(stored.commandId).startsWith(personFirstPutBack)) ||
             stored.event.payload.status === "completed" ||
             stored.event.payload.status === "interrupted" ||
             stored.event.payload.status === "failed" ||

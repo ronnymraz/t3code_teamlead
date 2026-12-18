@@ -163,6 +163,8 @@ export interface EventSinkV2Shape {
       readonly requestId: OrchestrationV2TurnItem["id"];
       readonly resultId: OrchestrationV2TurnItem["id"];
     };
+    /** Return no events unless this holds at commit time. */
+    readonly onlyIf?: Effect.Effect<boolean>;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
     readonly cancelUnsettledEffects?: EffectCancellation;
@@ -896,6 +898,12 @@ const layerBase: Layer.Layer<
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
                 };
               }
+            }
+            if (input.onlyIf !== undefined && !(yield* input.onlyIf)) {
+              return {
+                committed: false as const,
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              };
             }
 
             const normalized = yield* normalizeEvents(

@@ -7,6 +7,8 @@ import {
   CommandId,
   type EnvironmentId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
   type ThreadId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -57,7 +59,7 @@ import {
   reviewTarget,
   userControlled,
 } from "./TeamleadProjection.ts";
-import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
+import { TeamleadProjectionStore, wakePrefix } from "./TeamleadProjectionStore.ts";
 
 type Operation<A> = Effect.Effect<A, TeamleadError>;
 
@@ -95,16 +97,10 @@ export interface Workers {
   readonly verifyResult: (scope: TeamleadScope, attempt: TeamleadAttempt) => Operation<void>;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   /**
-   * Queues one message asking the lead for its decisions, once per id. False when the lead
-   * cannot be woken now: its thread is unavailable, in plan mode, or a person stopped it.
+   * Queues a wake on the lead's thread, unless the thread was archived or deleted. The turn start
+   * decides what it says, or retires it when nothing is owed (`teamleadWakeAtStart`).
    */
-  readonly wake: (
-    scope: TeamleadScope,
-    plan: TeamleadStoredPlan,
-    wake: { readonly id: string; readonly text: string },
-  ) => Operation<boolean>;
-  /** Cancels a wake that has not started. */
-  readonly cancelWake: (scope: TeamleadScope, id: string) => Operation<void>;
+  readonly wake: (scope: TeamleadScope, id: string) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -213,11 +209,63 @@ function wakeLine(decision: TeamleadLeadDecision) {
   }
 }
 
+const wakeHeader = "TeamLead needs your decision. Check teamlead_status, then act:";
 const wakeText = (decisions: readonly TeamleadLeadDecision[]) =>
-  [
-    "TeamLead needs your decision. Check teamlead_status, then act:",
-    ...decisions.map((decision) => `- ${wakeLine(decision)}`),
-  ].join("\n");
+  [wakeHeader, ...decisions.map((decision) => `- ${wakeLine(decision)}`)].join("\n");
+
+/** Commands of the run updates that put a TeamLead turn start back so the queue moves on. */
+export const personFirstPutBack = "command:teamlead-person-first:";
+
+/** TeamLead's own wake message on a lead thread. A client cannot send one: it stamps `user`. */
+export const isLeadWake = (
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
+) =>
+  message.id.startsWith(wakePrefix) &&
+  message.createdBy === "agent" &&
+  message.creationSource === "server";
+
+/** A lead's wake stays queued while its lead is in plan mode. */
+export const wakeWaitsForMode = (
+  thread: Pick<OrchestrationV2AppThread, "interactionMode">,
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
+) => thread.interactionMode === "plan" && isLeadWake(message);
+
+export type WakeAtStart =
+  | { readonly _tag: "retire" | "wait" | "hold" }
+  | { readonly _tag: "start"; readonly keys: readonly string[]; readonly text: string };
+
+/**
+ * What a lead's wake does at turn start, from what the lead owes at that moment. Nothing owed: it
+ * is retired. Plan mode: it waits. The lead's last run was cut, failed or stopped by a person and
+ * nothing released this wake since: it is held, as work queued at that cut is, until Resume or a
+ * person's message. Otherwise it names exactly what is owed.
+ */
+export function teamleadWakeAtStart(input: {
+  readonly owed: readonly TeamleadLeadDecision[];
+  readonly planMode: boolean;
+  /** Resume or a person's message released this wake from a held queue. */
+  readonly released: boolean;
+  readonly previous: {
+    readonly status: OrchestrationV2Run["status"];
+    readonly stopped: boolean;
+    /** A restart cancelled the run and queued its continuation. */
+    readonly continued: boolean;
+  } | null;
+}): WakeAtStart {
+  if (!input.owed.length) return { _tag: "retire" };
+  if (input.planMode) return { _tag: "wait" };
+  const { previous } = input;
+  if (
+    !input.released &&
+    previous !== null &&
+    (previous.stopped ||
+      previous.status === "interrupted" ||
+      previous.status === "failed" ||
+      (previous.status === "cancelled" && !previous.continued))
+  )
+    return { _tag: "hold" };
+  return { _tag: "start", keys: input.owed.map((d) => d.key), text: wakeText(input.owed) };
+}
 
 const make = Effect.gen(function* () {
   const landing = yield* Landing.TeamleadLanding;
@@ -912,63 +960,19 @@ const make = Effect.gen(function* () {
       }
     }
   });
-  // Sends the lead each decision it is owed, once. The session save keeps the owed decisions;
-  // this pass claims them into wake messages and follows each message's run until it ends.
-  // Questions wake the lead on their own.
-  const newWakeId = () => SecureRandom.uuidV4Unsafe();
-  const notifyLead = (scope: TeamleadScope) =>
+  // Keeps one wake pending while the lead owes a decision. What a wake says is decided when it
+  // starts, so nothing here cancels, rebuilds or resends one. Questions wake the lead on their own.
+  const ensureWake = (scope: TeamleadScope) =>
     wakeLock.withLock(
       scope.leadThreadId,
       Effect.gen(function* () {
-        yield* store.syncWakes(scope);
-        const { wakes, parked, idle } = yield* store.leadWakes(scope);
-        const retire: string[] = [];
-        const unsent: { readonly id: string; readonly text: string }[] = [];
-        let ready = false;
-        for (const wake of wakes) {
-          const stale = wake.retired || wake.withdrawn > 0 || wake.open === 0;
-          switch (wake.run) {
-            case "accepted":
-              yield* store.endWake(scope, wake.id, "accepted");
-              break;
-            case "cancelled":
-              yield* store.endWake(scope, wake.id, wake.retired ? "owed" : "removed");
-              break;
-            case "ended":
-              // Cut by a restart or refused by the provider: owed again once the lead is not parked.
-              yield* store.endWake(scope, wake.id, "owed");
-              break;
-            case "unsent":
-              if (stale) yield* store.endWake(scope, wake.id, "owed");
-              else unsent.push(wake);
-              break;
-            case "queued":
-              if (wake.open === 0 || wake.retired) {
-                yield* store.retireWake(scope, wake.id);
-                yield* workers.cancelWake(scope, wake.id);
-              } else if (stale) retire.push(wake.id);
-              else ready = true;
-              break;
-            case "inflight":
-              break;
-          }
+        if (!(yield* store.owedDecisions(scope)).length) {
+          waking.delete(scope.leadThreadId);
+          return;
         }
-        // A parked lead's queue is held: nothing new or rebuilt may start ahead of its release.
-        if (!parked) {
-          const session = yield* store.getSession(scope);
-          const plan = session && (yield* store.getPlan(session));
-          const id = yield* Effect.sync(newWakeId);
-          const claim = yield* store.claimWake(scope, id, retire, wakeText);
-          if (plan)
-            for (const wake of claim ? [...unsent, claim] : unsent)
-              yield* workers.wake(scope, plan, wake);
-          // The new wake takes the retired ones' place before they leave the queue.
-          for (const id of retire) yield* workers.cancelWake(scope, id);
-          if (ready && idle) yield* workers.resumeQueue(scope.leadThreadId);
-        }
-        const left = yield* store.leadWakes(scope);
-        if (left.wakes.length || left.owed) waking.add(scope.leadThreadId);
-        else waking.delete(scope.leadThreadId);
+        waking.add(scope.leadThreadId);
+        if (yield* store.pendingWake(scope)) return;
+        yield* workers.wake(scope, yield* Effect.sync(() => SecureRandom.uuidV4Unsafe()));
       }).pipe(boundary),
     );
 
@@ -980,7 +984,7 @@ const make = Effect.gen(function* () {
           Effect.result,
         );
         // A failed pass still committed what it observed, and the lead may need to act on it.
-        yield* notifyLead(scope);
+        yield* ensureWake(scope);
         if (reconciled._tag === "Failure") return yield* reconciled.failure;
       }).pipe(boundary),
     );
@@ -1017,9 +1021,9 @@ const make = Effect.gen(function* () {
   const observe = (threadId: ThreadId) => {
     const scope = owners.get(threadId);
     if (scope) return reconcile(scope, threadId);
-    // The lead's own run, mode or Stop changed: a wake may now start, land or be owed again.
+    // A wake of this lead ended: if it never reached the provider, the next one names its decisions.
     if (waking.has(threadId))
-      return notifyLead({ environmentId: workers.environmentId, leadThreadId: threadId });
+      return ensureWake({ environmentId: workers.environmentId, leadThreadId: threadId });
   };
 
   const command = Effect.fn("TeamleadExecution.command")(
@@ -1229,7 +1233,7 @@ const make = Effect.gen(function* () {
         yield* reconcile(scope).pipe(Effect.ignore);
       // Outside the lead lock, so a person's command never waits for a reconciliation pass.
       else
-        yield* notifyLead(scope).pipe(
+        yield* ensureWake(scope).pipe(
           Effect.tapError((error) => defer(scope, error)),
           Effect.ignore,
         );
@@ -1264,9 +1268,6 @@ const make = Effect.gen(function* () {
   const recover = Effect.gen(function* () {
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
-    // A wake recorded before a restart is still owed, or may need cancelling.
-    for (const scope of yield* store.listWaking(workers.environmentId))
-      scopes.set(scope.leadThreadId, scope);
     const controlled = yield* sql<{
       lead_id: ThreadId;
     }>`SELECT DISTINCT lead_id FROM teamlead_attempts
