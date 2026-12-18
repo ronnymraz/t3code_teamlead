@@ -12,13 +12,23 @@ export type LandingConfirmation =
   | { readonly state: "unconfirmed"; readonly detail: string };
 
 /**
+ * How a supervised write's success is read: what the host's reply shows by itself, recorded as soon
+ * as the write returns, and a read after the reply that can show more. That read may fail with a
+ * refusal or be cancelled; cancelling it keeps the first record.
+ */
+export interface LandingConfirmations<A, E, R> {
+  readonly replied: (value: A) => LandingConfirmation;
+  readonly refresh?: (value: A) => Effect.Effect<LandingConfirmation, E, R>;
+}
+
+/**
  * Runs the write of a supervised landing. TeamLead claims the landing right before the write and
  * records its outcome from how the write ended: a write that returned lands unless `confirmation`
  * reads the host's reply otherwise.
  */
 export type LandingWrite = <A, E, R>(
   write: Effect.Effect<A, E, R>,
-  confirmation?: (value: A) => LandingConfirmation,
+  confirmation?: LandingConfirmations<A, E, R>,
 ) => Effect.Effect<A, E | TeamleadError, R>;
 
 export type PushGuard = (

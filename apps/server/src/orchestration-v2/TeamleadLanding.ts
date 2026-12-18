@@ -46,7 +46,12 @@ import {
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
-import type { LandingConfirmation, MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
+import type {
+  LandingConfirmation,
+  LandingConfirmations,
+  MergeGuard,
+  PushGuard,
+} from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
 /** How a claimed landing ended: landed, submitted to a host that finishes it later, or not. */
@@ -881,26 +886,26 @@ const make = Effect.gen(function* () {
             };
     return <A, E, R>(
       write: Effect.Effect<A, E, R>,
-      confirmation?: (value: A) => LandingConfirmation,
+      confirmation?: LandingConfirmations<A, E, R>,
     ): Effect.Effect<A, E | TeamleadError, R> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           yield* claimAt(scope, latest.revision, claim);
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
-            ? settled(confirmation?.(exit.value) ?? { state: "landed" })
+            ? settled(confirmation?.replied(exit.value) ?? { state: "landed" })
             : {
                 state: "unchanged",
                 reason: Cause.hasInterruptsOnly(exit.cause)
                   ? words.stopped
                   : words.failed(failureDetail(exit.cause)),
               };
+          // What the reply shows is recorded as soon as the write returns.
           const checkedAt = DateTime.formatIso(yield* DateTime.now);
+          const first = outcomeCheck(claim, result, checkedAt);
           const recorded = yield* Effect.exit(
             (result.state === "landed" ? landed : Effect.void).pipe(
-              Effect.andThen(
-                store.recordLandingOutcome(scope, claim, outcomeCheck(claim, result, checkedAt)),
-              ),
+              Effect.andThen(store.recordLandingOutcome(scope, claim, first)),
               sql.withTransaction,
             ),
           );
@@ -908,6 +913,24 @@ const make = Effect.gen(function* () {
             return yield* blocked(
               `${result.reason} TeamLead could not record this, so the landing stays claimed until the server restarts. Do not land it again.`,
             );
+          const refresh = confirmation?.refresh;
+          if (Exit.isFailure(exit) || refresh === undefined) return yield* exit;
+          // A read after the reply can show more. Cancelling it or a failed read keeps that record.
+          const refreshed = yield* Effect.exit(restore(refresh(exit.value)));
+          if (Exit.isFailure(refreshed) && Cause.hasInterruptsOnly(refreshed.cause))
+            return yield* Effect.failCause(refreshed.cause);
+          const next: Outcome = Exit.isSuccess(refreshed)
+            ? settled(refreshed.value)
+            : { state: "unchanged", reason: words.failed(failureDetail(refreshed.cause)) };
+          if (next.state !== result.state || next.reason !== result.reason)
+            yield* (next.state === "landed" ? landed : Effect.void).pipe(
+              Effect.andThen(
+                store.recordLandingOutcome(scope, first, outcomeCheck(claim, next, checkedAt)),
+              ),
+              sql.withTransaction,
+              Effect.ignore,
+            );
+          if (Exit.isFailure(refreshed)) return yield* Effect.failCause(refreshed.cause);
           return yield* exit;
         }),
       );

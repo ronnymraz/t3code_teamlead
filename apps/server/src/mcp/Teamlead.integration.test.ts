@@ -2160,10 +2160,11 @@ it.live.each([
           let afterMerge:
             | {
                 state: "open" | "merged";
-                headSha: string;
+                headSha: string | null;
                 autoMergeEnabled?: boolean;
                 acknowledged?: "accepted" | "completed";
                 unreadable?: boolean;
+                stall?: Deferred.Deferred<void>;
               }
             | undefined;
           let shown: typeof afterMerge;
@@ -2200,50 +2201,52 @@ it.live.each([
             providers: [
               fakePullRequestProvider("github", {
                 getChangeRequest: ({ number }) =>
-                  shown?.unreadable
-                    ? Effect.fail(
-                        new PullRequestProviderError({
-                          provider: SourceControlProviderKind.make("github"),
-                          operation: "getChangeRequest",
-                          reason: "failed",
-                          detail: "The host did not answer.",
+                  shown?.stall
+                    ? Deferred.succeed(shown.stall, undefined).pipe(Effect.andThen(Effect.never))
+                    : shown?.unreadable
+                      ? Effect.fail(
+                          new PullRequestProviderError({
+                            provider: SourceControlProviderKind.make("github"),
+                            operation: "getChangeRequest",
+                            reason: "failed",
+                            detail: "The host did not answer.",
+                          }),
+                        )
+                      : Effect.succeed({
+                          number,
+                          title: "Work",
+                          body: "",
+                          url: "https://github.com/acme/app/pull/" + number,
+                          author: null,
+                          headBranch,
+                          headSha: shown === undefined ? headSha : shown.headSha,
+                          headRepositoryNameWithOwner,
+                          ...(sourceIsRepository ? { sourceIsRepository } : {}),
+                          ...(shown?.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
+                          baseBranch,
+                          state: shown?.state ?? "open",
+                          isDraft: false,
+                          mergeability: "mergeable",
+                          additions: 1,
+                          deletions: 0,
+                          createdAt: date,
+                          updatedAt: date,
+                          reviewRequestLogins: [],
+                          labels: [],
+                          changedFiles: 1,
+                          mergedAt: null,
+                          closedAt: null,
+                          reviewers: [],
+                          checks: [],
+                          mergeCapabilities: { merge: true, squash: true, rebase: true },
+                          viewerPermissions: {
+                            actions: ["merge"],
+                            comment: true,
+                            resolve: true,
+                            verdicts: [],
+                            requestReviewers: true,
+                          },
                         }),
-                      )
-                    : Effect.succeed({
-                        number,
-                        title: "Work",
-                        body: "",
-                        url: "https://github.com/acme/app/pull/" + number,
-                        author: null,
-                        headBranch,
-                        headSha: shown?.headSha ?? headSha,
-                        headRepositoryNameWithOwner,
-                        ...(sourceIsRepository ? { sourceIsRepository } : {}),
-                        ...(shown?.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
-                        baseBranch,
-                        state: shown?.state ?? "open",
-                        isDraft: false,
-                        mergeability: "mergeable",
-                        additions: 1,
-                        deletions: 0,
-                        createdAt: date,
-                        updatedAt: date,
-                        reviewRequestLogins: [],
-                        labels: [],
-                        changedFiles: 1,
-                        mergedAt: null,
-                        closedAt: null,
-                        reviewers: [],
-                        checks: [],
-                        mergeCapabilities: { merge: true, squash: true, rebase: true },
-                        viewerPermissions: {
-                          actions: ["merge"],
-                          comment: true,
-                          resolve: true,
-                          verdicts: [],
-                          requestReviewers: true,
-                        },
-                      }),
                 runAction: ({ number, mergeMethod, expectedHeadSha }) =>
                   Effect.sync(() => {
                     writes.push(number);
@@ -2512,6 +2515,9 @@ it.live.each([
               "landed",
             ],
             [{ state: "open", headSha: otherHead, autoMergeEnabled: true }, undefined],
+            // t81.2: a merged read without a head keeps the acknowledgement and never lands.
+            [{ state: "merged", headSha: null, acknowledged: "accepted" }, "submitted"],
+            [{ state: "merged", headSha: null }, undefined],
           ] as const) {
             const acknowledged = yield* hostShows(after);
             assert.isTrue(Result.isSuccess(acknowledged.merged), JSON.stringify(after));
@@ -2521,6 +2527,24 @@ it.live.each([
               JSON.stringify(after),
             );
           }
+          // t81.3: cancelling the read after GitCafe's acknowledgement keeps Merge submitted.
+          yield* signMerge;
+          const entered = yield* Deferred.make<void>();
+          afterMerge = {
+            state: "open",
+            headSha: result.resultSha,
+            acknowledged: "accepted",
+            stall: entered,
+          };
+          const pending = yield* wsMerge(42).pipe(Effect.forkScoped);
+          yield* Deferred.await(entered);
+          yield* Fiber.interrupt(pending);
+          afterMerge = undefined;
+          shown = undefined;
+          assert.deepEqual((yield* session).tasks[0]!.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "submitted",
+          });
           // t75.3, t80.1: using an approved pull request merge does not need main at the authorized
           // tip; the host's own checks apply. The lead's check before the merge follows the same
           // rule and keeps the approval. Authorizing one still reads the tip (t53.2).

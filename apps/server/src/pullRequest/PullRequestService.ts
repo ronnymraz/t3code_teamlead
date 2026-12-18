@@ -2837,8 +2837,8 @@ const make = Effect.gen(function* () {
       ...(pin.land === undefined ? {} : { land: pin.land }),
     };
   });
-  // TeamLead claims a supervised merge right before the host is asked to merge, and records it as
-  // landed only once the host shows the pull request merged with the reviewed head.
+  // TeamLead claims a supervised merge right before the host is asked to merge, records what the
+  // host's reply shows as soon as it returns, and then reads the pull request for more.
   const supervisedWrite = (
     project: SupportedProject,
     number: number,
@@ -2854,17 +2854,10 @@ const make = Effect.gen(function* () {
   > =>
     land === undefined || head === undefined
       ? write
-      : land(
-          write.pipe(
-            Effect.flatMap((reply) =>
-              mergeShown(project, number, head, reply).pipe(
-                Effect.map((confirmation) => ({ reply, confirmation })),
-              ),
-            ),
-          ),
-          ({ confirmation }) => confirmation,
-        ).pipe(
-          Effect.map(({ reply }) => reply),
+      : land(write, {
+          replied: (reply) => replyShows(reply, head),
+          refresh: (reply) => mergeShown(project, number, head, reply),
+        }).pipe(
           Effect.catchTags({
             TeamleadError: (error) =>
               Effect.fail(
@@ -2872,37 +2865,40 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
-  // What the host shows after a supervised merge: its own completed or accepted (submitted until a
-  // read shows it merged), else its reply or a fresh read. Merged with the reviewed head lands; a
-  // merge of another head is refused.
+  // A supervised merge's reply by itself: the host's own completed or accepted, or a merged pull
+  // request with the reviewed head.
+  const replyShows = (
+    reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+    head: string,
+  ): LandingConfirmation =>
+    isSupervisedMergeReply(reply)
+      ? { state: reply.supervisedMerge === "completed" ? "landed" : "submitted" }
+      : reply !== undefined &&
+          reply.state === "merged" &&
+          reply.headSha !== undefined &&
+          isHeadSha(reply.headSha, head)
+        ? { state: "landed" }
+        : {
+            state: "unconfirmed",
+            detail: "TeamLead did not finish reading the pull request after the merge.",
+          };
+  // What a read after the reply shows. Only a merged head that differs from the reviewed one
+  // refuses; a merged read without a head keeps what the reply showed and never lands.
   const mergeShown = Effect.fn("PullRequestService.mergeShown")(function* (
     project: SupportedProject,
     number: number,
     head: string,
     reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
   ) {
-    if (isSupervisedMergeReply(reply) && reply.supervisedMerge === "completed")
-      return { state: "landed" } satisfies LandingConfirmation;
-    const accepted = isSupervisedMergeReply(reply);
-    const reviewed = (sha: string | null | undefined) => !!sha && isHeadSha(sha, head);
-    const merged = (shown: {
-      readonly headSha?: string | null | undefined;
-    }): Effect.Effect<LandingConfirmation, PullRequestOperationError> =>
-      reviewed(shown.headSha)
-        ? Effect.succeed({ state: "landed" })
-        : Effect.fail(
-            new PullRequestOperationError({
-              operation: "runAction",
-              detail: `Pull request #${number} was merged with head ${shown.headSha ?? "unknown"}, not the reviewed head ${head}.`,
-            }),
-          );
-    if (
-      !isSupervisedMergeReply(reply) &&
-      reply !== undefined &&
-      reply.state === "merged" &&
-      reply.headSha !== undefined
-    )
-      return yield* merged(reply);
+    const shows = replyShows(reply, head);
+    const refused = (merged: string) =>
+      new PullRequestOperationError({
+        operation: "runAction",
+        detail: `Pull request #${number} was merged with head ${merged}, not the reviewed head ${head}.`,
+      });
+    if (shows.state === "landed") return shows;
+    if (!isSupervisedMergeReply(reply) && reply?.state === "merged" && reply.headSha !== undefined)
+      return yield* refused(reply.headSha);
     const read = yield* project.api
       .getChangeRequest({
         cwd: project.project.workspaceRoot,
@@ -2911,24 +2907,35 @@ const make = Effect.gen(function* () {
         number,
       })
       .pipe(Effect.exit);
-    if (Exit.isSuccess(read) && read.value.state === "merged") return yield* merged(read.value);
-    // The host's own acknowledgement stands while its reads lag or fail.
-    if (accepted) return { state: "submitted" } satisfies LandingConfirmation;
-    if (Exit.isSuccess(read)) {
-      const shown = read.value;
-      // Without one, only the reviewed head in flight at the host counts as submitted.
-      return shown.autoMergeEnabled === true && reviewed(shown.headSha)
-        ? ({ state: "submitted" } satisfies LandingConfirmation)
+    if (Exit.isFailure(read)) {
+      if (Cause.hasInterruptsOnly(read.cause)) return yield* Effect.interrupt;
+      if (shows.state === "submitted") return shows;
+      const error = Cause.squash(read.cause);
+      return {
+        state: "unconfirmed",
+        detail: `TeamLead could not read the pull request again: ${error instanceof Error ? error.message : String(error)}`,
+      } satisfies LandingConfirmation;
+    }
+    const shown = read.value;
+    if (shown.state === "merged") {
+      if (shown.headSha && isHeadSha(shown.headSha, head))
+        return { state: "landed" } satisfies LandingConfirmation;
+      if (shown.headSha) return yield* refused(shown.headSha);
+      return shows.state === "submitted"
+        ? shows
         : ({
             state: "unconfirmed",
-            detail: `the pull request is still ${shown.state}.`,
+            detail: "the host shows the pull request merged without naming its head.",
           } satisfies LandingConfirmation);
     }
-    const error = Cause.squash(read.cause);
-    return {
-      state: "unconfirmed",
-      detail: `TeamLead could not read the pull request again: ${error instanceof Error ? error.message : String(error)}`,
-    } satisfies LandingConfirmation;
+    if (shows.state === "submitted") return shows;
+    // Without an acknowledgement, only the reviewed head in progress counts as submitted.
+    return shown.autoMergeEnabled === true && shown.headSha && isHeadSha(shown.headSha, head)
+      ? ({ state: "submitted" } satisfies LandingConfirmation)
+      : ({
+          state: "unconfirmed",
+          detail: `the pull request is still ${shown.state}.`,
+        } satisfies LandingConfirmation);
   });
 
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.
