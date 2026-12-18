@@ -5,6 +5,7 @@ import * as NodeUtil from "node:util";
 import {
   CommandId,
   type EnvironmentId,
+  type MessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
@@ -125,9 +126,12 @@ const reservedChildPrefix = IdAllocator.derive.delegatedTaskThread({
 });
 export const isReservedChild = (threadId: ThreadId) => threadId.startsWith(reservedChildPrefix);
 
-export function teamleadControlTarget(
-  thread: Pick<OrchestrationV2AppThread, "id" | "lineage" | "forkedFrom" | "teamleadRole">,
-) {
+type TeamleadThread = Pick<
+  OrchestrationV2AppThread,
+  "id" | "lineage" | "forkedFrom" | "teamleadRole"
+>;
+
+export function teamleadControlTarget(thread: TeamleadThread) {
   if (isReservedChild(thread.id) && thread.lineage.parentThreadId)
     return {
       leadId: thread.lineage.parentThreadId,
@@ -140,10 +144,7 @@ export function teamleadControlTarget(
  * The continuation of a cut turn, or a send a hold put back before the provider accepted it,
  * queued on a TeamLead thread. Once released, the queue decides it before the work queued with it.
  */
-export const isTeamleadRestartWork = (
-  thread: Pick<OrchestrationV2AppThread, "id" | "lineage" | "forkedFrom" | "teamleadRole">,
-  run: OrchestrationV2Run,
-) =>
+export const isTeamleadRestartWork = (thread: TeamleadThread, run: OrchestrationV2Run) =>
   run.status === "queued" &&
   teamleadControlTarget(thread) !== undefined &&
   (run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined);
@@ -189,7 +190,10 @@ export const sentByPerson = (message: QueueMessage | undefined) =>
  * `queuedBefore` counts only the person's messages queued before that time.
  */
 export function waitsForPerson(
-  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  projection: { readonly thread: TeamleadThread } & Pick<
+    OrchestrationV2ThreadProjection,
+    "runs" | "messages"
+  >,
   queuedBefore?: DateTime.Utc,
 ): (message: QueueMessage | undefined, restartContinuationOfRunId?: RunId) => boolean {
   const queuedByPerson =
@@ -220,34 +224,56 @@ export function waitsForPerson(
 export const personFirstPutBack = "command:teamlead-person-first:";
 
 /**
- * What a TeamLead turn start does instead of starting the run. It retires restart work that newer
- * work superseded, and puts work back when a person's message queued before the start was chosen
- * goes first. A user's Send now pick and the resend of an unaccepted start are never put back.
+ * Whether TeamLead content may reach its provider now (`undefined` delivers). Every start, steer
+ * and answer asks under the thread's dispatch lock just before the provider call; the points that
+ * choose work ask too. Omit `order` where it is settled: an accepted steer or answer, a restart.
  */
-export function teamleadTurnStartOrder(input: {
-  readonly thread: OrchestrationV2ThreadProjection["thread"];
+export function teamleadDelivery(input: {
+  readonly control: {
+    readonly holds: (messageId: MessageId, message: QueueMessage) => boolean;
+  };
+  readonly thread: TeamleadThread;
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly messages: OrchestrationV2ThreadProjection["messages"];
-  readonly run: OrchestrationV2Run;
-  readonly message: QueueMessage;
-  readonly chosenAt: DateTime.Utc | undefined;
-  readonly aheadOfQueue: boolean;
-}): "retire" | "wait" | undefined {
+  readonly message: QueueMessage & { readonly id: MessageId };
+  /** The run being started or taken from the queue. */
+  readonly run?: OrchestrationV2Run;
+  /** The cut run a send without a run yet continues. */
+  readonly continues?: RunId;
+  readonly order?: {
+    /** A person's pick, or the resend of a start the provider never accepted. */
+    readonly aheadOfQueue: boolean;
+    /** When it was chosen; only a person's message queued before then goes first. */
+    readonly chosenAt?: DateTime.Utc;
+  };
+}): "hold" | "retire" | "wait" | undefined {
   const { run } = input;
-  const others = input.runs.filter((candidate) => candidate.id !== run.id);
+  if (input.control.holds(input.message.id, input.message)) return "hold";
+  const others = run ? input.runs.filter((candidate) => candidate.id !== run.id) : input.runs;
   if (
+    run &&
     (run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined) &&
     restartWorkSuperseded(others, run)
   )
     return "retire";
-  if (input.aheadOfQueue || input.chosenAt === undefined) return undefined;
+  if (input.order === undefined || input.order.aheadOfQueue) return undefined;
   return waitsForPerson(
     { thread: input.thread, runs: others, messages: input.messages },
-    input.chosenAt,
-  )(input.message, run.restartContinuationOfRunId)
+    input.order.chosenAt,
+  )(input.message, run?.restartContinuationOfRunId ?? input.continues)
     ? "wait"
     : undefined;
 }
+
+/** Why Send now or Steer refuses held work. */
+export const heldRefusal = (control: { readonly halted: boolean; readonly heldWorker: boolean }) =>
+  control.halted
+    ? "Resume the team first."
+    : control.heldWorker
+      ? "Release worker control first."
+      : "A retry replaced this worker, so its queued messages do not start.";
+
+export const supersededRefusal = "Newer work replaced this message, so it does not start.";
 
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(
   "t3/teamlead/answeringLead",

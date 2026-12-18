@@ -1,12 +1,15 @@
 import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
 import {
   answeringLead,
+  heldRefusal,
   isReservedChild,
   isTeamleadRestartWork,
   personFirstPutBack,
   reservedWorker,
   restartWorkSuperseded,
+  supersededRefusal,
   teamleadControlTarget,
+  teamleadDelivery,
   waitsForPerson,
 } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -2863,6 +2866,60 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
   };
+
+  /**
+   * Why a queued run may not be taken from the queue for Send now or Steer: the delivery gate
+   * would not deliver it. A person's pick goes ahead of the queue; an unattended one does not.
+   */
+  const teamleadPickRefusal = Effect.fnUntraced(function* (
+    thread: OrchestrationV2AppThread,
+    run: OrchestrationV2Run,
+    message: OrchestrationV2ConversationMessage,
+    picked: "person" | "unattended",
+  ) {
+    const control = yield* teamleadHold(thread);
+    if (control === undefined) return undefined;
+    const records = (fields: ReadonlyArray<"runs" | "messages">, filter?: ProjectionRecordFilter) =>
+      projectionStore
+        .getThreadRecords(thread.id, fields, filter)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
+          ),
+        );
+    // Supersession reads the runs that ran; person-first reads only the queue.
+    const { runs } = yield* records(
+      ["runs"],
+      isTeamleadRestartWork(thread, run) ? undefined : { runStatuses: ["queued"] },
+    );
+    const queuedMessageIds = runs.flatMap((candidate) =>
+      candidate.status === "queued" ? [candidate.userMessageId] : [],
+    );
+    const { messages } =
+      picked === "person" || queuedMessageIds.length === 0
+        ? { messages: [] }
+        : yield* records(["messages"], { messageIds: queuedMessageIds, messageRoles: ["user"] });
+    switch (
+      teamleadDelivery({
+        control,
+        thread,
+        runs,
+        messages,
+        message,
+        run,
+        order: { aheadOfQueue: picked === "person" },
+      })
+    ) {
+      case "hold":
+        return heldRefusal(control);
+      case "retire":
+        return supersededRefusal;
+      case "wait":
+        return "A person's queued message goes first, so this message stays queued.";
+      case undefined:
+        return undefined;
+    }
+  });
 
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
@@ -18916,21 +18973,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: "A queued user message can only be sent now while the thread is stopped.",
             });
           }
-          // Refused before the queue changes: the dequeue would start nothing for this pick.
-          const hold = yield* teamleadHold(thread);
-          const refusal = hold?.holds(selectedMessage.id, selectedMessage)
-            ? hold.halted
-              ? "Resume the team first."
-              : hold.heldWorker
-                ? "Release worker control first."
-                : "A retry replaced this worker, so its queued messages do not start."
-            : isTeamleadRestartWork(thread, selectedRun) &&
-                restartWorkSuperseded(
-                  (yield* loadProjectionForCommand(command, ["runs"])).runs,
-                  selectedRun,
-                )
-              ? "Newer work replaced this message, so it does not start."
-              : undefined;
+          // Refused before the queue changes: the delivery gate would start nothing for this pick.
+          const refusal = yield* teamleadPickRefusal(
+            thread,
+            selectedRun,
+            selectedMessage,
+            "person",
+          );
           if (refusal !== undefined) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,

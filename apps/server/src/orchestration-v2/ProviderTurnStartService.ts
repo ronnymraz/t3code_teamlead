@@ -2,7 +2,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   personFirstPutBack,
   teamleadControlTarget,
-  teamleadTurnStartOrder,
+  teamleadDelivery,
 } from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
@@ -1135,8 +1135,8 @@ export const layer: Layer.Layer<
         });
       }
       // A hold can land after the outbox committed a start or while its session opens.
-      // Put the same unstarted run back under queue control before releasing the dispatch lock.
-      // Every start crosses this gate, so the queue's ordering and supersession rules hold here too.
+      // The TeamLead delivery gate decides again under the dispatch lock, before the session
+      // opens and at the running write, and puts the same unstarted run back if it may not start.
       const target = teamleadControlTarget(projection.thread);
       const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
         !target
@@ -1175,10 +1175,6 @@ export const layer: Layer.Layer<
                     ],
                   });
                 });
-                if (control.holds(message.id, message)) {
-                  yield* update({ ...run, status: "queued", queuePosition: 1, heldBackAt: now });
-                  return;
-                }
                 const restartWork =
                   run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined;
                 const { runs } = yield* projectionStore.getThreadRecords(
@@ -1198,20 +1194,27 @@ export const layer: Layer.Layer<
                           queuedMessageIds,
                         )).values(),
                       ];
-                const order = teamleadTurnStartOrder({
+                const chosenAt =
+                  input.choice === undefined
+                    ? undefined
+                    : Option.getOrUndefined(DateTime.make(input.choice.chosenAt));
+                const verdict = teamleadDelivery({
+                  control,
                   thread: projection.thread,
                   runs,
                   messages,
-                  run,
                   message,
-                  chosenAt:
-                    input.choice === undefined
-                      ? undefined
-                      : Option.getOrUndefined(DateTime.make(input.choice.chosenAt)),
-                  aheadOfQueue: input.choice?.aheadOfQueue === true,
+                  run,
+                  ...(input.choice === undefined || chosenAt === undefined
+                    ? {}
+                    : { order: { aheadOfQueue: input.choice.aheadOfQueue, chosenAt } }),
                 });
-                if (order === undefined) return yield* effect;
-                if (order === "wait") {
+                if (verdict === undefined) return yield* effect;
+                if (verdict === "hold") {
+                  yield* update({ ...run, status: "queued", queuePosition: 1, heldBackAt: now });
+                  return;
+                }
+                if (verdict === "wait") {
                   yield* update(
                     { ...run, status: "queued", queuePosition: 1 },
                     [],
