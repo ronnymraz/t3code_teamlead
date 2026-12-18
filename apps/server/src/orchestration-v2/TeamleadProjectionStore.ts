@@ -709,15 +709,14 @@ const make = Effect.gen(function* () {
     return yield* owedOf(sql, scope);
   });
   // Records the tasks owed to the lead and advances the sequence that orders its snapshots, in the
-  // caller's transaction. A subscriber's read waits on the writer for that transaction. A person's
-  // pause or release is spent once a wake carried what was owed or nothing waits.
+  // caller's transaction. A subscriber's read waits on the writer for that transaction. Once nothing
+  // waits, a person's pause or release is spent.
   const deliver = Effect.fn("TeamleadProjectionStore.deliver")(function* (
     scope: TeamleadScope,
     result: LeadOwed,
-    carried = false,
   ) {
     yield* sql`UPDATE teamlead_sessions SET owed_json=${yield* encodeOwed(owedTasks(result.owed))},
-      ${carried || settled(result) ? sql`wake_release=NULL,` : sql``}
+      ${settled(result) ? sql`wake_release=NULL,` : sql``}
       delivery_sequence=delivery_sequence+1 WHERE ${owned(scope)}`;
     notify(scope);
   });
@@ -1131,9 +1130,9 @@ const make = Effect.gen(function* () {
       for (const key of keys)
         yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id,revision)
           VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId},${session?.revision ?? 0})`;
-      // Once this running write commits, everything the lead was owed is in flight, and the
-      // release that let this wake start is spent.
-      yield* deliver(scope, none, true);
+      // Once this running write commits, everything the lead was owed is in flight: nothing waits,
+      // and the release that let this wake start is spent.
+      yield* deliver(scope, none);
       return true;
     },
     Effect.catch((error) =>
