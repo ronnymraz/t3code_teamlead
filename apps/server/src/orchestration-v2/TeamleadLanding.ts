@@ -789,7 +789,7 @@ const make = Effect.gen(function* () {
         reason: `${moved} Nothing was landed.${stopped} Check the target again.`,
       } as const;
     const files = left.length
-      ? ` The checkout at ${holder} has ${left.length === 1 ? "a file" : `${left.length} files`} as the landing would have them, which Git left there: ${listed(left)}. Restore them to ${tip} or keep them, then check the target again.`
+      ? ` Git left ${left.length === 1 ? "a file" : `${left.length} files`} from the landing in the checkout at ${holder}: ${listed(left)}. Restore each one to ${tip} or keep it, then check the target again.`
       : "";
     return { state: "incomplete", reason: `${moved}${switched}${files}${stopped}` } as const;
   });
