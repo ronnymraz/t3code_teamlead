@@ -842,7 +842,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
   await expect.element(needsYou.getByText("README.md")).toBeVisible();
   await expect.element(needsYou.getByText("23 more files")).toBeVisible();
   await expect
-    .element(screen.getByRole("heading", { name: "Team · 4 · Waiting for the lead" }))
+    .element(screen.getByRole("heading", { name: "Team · 6 · Waiting for the lead" }))
     .toBeVisible();
   await button("Build UI · Prerequisites conflict").click();
   await expect
