@@ -2875,6 +2875,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
         /** Decide only TeamLead restart work; start nothing else queued. */
         readonly restartWorkOnly?: boolean;
+        /** A replayed pick's acceptance: a hold that put the run back since then consumed it. */
+        readonly pickAcceptedAt?: DateTime.Utc;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -2924,11 +2926,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             projection.thread.projectId,
           ).settings.continueThreadsAfterServerUpdate &&
           restartThreadBlockReason(projection.thread, now) === undefined;
+        // Superseded work is retired even when picked: a pick replayed from an old receipt
+        // is no new choice. The user's pick still overrides the thread's restart eligibility.
         const retired = restartWork.filter(
           (run) =>
-            run.id !== options?.queuedRunId &&
-            (restartWorkSuperseded(runs, run) ||
-              (run.restartContinuationOfRunId !== undefined && !continues)),
+            restartWorkSuperseded(runs, run) ||
+            (run.id !== options?.queuedRunId &&
+              run.restartContinuationOfRunId !== undefined &&
+              !continues),
         );
         const next = restartWork.find((run) => !retired.includes(run));
         if (retired.length > 0) {
@@ -2957,7 +2962,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         pickedRunId === undefined
           ? nextQueuedRun(projection, held)
           : projection.runs.find(
-              (run) => run.id === pickedRunId && run.status === "queued" && !held(run),
+              (run) =>
+                run.id === pickedRunId &&
+                run.status === "queued" &&
+                !held(run) &&
+                !(
+                  options?.pickAcceptedAt !== undefined &&
+                  run.heldBackAt !== undefined &&
+                  !DateTime.isLessThan(run.heldBackAt, options.pickAcceptedAt)
+                ),
             );
       while (
         storedQueuedRun !== undefined &&
@@ -19154,7 +19167,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
           userStarted: true,
-          ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
+          ...(command.type === "queued-run.start"
+            ? { queuedRunId: command.runId, pickAcceptedAt: receipt.acceptedAt }
+            : {}),
         }),
       );
     }

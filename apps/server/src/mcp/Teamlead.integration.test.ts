@@ -134,6 +134,10 @@ type RestartStep =
   | "send now assignment"
   /** The user picks the lead's held MCP follow-up with Send now, which is refused. */
   | "send now step two"
+  /** The user picks the lead's held MCP follow-up with Send now, which starts it. */
+  | "pick step two"
+  /** The client sends that Send now again with the same command, as after a lost reply. */
+  | "replay pick step two"
   /** The worker's follow-up commits a result and ends. */
   | "complete later"
   | "snooze worker"
@@ -832,6 +836,51 @@ const restartRows = [
     starts: [0, 0],
     task: "running",
     provider: ["worker: continue assignment"],
+  },
+  // t43 B5: replaying an old Send now receipt does not start work that a later hold put back.
+  {
+    name: "halt replayed pick",
+    continueAfterRestart: false,
+    steps: [
+      "turns",
+      "follow-up",
+      "crash",
+      "pick step two",
+      "halt",
+      "deliver",
+      "redirect",
+      "complete redirect",
+      "release cut",
+      "replay pick step two",
+      "deliver",
+    ],
+    lead: ["lead 1 interrupted", "step two 2 cancelled", "redirect 3 completed"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
+  },
+  {
+    name: "halt replayed pick restart",
+    continueAfterRestart: false,
+    steps: [
+      "turns",
+      "follow-up",
+      "crash",
+      "pick step two",
+      "halt",
+      "deliver",
+      "redirect",
+      "crash",
+      "release",
+      "replay pick step two",
+      "deliver",
+    ],
+    lead: ["lead 1 interrupted", "step two 2 queued", "redirect 3 queued held"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
   },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
@@ -1835,6 +1884,16 @@ it.live.each([
                 "Resume the team first.",
               );
               break;
+            case "pick step two":
+            case "replay pick step two": {
+              const picked = yield* sendNow(threadId, "step two");
+              assert.isTrue(Result.isSuccess(picked));
+              assert.equal(
+                Result.isSuccess(picked) && picked.success.replayed === true,
+                step === "replay pick step two",
+              );
+              break;
+            }
             case "complete later": {
               yield* run("-C", cwd, "commit", "--allow-empty", "-m", "follow-up result");
               const later = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
