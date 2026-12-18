@@ -37,8 +37,9 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
-import { accepted } from "./TeamleadProjection.ts";
+import { accepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Execution from "./TeamleadExecution.ts";
+import * as Landing from "./TeamleadLanding.ts";
 
 const scope = { environmentId: EnvironmentId.make("owner"), leadThreadId: ThreadId.make("lead") };
 const landingSupport = Layer.mergeAll(
@@ -51,6 +52,30 @@ const landingSupport = Layer.mergeAll(
     getDescriptor: Effect.die("unused"),
   }),
 ).pipe(Layer.provideMerge([NodeServices.layer, NodeCrypto.layer]));
+// Landing reads each accepted prerequisite's worker; here that is the fake worker runtime.
+const acceptedEvidence = Layer.effect(
+  Landing.TeamleadLanding,
+  Effect.gen(function* () {
+    const landing = yield* Landing.TeamleadLanding;
+    const store = yield* Store.TeamleadProjectionStore;
+    const workers = yield* Execution.WorkerRuntime;
+    return Landing.TeamleadLanding.of({
+      ...landing,
+      observe: Effect.fn(function* (owner, plan, taskId) {
+        const session = yield* store.getSession(owner).pipe(Effect.orDie);
+        for (const id of requiredBy(plan, taskId)) {
+          const task = session?.tasks.find((t) => t.taskId === id);
+          const spec = plan.tasks.find((t) => t.taskId === id);
+          if (!spec || !task?.currentAttempt || !task.acceptedResult || !accepted(task))
+            return { _tag: "unavailable", taskId: id, reason: `${id} is not accepted.` } as const;
+          yield* workers.reconcile(owner, plan, spec, task.currentAttempt, Effect.succeed(false));
+        }
+        return { _tag: "shown" } as const;
+      }),
+    });
+  }),
+).pipe(Layer.provide(Landing.layer));
+const executionLayer = Execution.layerWithoutLanding.pipe(Layer.provide(acceptedEvidence));
 const baseSha = "a".repeat(40);
 // Dependents start from the plan base here; TeamleadDependencyInputs.test.ts covers real candidates.
 const pinnedInputs = {
@@ -348,7 +373,7 @@ it.effect(
       assert.equal(replacement.model, failed.model);
     }).pipe(
       Effect.provide(
-        Execution.layer.pipe(
+        executionLayer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             landingSupport,
@@ -391,7 +416,9 @@ it.effect(
         Effect.gen(function* () {
           if (task.taskId === "first" && attempt.resultSha) {
             verification++;
-            if (failure && (failure !== "not-found" || verification === 2))
+            // With not-found, only the read before dispatch fails: after the pass's signoff read
+            // and the read that reserved the dependent.
+            if (failure && (failure !== "not-found" || verification === 3))
               return yield* new TeamleadError({ code: failure, message: "temporary failure" });
           }
           if (task.taskId === "dependent") dispatches++;
@@ -481,7 +508,7 @@ it.effect(
       assert.equal(dispatches, 1);
     }).pipe(
       Effect.provide(
-        Execution.layer.pipe(
+        executionLayer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             landingSupport,
@@ -506,7 +533,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     let failures = 0;
     let launches = 0;
     let committed: Effect.Effect<boolean> = Effect.succeed(false);
-    let verified = false;
+    let verified = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       leadStopped: () => Effect.succeed(false),
@@ -520,8 +547,9 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
         Effect.gen(function* () {
           if (scenario !== "observe" && !failures && !unavailable) {
             unavailable = yield* committed;
-            if (scenario === "reserved" && unavailable && !verified) {
-              verified = true;
+            // The pass's signoff read and the read that reserves the dependent succeed.
+            if (scenario === "reserved" && unavailable && verified < 2) {
+              verified++;
               unavailable = false;
             }
           }
@@ -665,7 +693,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
       assert.equal((yield* read).tasks[1]!.currentAttempt?.status, "running");
     }).pipe(
       Effect.provide(
-        Execution.layer.pipe(
+        executionLayer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             landingSupport,
@@ -676,6 +704,332 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     );
   },
 );
+
+it.effect("starts a sibling dependent while another cannot be prepared", () => {
+  const spec = TeamleadPlan.make({
+    ...plan,
+    tasks: plan.tasks.map((task) =>
+      task.taskId === "other" ? { ...task, dependsOn: plan.tasks[1]!.dependsOn } : task,
+    ),
+  });
+  let failed = 0;
+  const workers = Execution.WorkerRuntime.of({
+    environmentId: scope.environmentId,
+    leadStopped: () => Effect.succeed(false),
+    resumeQueues: Effect.void,
+    ...quietLead,
+    ...pinnedInputs,
+    prepare: (...args) =>
+      args[2].taskId === "dependent"
+        ? Effect.suspend(() => {
+            failed++;
+            return Effect.fail(
+              new TeamleadError({ code: "invalid-transition", message: "Git output too large" }),
+            );
+          })
+        : pinnedInputs.prepare(...args),
+    retire: () => Effect.void,
+    resumeQueue: () => Effect.void,
+    validate: () => Effect.void,
+    reconcile: (_, __, task, attempt) =>
+      Effect.succeed({
+        ...attempt,
+        child: {
+          environmentId: scope.environmentId,
+          threadId: IdAllocator.derive.delegatedTaskThread({
+            commandId: Execution.workerCommandId(attempt.attemptId),
+          }),
+        },
+        childRunId: RunId.make(task.taskId),
+        actualBaseSha: baseSha,
+        ...(task.taskId === "first"
+          ? {
+              status: "completed" as const,
+              workState: "result_available" as const,
+              resultSha: baseSha,
+            }
+          : { status: "running" as const }),
+      }),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* Execution.TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+    yield* execution.command(
+      {
+        scope,
+        commandId: CommandId.make("propose"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan: spec },
+      },
+      lead,
+    );
+    yield* execution.command(start, human);
+    const first = (yield* read).tasks[0]!.currentAttempt!;
+    const ref = {
+      planVersion: first.planVersion,
+      taskId: first.taskId,
+      attemptId: first.attemptId,
+      resultSha: baseSha,
+    };
+    for (const action of [
+      { _tag: "review", review: { result: ref, verdict: "approved" } },
+      { _tag: "accept", result: ref },
+    ] as const)
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make(action._tag),
+          expectedRevision: (yield* read).revision,
+          action,
+        },
+        human,
+      );
+    const [, dependent, other] = (yield* read).tasks;
+    assert.isAbove(failed, 0);
+    assert.isNull(dependent!.currentAttempt);
+    assert.equal(other!.currentAttempt?.status, "running");
+  }).pipe(
+    Effect.provide(
+      executionLayer.pipe(
+        Layer.provideMerge([
+          Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          landingSupport,
+          Layer.succeed(Execution.WorkerRuntime, workers),
+        ]),
+      ),
+    ),
+  );
+});
+
+it.effect("schedules ready work in a pass where another accepted result cannot be read", () => {
+  const spec = decodePlan({
+    ...plan,
+    tasks: ["first", "unrelated", "busy", "dependent"].map((taskId) => ({
+      ...plan.tasks[0]!,
+      taskId,
+      title: taskId,
+      brief: taskId,
+      dependsOn: taskId === "dependent" ? ["first"] : [],
+    })),
+  });
+  let busy = true;
+  let unreadable = false;
+  const workers = Execution.WorkerRuntime.of({
+    environmentId: scope.environmentId,
+    leadStopped: () => Effect.succeed(false),
+    resumeQueues: Effect.void,
+    ...quietLead,
+    ...pinnedInputs,
+    retire: () => Effect.void,
+    resumeQueue: () => Effect.void,
+    validate: () => Effect.void,
+    reconcile: (_, __, task, attempt) =>
+      unreadable && task.taskId === "unrelated"
+        ? Effect.fail(new TeamleadError({ code: "invalid-transition", message: "Git unavailable" }))
+        : Effect.succeed({
+            ...attempt,
+            child: {
+              environmentId: scope.environmentId,
+              threadId: IdAllocator.derive.delegatedTaskThread({
+                commandId: Execution.workerCommandId(attempt.attemptId),
+              }),
+            },
+            childRunId: RunId.make(task.taskId),
+            actualBaseSha: baseSha,
+            ...(task.taskId === "dependent" || (task.taskId === "busy" && busy)
+              ? { status: "running" as const }
+              : {
+                  status: "completed" as const,
+                  workState: "result_available" as const,
+                  resultSha: baseSha,
+                }),
+          }),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* Execution.TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+    const task = (taskId: string) =>
+      Effect.map(read, (s) => s.tasks.find((t) => t.taskId === taskId)!);
+    yield* execution.command(
+      {
+        scope,
+        commandId: CommandId.make("propose"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan: spec },
+      },
+      lead,
+    );
+    yield* execution.command(start, human);
+    for (const taskId of ["first", "unrelated"]) {
+      const { attemptId } = (yield* task(taskId)).currentAttempt!;
+      const result = {
+        planVersion: 1,
+        taskId: TeamleadTaskId.make(taskId),
+        attemptId,
+        resultSha: baseSha,
+      };
+      for (const action of [
+        { _tag: "review", review: { result, verdict: "approved" } },
+        { _tag: "accept", result },
+      ] as const)
+        yield* execution.command(
+          {
+            scope,
+            commandId: CommandId.make(`${action._tag}-${taskId}`),
+            expectedRevision: (yield* read).revision,
+            action,
+          },
+          human,
+        );
+    }
+    // The dependent waits for the busy task's slot.
+    assert.isNull((yield* task("dependent")).currentAttempt);
+    unreadable = true;
+    busy = false;
+    yield* execution
+      .observe((yield* task("busy")).currentAttempt!.child!.threadId)!
+      .pipe(Effect.flip);
+    assert.equal((yield* task("dependent")).currentAttempt?.status, "running");
+  }).pipe(
+    Effect.provide(
+      executionLayer.pipe(
+        Layer.provideMerge([
+          Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          landingSupport,
+          Layer.succeed(Execution.WorkerRuntime, workers),
+        ]),
+      ),
+    ),
+  );
+});
+
+it.effect("does not launch a recovered reviewer for a result whose prerequisite moved", () => {
+  const reviewer = { providerInstanceId: "opus", model: "claude-opus-5-5", autoAccept: true };
+  const spec = decodePlan({
+    ...plan,
+    maxParallelism: 2,
+    limits: { ...plan.limits, reviewers: [reviewer] },
+    tasks: plan.tasks.slice(0, 2).map((t) => (t.taskId === "dependent" ? { ...t, reviewer } : t)),
+  });
+  let unavailable = true;
+  let moved = false;
+  const launches: string[] = [];
+  const workers = Execution.WorkerRuntime.of({
+    environmentId: scope.environmentId,
+    leadStopped: () => Effect.succeed(false),
+    resumeQueues: Effect.void,
+    ...quietLead,
+    ...pinnedInputs,
+    retire: () => Effect.void,
+    resumeQueue: () => Effect.void,
+    validate: () => Effect.void,
+    reconcile: Effect.fn("fixture.reconcile")(
+      function* (
+        _,
+        __,
+        task,
+        attempt,
+        canLaunch,
+        cancel,
+        target,
+      ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
+        const runId = RunId.make("run:" + attempt.attemptId);
+        const current = {
+          ...attempt,
+          child: {
+            environmentId: scope.environmentId,
+            threadId: IdAllocator.derive.delegatedTaskThread({
+              commandId: Execution.workerCommandId(attempt.attemptId),
+            }),
+          },
+          childRunId: runId,
+          actualBaseSha: target?.resultSha ?? baseSha,
+        };
+        if (cancel) return { ...current, status: "cancelled", workState: "result_available" };
+        if (target) {
+          // The first dispatch fails after the reservation was saved, as after a crash.
+          if (unavailable) {
+            unavailable = false;
+            return yield* new TeamleadError({ code: "invalid-transition", message: "Busy" });
+          }
+          if (!attempt.child && (yield* canLaunch)) launches.push(attempt.attemptId);
+          return { ...current, status: "running" };
+        }
+        return {
+          ...current,
+          status: "completed",
+          workState: "result_available",
+          resultIdentity: {
+            runId,
+            branch: "t3/" + task.taskId,
+            driver: ProviderDriverKind.make("codex"),
+          },
+          resultSha: (task.taskId === "first" ? (moved ? "f" : "b") : "c").repeat(40),
+        };
+      },
+    ),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* Execution.TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+    yield* execution.command(
+      {
+        scope,
+        commandId: CommandId.make("propose"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan: spec },
+      },
+      lead,
+    );
+    yield* execution.command(
+      { ...start, action: { ...start.action, confirmReviewers: true } },
+      human,
+    );
+    const first = (yield* read).tasks[0]!.currentAttempt!;
+    const result = {
+      planVersion: 1,
+      taskId: first.taskId,
+      attemptId: first.attemptId,
+      resultSha: "b".repeat(40),
+    };
+    for (const action of [
+      { _tag: "review", review: { result, verdict: "approved" } },
+      { _tag: "accept", result },
+    ] as const)
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make(action._tag),
+          expectedRevision: (yield* read).revision,
+          action,
+        },
+        human,
+      );
+    const reserved = (yield* read).tasks[1]!.reviewGate!;
+    assert.equal(reserved.status, "running");
+    assert.isNull(reserved.reviewer?.child);
+    // The prerequisite's worker commits again before the deferred dispatch.
+    moved = true;
+    yield* TestClock.adjust("1 second");
+    const stale = (yield* read).tasks[1]!;
+    assert.deepEqual(launches, []);
+    assert.isTrue(stale.inputsChanged);
+    assert.deepInclude(stale.reviewGate, { status: "blocked", reasonCode: "prerequisites" });
+  }).pipe(
+    Effect.provide(
+      executionLayer.pipe(
+        Layer.provideMerge([
+          Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          landingSupport,
+          Layer.succeed(Execution.WorkerRuntime, workers),
+        ]),
+      ),
+    ),
+  );
+});
 
 it.effect.each([
   "restart",
@@ -1018,7 +1372,7 @@ it.effect.each([
     const restart = Execution.TeamleadExecution.pipe(
       Effect.flatMap((restarted) => restarted.recover),
       Effect.provide(
-        Layer.fresh(Execution.layer).pipe(
+        Layer.fresh(executionLayer).pipe(
           Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
         ),
       ),
@@ -1088,7 +1442,7 @@ it.effect.each([
     assert.lengthOf(launches, 12);
   }).pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,
@@ -1147,7 +1501,7 @@ it.effect(
             };
           }),
       });
-      const runtime = Execution.layer.pipe(
+      const runtime = executionLayer.pipe(
         Layer.provide([landingSupport, Layer.succeed(Execution.WorkerRuntime, workers)]),
       );
       const store = yield* Store.TeamleadProjectionStore;
@@ -1277,7 +1631,7 @@ const withExecution = <A, E>(
 ) =>
   body.pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,
@@ -1867,6 +2221,7 @@ it.effect.each(wakeScenarios)(
               _tag: "conflict",
               conflict: {
                 inputs: [...results],
+                planBaseSha: stored.baseSha,
                 inputTaskId: id("second"),
                 reason: "conflict",
                 files: ["shared.ts"],
@@ -1922,7 +2277,7 @@ it.effect.each(wakeScenarios)(
         }),
     });
     const services = Layer.provideMerge(
-      Execution.layer,
+      executionLayer,
       Layer.mergeAll(
         Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
         landingSupport,
@@ -1957,7 +2312,7 @@ it.effect.each(wakeScenarios)(
       const restart = Execution.TeamleadExecution.pipe(
         Effect.flatMap((restarted) => restarted.recover),
         Effect.provide(
-          Layer.fresh(Execution.layer).pipe(
+          Layer.fresh(executionLayer).pipe(
             Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
           ),
         ),

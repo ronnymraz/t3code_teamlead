@@ -242,17 +242,6 @@ export const TeamleadAttemptRef = Schema.Struct({
 });
 export type TeamleadAttemptRef = typeof TeamleadAttemptRef.Type;
 
-const notes = Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(4096)));
-export const TeamleadCorrection = Schema.Struct({
-  from: TeamleadAttemptRef,
-  resultSha: Schema.optionalKey(TeamleadSha),
-  branch: Schema.optionalKey(GitRefName),
-  findings: Schema.optionalKey(Text),
-  notes,
-  by: Schema.Literals(["lead", "user"]),
-});
-export type TeamleadCorrection = typeof TeamleadCorrection.Type;
-
 export const TeamleadResultRef = Schema.Struct({
   ...TeamleadAttemptRef.fields,
   resultSha: TeamleadSha,
@@ -264,6 +253,20 @@ const inputResults = Schema.Array(TeamleadResultRef).check(
   Schema.isMaxLength(maxTasks),
 );
 
+const notes = Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(4096)));
+// resultSha and branch continue the rejected commit. inputs are the prerequisite results that
+// commit was built on; it is continued only while they are still the task's required results.
+export const TeamleadCorrection = Schema.Struct({
+  from: TeamleadAttemptRef,
+  resultSha: Schema.optionalKey(TeamleadSha),
+  branch: Schema.optionalKey(GitRefName),
+  inputs: Schema.optionalKey(inputResults),
+  findings: Schema.optionalKey(Text),
+  notes,
+  by: Schema.Literals(["lead", "user"]),
+});
+export type TeamleadCorrection = typeof TeamleadCorrection.Type;
+
 // A dependent's accepted prerequisite results, in dependsOn order. The attempt's baseSha is the
 // candidate commit built from them on planBaseSha. The digest also binds the local repository.
 export const TeamleadAttemptInputs = Schema.Struct({
@@ -274,11 +277,13 @@ export const TeamleadAttemptInputs = Schema.Struct({
 export type TeamleadAttemptInputs = typeof TeamleadAttemptInputs.Type;
 
 export const TEAMLEAD_CONFLICT_MAX_FILES = 20;
-// The ordered inputs a dependent was held at, and the input whose merge failed.
+// The ordered inputs and plan base a dependent was held at, and the input whose merge failed.
+// Incomplete history (a shallow clone) can be rechecked once the history is fetched.
 export const TeamleadInputConflict = Schema.Struct({
   inputs: inputResults,
+  planBaseSha: TeamleadSha,
   inputTaskId: TeamleadTaskId,
-  reason: Schema.Literals(["conflict", "unrelated-history"]),
+  reason: Schema.Literals(["conflict", "unrelated-history", "incomplete-history"]),
   files: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))).check(
     Schema.isMaxLength(TEAMLEAD_CONFLICT_MAX_FILES),
   ),
@@ -351,6 +356,7 @@ export type TeamleadReviewTarget = typeof TeamleadReviewTarget.Type;
 
 const ReviewBlockReason = Schema.Literals([
   "result-changed",
+  "prerequisites",
   "unverified-result",
   "provider",
   "lead-unavailable",
@@ -425,6 +431,17 @@ export const TeamleadLandingCheck = Schema.Struct({
   status: Schema.Literals(["ready", "blocked", "stale"]),
   reason: Schema.optionalKey(Text),
   checkedAt: IsoDateTime,
+  /**
+   * TeamLead's landing of the target: claimed before the destination is written, with the commit
+   * it lands (the new local tip, or the pushed or reviewed head), then landed, or submitted to a
+   * host that accepted a pull request merge and finishes it later.
+   */
+  landing: Schema.optionalKey(
+    Schema.Struct({
+      sha: TeamleadSha,
+      state: Schema.Literals(["claimed", "submitted", "landed"]),
+    }),
+  ),
 });
 export type TeamleadLandingCheck = typeof TeamleadLandingCheck.Type;
 
@@ -503,6 +520,7 @@ const sharedActions = [
   Schema.TaggedStruct("releaseQuestion", questionTarget),
   Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
+  Schema.TaggedStruct("recheckInputs", { taskId: TeamleadTaskId }),
 ] as const;
 
 // Authentication and eligibility checks belong to the owner. No command supplies its actor.
@@ -558,6 +576,10 @@ export const TeamleadHistoryEntry = Schema.Struct({
       conflict: TeamleadInputConflict,
     }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
+    // Results not built on the accepted results their tasks require, recorded on startup.
+    Schema.TaggedStruct("inputsChanged", {
+      taskIds: Schema.Array(TeamleadTaskId).check(Schema.isMinLength(1)),
+    }),
   ]),
 });
 export type TeamleadHistoryEntry = typeof TeamleadHistoryEntry.Type;

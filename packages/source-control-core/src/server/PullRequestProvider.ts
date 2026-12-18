@@ -141,6 +141,18 @@ export interface ProviderChangeRequestSummary {
   readonly mergeQueue?: PullRequestMergeQueueEntry | undefined;
 }
 
+/**
+ * How the host acknowledged a supervised merge of the pinned head: `completed` merged it before
+ * replying, `accepted` merges it after replying.
+ */
+export interface ProviderSupervisedMergeReply {
+  readonly supervisedMerge: "accepted" | "completed";
+}
+
+export const isSupervisedMergeReply = (
+  reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+): reply is ProviderSupervisedMergeReply => reply !== undefined && "supervisedMerge" in reply;
+
 export interface ProviderChangeRequestStackLayer {
   readonly title?: string;
   readonly isDraft?: boolean;
@@ -267,6 +279,12 @@ export interface ProviderChangeRequestStat {
 }
 
 export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
+  /**
+   * The host identifies the change request's source as the repository it was read from, by its
+   * own project identity, without naming it. Server only; TeamLead merges a pull request only
+   * from a source the host identifies.
+   */
+  readonly sourceIsRepository?: boolean;
   readonly maintainerCanModify?: boolean;
   readonly headSha?: string | null;
   readonly body: string;
@@ -376,6 +394,12 @@ export interface PullRequestProviderApi {
   >;
   readonly kind: SourceControlProviderKind;
   readonly capabilities: PullRequestCapabilities;
+  /**
+   * The merge methods whose merge request carries `expectedHeadSha`, so the host refuses the merge
+   * once the head moved. A merge with no method counts as `merge`. TeamLead merges a supervised
+   * pull request only by one of these. Absent means none.
+   */
+  readonly pinnedMergeMethods?: ReadonlyArray<PullRequestMergeMethod>;
   /**
    * What a reader is told when this host cannot be read on the server: `missing` for no tool or
    * credential, `unauthenticated` for one the host refused (absent: the provider error's own
@@ -581,7 +605,11 @@ export interface PullRequestProviderApi {
     },
   ) => Effect.Effect<ProviderFileRevisions, PullRequestProviderError>;
 
-  /** Returns the change request as the host's reply left it, or void when the reply lacks it. */
+  /**
+   * Returns the change request as the host's reply left it, or void when the reply lacks it. A
+   * supervised merge on a host that can finish a merge after replying returns how the host
+   * acknowledged the merge of the pinned head instead.
+   */
   readonly runAction: (
     input: ProviderRepositoryRef & {
       readonly number: number;
@@ -590,11 +618,19 @@ export interface PullRequestProviderApi {
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       /** Hosts that can pin a merge to a head commit do; the caller has already checked it. */
       readonly expectedHeadSha?: string;
+      /**
+       * TeamLead verified this merge for exactly `expectedHeadSha`. The host merges that head at
+       * once or refuses; it does not queue the merge or arm auto-merge.
+       */
+      readonly supervised?: boolean;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
     },
-  ) => Effect.Effect<ProviderChangeRequestSummary | void, PullRequestProviderError>;
+  ) => Effect.Effect<
+    ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+    PullRequestProviderError
+  >;
 
   /** Tails of the named checks' logs. A check the host holds no log for gets a `detail`. */
   readonly getCheckLogs?: (

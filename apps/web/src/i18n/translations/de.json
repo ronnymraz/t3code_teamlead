@@ -10558,10 +10558,20 @@
   "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
   "7bde58ccb12946d1": "TeamLead-Lead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Das angenommene Ergebnis von ",
+  "7e4b7f5f69052b00": [
+    "Git kann das angenommene Ergebnis von ",
     ["inputTaskId"],
-    " steht im Konflikt mit den anderen Voraussetzungen."
+    " nicht sauber mit dem Basis-Commit des Plans kombinieren."
+  ],
+  "8cd1982104d1a955": [
+    "Git kann das angenommene Ergebnis von ",
+    ["inputTaskId"],
+    " nicht sauber mit dem Basis-Commit und den davor aufgeführten Voraussetzungen kombinieren."
+  ],
+  "6b350564d0907b43": [
+    "Das Repository ist ein flacher Klon, daher ist der Verlauf des angenommenen Ergebnisses von ",
+    ["inputTaskId"],
+    " unvollständig."
   ],
   "f06c825571ae597c": [
     "Das angenommene Ergebnis von ",
@@ -11097,6 +11107,13 @@
   "3c7763243445b28d": "Server stoppen",
   "98221e86b713e652": "Wird geprüft…",
   "82bae19370780d87": "Erneut prüfen",
+  "a84e6ff8315c2153": [
+    "Die Aufgabe startet, wenn sich ihre Voraussetzungen oder der Basis-Commit ändern. Genehmige einen Plan mit einem Basis-Commit, auf den das Ergebnis von ",
+    ["inputTaskId"],
+    " passt, oder bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die diese Arbeit ab dem aktuellen Basis-Commit neu erledigt, und diese Aufgabe stattdessen davon abhängig zu machen."
+  ],
+  "21d81398336c8cd8": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern. Bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die von einer der widersprüchlichen Aufgaben abhängt und das Ergebnis der anderen zusammenführt, und diese Aufgabe zu den Abhängigkeiten dieser Aufgabe hinzuzufügen.",
+  "2247085486ab3a01": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern.",
   "16a8dea865f34121": "Zielprojekt",
   "0ee67c40e79362f8": "Arbeitsordner fehlt",
   "32cfc1bf9dd250a7": "Projektordner ändern",
@@ -14701,7 +14718,11 @@
   "76182af1ca82e194": "Genehmigt",
   "b2278352631abb42": "Änderungen angefordert",
   "83dbb679081fe73d": "Wartet auf die Leitung",
-  "e192af6f29d5c85c": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern. Bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die die widersprüchlichen Ergebnisse zusammenführt, und sie zu den Abhängigkeiten dieser Aufgabe hinzuzufügen.",
+  "c759d6fecc42d78f": [
+    "Hole den vollständigen Verlauf des Repositorys, zum Beispiel mit ",
+    ["command"],
+    ", und prüfe dann erneut."
+  ],
   "5480e665c4158035": "Die Ergebnisse ihrer Voraussetzungen haben sich nach dem Start dieses Versuchs geändert. Wiederhole ihn, um mit den aktuellen Ergebnissen zu starten.",
   "a25e7c6111a27da9": ["Fehlschläge: ", ["count"], " von ", ["limit"]],
   "0f9576e6fe330b00": ["Ablehnungen: ", ["count"], " von ", ["limit"]],
@@ -19020,6 +19041,9 @@
   "e2409a74e480d0c1": "Blockiert",
   "77b78b43a10e62cd": "Bereit zur Freigabe",
   "58d7fc72258b9450": "Freigegeben",
+  "8893d950f8b6058b": "Wird übernommen",
+  "02276755d7c21fe6": "Merge übermittelt",
+  "643ecec974827744": "Übernommen",
   "9476db5469d9ddd1": "Die Freigabe gilt für einen Versuch, auch wenn er fehlschlägt. Hier wird kein Git-Befehl ausgeführt.",
   "75d168df24cdd1d6": "Die Freigabe führt den Git-Befehl nicht aus.",
   "0e7b8376e5541450": "Einmal freigeben",
@@ -19027,6 +19051,7 @@
   "9c7925256c2a1faf": "Freigabe widerrufen",
   "dce5da85ae6bf08a": "Die Implementierung wurde geändert. Bestätige eine neue Prüfung.",
   "7af993be4f5334cf": "Die Arbeitskopie der Implementierung fehlt oder enthält lokale Änderungen.",
+  "25da78d32419d8db": "Das Ergebnis baut nicht auf den aktuellen akzeptierten Ergebnissen seiner Voraussetzungen auf.",
   "346a76588a978632": "Der freigegebene Plan erlaubt es dem Modell nicht, seine eigene Arbeit zu prüfen.",
   "5e07e83975b04ba1": "Der freigegebene Plan erfordert eine Prüfung durch einen anderen Anbieter.",
   "00cf5b0cbc39b81f": "Der erforderliche Anbieter oder das Modell für die Prüfung ist nicht verfügbar.",

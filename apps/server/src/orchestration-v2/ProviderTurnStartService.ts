@@ -22,6 +22,12 @@ import {
   teamleadDelivery,
 } from "./TeamleadExecution.ts";
 import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
+import {
+  checkoutMismatch,
+  pinnedStart,
+  startMismatchMessage,
+  TeamleadStartRefusedError,
+} from "./TeamleadCheckout.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
@@ -65,6 +71,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
@@ -77,6 +84,7 @@ import {
 } from "./Adapters/ClaudeAdapterSupport.ts";
 import { withTurnStartLease, withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
@@ -492,6 +500,7 @@ export const layer: Layer.Layer<
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
   | GitWorkflowService.GitWorkflowService
+  | GitVcsDriver.GitVcsDriver
   | ProjectService.ProjectService
   | ProjectStore.ProjectStoreV2
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
@@ -531,6 +540,7 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const gitDriver = yield* GitVcsDriver.GitVcsDriver;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -693,7 +703,7 @@ export const layer: Layer.Layer<
         readonly attempt: OrchestrationV2RunAttempt;
         readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly signal: string;
-        readonly status: "completed" | "failed" | "starting";
+        readonly status: "completed" | "failed" | "cancelled" | "starting";
         readonly now: DateTime.Utc;
         readonly startedAt?: DateTime.Utc;
         readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
@@ -1202,9 +1212,13 @@ export const layer: Layer.Layer<
       // is sent (a Resume's unsent source). Its final pass also reads the fence counters the start
       // is then decided under, which every provider call of the start checks again.
       const target = teamleadControlTarget(projection.thread);
-      // A TeamLead turn whose message answers a question carries that answer's record.
-      const answerRequestId = target === undefined ? undefined : answerMessageRequestId(message);
-      const sentByAPerson = sentByPerson(message) && sentByPerson(unsentResumeMessage ?? message);
+      // A TeamLead start whose recorded inputs were withdrawn is retired before delivery.
+      const assignedWorker = pinnedStart(run) === undefined ? undefined : target?.workerId;
+      // A Resume carries the answer of the unsent source it will send, if any.
+      const gateMessage = unsentResumeMessage ?? message;
+      const answerRequestId =
+        target === undefined ? undefined : answerMessageRequestId(gateMessage);
+      const sentByAPerson = sentByPerson(message) && sentByPerson(gateMessage);
       const fenceThreads =
         target === undefined
           ? undefined
@@ -1370,7 +1384,7 @@ export const layer: Layer.Layer<
         target !== undefined && target.workerId === undefined && isLeadWake(message)
           ? target.leadId
           : undefined;
-      const pinned: {
+      const pinnedWake: {
         wake?: {
           readonly scope: TeamleadScope;
           readonly keys: readonly string[];
@@ -1432,7 +1446,7 @@ export const layer: Layer.Layer<
               });
         // Only the first check fixes the text; the second compares what is owed.
         const resent =
-          scope === null || pinned.wake !== undefined || !owed.length
+          scope === null || pinnedWake.wake !== undefined || !owed.length
             ? []
             : yield* teamleadStore.resentActions(
                 scope,
@@ -1484,6 +1498,32 @@ export const layer: Layer.Layer<
                   target.leadId,
                   target.workerId,
                 );
+                if (
+                  assignedWorker !== undefined &&
+                  !(yield* projectionStore.teamleadAssignmentCurrent(target.leadId, assignedWorker))
+                ) {
+                  yield* writeBeforeStart({
+                    run,
+                    rootNode,
+                    attempt,
+                    turnItems: projection.turnItems,
+                    signal: "teamlead-withdrawn",
+                    status: "cancelled",
+                    now: yield* DateTime.now,
+                    providerInstanceId: run.providerInstanceId,
+                    itemProviderThreadId: providerThread.id,
+                    item: {
+                      type: "error",
+                      title: "TeamLead withdrew this work before it started",
+                      failure: makeProviderFailure({
+                        class: "validation_error",
+                        message:
+                          "The prerequisite results this work was built on changed before its agent started, so TeamLead cancelled it.",
+                      }),
+                    },
+                  });
+                  return undefined;
+                }
                 const now = yield* DateTime.now;
                 // A start runs only its own input: a message another run took since (a person's
                 // reply under a lead's answer's id) is that run's to send.
@@ -1533,8 +1573,15 @@ export const layer: Layer.Layer<
                 if (answerKey !== undefined && (verdict !== undefined || final)) {
                   const [staged] = yield* projectionStore.getAnswers(answerKey);
                   // Dropped or withdrawn, and whoever did it told its sender; or another attempt
-                  // is handing it over.
-                  if (staged === undefined || staged.state === "claimed") {
+                  // is handing it over; or, for a Resume, another run took the answer's message.
+                  if (
+                    staged === undefined ||
+                    staged.state === "claimed" ||
+                    (resumeSource !== undefined &&
+                      (yield* projectionStore.getMessagesById(threadId, [gateMessage.id])).get(
+                        gateMessage.id,
+                      )?.runId !== resumeSource.id)
+                  ) {
                     yield* retire("starting");
                     return undefined;
                   }
@@ -1595,9 +1642,9 @@ export const layer: Layer.Layer<
                       yield* putBack(decision._tag === "hold");
                       return undefined;
                     }
-                    const { wake } = pinned;
+                    const { wake } = pinnedWake;
                     if (wake === undefined)
-                      pinned.wake = { scope, keys: decision.keys, text: decision.text };
+                      pinnedWake.wake = { scope, keys: decision.keys, text: decision.text };
                     else if (
                       wake.keys.length !== decision.keys.length ||
                       wake.keys.some((key) => !decision.keys.includes(key))
@@ -1678,7 +1725,7 @@ export const layer: Layer.Layer<
         if (!retired.committed) return;
       }
       // A lead's wake says what the gate above found owed.
-      const { wake } = pinned;
+      const { wake } = pinnedWake;
       const startMessage =
         wake === undefined
           ? message
@@ -2079,6 +2126,42 @@ export const layer: Layer.Layer<
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
       const opensFreshSession = brokenNativeThread && coldSession;
+      // A TeamLead checkout must hold its pinned commit on its branch before its provider reads
+      // it, as the session opens, and again right before the prompt is sent (the session below).
+      const pinned = pinnedStart(run);
+      const { worktreePath, branch } = projection.thread;
+      const pinnedMismatch = (expected: string) =>
+        worktreePath === null
+          ? Effect.succeed("The checkout is missing.")
+          : branch === null
+            ? Effect.succeed("The checkout has no branch recorded.")
+            : checkoutMismatch(gitDriver, worktreePath, {
+                sha: expected,
+                branch,
+                untracked: "allowed",
+              }).pipe(
+                Effect.map((mismatch) =>
+                  mismatch === undefined
+                    ? undefined
+                    : startMismatchMessage(mismatch, expected.toLowerCase(), branch),
+                ),
+              );
+      if (pinned !== undefined) {
+        const read = yield* Effect.result(pinnedMismatch(pinned));
+        if (Result.isFailure(read) && input.willRetry === true) return yield* read.failure;
+        const mismatch = Result.isFailure(read)
+          ? `Could not read the checkout: ${read.failure.message}`
+          : read.success;
+        if (mismatch !== undefined) {
+          yield* settleStartFailure({
+            signal: "pinned-checkout",
+            title: "Checkout changed before the agent started",
+            error: new Error(mismatch),
+            message: mismatch,
+          });
+          return;
+        }
+      }
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           teamleadRole: projection.thread.teamleadRole,
@@ -2119,7 +2202,74 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const session = sessionResult.success;
+      const opened = sessionResult.success;
+      // Each send reads the checkout and TeamLead's record of the work first, after settings, the
+      // baseline, context and ownership reads, including a delayed or recovered send, until one
+      // reaches the provider.
+      let sent = false;
+      const refusal = (pinnedSha: string) =>
+        Effect.all(
+          [
+            pinnedMismatch(pinnedSha).pipe(
+              Effect.catch((error) =>
+                Effect.succeed(`Could not read the checkout: ${error.message}`),
+              ),
+            ),
+            target === undefined || assignedWorker === undefined
+              ? Effect.undefined
+              : projectionStore.teamleadAssignmentCurrent(target.leadId, assignedWorker).pipe(
+                  Effect.map((current) =>
+                    current
+                      ? undefined
+                      : "The prerequisite results this work was built on changed before its agent started, so TeamLead withdrew it.",
+                  ),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      `Could not read TeamLead's record of this work: ${error.message}`,
+                    ),
+                  ),
+                ),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.map(([mismatch, withdrawn]) => withdrawn ?? mismatch));
+      const beforeSend = (
+        turn: {
+          readonly threadId: ThreadId;
+          readonly runId: RunId;
+          readonly providerThread: { readonly id: OrchestrationV2ProviderThread["id"] };
+        },
+        send: Effect.Effect<void, ProviderAdapter.ProviderAdapterError>,
+      ): Effect.Effect<void, ProviderAdapter.ProviderAdapterError> =>
+        pinned === undefined || sent
+          ? send
+          : refusal(pinned).pipe(
+              Effect.flatMap((refused) =>
+                refused === undefined
+                  ? send.pipe(Effect.tap(() => Effect.sync(() => void (sent = true))))
+                  : Effect.fail(
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: opened.driver,
+                        threadId: turn.threadId,
+                        providerThreadId: turn.providerThread.id,
+                        runId: turn.runId,
+                        cause: new TeamleadStartRefusedError({ detail: refused }),
+                      }),
+                    ),
+              ),
+            );
+      const session: typeof opened =
+        pinned === undefined
+          ? opened
+          : {
+              ...opened,
+              startTurn: (turn) => beforeSend(turn, opened.startTurn(turn)),
+              ...(opened.resumeTurn === undefined
+                ? {}
+                : { resumeTurn: (turn) => beforeSend(turn, opened.resumeTurn!(turn)) }),
+              ...(opened.compactThread === undefined
+                ? {}
+                : { compactThread: (turn) => beforeSend(turn, opened.compactThread!(turn)) }),
+            };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.

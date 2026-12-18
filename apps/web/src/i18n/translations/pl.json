@@ -11470,10 +11470,20 @@
   "a520d2aeb4737f3f": "Lider TeamLead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
   "7bde58ccb12946d1": "Lider TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Zaakceptowany wynik ",
+  "7e4b7f5f69052b00": [
+    "Git nie może czysto połączyć zaakceptowanego wyniku ",
     ["inputTaskId"],
-    " jest w konflikcie z pozostałymi wymaganiami wstępnymi."
+    " z commitem bazowym planu."
+  ],
+  "8cd1982104d1a955": [
+    "Git nie może czysto połączyć zaakceptowanego wyniku ",
+    ["inputTaskId"],
+    " z commitem bazowym i wcześniejszymi wymaganiami wstępnymi."
+  ],
+  "6b350564d0907b43": [
+    "Repozytorium jest płytkim klonem, więc historia zaakceptowanego wyniku ",
+    ["inputTaskId"],
+    " jest niepełna."
   ],
   "f06c825571ae597c": [
     "Zaakceptowany wynik ",
@@ -11996,6 +12006,13 @@
   "3c7763243445b28d": "Zatrzymaj serwer",
   "98221e86b713e652": "Sprawdzanie…",
   "82bae19370780d87": "Sprawdź ponownie",
+  "a84e6ff8315c2153": [
+    "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne lub commit bazowy. Zatwierdź plan z commitem bazowym, do którego pasuje wynik ",
+    ["inputTaskId"],
+    ", albo poproś lidera, aby dodał zadanie z recenzentem, które wykona tę pracę od nowa od bieżącego commitu bazowego, i aby to zadanie zależało od niego zamiast tego."
+  ],
+  "21d81398336c8cd8": "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne. Poproś lidera, aby dodał zadanie z recenzentem, które zależy od jednego ze sprzecznych zadań i scala wynik drugiego, oraz dodał to zadanie do zależności tego zadania.",
+  "2247085486ab3a01": "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne.",
   "16a8dea865f34121": "Projekt docelowy",
   "0ee67c40e79362f8": "Brak folderu roboczego",
   "32cfc1bf9dd250a7": "Zmień folder projektu",
@@ -15839,7 +15856,11 @@
   "76182af1ca82e194": "Zatwierdzone",
   "b2278352631abb42": "Zażądano zmian",
   "83dbb679081fe73d": "Czeka na lidera",
-  "e192af6f29d5c85c": "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne. Poproś lidera, aby dodał zadanie z recenzentem, które scali sprzeczne wyniki, i dodał je do zależności tego zadania.",
+  "c759d6fecc42d78f": [
+    "Pobierz pełną historię repozytorium, na przykład za pomocą ",
+    ["command"],
+    ", a następnie sprawdź ponownie."
+  ],
   "5480e665c4158035": "Wyniki jego wymagań wstępnych zmieniły się po rozpoczęciu tej próby. Ponów ją, aby zacząć od bieżących wyników.",
   "a25e7c6111a27da9": ["Niepowodzenia ", ["count"], " z ", ["limit"]],
   "0f9576e6fe330b00": ["Odrzucenia ", ["count"], " z ", ["limit"]],
@@ -20427,6 +20448,9 @@
   "e2409a74e480d0c1": "Zablokowano",
   "77b78b43a10e62cd": "Gotowe do autoryzacji",
   "58d7fc72258b9450": "Autoryzowano",
+  "8893d950f8b6058b": "Wprowadzanie",
+  "02276755d7c21fe6": "Scalanie zlecone",
+  "643ecec974827744": "Wprowadzono",
   "9476db5469d9ddd1": "Zgoda obejmuje jedną próbę, nawet jeśli się nie powiedzie. Tutaj nie są wykonywane operacje Git.",
   "75d168df24cdd1d6": "Autoryzacja nie uruchamia operacji Git.",
   "0e7b8376e5541450": "Zezwól raz",
@@ -20434,6 +20458,7 @@
   "9c7925256c2a1faf": "Cofnij zgodę",
   "dce5da85ae6bf08a": "Implementacja się zmieniła. Potwierdź ponowną weryfikację.",
   "7af993be4f5334cf": "Brakuje kopii roboczej implementacji lub zawiera ona lokalne zmiany.",
+  "25da78d32419d8db": "Wynik nie opiera się na bieżących zaakceptowanych wynikach jego wymagań wstępnych.",
   "346a76588a978632": "Zatwierdzony plan nie pozwala modelowi weryfikować własnej pracy.",
   "5e07e83975b04ba1": "Zatwierdzony plan wymaga weryfikacji przez model innego dostawcy.",
   "00cf5b0cbc39b81f": "Wymagany dostawca lub model recenzenta jest niedostępny.",

@@ -560,15 +560,22 @@ export const layer: Layer.Layer<
               ["turnItems"],
               {
                 turnItemTypes: ["user_message"],
-                turnItemStatuses: ["pending"],
+                turnItemStatuses: ["pending", "completed"],
                 turnItemRunIds: [run.id],
               },
             );
+            // Only this steer's own item, which no provider accepted and no later input rewrote.
             const item = turnItems.find(
               (candidate) =>
-                candidate.type === "user_message" && candidate.messageId === message.id,
+                candidate.type === "user_message" &&
+                candidate.messageId === message.id &&
+                candidate.text === message.text,
             );
-            if (item === undefined) return;
+            if (
+              item === undefined ||
+              (yield* projections.getAcceptedInputs(input.threadId)).has(`${message.id} ${run.id}`)
+            )
+              return;
             const now = yield* DateTime.now;
             yield* eventSink.write({
               events: [

@@ -59,6 +59,9 @@ import {
   projectGate,
   projectCommand,
   projectHold,
+  projectLandingClaim,
+  projectLandingOutcome,
+  pendingLanding,
   settleInputs,
 } from "./TeamleadProjection.ts";
 
@@ -96,26 +99,43 @@ export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
 const ownedIn = (sql: SqlClient.SqlClient, scope: TeamleadScope) =>
   sql`environment_id = ${scope.environmentId} AND lead_id = ${scope.leadThreadId}`;
 
-const sessionOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: TeamleadScope) {
+const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
+const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
+  sql: SqlClient.SqlClient,
+  scope: TeamleadScope,
+  plans?: Map<string, { json: string; plan: TeamleadStoredPlan }>,
+) {
   const [row] = yield* sql<{
     state_json: string;
-  }>`SELECT state_json FROM teamlead_sessions WHERE ${ownedIn(sql, scope)}`;
+    plan_json: string | null;
+  }>`SELECT s.state_json, p.plan_json FROM teamlead_sessions s
+      LEFT JOIN teamlead_plans p ON p.environment_id = s.environment_id AND p.lead_id = s.lead_id
+        AND p.version = s.plan_version
+      WHERE s.environment_id = ${scope.environmentId} AND s.lead_id = ${scope.leadThreadId}`;
   if (!row) return null;
   const state = yield* decodeSession(row.state_json);
   const rows = yield* sql<{ attempt_json: string }>`SELECT attempt_json FROM teamlead_attempts
-    WHERE ${ownedIn(sql, scope)} AND is_current = 1`;
+      WHERE ${ownedIn(sql, scope)} AND is_current = 1`;
   const attempts = new Map<string, TeamleadAttempt>();
   for (const row of rows) {
     const attempt = yield* decodeAttempt(row.attempt_json);
     attempts.set(attempt.taskId, attempt);
   }
-  return {
+  const session = {
     ...state,
     tasks: state.tasks.map((task) => ({
       ...task,
       currentAttempt: attempts.get(task.taskId) ?? null,
     })),
   };
+  if (row.plan_json === null) return { session, plan: null };
+  const id = key(scope);
+  let cached = plans?.get(id);
+  if (cached?.json !== row.plan_json) {
+    cached = { json: row.plan_json, plan: yield* decodePlan(row.plan_json) };
+    plans?.set(id, cached);
+  }
+  return { session, plan: cached.plan };
 });
 
 const planOf = Effect.fnUntraced(function* (
@@ -177,9 +197,9 @@ const owedFor = Effect.fnUntraced(function* (
 });
 
 const owedOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: TeamleadScope) {
-  const session = yield* sessionOf(sql, scope);
-  const plan = session && (yield* planOf(sql, session));
-  return session && plan ? yield* owedFor(sql, scope, session, plan) : none;
+  const stored = yield* readTeam(sql, scope);
+  if (!stored?.plan) return none;
+  return yield* owedFor(sql, scope, settleInputs(stored.session, stored.plan), stored.plan);
 });
 
 /** No wake waits: nothing is owed or held back. A person's pause or release is then spent. */
@@ -420,6 +440,8 @@ export class TeamleadProjectionStore extends Context.Service<
       ref: TeamleadAttemptRef,
     ) => Read<TeamleadAttempt | null>;
     readonly listLaunchable: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
+    /** Records what reading derives for state written before its prerequisites were pinned. */
+    readonly settle: (environmentId: EnvironmentId) => Write<void>;
     readonly listActive: (
       environmentId: EnvironmentId,
     ) => Read<
@@ -495,6 +517,22 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly leadQueue: (scope: TeamleadScope) => Read<LeadQueue>;
     /** Leads with a queued wake, which startup recovery checks are still owed something. */
     readonly leadsWithQueuedWakes: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
+    /** Claims a local landing at the revision its final observation read, before Git is written. */
+    readonly claimLanding: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      claim: TeamleadLandingCheck,
+    ) => Write<number>;
+    /** Records what Git did for a landing claim. */
+    readonly recordLandingOutcome: (
+      scope: TeamleadScope,
+      claim: TeamleadLandingCheck,
+      outcome: TeamleadLandingCheck,
+    ) => Write<number>;
+    /** The landings this environment's teams claimed without recording what Git did. */
+    readonly listPendingLandings: (
+      environmentId: EnvironmentId,
+    ) => Read<ReadonlyArray<{ scope: TeamleadScope; claim: TeamleadLandingCheck }>>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
@@ -502,9 +540,17 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const owned = (scope: TeamleadScope) => ownedIn(sql, scope);
 
-  const load = Effect.fn("TeamleadProjectionStore.load")(function* (scope: TeamleadScope) {
-    return yield* sessionOf(sql, scope);
-  });
+  // Plans are immutable per version, so each lead keeps its last decoded plan.
+  const plans = new Map<string, { json: string; plan: TeamleadStoredPlan }>();
+  const read = (scope: TeamleadScope) => readTeam(sql, scope, plans);
+  // Signoffs are trusted only against the plan: state recorded before a dependency was pinned,
+  // or with its pins missing, reads as changed and is written that way with the next change.
+  const load = (scope: TeamleadScope) =>
+    Effect.map(
+      read(scope),
+      (stored) =>
+        stored && (stored.plan ? settleInputs(stored.session, stored.plan) : stored.session),
+    );
   const getSession = Effect.fn("TeamleadProjectionStore.getSession")(function* (
     scope: TeamleadScope,
   ) {
@@ -514,7 +560,6 @@ const make = Effect.gen(function* () {
   // Each subscriber's hint that the session or what the lead is owed changed.
   const watchers = new Map<string, Set<Queue.Queue<void>>>();
   const saved = yield* PubSub.unbounded<TeamleadScope>();
-  const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
   const notify = (scope: TeamleadScope) => {
     const group = watchers.get(key(scope));
     if (group) for (const watcher of group) Queue.offerUnsafe(watcher, undefined);
@@ -611,6 +656,31 @@ const make = Effect.gen(function* () {
         yield* sql`UPDATE teamlead_sessions SET launchable=0 WHERE ${owned(scope)} AND revision=${session.revision}`;
     }
     return scopes;
+  });
+
+  const settle = Effect.fn("TeamleadProjectionStore.settle")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
+      SELECT lead_id FROM teamlead_sessions WHERE environment_id = ${environmentId}`;
+    for (const { lead_id: leadThreadId } of rows) {
+      const scope = { environmentId, leadThreadId };
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const stored = yield* read(scope);
+          if (!stored?.plan) return;
+          const settled = settleInputs(stored.session, stored.plan);
+          if (settled === stored.session) return;
+          const taskIds = settled.tasks
+            .filter((task, index) => task !== stored.session.tasks[index])
+            .map((task) => task.taskId);
+          yield* save({ ...settled, revision: settled.revision + 1 }, stored.plan, {
+            _tag: "inputsChanged",
+            taskIds,
+          });
+        }),
+      );
+    }
   });
 
   const listActive = Effect.fn("TeamleadProjectionStore.listActive")(function* (
@@ -1189,6 +1259,56 @@ const make = Effect.gen(function* () {
     return rows.map(({ lead_id }) => ({ environmentId, leadThreadId: lead_id }));
   });
 
+  const claimLanding = Effect.fn("TeamleadProjectionStore.claimLanding")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    claim: TeamleadLandingCheck,
+  ) {
+    const previous = yield* current(scope, expectedRevision);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const session = projectLandingClaim(previous, claim);
+    if (isTeamleadError(session)) return yield* session;
+    return yield* save(session, yield* requirePlan(previous), {
+      _tag: "landingCheck",
+      check: claim,
+    });
+  }, sql.withTransaction);
+
+  const recordLandingOutcome = Effect.fn("TeamleadProjectionStore.recordLandingOutcome")(function* (
+    scope: TeamleadScope,
+    claim: TeamleadLandingCheck,
+    outcome: TeamleadLandingCheck,
+  ) {
+    const previous = yield* load(scope);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const session = projectLandingOutcome(previous, claim, outcome);
+    if (isTeamleadError(session)) return yield* session;
+    return yield* save(session, yield* requirePlan(previous), {
+      _tag: "landingCheck",
+      check: outcome,
+    });
+  }, sql.withTransaction);
+
+  const listPendingLandings = Effect.fn("TeamleadProjectionStore.listPendingLandings")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
+      SELECT DISTINCT s.lead_id FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+      WHERE s.environment_id = ${environmentId}
+        AND json_extract(t.value, '$.landingCheck.landing.state') = 'claimed'`;
+    const pending: Array<{ scope: TeamleadScope; claim: TeamleadLandingCheck }> = [];
+    for (const { lead_id: leadThreadId } of rows) {
+      const scope = { environmentId, leadThreadId };
+      for (const task of (yield* getSession(scope))?.tasks ?? []) {
+        const claim = pendingLanding(task);
+        if (claim) pending.push({ scope, claim });
+      }
+    }
+    return pending;
+  });
+
   return TeamleadProjectionStore.of({
     leadScope,
     leadThreads,
@@ -1208,6 +1328,7 @@ const make = Effect.gen(function* () {
     getAttempt,
     listActive,
     listLaunchable,
+    settle,
     history,
     getReceipt,
     commitCommand,
@@ -1217,6 +1338,9 @@ const make = Effect.gen(function* () {
     supersede,
     holdTask,
     recordLandingCheck,
+    claimLanding,
+    recordLandingOutcome,
+    listPendingLandings,
   });
 });
 

@@ -2,6 +2,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { startSha } from "../orchestration-v2/TeamleadProjection.ts";
+import { checkoutMismatch } from "../orchestration-v2/TeamleadCheckout.ts";
 import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import * as TeamleadDependencyInputs from "../orchestration-v2/TeamleadDependencyInputs.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -760,10 +761,10 @@ function retryBrief(
   const lines = [brief, ""];
   const previous = predecessors[0];
   const moved = !!previous && !Equal.equals(previous.inputs?.results, inputs?.results);
-  // A rejected dependent restarts from its prerequisites when they changed or its commit lost them.
+  // A rejected result restarts when its prerequisites changed or its commit lost them.
   if (!resultSha && (moved || findings)) {
     lines.push(
-      `Retry of attempt ${from.attemptId}. ${moved ? "Its prerequisite results changed" : "Its result lost its prerequisite results"}, so your worktree starts from the current prerequisites, not from its work. Redo the task${findings ? " and fix every finding" : ""}.`,
+      `Retry of attempt ${from.attemptId}. ${moved ? "Its prerequisites changed" : "Its result lost its prerequisite results"}, so your worktree starts from ${inputs ? "the current prerequisites" : "the plan base"}, not from its work. Redo the task${findings ? " and fix every finding" : ""}.`,
     );
     if (findings) lines.push("Findings", findings);
   } else if (resultSha) {
@@ -3091,11 +3092,15 @@ const make = Effect.gen(function* () {
   const clearWorkerQueue = Effect.fn("OrchestratorMcpService.clearWorkerQueue")(function* (
     childThreadId: ThreadId,
     stopId: CommandId,
-    delegationId?: TeamleadAttempt["delegationId"],
+    owned?: { readonly delegationId: TeamleadAttempt["delegationId"]; readonly firstRunId: RunId },
   ) {
     const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]);
     for (const queued of stopped.runs) {
-      if (queued.status !== "queued" || (delegationId && queued.delegatedTaskId !== delegationId))
+      // A hold can queue the worker's first run at release; a stop leaves queued runs in place.
+      if (
+        queued.status !== "queued" ||
+        (owned && queued.id !== owned.firstRunId && queued.delegatedTaskId !== owned.delegationId)
+      )
         continue;
       yield* threadManagement
         .dispatch({
@@ -3185,13 +3190,16 @@ const make = Effect.gen(function* () {
     const input = results.find((result) => "taskId" in error && result.taskId === error.taskId);
     if (
       error._tag === "TeamleadDependencyInputRejected" &&
-      (error.reason === "conflict" || error.reason === "unrelated-history") &&
+      (error.reason === "conflict" ||
+        error.reason === "unrelated-history" ||
+        error.reason === "incomplete-history") &&
       input
     )
       return {
         _tag: "conflict",
         conflict: {
           inputs: [...results],
+          planBaseSha: plan.baseSha,
           inputTaskId: input.taskId,
           reason: error.reason,
           files: error.files ?? [],
@@ -3232,6 +3240,7 @@ const make = Effect.gen(function* () {
       inputs?: readonly TeamleadResultRef[];
     },
     predecessors: readonly TeamleadAttempt[] = [],
+    canRelease?: Effect.Effect<boolean, TeamleadError>,
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
     const independent = (driver: string) =>
@@ -3335,7 +3344,9 @@ const make = Effect.gen(function* () {
               .execute({
                 operation: "TeamleadReview",
                 cwd: project.workspaceRoot,
+                // The reviewer sees the commits TeamLead verified, never Git replacements.
                 args: [
+                  "--no-replace-objects",
                   "diff",
                   "--no-ext-diff",
                   "--no-textconv",
@@ -3376,7 +3387,7 @@ const make = Effect.gen(function* () {
             ...(files
               ? [
                   "The diff exceeds the prompt budget. Independently inspect the changed files in your pinned checkout.",
-                  `Compare with ${base} using git diff --no-ext-diff --no-textconv ${base} HEAD -- if available.`,
+                  `Compare with ${base} using git --no-replace-objects -c core.fsmonitor=false diff --no-ext-diff --no-textconv ${base} HEAD -- if available.`,
                   files.stdoutTruncated ? "Partial list of changed files:" : "Changed files:",
                   files.stdout,
                 ]
@@ -3484,10 +3495,25 @@ const make = Effect.gen(function* () {
             }),
         })
         .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      yield* clearWorkerQueue(childThreadId, stopId, attempt.delegationId);
+      yield* clearWorkerQueue(childThreadId, stopId, {
+        delegationId: attempt.delegationId,
+        firstRunId: run.id,
+      });
       delegated = (yield* lookup) ?? delegated;
     } else if (run.status === "preparing" && (yield* canLaunch))
-      yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
+      yield* threadLaunch.prepareRun({
+        commandId,
+        threadId: childThreadId,
+        runId: run.id,
+        // The checkout and setup take time, so the prerequisites are read again just before the
+        // agent starts. Holds and cancellation stop a released run themselves.
+        ...(canRelease && {
+          canRelease: canRelease.pipe(
+            Effect.tapError(Effect.logWarning),
+            Effect.orElseSucceed(() => false),
+          ),
+        }),
+      });
     const controls = yield* taskControls(childThreadId).pipe(
       Effect.mapError(threadManagementFailure),
       Effect.mapError(workerFailure),
@@ -3587,27 +3613,13 @@ const make = Effect.gen(function* () {
       child.thread.branch &&
       !controls.runtimeRequests.some((request) => request.status === "pending")
     ) {
-      const gitStatus = yield* gitDriver
-        .execute({
-          operation: "TeamleadResult",
-          cwd,
-          args: [
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-          ],
-          maxOutputBytes: 8192,
-        })
-        .pipe(Effect.mapError(unavailable));
-      const lines = gitStatus.stdout.trimEnd().split("\n");
-      if (
-        !gitStatus.stdoutTruncated &&
-        lines.includes("# branch.oid " + resultSha) &&
-        lines.includes("# branch.head " + child.thread.branch) &&
-        lines.every((line) => line.startsWith("# "))
-      )
+      // A result has a clean identity only in a full, clean checkout of it on the worker's branch.
+      const mismatch = yield* checkoutMismatch(gitDriver, cwd, {
+        sha: resultSha,
+        branch: child.thread.branch,
+        untracked: "refused",
+      }).pipe(Effect.mapError(unavailable));
+      if (mismatch === undefined)
         resultIdentity = {
           runId: lastRun.id,
           branch: child.thread.branch,
@@ -3655,16 +3667,20 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // TeamLead's Git output is evidence about commits, so it is read without replacement refs.
+  const asStored = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.provideService(effect, GitVcsDriver.ObjectsAsStored, true);
   return OrchestratorMcpService.of({
     workers: {
-      validate,
-      reconcile,
       leadStopped,
-      retire,
-      prepare: prepareInputs,
+      validate: (...args) => asStored(validate(...args)),
+      reconcile: (...args) => asStored(reconcile(...args)),
+      retire: (...args) => asStored(retire(...args)),
+      prepare: (...args) => asStored(prepareInputs(...args)),
       verifyResult: (scope, attempt) =>
         repositoryRoot(scope).pipe(
           Effect.flatMap((cwd) => verifyInputs(scope, cwd, attempt, attempt.resultSha)),
+          asStored,
         ),
       resumeQueue: (threadId) =>
         threadManagement

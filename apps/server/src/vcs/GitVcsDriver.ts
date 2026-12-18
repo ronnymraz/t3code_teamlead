@@ -426,6 +426,7 @@ export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/
 });
 
 export const BackgroundGitWork = VcsProcess.BackgroundGitWork;
+export const ObjectsAsStored = VcsProcess.ObjectsAsStored;
 
 export class GitVcsDriver extends Context.Service<
   GitVcsDriver,

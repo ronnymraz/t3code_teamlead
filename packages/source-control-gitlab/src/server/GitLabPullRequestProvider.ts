@@ -298,6 +298,8 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("gitlab"),
     capabilities: CAPABILITIES,
+    // GitLab's rebase takes no SHA, and the merge after it can pin only the rebased head.
+    pinnedMergeMethods: ["merge", "squash"],
     mergeMessageRewrite: removeAgentCredits,
     unavailableRequirement: UNAVAILABLE_REQUIREMENT,
 

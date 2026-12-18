@@ -25,6 +25,7 @@ import {
   type TeamleadTaskId,
 } from "@t3tools/contracts";
 import {
+  accepted,
   active,
   correctionLimitReached,
   dependencyInputs,
@@ -279,7 +280,16 @@ function resetTask(task: TeamleadTask): TeamleadTask {
     ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
     ...(task.failureCount && { failureCount: task.failureCount }),
     ...(task.counted && { counted: task.counted }),
+    ...(pendingLanding(task) && { landingCheck: task.landingCheck }),
   };
+}
+
+/**
+ * A landing TeamLead claimed and has not recorded the outcome of. Only that outcome replaces it:
+ * what the destination shows for a local landing, or how the push or merge ended.
+ */
+export function pendingLanding(task: TeamleadTask | undefined) {
+  return task?.landingCheck?.landing?.state === "claimed" ? task.landingCheck : undefined;
 }
 
 export function controlError(
@@ -427,6 +437,7 @@ export function projectCommand(
     case "attachReviewer": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (task.inputsChanged) return inputsChanged();
       const spec = plan.tasks.find((t) => t.taskId === task.taskId);
       if (
         !session.startApproval ||
@@ -480,6 +491,12 @@ export function projectCommand(
         reviewGate: { ...reviewAssignment(task.reviewGate), status: "revoked" },
       });
     }
+    case "recheckInputs": {
+      const task = session.tasks.find((t) => t.taskId === action.taskId);
+      if (task?.inputConflict?.reason !== "incomplete-history")
+        return invalid("Only a task held on incomplete history can be rechecked.");
+      return replace(session, Struct.omit(task, ["inputConflict"]));
+    }
     case "decide":
       return action.decision.taskId &&
         !session.tasks.some((t) => t.taskId === action.decision.taskId)
@@ -532,20 +549,25 @@ export function projectCommand(
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
         const notes = action.notes ? { notes: action.notes } : {};
         const prior = failed(attempt) ? attempt.correction : undefined;
-        const context: TeamleadCorrection =
+        // A failed correction is retried with its findings and notes, and with its rejected
+        // commit while it still continues from it.
+        const recorded: TeamleadCorrection =
           prior && !launchConfirmed(attempt)
             ? { ...prior, ...notes }
             : {
-                ...(prior?.resultSha && prior),
+                ...(prior && Struct.omit(prior, ["from", "by"])),
                 from: action.attempt,
                 by,
                 ...notes,
                 ...(correction && {
                   resultSha: task.review!.result.resultSha,
                   ...(attempt.resultIdentity && { branch: attempt.resultIdentity.branch }),
+                  ...(attempt.inputs && { inputs: attempt.inputs.results }),
                   ...(findings && { findings }),
                 }),
               };
+        // Work built on prerequisites the task no longer requires restarts from the current ones.
+        const context: TeamleadCorrection = task.inputsChanged ? restartOf(recorded) : recorded;
         return replace(session, {
           ...resetTask(task),
           correction: context,
@@ -553,11 +575,10 @@ export function projectCommand(
             ? {
                 reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
               }
-            : task.reviewGate &&
-                context.resultSha &&
-                !plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer
+            : task.reviewGate && !plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer
               ? {
-                  // A reviewer attached to the rejected result is absent from the original task spec.
+                  // A reviewer attached to a rejected result is absent from the task spec. It stays
+                  // assigned to every later correction until it is revoked.
                   reviewGate: { policy: task.reviewGate.policy, status: "pending" },
                 }
               : {}),
@@ -585,6 +606,7 @@ export function projectCommand(
       if (task.review && Equal.equals(Struct.omit(task.review, ["revision"]), action.review))
         return previous;
       if (task.acceptedResult) return invalid("Result already accepted.");
+      if (task.inputsChanged && action.review.verdict === "approved") return inputsChanged();
       const reviewer = action.review.reviewerDelegationId;
       if (reviewer !== undefined) {
         const source = session.tasks.find(
@@ -623,6 +645,11 @@ export function projectCommand(
     case "revokeLanding": {
       const task = resultTask(session, action.target.result);
       if (isTeamleadError(task)) return task;
+      if (pendingLanding(task))
+        return new TeamleadError({
+          code: "landing-blocked",
+          message: "TeamLead has not recorded the outcome of its landing of this result yet.",
+        });
       if (action._tag === "checkLanding")
         return Equal.equals(task.landingAuthorization, action.target)
           ? session
@@ -664,10 +691,94 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
 }
 
 /**
- * Keeps derived input state true after every change. A result built on inputs that are no
- * longer the accepted results of exactly its dependencies loses its acceptance and landing
- * permission, which in turn invalidates its own dependents. A conflict hold lasts only while
- * the dependent would be prepared from the same inputs.
+ * Claims an authorized landing right before its write: the team runs, the lead controls the task,
+ * its result is accepted on current prerequisites and the human authorization matches the ready
+ * check. The claim uses the authorization and records the commit it lands.
+ */
+export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLandingCheck) {
+  const { target } = claim;
+  if (session.halted)
+    return new TeamleadError({ code: "forbidden", message: "Resume the team first." });
+  const task = resultTask(session, target.result);
+  if (isTeamleadError(task)) return task;
+  if (userControlled(task))
+    return new TeamleadError({ code: "forbidden", message: "Release worker control first." });
+  if (!accepted(task) || task.inputsChanged || !Equal.equals(task.acceptedResult, target.result))
+    return new TeamleadError({
+      code: "landing-blocked",
+      message: "Review and accept the current completed attempt first.",
+    });
+  if (
+    task.landingCheck?.status !== "ready" ||
+    !Equal.equals(task.landingCheck.target, target) ||
+    !Equal.equals(task.landingAuthorization, target)
+  )
+    return new TeamleadError({
+      code: "landing-blocked",
+      message: "A matching ready check and separate human authorization are required.",
+    });
+  return replace(
+    { ...session, revision: session.revision + 1 },
+    { ...task, landingCheck: claim, landingAuthorization: null },
+  );
+}
+
+/**
+ * Replaces a landing claim with what its write did, or an outcome just recorded with the same
+ * outcome in more detail. Anything else recorded in between stays.
+ */
+export function projectLandingOutcome(
+  session: TeamleadSession,
+  previous: TeamleadLandingCheck,
+  outcome: TeamleadLandingCheck,
+) {
+  const task = session.tasks.find((t) => t.taskId === previous.target.result.taskId);
+  if (!task || !Equal.equals(task.landingCheck, previous))
+    return new TeamleadError({
+      code: "invalid-transition",
+      message: "The landing claim is no longer recorded.",
+    });
+  return replace(
+    { ...session, revision: session.revision + 1 },
+    { ...task, landingCheck: outcome },
+  );
+}
+
+/** The tasks whose accepted results a task requires now, and theirs in turn. */
+export function requiredBy(plan: TeamleadStoredPlan, taskId: TeamleadTaskId) {
+  const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
+  const required = new Set<TeamleadTaskId>();
+  const queue = [...(specs.get(taskId)?.dependsOn ?? [])];
+  for (let id = queue.shift(); id; id = queue.shift()) {
+    if (required.has(id)) continue;
+    required.add(id);
+    queue.push(...(specs.get(id)?.dependsOn ?? []));
+  }
+  return [...required];
+}
+
+/**
+ * Whether an attempt was built on exactly the accepted results its task requires now, in order.
+ * An attempt without pinned results matches only a task without dependencies.
+ */
+export function inputsCurrent(
+  session: TeamleadSession,
+  spec: TeamleadTaskSpec,
+  attempt: TeamleadAttempt,
+) {
+  return Equal.equals(attempt.inputs?.results ?? [], dependencyInputs(session, spec));
+}
+
+/** A correction that starts again from current inputs keeps its findings and notes only. */
+export function restartOf(correction: TeamleadCorrection) {
+  return Struct.omit(correction, ["resultSha", "branch", "inputs"]);
+}
+
+/**
+ * Keeps derived input state true after every change. A result not built on exactly the
+ * accepted results its task requires now loses its approval, acceptance and landing permission,
+ * which in turn invalidates its own dependents. The reviewer's verdict stays as evidence. A
+ * conflict hold lasts only while the dependent would be prepared from the same inputs and base.
  */
 export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan) {
   const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
@@ -678,18 +789,49 @@ export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan)
     const tasks = before.tasks.map((task) => {
       const spec = specs.get(task.taskId);
       const inputs = spec && dependencyInputs(before, spec);
-      const pinned = task.currentAttempt?.inputs;
-      const stale = !!pinned && !Equal.equals(pinned.results, inputs);
+      const attempt = task.currentAttempt;
+      const stale = !!attempt && !!spec && !inputsCurrent(before, spec, attempt);
+      const gate = task.reviewGate;
+      const approved =
+        task.review?.verdict === "approved" ||
+        gate?.status === "waived" ||
+        (gate?.status === "settled" && gate.reviewer?.verdict?.verdict === "approved");
       let next = task;
       // Clearing an acceptance can make another task's inputs stale, so repeat until stable.
-      if (stale && (task.acceptedResult || task.landingCheck || task.landingAuthorization)) {
+      if (
+        stale &&
+        (approved ||
+          task.acceptedResult ||
+          (task.landingCheck && !pendingLanding(task)) ||
+          task.landingAuthorization)
+      ) {
         changed = true;
-        next = { ...next, acceptedResult: null, landingCheck: null, landingAuthorization: null };
+        next = {
+          ...next,
+          acceptedResult: null,
+          landingCheck: pendingLanding(task) ?? null,
+          landingAuthorization: null,
+          ...(task.review?.verdict === "approved" && { review: null }),
+          ...(gate &&
+            (gate.status === "settled" || gate.status === "waived") &&
+            approved && {
+              reviewGate: {
+                ...reviewAssignment(gate),
+                status: "blocked" as const,
+                reasonCode: "prerequisites" as const,
+              },
+            }),
+        };
       }
       if (stale !== !!task.inputsChanged)
         next = stale ? { ...next, inputsChanged: true } : Struct.omit(next, ["inputsChanged"]);
       const conflict = task.inputConflict;
-      if (conflict && (task.currentAttempt || !Equal.equals(conflict.inputs, inputs)))
+      if (
+        conflict &&
+        (task.currentAttempt ||
+          conflict.planBaseSha !== plan.baseSha ||
+          !Equal.equals(conflict.inputs, inputs))
+      )
         next = Struct.omit(next, ["inputConflict"]);
       return next;
     });
@@ -713,6 +855,7 @@ export function projectHold(
     task?.currentAttempt !== null ||
     session.halted ||
     session.startApproval?.planVersion !== plan.version ||
+    conflict.planBaseSha !== plan.baseSha ||
     !conflict.inputs.some((input) => input.taskId === conflict.inputTaskId) ||
     !Equal.equals(conflict.inputs, dependencyInputs(session, spec))
   )
@@ -725,7 +868,8 @@ export function projectHold(
 }
 
 // A dependent starts from the commit prepared from exactly its accepted dependencies. A correction
-// whose inputs changed since its rejected attempt starts there too, instead of at the rejected commit.
+// continues from its rejected commit only while that commit's prerequisite results are still the
+// required ones. Otherwise it starts like a fresh attempt, keeping its findings and notes.
 function reservedInputs(
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
@@ -733,17 +877,20 @@ function reservedInputs(
   task: TeamleadTask,
   attempt: TeamleadAttempt,
 ) {
+  const required = dependencyInputs(session, spec);
+  if (!required) return false;
   const pinned = attempt.inputs;
-  const sameCorrection = Equal.equals(task.correction, attempt.correction);
-  if (!spec.dependsOn.length) return !pinned && attempt.baseSha === plan.baseSha && sameCorrection;
+  const pending = task.correction;
+  const correction = attempt.correction?.resultSha
+    ? Equal.equals(pending, attempt.correction) && Equal.equals(pending?.inputs ?? [], required)
+    : Equal.equals(attempt.correction, pending && restartOf(pending));
+  if (!required.length) return !pinned && attempt.baseSha === plan.baseSha && correction;
   return (
     !!pinned &&
     !!attempt.baseSha &&
     pinned.planBaseSha === plan.baseSha &&
-    Equal.equals(pinned.results, dependencyInputs(session, spec)) &&
-    (sameCorrection ||
-      (!!task.correction?.resultSha &&
-        Equal.equals(Struct.omit(task.correction, ["resultSha", "branch"]), attempt.correction)))
+    Equal.equals(pinned.results, required) &&
+    correction
   );
 }
 

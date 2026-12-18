@@ -146,6 +146,10 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+// The first input is merged onto the starting commit alone.
+const conflictsWithBase = (conflict: TeamleadInputConflict) =>
+  conflict.inputs[0]?.taskId === conflict.inputTaskId;
+
 function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
   const gt = useGT();
   const { inputTaskId, reason, files } = conflict;
@@ -154,8 +158,12 @@ function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
     <div className="space-y-1">
       <p className="text-warning-foreground">
         {reason === "conflict"
-          ? gt`The accepted result of ${{ inputTaskId }} conflicts with the other prerequisites.`
-          : gt`The accepted result of ${{ inputTaskId }} shares no history with the plan base.`}
+          ? conflictsWithBase(conflict)
+            ? gt`Git cannot combine the accepted result of ${{ inputTaskId }} cleanly with the plan's starting commit.`
+            : gt`Git cannot combine the accepted result of ${{ inputTaskId }} cleanly with the starting commit and the prerequisites before it.`
+          : reason === "incomplete-history"
+            ? gt`The repository is a shallow clone, so the history of the accepted result of ${{ inputTaskId }} is incomplete.`
+            : gt`The accepted result of ${{ inputTaskId }} shares no history with the plan base.`}
       </p>
       {files.length > 0 && (
         <ul className="list-inside list-disc">
@@ -470,6 +478,9 @@ function Landing({ row }: { row: Task }) {
             blocked: gt`Blocked`,
             requested: gt`Ready for authorization`,
             authorized: gt`Authorized`,
+            landing: gt({ context: "landing status" })`Landing`,
+            submitted: gt({ context: "landing status" })`Merge submitted`,
+            landed: gt({ context: "landing status" })`Landed`,
           }[signoff]
         }
       </strong>
@@ -523,6 +534,7 @@ function ReviewReason({ gate }: { gate: TeamleadReviewGate }) {
   const reasons = {
     "result-changed": gt`The implementation changed. Confirm a new review.`,
     "unverified-result": gt`The implementation checkout is missing or not clean.`,
+    prerequisites: gt`The result is not built on the current accepted results of its prerequisites.`,
     provider:
       gate.independence === "same-model"
         ? gt`The approved plan does not allow the same model to review its own work.`
@@ -768,10 +780,12 @@ function Review({ row }: { row: Task }) {
               action={{ _tag: "review", review: { ...details, verdict: "changes-requested" } }}
               onSuccess={() => setSummary("")}
             >{gt`Request changes`}</Command>
-            <Command
-              action={{ _tag: "review", review: { ...details, verdict: "approved" } }}
-              onSuccess={() => setSummary("")}
-            >{gt`Approve review`}</Command>
+            {!row.task.inputsChanged && (
+              <Command
+                action={{ _tag: "review", review: { ...details, verdict: "approved" } }}
+                onSuccess={() => setSummary("")}
+              >{gt`Approve review`}</Command>
+            )}
             {review?.verdict === "approved" && !row.task.inputsChanged && (
               <Command
                 primary
@@ -971,7 +985,22 @@ function TeamTask({
           {task.inputConflict && (
             <>
               <InputConflict conflict={task.inputConflict} />
-              <p>{gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that merges the conflicting results and add it to this task's dependencies.`}</p>
+              {task.inputConflict.reason === "incomplete-history" ? (
+                <>
+                  <p>{gt`Fetch the full history of the repository, for example with ${{ command: "git fetch --unshallow" }}, then check again.`}</p>
+                  <Command
+                    action={{ _tag: "recheckInputs", taskId: task.taskId }}
+                  >{gt`Check again`}</Command>
+                </>
+              ) : task.inputConflict.reason === "conflict" ? (
+                <p>
+                  {conflictsWithBase(task.inputConflict)
+                    ? gt`The task starts when its prerequisites or the starting commit change. Approve a plan with a starting commit that the result of ${{ inputTaskId: task.inputConflict.inputTaskId }} applies to, or ask the lead to add a task with a reviewer that redoes that work from the current starting commit, and to make this task depend on it instead.`
+                    : gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to this task's dependencies.`}
+                </p>
+              ) : (
+                <p>{gt`The task starts when its prerequisites change.`}</p>
+              )}
             </>
           )}
           {task.inputsChanged && (
@@ -1019,7 +1048,9 @@ function TeamTask({
               {!spec?.cancelled && (
                 <>
                   <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
-                  {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
+                  {!active && row.settled && (
+                    <Review key={`review-${attempt.attemptId}`} row={row} />
+                  )}
                   {!accepted &&
                     task.reviewGate?.status !== "running" &&
                     !reviewActive(task.reviewGate) &&
@@ -1036,7 +1067,7 @@ function TeamTask({
                       >{gt`Cancel attempt`}</Command>
                     ) : (
                       <Retry
-                        key={attempt.attemptId}
+                        key={`retry-${attempt.attemptId}`}
                         attempt={attempt}
                         rejected={review?.verdict === "changes-requested"}
                         disabled={
@@ -1195,15 +1226,27 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
         <InputConflict conflict={change.conflict} />
       </>
     );
+  if (change._tag === "inputsChanged")
+    return (
+      <strong>
+        {change.taskIds.join(", ")} · {gt({ context: "task status" })`Prerequisites changed`}
+      </strong>
+    );
   if (change._tag === "landingCheck")
     return (
       <>
         <strong>
-          {
-            { ready: gt`Ready for authorization`, blocked: gt`Blocked`, stale: gt`Target changed` }[
-              change.check.status
-            ]
-          }
+          {change.check.landing
+            ? {
+                claimed: gt({ context: "landing status" })`Landing`,
+                submitted: gt({ context: "landing status" })`Merge submitted`,
+                landed: gt({ context: "landing status" })`Landed`,
+              }[change.check.landing.state]
+            : {
+                ready: gt`Ready for authorization`,
+                blocked: gt`Blocked`,
+                stale: gt`Target changed`,
+              }[change.check.status]}
         </strong>
         <Target target={change.check.target} />
         {change.check.reason}
@@ -1230,6 +1273,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
     checkLanding: gt`Check target`,
     authorizeLanding: gt`Authorize target`,
     revokeLanding: gt`Revoke authorization`,
+    recheckInputs: gt`Check again`,
     releaseQuestion: gt`Release to lead`,
     reserveQuestion: gt`Reserve for me`,
   }[action._tag];

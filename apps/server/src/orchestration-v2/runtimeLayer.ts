@@ -185,6 +185,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
       McpAppModelContext.layer,
       layerContextHandoffServiceProvided,
       layerEventSink,
+      GitVcsDriver.layer,
       IdAllocator.layer,
       ProjectStore.layer,
       layerProviderSessionManagerProvided,

@@ -85,6 +85,14 @@ export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGi
   defaultValue: () => false,
 });
 
+/**
+ * Set while Git output is TeamLead's evidence about a commit: Git reads objects as stored, without
+ * replacement refs, and runs no fsmonitor. The repository's filters, hooks and attributes still apply.
+ */
+export const ObjectsAsStored = Context.Reference<boolean>("t3/vcs/ObjectsAsStored", {
+  defaultValue: () => false,
+});
+
 /** Shown to users when a Git command fails because another process holds the index lock. */
 export const GIT_INDEX_LOCKED_DETAIL =
   "Git's index is locked. Wait for other Git operations to finish, then try again.";

@@ -10527,10 +10527,20 @@
   "a520d2aeb4737f3f": "Lead TeamLead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
   "7bde58ccb12946d1": "Lead TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Le résultat accepté de ",
+  "7e4b7f5f69052b00": [
+    "Git ne peut pas combiner proprement le résultat accepté de ",
     ["inputTaskId"],
-    " est en conflit avec les autres prérequis."
+    " avec le commit de base du plan."
+  ],
+  "8cd1982104d1a955": [
+    "Git ne peut pas combiner proprement le résultat accepté de ",
+    ["inputTaskId"],
+    " avec le commit de base et les prérequis qui le précèdent."
+  ],
+  "6b350564d0907b43": [
+    "Le dépôt est un clone superficiel : l'historique du résultat accepté de ",
+    ["inputTaskId"],
+    " est donc incomplet."
   ],
   "f06c825571ae597c": [
     "Le résultat accepté de ",
@@ -11043,6 +11053,13 @@
   "3c7763243445b28d": "Arrêter le serveur",
   "98221e86b713e652": "Vérification…",
   "82bae19370780d87": "Vérifier à nouveau",
+  "a84e6ff8315c2153": [
+    "La tâche démarre quand ses prérequis ou le commit de base changent. Approuvez un plan dont le commit de base accepte le résultat de ",
+    ["inputTaskId"],
+    ", ou demandez au responsable d'ajouter une tâche avec un relecteur qui refait ce travail à partir du commit de base actuel, puis de faire dépendre cette tâche de celle-ci à la place."
+  ],
+  "21d81398336c8cd8": "La tâche démarre quand ses prérequis changent. Demandez au responsable d'ajouter une tâche avec un relecteur qui dépend de l'une des tâches en conflit et fusionne le résultat de l'autre, puis d'ajouter cette tâche aux dépendances de cette tâche.",
+  "2247085486ab3a01": "La tâche démarre quand ses prérequis changent.",
   "16a8dea865f34121": "Projet de destination",
   "0ee67c40e79362f8": "Dossier de travail introuvable",
   "32cfc1bf9dd250a7": "Changer le dossier du projet",
@@ -14694,7 +14711,11 @@
   "76182af1ca82e194": "Approuvée",
   "b2278352631abb42": "Modifications demandées",
   "83dbb679081fe73d": "En attente du responsable",
-  "e192af6f29d5c85c": "La tâche démarre quand ses prérequis changent. Demandez au responsable d'ajouter une tâche avec un relecteur qui fusionne les résultats en conflit, puis de l'ajouter aux dépendances de cette tâche.",
+  "c759d6fecc42d78f": [
+    "Récupérez l'historique complet du dépôt, par exemple avec ",
+    ["command"],
+    ", puis vérifiez à nouveau."
+  ],
   "5480e665c4158035": "Les résultats de ses prérequis ont changé après le début de cette tentative. Réessayez-la pour partir des résultats actuels.",
   "a25e7c6111a27da9": ["Échecs : ", ["count"], " sur ", ["limit"]],
   "0f9576e6fe330b00": ["Refus : ", ["count"], " sur ", ["limit"]],
@@ -19058,6 +19079,9 @@
   "e2409a74e480d0c1": "Bloqué",
   "77b78b43a10e62cd": "Prêt pour autorisation",
   "58d7fc72258b9450": "Autorisé",
+  "8893d950f8b6058b": "Intégration en cours",
+  "02276755d7c21fe6": "Fusion soumise",
+  "643ecec974827744": "Intégré",
   "9476db5469d9ddd1": "Une seule tentative est autorisée, même en cas d’échec. Aucune opération Git n’est exécutée ici.",
   "75d168df24cdd1d6": "L’autorisation ne lance pas l’opération Git.",
   "0e7b8376e5541450": "Autoriser une fois",
@@ -19065,6 +19089,7 @@
   "9c7925256c2a1faf": "Révoquer l’autorisation",
   "dce5da85ae6bf08a": "L’implémentation a changé. Confirmez un nouvel examen.",
   "7af993be4f5334cf": "La copie de travail de l’implémentation est absente ou contient des modifications locales.",
+  "25da78d32419d8db": "Le résultat ne repose pas sur les résultats acceptés actuels de ses prérequis.",
   "346a76588a978632": "Le plan approuvé ne permet pas au même modèle de relire son propre travail.",
   "5e07e83975b04ba1": "Le plan approuvé exige une relecture par un modèle d’un autre fournisseur.",
   "00cf5b0cbc39b81f": "Le fournisseur ou le modèle requis pour l’examen est indisponible.",

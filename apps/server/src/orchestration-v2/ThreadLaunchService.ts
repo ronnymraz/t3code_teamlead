@@ -1,3 +1,4 @@
+import { checkoutMismatch, startMismatchMessage } from "./TeamleadCheckout.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -161,6 +162,7 @@ type PreparationInput = Pick<
 > & {
   readonly reusedWorktree?: { readonly baseRef: string };
   readonly expectedBaseSha?: string;
+  readonly canRelease?: Effect.Effect<boolean>;
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -169,6 +171,8 @@ export interface ThreadLaunchPreparationInput {
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
+  /** Read after the workspace is ready; the run fails instead of starting unless it is true. */
+  readonly canRelease?: Effect.Effect<boolean>;
 }
 
 export interface ThreadLaunchResult {
@@ -1110,20 +1114,30 @@ const make = Effect.gen(function* () {
           : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
-      const verifyBase = Effect.gen(function* () {
-        if (input.expectedBaseSha === undefined) return;
+      // A new or reused TeamLead checkout must hold its pinned commit on its branch before setup
+      // runs in it. Turn start checks it again right before the provider gets it.
+      if (input.expectedBaseSha !== undefined) {
         const fail = mapError(input, "provision-worktree", threadId);
         if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
-        const { commitSha } = yield* gitDriver
-          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
-          .pipe(Effect.mapError(fail));
-        if (commitSha.toLowerCase() !== input.expectedBaseSha.toLowerCase()) {
-          return yield* fail(
-            `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
+        if (branch === null) return yield* fail("The checkout has no branch recorded.");
+        const expected = input.expectedBaseSha.toLowerCase();
+        const checkout = worktreePath;
+        // A checkout that fails the check may hold someone's work: it stays where it is.
+        const kept = (reason: string) => {
+          createdWorktreePath = null;
+          createdBranch = null;
+          return fail(
+            `${reason} TeamLead left the checkout at ${checkout} as it is. Inspect it, then remove it when you no longer need it.`,
           );
-        }
-      });
-      yield* verifyBase;
+        };
+        const mismatch = yield* checkoutMismatch(gitDriver, checkout, {
+          sha: expected,
+          branch,
+          untracked: "allowed",
+        }).pipe(Effect.mapError((error) => kept(`Could not read the checkout: ${error.message}`)));
+        if (mismatch !== undefined)
+          return yield* kept(startMismatchMessage(mismatch, expected, branch));
+      }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.
       if (reused === undefined) {
@@ -1365,7 +1379,12 @@ const make = Effect.gen(function* () {
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
-      yield* verifyBase;
+      if (input.canRelease && !(yield* input.canRelease))
+        return yield* mapError(
+          input,
+          "release-run",
+          threadId,
+        )("The worker's prerequisites changed or could not be verified before it started.");
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
@@ -1591,7 +1610,10 @@ const make = Effect.gen(function* () {
       ? yield* setupTracker.holdWorkspace(threadId)
       : Effect.void;
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
+      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace).pipe(
+        // A TeamLead worker's checkout is evidence of its pinned commit.
+        Effect.provideService(GitVcsDriver.ObjectsAsStored, input.expectedBaseSha !== undefined),
+      );
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -2162,6 +2184,7 @@ const make = Effect.gen(function* () {
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
+        ...(input.canRelease && { canRelease: input.canRelease }),
         ...(message === undefined
           ? {}
           : {
