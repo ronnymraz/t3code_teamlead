@@ -5078,7 +5078,7 @@ it.live("does not start a recovered reviewer while a prerequisite's worker is mi
 });
 
 it.live(
-  "keeps a reviewer attached to a rejected result when its correction restarts from new prerequisites",
+  "keeps a reviewer attached to a rejected result, and its findings, across corrections that restart from new prerequisites or fail",
   () =>
     Effect.gen(function* () {
       const execution = yield* TeamleadExecution;
@@ -5112,6 +5112,34 @@ it.live(
       assert.isUndefined(retried.currentAttempt?.correction?.resultSha);
       assert.equal(retried.currentAttempt?.correction?.findings, "Must fix.");
       assert.deepInclude(retried.reviewGate, { status: "pending", policy: team.review });
+      // The correction launches and its run fails. A human retry keeps the reviewer and findings.
+      const correction = retried.currentAttempt!;
+      const child = yield* team.preparedChild(correction.child!.threadId);
+      const run = child.runs[0]!;
+      yield* (yield* EventSinkV2).write({
+        events: [
+          {
+            type: "run.updated",
+            threadId: child.thread.id,
+            runId: run.id,
+            id: EventId.make("b-correction-failed"),
+            occurredAt: run.requestedAt,
+            payload: { ...run, status: "failed", completedAt: run.requestedAt },
+          },
+        ],
+      });
+      yield* execution.recover;
+      assert.equal((yield* team.task("b")).currentAttempt?.status, "failed");
+      const { planVersion, taskId, attemptId } = correction;
+      yield* team.command(
+        execution,
+        { _tag: "retry", attempt: { planVersion, taskId, attemptId } },
+        human,
+      );
+      const again = yield* team.task("b");
+      assert.equal(again.currentAttempt?.correction?.findings, "Must fix.");
+      assert.deepInclude(again.reviewGate, { status: "pending", policy: team.review });
+      assert.include(yield* team.prompt(again.currentAttempt!.child!.threadId), "Must fix.");
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 

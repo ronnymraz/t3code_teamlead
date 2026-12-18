@@ -576,11 +576,13 @@ export function projectCommand(
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
         const notes = action.notes ? { notes: action.notes } : {};
         const prior = failed(attempt) ? attempt.correction : undefined;
+        // A failed correction is retried with its findings and notes, and with its rejected
+        // commit while it still continues from it.
         const recorded: TeamleadCorrection =
           prior && !launchConfirmed(attempt)
             ? { ...prior, ...notes }
             : {
-                ...(prior?.resultSha && prior),
+                ...(prior && Struct.omit(prior, ["from", "by"])),
                 from: action.attempt,
                 by,
                 ...notes,
@@ -600,12 +602,10 @@ export function projectCommand(
             ? {
                 reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
               }
-            : task.reviewGate &&
-                recorded.resultSha &&
-                !plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer
+            : task.reviewGate && !plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer
               ? {
-                  // A reviewer attached to the rejected result is absent from the task spec. It
-                  // stays assigned whether or not the correction continues from that result.
+                  // A reviewer attached to a rejected result is absent from the task spec. It stays
+                  // assigned to every later correction until it is revoked.
                   reviewGate: { policy: task.reviewGate.policy, status: "pending" },
                 }
               : {}),
