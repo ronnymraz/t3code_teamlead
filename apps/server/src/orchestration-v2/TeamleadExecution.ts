@@ -26,6 +26,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -45,8 +46,7 @@ import {
   userControlled,
 } from "./TeamleadProjection.ts";
 import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
-import { supersedesRestartSource } from "./RestartBackgroundNote.ts";
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { cancelledBeforeStart, supersedesRestartSource } from "./RestartBackgroundNote.ts";
 
 type Operation<A> = Effect.Effect<A, TeamleadError>;
 
@@ -133,24 +133,37 @@ export function teamleadControlTarget(
 }
 
 /**
- * A continuation of a cut turn, or a reserved child's unsent assignment, left queued by a
- * restart or a hold. The queue decides it first once released: it runs, or newer work retires it.
+ * The continuation of a cut turn, or a send a hold put back before the provider accepted it,
+ * queued on a TeamLead thread. Once released, the queue decides it before the work queued with it.
  */
-export const isTeamleadRestartWork = (thread: OrchestrationV2AppThread, run: OrchestrationV2Run) =>
+export const isTeamleadRestartWork = (
+  thread: Pick<OrchestrationV2AppThread, "id" | "lineage" | "forkedFrom" | "teamleadRole">,
+  run: OrchestrationV2Run,
+) =>
   run.status === "queued" &&
   teamleadControlTarget(thread) !== undefined &&
-  (run.restartContinuationOfRunId !== undefined ||
-    (isReservedChild(thread.id) && run.ordinal === 1));
+  (run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined);
 
-/** Work that ran after the cut supersedes its continuation; any work at all supersedes the assignment. */
+/** Work that ran after the cut supersedes it. */
 export function restartWorkSuperseded(
   runs: ReadonlyArray<OrchestrationV2Run>,
   work: OrchestrationV2Run,
 ): boolean {
-  if (work.restartContinuationOfRunId === undefined)
-    return latestExecutedRun(runs.filter((run) => run.id !== work.id)) !== null;
-  const source = runs.find((run) => run.id === work.restartContinuationOfRunId);
-  return source === undefined || supersedesRestartSource(runs, source);
+  if (work.restartContinuationOfRunId !== undefined) {
+    const source = runs.find((run) => run.id === work.restartContinuationOfRunId);
+    return source === undefined || supersedesRestartSource(runs, source);
+  }
+  const cutAt = work.heldBackAt;
+  return (
+    cutAt !== undefined &&
+    runs.some(
+      (run) =>
+        run.id !== work.id &&
+        run.status !== "queued" &&
+        !cancelledBeforeStart(run) &&
+        (run.completedAt === null || DateTime.isGreaterThan(run.completedAt, cutAt)),
+    )
+  );
 }
 
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(

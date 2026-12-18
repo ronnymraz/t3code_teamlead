@@ -3502,8 +3502,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
+      const { heldBackAt: _heldBackAt, ...unheld } = queuedRun;
       const startingRun: OrchestrationV2Run = {
-        ...queuedRun,
+        ...unheld,
         providerThreadId: queuedProviderThread.id,
         ordinal,
         status: "starting",

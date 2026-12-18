@@ -1134,6 +1134,7 @@ export const layer: Layer.Layer<
                   target.workerId,
                 );
                 if (!control.holds(message.id, message)) return yield* effect;
+                const now = yield* DateTime.now;
                 yield* eventSink.writeIfRunCurrent({
                   threadId,
                   runId,
@@ -1147,8 +1148,8 @@ export const layer: Layer.Layer<
                       runId,
                       nodeId: rootNode.id,
                       providerInstanceId: run.providerInstanceId,
-                      occurredAt: yield* DateTime.now,
-                      payload: { ...run, status: "queued", queuePosition: 1 },
+                      occurredAt: now,
+                      payload: { ...run, status: "queued", queuePosition: 1, heldBackAt: now },
                     },
                   ],
                 });
