@@ -104,6 +104,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { makeProviderSession } from "../../testkit/PersistenceFixtures.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import { checkoutMismatch } from "../orchestration-v2/TeamleadCheckout.ts";
 
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const decodeDelegateTask = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
@@ -4185,43 +4186,25 @@ it.live(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-// t41.5, t66.7: the checks of a new checkout and of a prerequisite run no fsmonitor.
+// t41.5, t66.7: neither the evidence read nor the checkout check runs the worker's fsmonitor, also
+// outside a launch, where the check runs right before a prompt is sent.
 it.live(
-  "does not run the worker's repository commands while checking a new checkout or verifying a prerequisite",
-  () => {
-    const armed: { configure?: ((path: string) => Effect.Effect<void>) | undefined } = {};
-    const { layer } = teamleadLayer(true, false, {
-      afterCreateWorktree: (path) =>
-        Effect.suspend(() => {
-          const configure = armed.configure;
-          armed.configure = undefined;
-          return configure?.(path) ?? Effect.void;
-        }),
-    });
-    return Effect.gen(function* () {
+  "does not run the worker's repository commands while verifying a prerequisite or checking a checkout",
+  () =>
+    Effect.gen(function* () {
       const execution = yield* TeamleadExecution;
+      const git = yield* GitVcsDriver.GitVcsDriver;
       const fs = yield* FileSystem.FileSystem;
       const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
       const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
       const marker = `${team.workspaceRoot}.fsmonitor-ran`;
       const hook = `${team.workspaceRoot}.fsmonitor`;
       yield* fs.writeFileString(hook, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
       yield* fs.chmod(hook, 0o755);
-      yield* team.start(execution);
-      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
-      // Only b's new checkout has the monitor, from its own worktree configuration, before
-      // TeamLead checks it.
-      yield* team.git(team.workspaceRoot, "config", "extensions.worktreeConfig", "true");
-      armed.configure = (path) =>
-        team
-          .git(path, "config", "--worktree", "core.fsmonitor", hook)
-          .pipe(Effect.asVoid, Effect.orDie);
-      yield* team.accept(execution, a);
-      const bCwd = yield* team.worktree("b");
-      assert.isUndefined(armed.configure, "b's checkout was not created");
-      assert.isFalse(yield* fs.exists(marker), "checking b's new checkout ran fsmonitor");
-      yield* team.git(bCwd, "config", "--worktree", "--unset", "core.fsmonitor");
-      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
       yield* team.git(team.workspaceRoot, "config", "core.fsmonitor", hook);
       yield* team.command(
         execution,
@@ -4229,9 +4212,17 @@ it.live(
         human,
       );
       yield* team.command(execution, { _tag: "accept", result: b });
+      const aCwd = yield* team.worktree("a");
+      const mismatch = yield* checkoutMismatch(git, aCwd, {
+        sha: a.resultSha,
+        untracked: "allowed",
+      });
+      assert.isUndefined(mismatch);
       assert.isFalse(yield* fs.exists(marker));
-    }).pipe(Effect.provide(layer), Effect.scoped);
-  },
+      // An ordinary read of the same checkout runs the monitor.
+      yield* team.git(aCwd, "ls-files", "-v");
+      assert.isTrue(yield* fs.exists(marker));
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 // Commits in a's worker once, when the armed boundary is reached.
