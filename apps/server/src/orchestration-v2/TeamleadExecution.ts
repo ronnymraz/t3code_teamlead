@@ -1142,22 +1142,29 @@ const make = Effect.gen(function* () {
       if (
         action._tag === "propose" ||
         action._tag === "approveAndStart" ||
-        action._tag === "revise"
+        action._tag === "revise" ||
+        action._tag === "retry"
       ) {
         const prior = session?.startApproval
-          ? action._tag === "revise"
+          ? action._tag === "revise" || action._tag === "retry"
             ? target
             : yield* store.getPlan(session)
           : undefined;
         yield* workers.validate(
           scope,
           plan,
-          "admit",
+          action._tag === "retry" ? undefined : "admit",
           prior && session
             ? {
                 plan: prior,
                 started: new Set(
-                  session.tasks.filter((t) => t.currentAttempt).map((t) => t.taskId),
+                  session.tasks
+                    .filter(
+                      (t) =>
+                        t.currentAttempt &&
+                        (action._tag !== "retry" || t.taskId !== action.attempt.taskId),
+                    )
+                    .map((t) => t.taskId),
                 ),
               }
             : undefined,
@@ -1206,6 +1213,7 @@ const make = Effect.gen(function* () {
           if (
             (action._tag === "propose" ||
               action._tag === "approveAndStart" ||
+              action._tag === "revise" ||
               action._tag === "retry" ||
               action._tag === "attachReviewer") &&
             (yield* workers.leadStopped(scope))

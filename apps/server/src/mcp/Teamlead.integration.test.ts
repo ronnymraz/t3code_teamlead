@@ -5481,7 +5481,7 @@ it.live.each([
             policy: {
               providerInstanceId: reviewer.instanceId,
               model: reviewer.model,
-              autoAccept: false,
+              autoAccept: limits.autoAccept,
             },
           });
           const gate = (yield* store.getSession(owner))!.tasks[0]!.reviewGate;
@@ -5522,7 +5522,7 @@ it.live.each([
               policy: {
                 providerInstanceId: reviewer.instanceId,
                 model: reviewer.model,
-                autoAccept: false,
+                autoAccept: limits.autoAccept,
               },
               attempt: worker,
             },
