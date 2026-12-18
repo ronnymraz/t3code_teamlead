@@ -53,6 +53,7 @@ import {
   ScheduledTaskId,
   TurnItemId,
   RuntimeRequestId,
+  type TeamleadActor,
   type TeamleadAttempt,
   type TeamleadUpdate,
   type TeamleadCommand,
@@ -2930,6 +2931,250 @@ const restartRows = [
   },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
+const instanceId = ProviderInstanceId.make("codex");
+const driver = ProviderDriverKind.make("codex");
+const model = "test-model";
+const reviewer = {
+  instanceId: ProviderInstanceId.make("claudeAgent"),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  model: "claude-opus-5-5",
+};
+const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
+const alternate = {
+  instanceId: ProviderInstanceId.make("other"),
+  driver: ProviderDriverKind.make("other"),
+  model,
+};
+const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
+
+const teamleadLayer = (continueThreadsAfterServerUpdate = true, capture = false) => {
+  const capturedTurns = Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]);
+  const providerHooks: CapturingHooks = {};
+  // Holds a worker's turn start at its final TeamLead gate: a start reads its control once per
+  // gate pass, so the second read after arming is the final gate's.
+  const gateReads: {
+    hold?:
+      | {
+          readonly workerId: NodeId;
+          readonly held: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+          passes: number;
+        }
+      | undefined;
+  } = {};
+  // Holds a turn start inside the session manager at its per-turn feedback settings read, the
+  // last step of its preparation before the adapter call (t71's pause point). Run execution reads
+  // the streaming mode first, so the second read of a start after arming is the feedback one.
+  const feedbackReads: {
+    hold?:
+      | {
+          readonly held: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+          passes: number;
+        }
+      | undefined;
+  } = {};
+  // Holds a lead's live answer call after its answer was staged: its admission reads the staged
+  // answers once, so the second read after arming is the delivery's.
+  const answerReads: {
+    hold?:
+      | {
+          readonly held: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+          passes: number;
+        }
+      | undefined;
+  } = {};
+  // Holds a lead's live answer delivery at its first read after it took its staged answer.
+  const leadDeliveries: {
+    hold?:
+      | { readonly held: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+      | undefined;
+  } = {};
+  // Holds a steer into the lead right after its TeamLead control read, so the steer is decided
+  // and a hold that commits now finds it on its way to the handoff. The steer reads the lead's
+  // control inside its delivery; other reads of the lead's control run outside one.
+  const steerDecisions: {
+    hold?:
+      | {
+          readonly leadId: ThreadId;
+          readonly held: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        }
+      | undefined;
+  } = {};
+  let branchNumber = 0;
+  const layer = Layer.mergeAll(
+    OrchestratorMcpService.layer,
+    OrchestratorMcpService.layerTeamlead,
+    Store.layer,
+    Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    ),
+  ).pipe(
+    Layer.provideMerge(
+      Layer.fresh(ThreadLaunch.layer).pipe(
+        Layer.updateService(TextGeneration.TextGeneration, (service) => ({
+          ...service,
+          generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
+        })),
+        // A new worktree can swap in a refreshed index about a second later under index.lock,
+        // failing a fixture's commit. At test-clock time zero the driver cannot time that second,
+        // so it schedules no swap.
+        Layer.updateService(GitWorkflow.GitWorkflowService, (git) => ({
+          ...git,
+          createWorktree: (input, options) =>
+            git.createWorktree(input, options).pipe(Effect.provide(TestClock.layer())),
+        })),
+      ),
+    ),
+    Layer.provideMerge(
+      McpToolkitSupport.makeMcpTestBaseLayer({
+        name: "teamlead-delegation",
+        settings: {
+          continueThreadsAfterServerUpdate,
+          providerInstances: {
+            [same.instanceId]: { driver, enabled: true },
+            [alias.instanceId]: { driver: alias.driver, enabled: true },
+            [alternate.instanceId]: { driver: alternate.driver, enabled: true },
+          },
+        },
+        wrapServerSettings: (settings) => ({
+          ...settings,
+          getSettings: Effect.suspend(() => {
+            const hold = feedbackReads.hold;
+            if (hold === undefined) return settings.getSettings;
+            return Effect.currentSpan.pipe(
+              Effect.option,
+              Effect.flatMap((span) => {
+                if (
+                  Option.isNone(span) ||
+                  (span.value.name !== "RunExecutionService.startRootRun" &&
+                    span.value.name !== "ProviderTurnStartService.startWithHandoffs") ||
+                  ++hold.passes < 2
+                )
+                  return settings.getSettings;
+                feedbackReads.hold = undefined;
+                return Deferred.succeed(hold.held, undefined).pipe(
+                  Effect.andThen(Deferred.await(hold.release)),
+                  Effect.andThen(settings.getSettings),
+                );
+              }),
+            );
+          }),
+        }),
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getAnswers: (where) => {
+            const hold = answerReads.hold;
+            if (hold === undefined || ++hold.passes < 2) return store.getAnswers(where);
+            answerReads.hold = undefined;
+            return Deferred.succeed(hold.held, undefined).pipe(
+              Effect.andThen(Deferred.await(hold.release)),
+              Effect.andThen(store.getAnswers(where)),
+            );
+          },
+          getRuntimeResponseContext: (threadId, requestId) => {
+            const hold = leadDeliveries.hold;
+            if (hold === undefined) return store.getRuntimeResponseContext(threadId, requestId);
+            return Effect.currentSpan.pipe(
+              Effect.option,
+              Effect.flatMap((span) => {
+                if (Option.isNone(span) || span.value.name !== "Orchestrator.deliverLeadAnswer")
+                  return store.getRuntimeResponseContext(threadId, requestId);
+                leadDeliveries.hold = undefined;
+                return Deferred.succeed(hold.held, undefined).pipe(
+                  Effect.andThen(Deferred.await(hold.release)),
+                  Effect.andThen(store.getRuntimeResponseContext(threadId, requestId)),
+                );
+              }),
+            );
+          },
+          getTeamleadControl: (leadId, workerId) => {
+            const decision = steerDecisions.hold;
+            if (decision !== undefined && workerId === undefined && leadId === decision.leadId)
+              return Effect.currentSpan.pipe(
+                Effect.option,
+                Effect.flatMap((span) => {
+                  const read = store.getTeamleadControl(leadId, workerId);
+                  if (
+                    Option.isNone(span) ||
+                    span.value.name !== "ThreadCommandExecutor.deliver" ||
+                    steerDecisions.hold !== decision
+                  )
+                    return read;
+                  steerDecisions.hold = undefined;
+                  return read.pipe(
+                    Effect.tap(() =>
+                      Deferred.succeed(decision.held, undefined).pipe(
+                        Effect.andThen(Deferred.await(decision.release)),
+                      ),
+                    ),
+                  );
+                }),
+              );
+            const hold = gateReads.hold;
+            if (hold === undefined || workerId !== hold.workerId || ++hold.passes < 2)
+              return store.getTeamleadControl(leadId, workerId);
+            gateReads.hold = undefined;
+            return Deferred.succeed(hold.held, undefined).pipe(
+              Effect.andThen(Deferred.await(hold.release)),
+              Effect.andThen(store.getTeamleadControl(leadId, workerId)),
+            );
+          },
+        }),
+        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
+          [{ instanceId, driver }, reviewer, { ...alias, driver }, alternate, same].map(
+            ({ instanceId: id, driver }) =>
+              capture && id === instanceId
+                ? makeCapturingCodexAdapter(capturedTurns, {
+                    response: "ok",
+                    modelSelection: { instanceId, model },
+                    holdTurn: Effect.never,
+                    hooks: providerHooks,
+                  })
+                : {
+                    instanceId: id,
+                    driver,
+                    getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+                    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+                    openSession: () => Effect.die("Provider execution is disabled in this test."),
+                  },
+          ),
+        ),
+        providerRegistry: ProviderRegistryMock.layer(
+          [{ instanceId, driver, model }, reviewer, alias, alternate, same].map(
+            ({ instanceId, driver, model }) => ({
+              instanceId,
+              driver,
+              enabled: true,
+              installed: true,
+              version: "test",
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: "2026-06-17T00:00:00.000Z",
+              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+              slashCommands: [],
+              skills: [],
+            }),
+          ),
+        ),
+      }),
+    ),
+  );
+  return {
+    layer,
+    branchCount: () => branchNumber,
+    capturedTurns,
+    providerHooks,
+    gateReads,
+    feedbackReads,
+    answerReads,
+    leadDeliveries,
+    steerDecisions,
+  };
+};
+
 it.live.each([
   "implementation",
   "review",
@@ -2939,6 +3184,9 @@ it.live.each([
   "review moved HEAD",
   "review large diff",
   "review admission",
+  "review same-provider",
+  "review same-model",
+  "review execution drift",
   "review restart",
   "review resend crash",
   "review control",
@@ -2950,231 +3198,35 @@ it.live.each([
   (scenario) => {
     const restart: RestartRow | undefined = restartRows.find((row) => row.name === scenario);
     const gated = scenario === "cross-provider" || scenario.startsWith("review ");
-    const instanceId = ProviderInstanceId.make("codex");
-    const driver = ProviderDriverKind.make("codex");
-    const model = "test-model";
-    const reviewer = {
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      driver: ProviderDriverKind.make("claudeAgent"),
-      model: "claude-opus-5-5",
-    };
-    const alias = { ...reviewer, instanceId: ProviderInstanceId.make("misconfigured") };
-    const unsupported = {
-      instanceId: ProviderInstanceId.make("other"),
-      driver: ProviderDriverKind.make("other"),
-      model,
-    };
-    const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
+    const selected =
+      scenario === "review same-model"
+        ? { instanceId, driver, model }
+        : scenario === "review same-provider" || scenario === "review execution drift"
+          ? same
+          : reviewer;
+    const minimum =
+      selected === reviewer ? "cross-provider" : selected === same ? "same-provider" : "same-model";
+    const limits = {
+      workers: [{ providerInstanceId: instanceId, model }],
+      reviewers: [{ providerInstanceId: selected.instanceId, model: selected.model }],
+      maxTasks: 3,
+      correctionCycles: 1,
+      requireReview: false,
+      autoAccept: true,
+      reviewIndependence: minimum,
+    } as const;
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
-    const capturedTurns = Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]);
-    const providerHooks: CapturingHooks = {};
-    // Holds a worker's turn start at its final TeamLead gate: a start reads its control once per
-    // gate pass, so the second read after arming is the final gate's.
-    const gateReads: {
-      hold?:
-        | {
-            readonly workerId: NodeId;
-            readonly held: Deferred.Deferred<void>;
-            readonly release: Deferred.Deferred<void>;
-            passes: number;
-          }
-        | undefined;
-    } = {};
-    // Holds a turn start inside the session manager at its per-turn feedback settings read, the
-    // last step of its preparation before the adapter call (t71's pause point). Run execution reads
-    // the streaming mode first, so the second read of a start after arming is the feedback one.
-    const feedbackReads: {
-      hold?:
-        | {
-            readonly held: Deferred.Deferred<void>;
-            readonly release: Deferred.Deferred<void>;
-            passes: number;
-          }
-        | undefined;
-    } = {};
-    // Holds a lead's live answer call after its answer was staged: its admission reads the staged
-    // answers once, so the second read after arming is the delivery's.
-    const answerReads: {
-      hold?:
-        | {
-            readonly held: Deferred.Deferred<void>;
-            readonly release: Deferred.Deferred<void>;
-            passes: number;
-          }
-        | undefined;
-    } = {};
-    // Holds a lead's live answer delivery at its first read after it took its staged answer.
-    const leadDeliveries: {
-      hold?:
-        | { readonly held: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
-        | undefined;
-    } = {};
-    // Holds a steer into the lead right after its TeamLead control read, so the steer is decided
-    // and a hold that commits now finds it on its way to the handoff. The steer reads the lead's
-    // control inside its delivery; other reads of the lead's control run outside one.
-    const steerDecisions: {
-      hold?:
-        | {
-            readonly leadId: ThreadId;
-            readonly held: Deferred.Deferred<void>;
-            readonly release: Deferred.Deferred<void>;
-          }
-        | undefined;
-    } = {};
-    let branchNumber = 0;
-    const layer = Layer.mergeAll(
-      OrchestratorMcpService.layer,
-      OrchestratorMcpService.layerTeamlead,
-      Store.layer,
-      Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
-        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-      ),
-    ).pipe(
-      Layer.provideMerge(
-        Layer.fresh(ThreadLaunch.layer).pipe(
-          Layer.updateService(TextGeneration.TextGeneration, (service) => ({
-            ...service,
-            generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
-          })),
-          // A new worktree can swap in a refreshed index about a second later under index.lock,
-          // failing a fixture's commit. At test-clock time zero the driver cannot time that second,
-          // so it schedules no swap.
-          Layer.updateService(GitWorkflow.GitWorkflowService, (git) => ({
-            ...git,
-            createWorktree: (input, options) =>
-              git.createWorktree(input, options).pipe(Effect.provide(TestClock.layer())),
-          })),
-        ),
-      ),
-      Layer.provideMerge(
-        McpToolkitSupport.makeMcpTestBaseLayer({
-          name: "teamlead-delegation",
-          settings: {
-            continueThreadsAfterServerUpdate: restart?.continueAfterRestart !== false,
-          },
-          wrapServerSettings: (settings) => ({
-            ...settings,
-            getSettings: Effect.suspend(() => {
-              const hold = feedbackReads.hold;
-              if (hold === undefined) return settings.getSettings;
-              return Effect.currentSpan.pipe(
-                Effect.option,
-                Effect.flatMap((span) => {
-                  if (
-                    Option.isNone(span) ||
-                    (span.value.name !== "RunExecutionService.startRootRun" &&
-                      span.value.name !== "ProviderTurnStartService.startWithHandoffs") ||
-                    ++hold.passes < 2
-                  )
-                    return settings.getSettings;
-                  feedbackReads.hold = undefined;
-                  return Deferred.succeed(hold.held, undefined).pipe(
-                    Effect.andThen(Deferred.await(hold.release)),
-                    Effect.andThen(settings.getSettings),
-                  );
-                }),
-              );
-            }),
-          }),
-          wrapProjectionStore: (store) => ({
-            ...store,
-            getAnswers: (where) => {
-              const hold = answerReads.hold;
-              if (hold === undefined || ++hold.passes < 2) return store.getAnswers(where);
-              answerReads.hold = undefined;
-              return Deferred.succeed(hold.held, undefined).pipe(
-                Effect.andThen(Deferred.await(hold.release)),
-                Effect.andThen(store.getAnswers(where)),
-              );
-            },
-            getRuntimeResponseContext: (threadId, requestId) => {
-              const hold = leadDeliveries.hold;
-              if (hold === undefined) return store.getRuntimeResponseContext(threadId, requestId);
-              return Effect.currentSpan.pipe(
-                Effect.option,
-                Effect.flatMap((span) => {
-                  if (Option.isNone(span) || span.value.name !== "Orchestrator.deliverLeadAnswer")
-                    return store.getRuntimeResponseContext(threadId, requestId);
-                  leadDeliveries.hold = undefined;
-                  return Deferred.succeed(hold.held, undefined).pipe(
-                    Effect.andThen(Deferred.await(hold.release)),
-                    Effect.andThen(store.getRuntimeResponseContext(threadId, requestId)),
-                  );
-                }),
-              );
-            },
-            getTeamleadControl: (leadId, workerId) => {
-              const decision = steerDecisions.hold;
-              if (decision !== undefined && workerId === undefined && leadId === decision.leadId)
-                return Effect.currentSpan.pipe(
-                  Effect.option,
-                  Effect.flatMap((span) => {
-                    const read = store.getTeamleadControl(leadId, workerId);
-                    if (
-                      Option.isNone(span) ||
-                      span.value.name !== "ThreadCommandExecutor.deliver" ||
-                      steerDecisions.hold !== decision
-                    )
-                      return read;
-                    steerDecisions.hold = undefined;
-                    return read.pipe(
-                      Effect.tap(() =>
-                        Deferred.succeed(decision.held, undefined).pipe(
-                          Effect.andThen(Deferred.await(decision.release)),
-                        ),
-                      ),
-                    );
-                  }),
-                );
-              const hold = gateReads.hold;
-              if (hold === undefined || workerId !== hold.workerId || ++hold.passes < 2)
-                return store.getTeamleadControl(leadId, workerId);
-              gateReads.hold = undefined;
-              return Deferred.succeed(hold.held, undefined).pipe(
-                Effect.andThen(Deferred.await(hold.release)),
-                Effect.andThen(store.getTeamleadControl(leadId, workerId)),
-              );
-            },
-          }),
-          adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
-            [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
-              ({ instanceId: id, driver }) =>
-                restart?.provider !== undefined && id === instanceId
-                  ? makeCapturingCodexAdapter(capturedTurns, {
-                      response: "ok",
-                      modelSelection: { instanceId, model },
-                      holdTurn: Effect.never,
-                      hooks: providerHooks,
-                    })
-                  : {
-                      instanceId: id,
-                      driver,
-                      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
-                      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-                      openSession: () => Effect.die("Provider execution is disabled in this test."),
-                    },
-            ),
-          ),
-          providerRegistry: ProviderRegistryMock.layer(
-            [{ instanceId, driver, model }, reviewer, alias, unsupported, same].map(
-              ({ instanceId, driver, model }) => ({
-                instanceId,
-                driver,
-                enabled: true,
-                installed: true,
-                version: "test",
-                status: "ready",
-                auth: { status: "authenticated" },
-                checkedAt: "2026-06-17T00:00:00.000Z",
-                models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
-                slashCommands: [],
-                skills: [],
-              }),
-            ),
-          ),
-        }),
-      ),
-    );
+    const {
+      layer,
+      branchCount,
+      capturedTurns,
+      providerHooks,
+      gateReads,
+      feedbackReads,
+      answerReads,
+      leadDeliveries,
+      steerDecisions,
+    } = teamleadLayer(restart?.continueAfterRestart !== false, restart?.provider !== undefined);
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
@@ -3346,6 +3398,7 @@ it.live.each([
           {
             taskId: task.taskId,
             planVersion: 1,
+            baseSha: base,
             attemptId,
             delegationId,
             child: null,
@@ -3414,8 +3467,8 @@ it.live.each([
         });
       }
       if (scenario === "review admission") {
-        for (const [worker, providerInstanceId, model] of [
-          [unsupported.instanceId, reviewer.instanceId, reviewer.model],
+        for (const [worker, providerInstanceId, reviewModel] of [
+          [instanceId, instanceId, model],
           [instanceId, same.instanceId, reviewer.model],
           [instanceId, alias.instanceId, reviewer.model],
           [instanceId, reviewer.instanceId, "gpt-6.3-astra"],
@@ -3429,8 +3482,16 @@ it.live.each([
                 expectedRevision: 0,
                 plan: {
                   ...plan,
+                  limits: {
+                    ...limits,
+                    reviewers: [{ providerInstanceId, model: reviewModel }],
+                    requireReview: true,
+                  },
                   tasks: [
-                    { ...candidate, reviewer: { providerInstanceId, model, autoAccept: true } },
+                    {
+                      ...candidate,
+                      reviewer: { providerInstanceId, model: reviewModel, autoAccept: true },
+                    },
                   ],
                 },
               },
@@ -3440,11 +3501,32 @@ it.live.each([
               Effect.provideService(McpSchema.McpServerClient, mcpClient),
               Effect.result,
             );
+          assert.equal(proposal._tag, "Success");
           if (proposal._tag === "Success")
             assert.isTrue(proposal.success.isError, JSON.stringify(proposal.success));
-          else assert.include(proposal.failure.message, "opposite provider");
           assert.isNull(yield* store.getSession(owner));
         }
+        const candidate = planAt(expectedBaseSha, alternate.instanceId);
+        const pair = { providerInstanceId: alternate.instanceId, model };
+        const allowed = decodePlan({
+          ...candidate,
+          limits: { ...limits, workers: [pair], requireReview: true },
+          tasks: [
+            { ...candidate.tasks[0]!, reviewer: { ...limits.reviewers[0], autoAccept: true } },
+          ],
+        });
+        yield* service.workers.validate(owner, allowed, "admit");
+        for (const change of [
+          { workers: [pair, limits.reviewers[0]] },
+          { reviewers: [...limits.reviewers, { ...pair, model: "unavailable" }] },
+        ])
+          yield* service.workers
+            .validate(
+              owner,
+              decodePlan({ ...allowed, limits: { ...allowed.limits, ...change } }),
+              "admit",
+            )
+            .pipe(Effect.flip);
         return;
       }
       const proposal = yield* server
@@ -3453,14 +3535,14 @@ it.live.each([
           arguments: {
             commandId: "propose",
             expectedRevision: 0,
-            plan: { ...plan, tasks, maxParallelism: 4 },
+            plan: { ...plan, tasks, maxParallelism: 4, ...(selected !== reviewer && { limits }) },
           },
         })
         .pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
           Effect.provideService(McpSchema.McpServerClient, mcpClient),
         );
-      assert.isNotTrue(proposal.isError);
+      assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
       if (scenario === "review") {
         assert.deepEqual(yield* Queue.take(updates), {
           _tag: "changed",
@@ -5352,7 +5434,7 @@ it.live.each([
                 model: reviewer.model,
                 autoAccept: false,
               },
-              driver,
+              attempt: worker,
             },
           ];
           const refusal = (result: Result.Result<unknown, TeamleadError>) =>
@@ -5574,7 +5656,7 @@ it.live.each([
                 result,
                 policy: {
                   providerInstanceId,
-                  model: "claude-opus-5-5",
+                  model: selected.model,
                   autoAccept: true,
                 },
               },
@@ -5593,7 +5675,7 @@ it.live.each([
             yield* startTurn((yield* orchestrator.getThreadProjection(threadId)).runs[0]!);
             yield* control({ _tag: "halt", planVersion: 1 });
           }
-          yield* attach(reviewer.instanceId);
+          yield* attach(selected.instanceId);
           if (scenario === "review control") {
             yield* recovery.reconcile("startup");
             yield* execution.recover;
@@ -5627,14 +5709,32 @@ it.live.each([
           assert.equal(yield* head(reviewChild.thread.worktreePath!), result.resultSha);
           assert.notEqual(reviewChild.thread.worktreePath, cwd);
           assert.isDefined(reviewRun.outputSchema);
+          if (scenario === "review same-provider") {
+            const next = decodePlan({ ...plan, version: 2, limits: { ...limits, maxTasks: 5 } });
+            yield* execution.command(
+              {
+                ...approval,
+                commandId: CommandId.make("propose-with-review"),
+                expectedRevision: (yield* session).revision,
+                action: { _tag: "propose", plan: next },
+              },
+              actor,
+            );
+            yield* control({ ...approval.action, planVersion: 2 });
+            const resumed = (yield* session).tasks[0]?.reviewGate;
+            assert.equal(resumed?.status, "running");
+            assert.equal(resumed?.reviewer?.attemptId, gate?.reviewer?.attemptId);
+            assert.deepEqual(resumed?.target, gate?.target);
+          }
           const projection = yield* ProjectionStore.ProjectionStoreV2;
           assert.isTrue(
-            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
           );
-          assert.isFalse(
-            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
-          );
-          assert.equal(branchNumber, 1);
+          if (minimum === "cross-provider")
+            assert.isFalse(
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, driver),
+            );
+          assert.equal(branchCount(), 1);
           if (scenario === "review large diff") {
             const prompt = reviewChild.messages.find((m) => m.id === reviewRun.userMessageId)!.text;
             assert.include(prompt, "large.txt");
@@ -5656,7 +5756,7 @@ it.live.each([
                 yield* projection.reviewerAuthorized(
                   reviewChild.thread,
                   reviewRun,
-                  reviewer.driver,
+                  selected.driver,
                 ),
               );
               yield* control({ _tag: "takeControl", attempt: reviewerRef });
@@ -5776,7 +5876,7 @@ it.live.each([
             assert.equal(task.reviewGate?.reviewer?.control, "user");
             assert.deepEqual(task.currentAttempt, finished.currentAttempt);
             assert.isFalse(
-              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
             );
             assert.equal(
               (yield* orchestrator.getThreadProjection(reviewId)).runs[0]?.status,
@@ -5789,7 +5889,7 @@ it.live.each([
               [[reviewRun.id, "starting"]],
             );
             assert.isTrue(
-              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+              yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
             );
             assert.lengthOf(
               yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
@@ -5805,7 +5905,7 @@ it.live.each([
                 thread: {
                   threadId: reviewId,
                   providerSessionId: "review",
-                  providerInstanceId: reviewer.instanceId,
+                  providerInstanceId: selected.instanceId,
                   subagent: true,
                 },
               }),
@@ -5863,7 +5963,7 @@ it.live.each([
                   status: "completed",
                   startedAt: submitted.requestedAt,
                   completedAt: submitted.requestedAt,
-                  model: reviewer.model,
+                  model: scenario === "review execution drift" ? model : selected.model,
                 },
               },
               {
@@ -5878,10 +5978,32 @@ it.live.each([
           });
           yield* execution.observe(reviewId)!;
           const settled = (yield* session).tasks[0]!;
+          if (scenario === "review execution drift") {
+            assert.equal(settled.reviewGate?.status, "blocked");
+            assert.equal(settled.reviewGate?.reasonCode, "provider");
+            assert.equal(settled.reviewGate?.independence, "same-model");
+            assert.isNull(settled.acceptedResult);
+            return;
+          }
           assert.deepEqual(settled.acceptedResult, result, JSON.stringify(settled));
+          assert.equal(settled.reviewGate?.independence, minimum);
+          if (scenario === "review same-provider") {
+            const next = decodePlan({ ...plan, version: 3, limits });
+            yield* execution.command(
+              {
+                ...approval,
+                commandId: CommandId.make("propose-after-review"),
+                expectedRevision: (yield* session).revision,
+                action: { _tag: "propose", plan: next },
+              },
+              actor,
+            );
+            yield* control({ ...approval.action, planVersion: 3 });
+            assert.deepEqual((yield* session).tasks[0], settled);
+          }
           assert.equal(settled.review?.reviewerDelegationId, gate!.reviewer!.delegationId);
           assert.isFalse(
-            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, reviewer.driver),
+            yield* projection.reviewerAuthorized(reviewChild.thread, reviewRun, selected.driver),
           );
           yield* execution.recover;
           assert.deepEqual((yield* session).tasks[0], settled);
@@ -5928,6 +6050,25 @@ it.live.each([
             };
           });
           const human = rpc("administrative-bootstrap");
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("propose-v2"),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "propose", plan: { ...plan, version: 2 } },
+            },
+            actor,
+          );
+          yield* human({
+            ...approval,
+            commandId: CommandId.make("approve-v2"),
+            expectedRevision: (yield* session).revision,
+            action: { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: expectedBaseSha },
+          });
+          assert.equal((yield* session).planVersion, 2);
+          assert.deepEqual((yield* session).tasks[0]?.acceptedResult, result);
+          yield* human(yield* command("checkLanding"));
+          assert.equal((yield* session).tasks[0]?.landingCheck?.status, "ready");
           const check = execution.landing.verify(owner, target);
           yield* run("-C", cwd, "config", "status.showUntrackedFiles", "no");
           yield* fs.writeFileString(`${cwd}/unreviewed`, "local work");
@@ -5961,6 +6102,24 @@ it.live.each([
           assert.equal((yield* execution.command(sign, actor).pipe(Effect.flip)).code, "forbidden");
           assert.equal((yield* rpc("mcp-client")(sign).pipe(Effect.flip)).code, "forbidden");
           yield* human(sign);
+          const authorized = (yield* session).tasks[0]!;
+          assert.deepEqual(authorized.landingAuthorization, target);
+          yield* execution.command(
+            {
+              ...approval,
+              commandId: CommandId.make("propose-after-authorization"),
+              expectedRevision: (yield* session).revision,
+              action: { _tag: "propose", plan: { ...plan, version: 3 } },
+            },
+            actor,
+          );
+          yield* human({
+            ...approval,
+            commandId: CommandId.make("approve-v3"),
+            expectedRevision: (yield* session).revision,
+            action: { ...approval.action, planVersion: 3 },
+          });
+          assert.deepEqual((yield* session).tasks[0], authorized);
           yield* execution.command(yield* command("checkLanding"), actor);
           const signed = yield* session;
           assert.isNotTrue((yield* call("teamlead_check_landing", { target })).isError);
@@ -6613,17 +6772,12 @@ it.live.each([
           yield* fake.command(yield* command("checkLanding", destination), actor).pipe(Effect.flip);
           headSha = result.resultSha;
           headBranch = "feature";
-          yield* store.commitCommand(
-            {
-              ...approval,
-              commandId: CommandId.make("new-plan"),
-              expectedRevision: (yield* session).revision,
-              action: { _tag: "propose", plan: { ...plan, version: 2 } },
-            },
-            actor,
+          yield* wsMerge(45).pipe(Effect.flip);
+          assert.notEqual(
+            writes.at(-1),
+            45,
+            "The earlier plan's current attempt still protects its branch.",
           );
-          yield* wsMerge(45);
-          assert.equal(writes.at(-1), 45, "A previous plan does not reserve the branch name.");
           return;
         }
         // Simulate shutdown after the acceptance commit and before scheduling the dependent.
@@ -7335,3 +7489,161 @@ it.live.each([
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
 );
+
+// Defect: a dependent worker is pinned to the plan base, so its checkout lacks the accepted prerequisite result.
+it.live.fails("starts a dependent worker from its accepted prerequisite result", () => {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const execution = yield* TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const workspaceRoot = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-stack-" }),
+    );
+    const run = (...args: string[]) =>
+      git.execute({ operation: "teamlead-test", cwd: workspaceRoot, args });
+    const head = (cwd: string) =>
+      git.resolveCommit({ cwd, revision: "HEAD" }).pipe(Effect.map((commit) => commit.commitSha));
+    yield* run("init", "-b", "main");
+    yield* run("config", "user.email", "worker@example.test");
+    yield* run("config", "user.name", "Worker");
+    yield* run("commit", "--allow-empty", "-m", "base");
+    const baseSha = yield* head(workspaceRoot);
+    const projectId = ProjectId.make("project:teamlead");
+    const threadId = ThreadId.make("thread:lead");
+    yield* (yield* ProjectService.ProjectService).create({
+      commandId: CommandId.make("project"),
+      projectId,
+      title: "Teamlead",
+      workspaceRoot,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-lead"),
+      threadId,
+      projectId,
+      title: "Lead",
+      teamleadRole: "lead",
+      modelSelection: { instanceId, model },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: "main",
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-lead"),
+      threadId,
+      messageId: MessageId.make("lead-message"),
+      text: "Plan stacked work",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const owner = { environmentId: EnvironmentId.make("env-local"), leadThreadId: threadId };
+    const lead = { kind: "agent", id: threadId } as const;
+    const worker = {
+      environmentId: owner.environmentId,
+      providerInstanceId: instanceId,
+      model,
+      role: "implementation",
+    } as const;
+    const plan = decodePlan({
+      version: 1,
+      brief: "Stacked",
+      baseSha,
+      maxParallelism: 2,
+      tasks: [
+        { taskId: "first", title: "First", brief: "Add the base.", dependsOn: [], worker },
+        { taskId: "next", title: "Next", brief: "Build on first.", dependsOn: ["first"], worker },
+      ],
+    });
+    const session = store.getSession(owner).pipe(Effect.map((s) => s!));
+    let step = 0;
+    const command = (action: TeamleadCommand["action"], actor: TeamleadActor = lead) =>
+      Effect.flatMap(session, ({ revision }) =>
+        execution.command(
+          {
+            scope: owner,
+            commandId: CommandId.make(`step-${++step}`),
+            expectedRevision: revision,
+            action,
+          },
+          actor,
+        ),
+      );
+    yield* execution.command(
+      {
+        scope: owner,
+        commandId: CommandId.make("propose"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan },
+      },
+      lead,
+    );
+    yield* command(
+      { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
+      {
+        kind: "user",
+        id: "human",
+      },
+    );
+    const preparedChild = (id: ThreadId) =>
+      orchestrator.streamStoredEventsFrom({ threadId: id }).pipe(
+        Stream.filter(
+          ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.andThen(orchestrator.getThreadProjection(id)),
+      );
+    const first = (yield* session).tasks[0]!.currentAttempt!;
+    const child = yield* preparedChild(first.child!.threadId);
+    const cwd = child.thread.worktreePath!;
+    yield* run("-C", cwd, "commit", "--allow-empty", "-m", "first result");
+    const resultSha = yield* head(cwd);
+    const completed = child.runs[0]!;
+    yield* (yield* EventSinkV2).write({
+      events: [
+        {
+          type: "run.updated",
+          threadId: child.thread.id,
+          runId: completed.id,
+          id: EventId.make("first-completed"),
+          occurredAt: completed.requestedAt,
+          payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
+        },
+      ],
+    });
+    yield* execution.recover;
+    const result = {
+      planVersion: 1,
+      taskId: first.taskId,
+      attemptId: first.attemptId,
+      resultSha,
+    };
+    yield* command(
+      { _tag: "review", review: { result, verdict: "approved" } },
+      { kind: "user", id: "human" },
+    );
+    yield* command({ _tag: "accept", result });
+    assert.deepEqual((yield* session).tasks[0]!.acceptedResult, result);
+    const next = (yield* session).tasks[1]!.currentAttempt!;
+    const dependent = yield* preparedChild(next.child!.threadId);
+    const contains = yield* git.execute({
+      operation: "teamlead-test",
+      cwd: dependent.thread.worktreePath!,
+      args: ["merge-base", "--is-ancestor", resultSha, "HEAD"],
+      allowNonZeroExit: true,
+    });
+    assert.equal(
+      contains.exitCode,
+      0,
+      `dependent HEAD ${yield* head(dependent.thread.worktreePath!)} lacks accepted ${resultSha} (plan base ${baseSha})`,
+    );
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped);
+});

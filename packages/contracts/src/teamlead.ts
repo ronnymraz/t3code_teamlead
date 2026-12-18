@@ -1,3 +1,5 @@
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
 import {
@@ -52,17 +54,64 @@ export const TeamleadWorker = Schema.Struct({
 });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
 
-export const TeamleadReviewerPolicy = Schema.Struct({
+export const TeamleadModelChoice = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   model: TeamleadWorker.fields.model,
+});
+export type TeamleadModelChoice = typeof TeamleadModelChoice.Type;
+
+export const TeamleadReviewerPolicy = Schema.Struct({
+  ...TeamleadModelChoice.fields,
   autoAccept: Schema.Boolean,
 });
 export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
 
-export function teamleadReviewerFor(driver: string) {
-  if (driver === "codex") return { driver: "claudeAgent", model: "claude-opus-5-5" } as const;
-  if (driver === "claudeAgent") return { driver: "codex", model: "gpt-6.3-astra" } as const;
-  return undefined;
+const levels = ["cross-provider", "same-provider", "same-model"] as const;
+export const TeamleadIndependence = Schema.Literals(levels);
+export type TeamleadIndependence = typeof TeamleadIndependence.Type;
+
+type ModelEvidence = { driver: string; model: string; executedModel?: string | null | undefined };
+export function teamleadIndependence(
+  work: ModelEvidence,
+  review: ModelEvidence,
+): TeamleadIndependence {
+  const models = [work.model, work.executedModel];
+  if (
+    models.includes(review.model) ||
+    (review.executedModel && models.includes(review.executedModel))
+  )
+    return "same-model";
+  return work.driver === review.driver ? "same-provider" : "cross-provider";
+}
+
+export function independenceAllows(minimum: TeamleadIndependence, level: TeamleadIndependence) {
+  return levels.indexOf(level) <= levels.indexOf(minimum);
+}
+
+const choices = Schema.Array(TeamleadModelChoice).check(Schema.isMaxLength(16));
+export const TeamleadLimits = Schema.Struct({
+  workers: choices.check(Schema.isMinLength(1)),
+  reviewers: choices,
+  maxTasks: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)),
+  correctionCycles: NonNegativeInt.check(Schema.isLessThanOrEqualTo(5)).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(1)),
+  ),
+  requireReview: Schema.Boolean,
+  reviewIndependence: TeamleadIndependence.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("cross-provider" as const)),
+  ),
+  autoAccept: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+});
+export type TeamleadLimits = typeof TeamleadLimits.Type;
+
+export function teamleadModelAllowed(
+  choices: readonly TeamleadModelChoice[],
+  choice: TeamleadModelChoice,
+) {
+  return choices.some(
+    ({ providerInstanceId, model }) =>
+      providerInstanceId === choice.providerInstanceId && model === choice.model,
+  );
 }
 
 export const TeamleadTaskSpec = Schema.Struct({
@@ -93,10 +142,7 @@ const validDependencies = Schema.makeFilter(
     }
     return tasks.every(
       ({ taskId, worker, reviewer }) =>
-        visit(taskId) &&
-        (!reviewer ||
-          (worker.role === "implementation" &&
-            reviewer.providerInstanceId !== worker.providerInstanceId)),
+        visit(taskId) && (!reviewer || worker.role === "implementation"),
     );
   },
   { expected: "unique tasks with distinct, known, acyclic dependencies" },
@@ -108,6 +154,7 @@ export const TeamleadStoredPlan = Schema.Struct({
   brief: Text,
   baseSha: TeamleadSha,
   maxParallelism: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)),
+  limits: Schema.optionalKey(TeamleadLimits),
   tasks: Schema.Array(TeamleadTaskSpec).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(maxTasks),
@@ -119,17 +166,37 @@ export const TeamleadStoredPlan = Schema.Struct({
   }),
 );
 
-// Restrict new proposals only. Saved plans must survive model changes. Custom instance
-// ids have no driver information, so the server resolves both adapters on admission.
+export type TeamleadStoredPlan = typeof TeamleadStoredPlan.Type;
+
+export function sameScope(a: TeamleadStoredPlan, b: TeamleadStoredPlan) {
+  return (
+    a.brief === b.brief &&
+    a.baseSha === b.baseSha &&
+    a.maxParallelism === b.maxParallelism &&
+    Equal.equals(a.limits, b.limits)
+  );
+}
+
+export function reviewMinimum(plan: TeamleadStoredPlan) {
+  return plan.limits?.reviewIndependence ?? "cross-provider";
+}
+
+// Stored plans remain readable independently of proposal admission rules.
 export const TeamleadPlan = TeamleadStoredPlan.check(
   Schema.makeFilter(
-    ({ tasks }) =>
-      tasks.every(({ worker, reviewer }) => {
-        if (!reviewer) return true;
-        const required = teamleadReviewerFor(worker.providerInstanceId);
-        return !required || required.model === reviewer.model;
-      }),
-    { expected: "the opposite provider's reviewer for each implementation" },
+    ({ tasks, limits }) =>
+      !limits ||
+      (tasks.length <= limits.maxTasks &&
+        (!limits.requireReview || limits.reviewers.length > 0) &&
+        tasks.every(
+          ({ worker, reviewer }) =>
+            teamleadModelAllowed(limits.workers, worker) &&
+            (reviewer
+              ? teamleadModelAllowed(limits.reviewers, reviewer) &&
+                reviewer.autoAccept === limits.autoAccept
+              : !limits.requireReview || worker.role !== "implementation"),
+        )),
+    { expected: "tasks, models and review policies within the proposed limits" },
   ),
 );
 
@@ -171,6 +238,7 @@ const TeamleadResultIdentity = Schema.Struct({
   runId: RunId,
   branch: GitRefName,
   driver: ProviderDriverKind,
+  model: Schema.optionalKey(TeamleadWorker.fields.model),
 });
 
 export const TeamleadVerdict = Schema.Struct({
@@ -191,6 +259,7 @@ export const TeamleadAttempt = Schema.Struct({
   executedModel: delegate.executedModel,
   branchProvenance: delegate.branchProvenance,
   setup: delegate.setup,
+  baseSha: Schema.optionalKey(TeamleadSha),
   actualBaseSha: Schema.optionalKey(TeamleadSha),
   resultSha: Schema.optionalKey(TeamleadSha),
   resultIdentity: Schema.optionalKey(TeamleadResultIdentity),
@@ -225,6 +294,7 @@ const ReviewBlockReason = Schema.Literals([
 
 export const TeamleadReviewGate = Schema.Struct({
   policy: TeamleadReviewerPolicy,
+  independence: Schema.optionalKey(TeamleadIndependence),
   status: Schema.Literals(["pending", "running", "blocked", "revoked", "settled", "waived"]),
   target: Schema.optionalKey(TeamleadReviewTarget),
   reviewer: Schema.optionalKey(TeamleadAttempt),
@@ -287,6 +357,7 @@ export const TeamleadTask = Schema.Struct({
   review: Schema.NullOr(TeamleadReview),
   reviewGate: Schema.optionalKey(TeamleadReviewGate),
   rejectionCount: Schema.optionalKey(NonNegativeInt),
+  counted: Schema.optionalKey(TeamleadAttemptId),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
@@ -312,6 +383,7 @@ export const TeamleadSession = Schema.Struct({
   revision: PositiveInt,
   planVersion: PositiveInt,
   startApproval: Schema.NullOr(TeamleadStartApproval),
+  proposedPlanVersion: Schema.optionalKey(PositiveInt),
   halted: Schema.optionalKey(Schema.Boolean),
   tasks: Schema.Array(TeamleadTask).check(Schema.isMaxLength(maxTasks)),
 });
@@ -320,6 +392,7 @@ export type TeamleadSession = typeof TeamleadSession.Type;
 const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
 const sharedActions = [
   Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
   Schema.TaggedStruct("attachReviewer", {
     result: TeamleadResultRef,
     policy: TeamleadReviewerPolicy,

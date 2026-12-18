@@ -107,7 +107,6 @@ const make = Effect.gen(function* () {
       !task ||
       !accepted(task) ||
       !Equal.equals(task.acceptedResult, target.result) ||
-      session.planVersion !== target.result.planVersion ||
       !task.currentAttempt?.child
     )
       return yield* blocked("Review and accept the current completed attempt first.");
@@ -463,7 +462,7 @@ const make = Effect.gen(function* () {
           (input.host + "/" + repository).toLowerCase(),
         );
       const base = key(input.repository);
-      const live = sql`a.is_current=1 AND a.plan_version=s.plan_version AND t.deleted_at IS NULL`;
+      const live = sql`a.is_current=1 AND t.deleted_at IS NULL`;
       const candidates = yield* sql<
         AttemptRow & {
           branch: string | null;

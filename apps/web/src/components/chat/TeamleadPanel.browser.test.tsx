@@ -26,7 +26,8 @@ const decodeProvider = Schema.decodeSync(ServerProvider);
 const decodeTask = Schema.decodeSync(TeamleadTask);
 const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
 const baseSha = "a".repeat(40);
-const plan = Schema.decodeSync(TeamleadPlan)({
+const decodePlan = Schema.decodeSync(TeamleadPlan);
+const plan = decodePlan({
   version: 3,
   baseSha,
   brief: "Build the app",
@@ -49,24 +50,29 @@ const plan = Schema.decodeSync(TeamleadPlan)({
 const readerAtom = Atom.make<TeamleadReader<never> | null>(null);
 const registration = Atom.make({ readerAtom });
 const permission = Atom.make(false);
-const calls: TeamleadCommand[] = [];
-const atoms = createTeamleadAtoms({
-  registrationAtom: () => registration,
-  command: {
-    label: "teamlead",
-    permissionAtom: () => permission,
-    run: Effect.fn("test.command")(function* (_, { input }) {
-      calls.push(input);
-      return yield* Effect.succeed({
-        scope,
-        commandId: input.commandId,
-        revision: input.expectedRevision + 1,
-      });
-    }),
-  },
-});
+function setup() {
+  const calls: TeamleadCommand[] = [];
+  const atoms = createTeamleadAtoms({
+    registrationAtom: () => registration,
+    command: {
+      label: "teamlead",
+      permissionAtom: () => permission,
+      run: Effect.fn("test.command")(function* (_, { input }) {
+        calls.push(input);
+        return yield* Effect.succeed({
+          scope,
+          commandId: input.commandId,
+          revision: input.expectedRevision + 1,
+        });
+      }),
+    },
+  });
+
+  return { atoms, calls };
+}
 
 it("gates a versioned start and exact landing target on live owner state", async () => {
+  const { atoms, calls } = setup();
   const providers = ["codex", "codex-2", "opus", "backup", "disabled"].map((instanceId) =>
     decodeProvider({
       instanceId,
@@ -257,9 +263,11 @@ it("gates a versioned start and exact landing target on live owner state", async
   publish(10, [finished]);
   await screen.getByText("Assign reviewer").click();
   await screen.getByRole("combobox", { name: "Provider instance" }).click();
-  await expect.element(page.getByRole("option", { name: "codex-2" })).not.toBeInTheDocument();
-  await expect.element(page.getByRole("option", { name: "disabled" })).not.toBeInTheDocument();
-  await page.getByRole("option", { name: "backup" }).click();
+  await expect.element(page.getByRole("option", { name: /^codex-2 / })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("option", { name: /^disabled / })).not.toBeInTheDocument();
+  await page
+    .getByRole("option", { name: /^backup · claude-opus-5-5.*Cross-provider review/ })
+    .click();
   await button("Approve and assign").click();
   const policy = {
     providerInstanceId: "backup",
@@ -314,6 +322,156 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(assign).toBeDisabled();
   await expect.element(waive).toBeDisabled();
   expect(calls).toHaveLength(11);
+  await screen.unmount();
+  registry.dispose();
+});
+
+it("compares limits, declines or approves a pending proposal and keeps verdicts visible when a proposal is stale", async () => {
+  const { atoms, calls } = setup();
+  const provider = decodeProvider({
+    instanceId: "codex",
+    driver: "codex",
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    auth: { status: "authenticated" },
+    checkedAt: "2026-06-17T00:00:00.000Z",
+    models: [{ slug: "model", name: "Model", isCustom: false, capabilities: null }],
+  });
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.providersValueAtom(scope.environmentId), [provider]),
+    ],
+  });
+  registry.mount(serverEnvironment.providersValueAtom(scope.environmentId));
+  const pair = { providerInstanceId: "codex", model: "model" };
+  const policy = { ...pair, autoAccept: true };
+  const proposal = (version: number) =>
+    decodePlan({
+      ...plan,
+      version,
+      brief: "New objective",
+      limits: {
+        workers: [pair],
+        reviewers: [pair],
+        maxTasks: 4,
+        correctionCycles: 1,
+        requireReview: true,
+        reviewIndependence: "same-model",
+        autoAccept: true,
+      },
+      tasks: [{ ...plan.tasks[0]!, reviewer: policy }],
+    });
+  const result = { planVersion: 2, taskId: "web", attemptId: "worker", resultSha: "b".repeat(40) };
+  const publish = (
+    revision: number,
+    planVersion: number,
+    proposedPlanVersion: number,
+    recorded = true,
+  ) =>
+    registry.set(readerAtom, {
+      snapshot: () => Effect.never,
+      plan: ({ planVersion: version }) => Effect.succeed(version === 3 ? plan : proposal(version)),
+      history: () => Effect.succeed({ scope, entries: [], nextBeforeRevision: null }),
+      subscribe: () =>
+        Stream.concat(
+          Stream.succeed<TeamleadUpdate>({
+            _tag: "snapshot",
+            scope,
+            session: {
+              scope,
+              revision,
+              planVersion,
+              proposedPlanVersion,
+              startApproval: { planVersion, confirmedBaseSha: baseSha },
+              tasks: [
+                decodeTask({
+                  taskId: "web",
+                  currentAttempt: {
+                    ...result,
+                    delegationId: "worker",
+                    child: null,
+                    childRunId: null,
+                    providerInstanceId: "codex",
+                    model: "model",
+                    status: "completed",
+                    workState: "result_available",
+                    hasPendingChildRuns: false,
+                    pendingApproval: null,
+                    questions: [],
+                  },
+                  review: { result, verdict: "approved", summary: "Checked the work." },
+                  reviewGate: {
+                    policy: { ...policy, model: "another" },
+                    status: "settled",
+                    ...(recorded && { independence: "same-provider" }),
+                  },
+                  acceptedResult: result,
+                  landingCheck: null,
+                  landingAuthorization: null,
+                }),
+              ],
+            },
+          }),
+          Stream.never,
+        ),
+    });
+  publish(10, 3, 4);
+  const container = document.createElement("div");
+  container.style.width = "260px";
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={scope} openChild={vi.fn()} />
+    </RegistryContext>,
+    { container },
+  );
+  registry.set(permission, true);
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  await button("Review proposal").click();
+  await expect.element(screen.getByText("Proposal · v4")).toBeVisible();
+  for (const label of [
+    "Changed limits",
+    "Minimum review independence",
+    "Allowed workers",
+    "Allowed reviewers",
+    "Max tasks",
+    "Correction cycles per task",
+    "Automatic acceptance",
+  ])
+    await expect.element(screen.getByText(label, { exact: true })).toBeVisible();
+  await expect
+    .element(screen.getByText("Same-model review, chosen in the approval").first())
+    .toBeVisible();
+  await screen.getByText("Same-provider review, different model").click();
+  await expect.element(screen.getByText("Checked the work.")).toBeVisible();
+  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  await button("Decline").click();
+  expect(calls[0]).toMatchObject({
+    expectedRevision: 10,
+    action: { _tag: "declineProposal", planVersion: 4 },
+  });
+  publish(11, 3, 5);
+  await expect.element(screen.getByText("Proposal · v5")).toBeVisible();
+  await button("Approve and start").click();
+  expect(calls[1]).toMatchObject({
+    expectedRevision: 11,
+    action: {
+      _tag: "approveAndStart",
+      planVersion: 5,
+      confirmedBaseSha: baseSha,
+      confirmReviewers: true,
+    },
+  });
+  publish(12, 5, 4, false);
+  await expect
+    .element(screen.getByText("This proposal is out of date. Ask the lead to propose again."))
+    .toBeVisible();
+  await expect.element(button("Approve and start")).not.toBeInTheDocument();
+  await expect.element(button("Review proposal")).not.toBeInTheDocument();
+  await expect.element(button("Decline")).toBeEnabled();
+  await expect.element(screen.getByText("Independence not recorded")).toBeVisible();
+  await expect.element(screen.getByText("Checked the work.")).toBeVisible();
   await screen.unmount();
   registry.dispose();
 });
