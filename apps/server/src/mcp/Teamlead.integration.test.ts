@@ -3385,7 +3385,7 @@ const teamleadLayer = (
                                 ),
                             };
                           })
-                        : input.teamleadRole === "lead"
+                        : input.teamleadRole === "lead" && !hooks.startTurn
                           ? makeCapturingCodexAdapter(leadTurns, {
                               response: "Ready",
                               modelSelection: { instanceId: id, model },
