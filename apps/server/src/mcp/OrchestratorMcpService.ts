@@ -3166,7 +3166,9 @@ const make = Effect.gen(function* () {
     const input = results.find((result) => "taskId" in error && result.taskId === error.taskId);
     if (
       error._tag === "TeamleadDependencyInputRejected" &&
-      (error.reason === "conflict" || error.reason === "unrelated-history") &&
+      (error.reason === "conflict" ||
+        error.reason === "unrelated-history" ||
+        error.reason === "incomplete-history") &&
       input
     )
       return {

@@ -26,7 +26,7 @@ const testLayer = TeamleadDependencyInputs.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-const git = (cwd: string, ...args: string[]) =>
+const gitWith = (cwd: string, args: string[], env: NodeJS.ProcessEnv = {}, stdin?: string) =>
   Effect.gen(function* () {
     const driver = yield* GitVcsDriver.GitVcsDriver;
     const result = yield* driver.execute({
@@ -34,10 +34,16 @@ const git = (cwd: string, ...args: string[]) =>
       cwd,
       args,
       allowNonZeroExit: true,
-      env: { GIT_AUTHOR_DATE: "@1700000000 +0000", GIT_COMMITTER_DATE: "@1700000000 +0000" },
+      env: {
+        GIT_AUTHOR_DATE: "@1700000000 +0000",
+        GIT_COMMITTER_DATE: "@1700000000 +0000",
+        ...env,
+      },
+      ...(stdin !== undefined && { stdin }),
     });
     return { exitCode: result.exitCode, out: result.stdout.trim() };
   });
+const git = (cwd: string, ...args: string[]) => gitWith(cwd, args);
 const sha = (cwd: string, rev: string) =>
   git(cwd, "rev-parse", rev).pipe(Effect.map((r) => r.out as TeamleadSha));
 
@@ -64,7 +70,22 @@ const fixture = Effect.gen(function* () {
   const refs = git(cwd, "for-each-ref", "--format=%(refname) %(objectname)").pipe(
     Effect.map((r) => r.out),
   );
-  return { cwd, base, commit, refs, fs, path };
+  // Commits many files in one tree without writing them to the checkout.
+  const bulkCommit = Effect.fn(function* (from: string, body: string, paths: string[]) {
+    const index = { GIT_INDEX_FILE: path.join(cwd, ".git", "bulk-index") };
+    const blob = (yield* gitWith(cwd, ["hash-object", "-w", "--stdin"], {}, body)).out;
+    yield* gitWith(cwd, ["read-tree", from], index);
+    yield* gitWith(
+      cwd,
+      ["update-index", "--index-info"],
+      index,
+      paths.map((file) => `100644 ${blob}\t${file}\n`).join(""),
+    );
+    const tree = (yield* gitWith(cwd, ["write-tree"], index)).out;
+    yield* fs.remove(index.GIT_INDEX_FILE);
+    return (yield* git(cwd, "commit-tree", "-p", from, "-m", body, tree)).out as TeamleadSha;
+  });
+  return { cwd, base, commit, bulkCommit, refs, fs, path };
 });
 
 const ref = (taskId: string, resultSha: TeamleadSha, attempt = "1"): TeamleadResultRef => ({
@@ -210,14 +231,98 @@ it.effect("verifies the binding, the starting commit and that a result contains 
         otherTask: yield* rejection(verify(binding(cwd, "other"))),
         otherRepository: yield* rejection(verify({ cwd: other.cwd })),
         tampered: yield* rejection(verify({ candidateSha: "e".repeat(40) as TeamleadSha })),
+        substituted: yield* rejection(verify({ candidateSha: a, resultSha: a })),
         offCandidate: yield* rejection(verify({ resultSha: outside })),
       },
       {
         otherTask: "wrong-repository",
         otherRepository: "wrong-repository",
         tampered: "candidate-mismatch",
+        substituted: "candidate-mismatch",
         offCandidate: "result-not-on-candidate",
       },
     );
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect("merges without the project's Git config, attributes, merge drivers or checkout", () =>
+  Effect.gen(function* () {
+    const { cwd, base, commit, fs, path } = yield* fixture;
+    const a = yield* commit(base, "task-a", "a.txt", "a\n");
+    const b = yield* commit(base, "task-b", "b.txt", "b\n");
+    const left = yield* commit(base, "left", "base.txt", "left\n");
+    const right = yield* commit(base, "right", "base.txt", "right\n");
+    yield* git(cwd, "checkout", "-q", "main");
+    const clean = yield* prepare(cwd, base, [ref("a", a), ref("b", b)]);
+
+    // Uncommitted attributes, info attributes and local config that could resolve a conflict,
+    // run a driver in the checkout or change the commit encoding.
+    const marker = path.join(cwd, "driver-ran");
+    yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "* merge=union\n");
+    yield* fs.writeFileString(path.join(cwd, ".git", "info", "attributes"), "* merge=mark\n");
+    yield* git(cwd, "config", "merge.mark.driver", `touch '${marker}'; exit 0`);
+    yield* git(cwd, "config", "i18n.commitEncoding", "ISO-8859-1");
+    yield* git(cwd, "config", "merge.renames", "false");
+
+    assert.deepEqual(yield* prepare(cwd, base, [ref("a", a), ref("b", b)]), clean);
+    assert.deepInclude(
+      yield* prepare(cwd, base, [ref("left", left), ref("right", right)]).pipe(Effect.flip),
+      { reason: "conflict", files: ["base.txt"], fileCount: 1 },
+    );
+    assert.isFalse(yield* fs.exists(marker));
+    assert.equal((yield* git(cwd, "status", "--porcelain")).out, "?? .gitattributes");
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect("bounds the conflicting files it reports and counts every one", () =>
+  Effect.gen(function* () {
+    const { cwd, base, bulkCommit } = yield* fixture;
+    const paths = (count: number) =>
+      Array.from(
+        { length: count },
+        (_, i) => `${"d".repeat(100)}/${String(i).padStart(5, "0")}${"f".repeat(110)}.txt`,
+      );
+    for (const count of [25, 5_000]) {
+      const left = yield* bulkCommit(base, `left ${count}\n`, paths(count));
+      const right = yield* bulkCommit(base, `right ${count}\n`, paths(count));
+      const conflict = yield* prepare(cwd, base, [ref("left", left), ref("right", right)]).pipe(
+        Effect.flip,
+      );
+      assert.deepInclude(conflict, {
+        reason: "conflict",
+        files: paths(count).slice(0, 20),
+        fileCount: count,
+      });
+    }
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect(
+  "reports incomplete history in a shallow clone and prepares once the history is fetched",
+  () =>
+    Effect.gen(function* () {
+      const { cwd, base, commit, fs, path } = yield* fixture;
+      const a = yield* commit(base, "task-a", "a.txt", "a\n");
+      const b = yield* commit(base, "task-b", "b.txt", "b\n");
+      yield* git(cwd, "checkout", "-q", "main");
+      const full = yield* prepare(cwd, base, [ref("a", a), ref("b", b)]);
+
+      const clone = path.join(
+        yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-shallow-" })),
+        "clone",
+      );
+      yield* git(cwd, "clone", "-q", "--depth", "1", "--no-local", `file://${cwd}`, clone);
+      yield* git(clone, "fetch", "-q", "--depth", "1", "origin", "task-a", "task-b");
+      assert.equal((yield* git(clone, "cat-file", "-t", b)).out, "commit");
+      assert.deepInclude(
+        yield* prepare(clone, base, [ref("a", a), ref("b", b)]).pipe(Effect.flip),
+        { reason: "incomplete-history", taskId: "a" },
+      );
+
+      yield* git(clone, "fetch", "-q", "--unshallow", "origin");
+      assert.equal(
+        (yield* prepare(clone, base, [ref("a", a), ref("b", b)])).candidateSha,
+        full.candidateSha,
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
