@@ -5963,6 +5963,8 @@ it.live.each([
   "a prerequisite withdrawn while it prepares",
   "a prerequisite that moves unrecorded while it prepares",
   "main moved to a's result just before the write",
+  "main moved to b's result just before the write",
+  "main moved to a commit on top of b's result just before the write",
   "a checked-out main fast-forwarded to a's result just before the write",
   "a checked-out main whose checkout switches to another branch just before the write",
   "a checked-out main whose checkout detaches just before the write",
@@ -6055,6 +6057,23 @@ it.live.each([
       case "main moved to a's result just before the write":
         at(write, team.git(root, "update-ref", "refs/heads/main", a.resultSha), "before");
         break;
+      case "main moved to b's result just before the write":
+        at(write, team.git(root, "update-ref", "refs/heads/main", b.resultSha), "before");
+        break;
+      // Another writer's commit on top of b that reverts both files.
+      case "main moved to a commit on top of b's result just before the write":
+        at(
+          write,
+          team
+            .git(root, "commit-tree", `${tip}^{tree}`, "-p", b.resultSha, "-m", "concurrent")
+            .pipe(
+              Effect.flatMap((made) =>
+                team.git(root, "update-ref", "refs/heads/main", made.stdout.trim()),
+              ),
+            ),
+          "before",
+        );
+        break;
       case "a checked-out main fast-forwarded to a's result just before the write":
         at(write, team.git(root, "merge", "--ff-only", a.resultSha), "before");
         break;
@@ -6103,9 +6122,10 @@ it.live.each([
       return;
     }
     assert.isTrue(landed.isError, text);
-    // b's result never reached main.
+    // TeamLead never put b's result in main; in the last two rows another writer did.
     const carried = yield* team.git(root, "merge-base", "--is-ancestor", b.resultSha, main);
-    assert.equal(carried.exitCode, 1, "b's result reached main");
+    if (!situation.startsWith("main moved to") || situation.startsWith("main moved to a's"))
+      assert.equal(carried.exitCode, 1, "b's result reached main");
     if (checkedOut) {
       // Refused before any write: no branch moved and the checkout is as the user left it.
       assert.include(
@@ -6135,20 +6155,25 @@ it.live.each([
           assert.isTrue(task.inputsChanged);
         return;
       case "main moved to a's result just before the write":
-        // Git's compare-and-swap refused it: main keeps the move, and the claim used the
+      case "main moved to b's result just before the write":
+      case "main moved to a commit on top of b's result just before the write": {
+        // Git's compare-and-swap refused it, so TeamLead landed nothing, also where main already
+        // contains b's result. main keeps the other writer's move, and the claim used the
         // authorization.
+        const contains = situation !== "main moved to a's result just before the write";
         assert.include(
           text,
-          `refs/heads/main is now at ${a.resultSha}, not ${tip}. Nothing was landed.`,
+          `Git did not move refs/heads/main: it is at ${main}, not ${tip}${contains ? `, and ${b.resultSha} is already in its history` : ""}. TeamLead landed nothing.`,
         );
-        assert.equal(main, a.resultSha);
+        assert.notInclude(text, "landedSha");
         assert.equal(
           yield* branches(),
-          before.replace(`refs/heads/main ${tip}`, `refs/heads/main ${a.resultSha}`),
+          before.replace(`refs/heads/main ${tip}`, `refs/heads/main ${main}`),
         );
         assert.isUndefined(task.landingCheck?.landing);
         assert.isNull(task.landingAuthorization);
         return;
+      }
     }
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
@@ -6225,13 +6250,15 @@ it.live.each(["could not record the outcome", "stopped before the write"] as con
   },
 );
 
-// t70.4: a push takes the same revision-checked claim as a local landing, right before Git pushes.
-// A stopped team or an authorization revoked after the guard pushes nothing; a stop committed after
-// the claim does not stop the push under way, and its outcome is recorded.
+// t70.4, t75.4: a push takes the same revision-checked claim as a local landing, right before Git
+// pushes. A stopped team or an authorization revoked after the guard pushes nothing; a stop
+// committed after the claim does not stop the push under way, and its outcome is recorded. A push
+// Git reports up to date, because another writer pushed the same commit first, is not TeamLead's.
 it.live.each([
   "a stopped team",
   "an authorization revoked after the guard",
   "a stop after the claim",
+  "another writer that pushes the same commit first",
 ] as const)("pushes a supervised result only under its claim: %s", (situation) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -6272,18 +6299,22 @@ it.live.each([
             team.command(execution, { _tag: "revokeLanding", target }, human).pipe(Effect.orDie),
           ),
         );
-    if (situation === "a stop after the claim")
-      pushGuard = (...args) =>
+    const before =
+      <E>(act: Effect.Effect<unknown, E>): PushGuard =>
+      (...args) =>
         guard(...args).pipe(
           Effect.map(
             (pin) =>
               pin && {
                 ...pin,
                 land: <A, E, R>(write: Effect.Effect<A, E, R>) =>
-                  pin.land!(halt.pipe(Effect.orDie, Effect.andThen(write))),
+                  pin.land!(act.pipe(Effect.orDie, Effect.andThen(write))),
               },
           ),
         );
+    if (situation === "a stop after the claim") pushGuard = before(halt);
+    if (situation === "another writer that pushes the same commit first")
+      pushGuard = before(team.git(team.workspaceRoot, "push", bare, `${a.resultSha}:${ref}`));
     const pushed = yield* git
       .pushCurrentBranch(aCwd, null, { remoteName: "origin" })
       .pipe(Effect.provideService(beforePush, pushGuard), Effect.result);
@@ -6304,8 +6335,19 @@ it.live.each([
       return;
     }
     assert.isTrue(Result.isFailure(pushed));
-    assert.equal(remote, team.plan.baseSha, "the push reached origin");
     assert.isUndefined(task.landingCheck?.landing);
+    if (situation === "another writer that pushes the same commit first") {
+      // origin has the result, but this push did not move it, so TeamLead records no push.
+      assert.equal(remote, a.resultSha);
+      assert.include(
+        task.landingCheck?.reason ?? "",
+        `The remote ${ref} was already at ${a.resultSha}, so this push did not move it.`,
+      );
+      assert.notInclude(task.landingCheck?.reason ?? "", "Pushed");
+      assert.isNull(task.landingAuthorization);
+      return;
+    }
+    assert.equal(remote, team.plan.baseSha, "the push reached origin");
     if (situation === "a stopped team") {
       assert.include(
         Result.isFailure(pushed) ? pushed.failure.message : "",

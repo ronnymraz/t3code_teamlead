@@ -148,9 +148,19 @@ const gitFailure = (stderr: string) => {
   const said = stderr.split("\n").filter((line) => line.trim() && !line.startsWith("hint:"));
   return firstLine(said.find((line) => /^(?:fatal|error): /u.test(line)) ?? said[0] ?? "");
 };
+// The host's or Git's own words: a write error's detail, without the command that failed.
 const failureDetail = (cause: Cause.Cause<unknown>) => {
   const error = Cause.squash(cause);
-  const text = firstLine(error instanceof Error ? error.message : String(error));
+  const text = firstLine(
+    typeof error === "object" &&
+      error !== null &&
+      "detail" in error &&
+      typeof error.detail === "string"
+      ? error.detail
+      : error instanceof Error
+        ? error.message
+        : String(error),
+  );
   return /[.!?]$/u.test(text) ? text : text + ".";
 };
 
@@ -672,35 +682,56 @@ const make = Effect.gen(function* () {
           : `TeamLead did not land this result because ${branch} is checked out in the worktree at ${holder.cwd}. Check out another branch there and land again, ${otherwise}`,
     );
   });
-  // What a claimed local landing did, read from the destination: landed when the branch is at the
-  // new tip or has moved on from it, and otherwise nothing was landed.
-  const outcome = Effect.fn("TeamleadLanding.outcome")(function* (
+  const contains = (repository: string, sha: TeamleadSha, tip: string) =>
+    tip === sha
+      ? Effect.succeed(true)
+      : git
+          .execute({
+            operation: "TeamleadLanding.ancestry",
+            cwd: repository,
+            args: ["merge-base", "--is-ancestor", sha, tip],
+            allowNonZeroExit: true,
+          })
+          .pipe(Effect.map((result) => result.exitCode === 0));
+  // What a local landing whose outcome was lost did, read from the destination: landed when the
+  // branch is at the new tip or has moved on from it, and otherwise nothing was landed.
+  const recovered = Effect.fn("TeamleadLanding.recovered")(function* (
     repository: string,
     target: Target & { readonly destinationTipSha: TeamleadSha },
     landed: TeamleadSha,
-    failure: string | undefined,
   ) {
     const ref = target.destinationRef;
     const tip = target.destinationTipSha;
     const now = yield* refTip(repository, ref);
-    const descends =
-      now !== null &&
-      now !== tip &&
-      (yield* git.execute({
-        operation: "TeamleadLanding.ancestry",
-        cwd: repository,
-        args: ["merge-base", "--is-ancestor", landed, now],
-        allowNonZeroExit: true,
-      })).exitCode === 0;
-    if (now === landed || descends)
-      return { state: "landed", reason: `Landed as ${landed}.` } as const;
+    if (now !== null && now !== tip && (yield* contains(repository, landed, now)))
+      return { state: "landed", reason: `Landed as ${landed}.` } satisfies Outcome;
     const moved =
       now === tip ? `${ref} was not moved.` : `${ref} is now at ${now ?? "nothing"}, not ${tip}.`;
-    const stopped = failure ? ` Git stopped: ${failure}` : "";
     return {
       state: "unchanged",
-      reason: `${moved} Nothing was landed.${stopped} Check the target again.`,
-    } as const;
+      reason: `${moved} Nothing was landed. Check the target again.`,
+    } satisfies Outcome;
+  });
+  // Git refused TeamLead's own move of the destination, so TeamLead landed nothing, whatever the
+  // branch holds now. Where the branch is says what to check.
+  const refused = Effect.fn("TeamleadLanding.refused")(function* (
+    repository: string,
+    target: Target & { readonly destinationTipSha: TeamleadSha },
+    landed: TeamleadSha,
+    failure: string,
+  ) {
+    const ref = target.destinationRef;
+    const tip = target.destinationTipSha;
+    const now = yield* refTip(repository, ref);
+    const already = now !== null && now !== tip && (yield* contains(repository, landed, now));
+    const where =
+      now === tip
+        ? `Git did not move ${ref} from ${tip}.`
+        : `Git did not move ${ref}: it is at ${now ?? "nothing"}, not ${tip}${already ? `, and ${landed} is already in its history` : ""}.`;
+    return {
+      state: "unchanged",
+      reason: `${where} TeamLead landed nothing. Git stopped: ${failure} Check the target again.`,
+    } satisfies Outcome;
   });
   const refTip = (repository: string, ref: string) =>
     run(repository, "for-each-ref", "--format=%(objectname) %(refname)", ref).pipe(
@@ -905,10 +936,10 @@ const make = Effect.gen(function* () {
           ],
         })
         .pipe(Effect.mapError(() => unread));
-      const result =
+      const result: Outcome =
         written.exitCode === 0
-          ? ({ state: "landed", reason: `Landed as ${landed}.` } as const)
-          : yield* outcome(repository, local, landed, gitFailure(written.stderr)).pipe(
+          ? { state: "landed", reason: `Landed as ${landed}.` }
+          : yield* refused(repository, local, landed, gitFailure(written.stderr)).pipe(
               Effect.mapError(() => unread),
             );
       yield* store
@@ -936,7 +967,7 @@ const make = Effect.gen(function* () {
       const sha = claim?.landing?.sha;
       if (!claim || !sha) continue;
       const { target } = claim;
-      let result: { readonly state: "landed" | "unchanged"; readonly reason: string };
+      let result: Outcome;
       if (target.operation === "push" || !target.repositoryId.startsWith("local:")) {
         // The write may still run until the server restarts; after that, its outcome is unknown.
         if (!restarted) continue;
@@ -948,12 +979,7 @@ const make = Effect.gen(function* () {
               : "TeamLead stopped before it recorded the pull request merge, so it does not know whether the host merged it. Check the pull request, then check the target again.",
         };
       } else {
-        const read = yield* outcome(
-          target.repositoryId.slice("local:".length),
-          target,
-          sha,
-          undefined,
-        );
+        const read = yield* recovered(target.repositoryId.slice("local:".length), target, sha);
         result =
           read.state === "landed"
             ? read

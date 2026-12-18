@@ -5882,16 +5882,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ],
           options,
         );
-        // Git reports success without checking the lease if a competing writer pushed the same SHA.
-        if (
-          pin.tip === null &&
-          !result.stdout
-            .split("\n")
-            .some((line) => line.startsWith("*\t" + pin.sha + ":" + ref + "\t"))
-        )
+        // Git reports success without checking the lease if a competing writer pushed the same SHA,
+        // so only a ref this push created or moved counts.
+        const flag = result.stdout
+          .split("\n")
+          .find((line) => line.split("\t")[1] === pin.sha + ":" + ref)?.[0];
+        if (pin.tip === null ? flag !== "*" : flag !== " " && flag !== "+")
           return yield* new GitCommandError({
             ...gitCommandContext({ operation, cwd, args: ["push"] }),
-            detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
+            detail:
+              flag === "="
+                ? `The remote ${ref} was already at ${pin.sha}, so this push did not move it. Check the remote ref before retrying.`
+                : pin.tip === null
+                  ? "Git did not confirm branch creation. Check the remote ref before retrying."
+                  : `Git did not confirm that it moved ${ref}. Check the remote ref before retrying.`,
           });
         return result;
       });
