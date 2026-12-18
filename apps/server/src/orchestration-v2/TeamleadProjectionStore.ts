@@ -79,6 +79,9 @@ const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
 
+const sameTasks = (a: readonly TeamleadTaskId[] = [], b: readonly TeamleadTaskId[] = []) =>
+  a.length === b.length && a.every((task, index) => task === b[index]);
+
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${teamleadWakePrefix}${leadThreadId}:${wakeId}`);
 
@@ -126,6 +129,14 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
     /** The session with the tasks whose decision the lead has not received yet. */
     readonly snapshot: (scope: TeamleadScope) => Read<TeamleadSnapshot>;
+    /**
+     * Sends subscribers a new snapshot when the tasks owed to the lead changed. A wake's delivery
+     * changes them without a session commit.
+     */
+    readonly publishOwed: (
+      scope: TeamleadScope,
+      owed: readonly TeamleadLeadDecision[],
+    ) => Effect.Effect<void>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
     readonly latestVersion: (scope: TeamleadScope) => Read<number>;
     readonly getAttempt: (
@@ -234,24 +245,29 @@ const make = Effect.gen(function* () {
     return yield* sql.withTransaction(load(scope)).pipe(NodeSqliteClient.readOnly);
   });
 
-  const watchers = new Map<string, Set<Queue.Queue<void>>>();
+  // A subscriber's hints: a session commit, and a change in what the lead is owed.
+  type Watcher = { readonly saved: Queue.Queue<void>; readonly owed: Queue.Queue<void> };
+  const watchers = new Map<string, Set<Watcher>>();
   const saved = yield* PubSub.unbounded<TeamleadScope>();
   const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
   const subscribe = (scope: TeamleadScope) =>
     Stream.unwrap(
       Effect.gen(function* () {
         const id = key(scope);
-        const wake = yield* Queue.sliding<void>(1);
+        const watcher = {
+          saved: yield* Queue.sliding<void>(1),
+          owed: yield* Queue.sliding<void>(1),
+        };
         yield* Effect.acquireRelease(
           Effect.sync(() => {
-            const group = watchers.get(id) ?? new Set<Queue.Queue<void>>();
+            const group = watchers.get(id) ?? new Set<Watcher>();
             watchers.set(id, group);
-            group.add(wake);
+            group.add(watcher);
             return group;
           }),
           (group) =>
             Effect.sync(() => {
-              group.delete(wake);
+              group.delete(watcher);
               if (!group.size) watchers.delete(id);
             }),
         );
@@ -259,23 +275,32 @@ const make = Effect.gen(function* () {
         // save before registration. A wake is only a hint and can precede rollback.
         const first = yield* sql.withTransaction(readSnapshot(scope));
         let last = first.session?.revision ?? 0;
-        return Stream.succeed<TeamleadUpdate>(first).pipe(
-          Stream.concat(
-            Stream.fromQueue(wake).pipe(
-              Stream.mapEffect(
-                () =>
-                  sql<{
-                    revision: number;
-                  }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`,
-              ),
-              Stream.map((rows) => rows[0]?.revision ?? 0),
-              Stream.filter((revision) => revision > last),
-              Stream.map((revision): TeamleadUpdate => {
-                last = revision;
-                return { _tag: "changed", scope, revision };
-              }),
-            ),
+        let owedTasks = first.owed;
+        const commits = Stream.fromQueue(watcher.saved).pipe(
+          Stream.mapEffect(
+            () =>
+              sql<{
+                revision: number;
+              }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`,
           ),
+          Stream.map((rows) => rows[0]?.revision ?? 0),
+          Stream.filter((revision) => revision > last),
+          Stream.map((revision): TeamleadUpdate => {
+            last = revision;
+            return { _tag: "changed", scope, revision };
+          }),
+        );
+        const deliveries = Stream.fromQueue(watcher.owed).pipe(
+          Stream.mapEffect(() => sql.withTransaction(readSnapshot(scope))),
+          Stream.filter((snapshot) => !sameTasks(snapshot.owed, owedTasks)),
+          Stream.map((snapshot): TeamleadUpdate => {
+            owedTasks = snapshot.owed;
+            last = Math.max(last, snapshot.session?.revision ?? 0);
+            return snapshot;
+          }),
+        );
+        return Stream.succeed<TeamleadUpdate>(first).pipe(
+          Stream.concat(Stream.merge(commits, deliveries)),
         );
       }),
     );
@@ -501,6 +526,18 @@ const make = Effect.gen(function* () {
   const snapshot = Effect.fn("TeamleadProjectionStore.snapshot")(function* (scope: TeamleadScope) {
     return yield* sql.withTransaction(readSnapshot(scope)).pipe(NodeSqliteClient.readOnly);
   });
+  // The tasks owed to each lead as last published, so subscribers hear only of a change.
+  const published = new Map<string, readonly TeamleadTaskId[]>();
+  const publishOwed = (scope: TeamleadScope, decisions: readonly TeamleadLeadDecision[]) =>
+    Effect.sync(() => {
+      const id = key(scope);
+      const tasks = [...new Set(decisions.map((d) => d.taskId))];
+      const before = published.get(id);
+      if (before !== undefined && sameTasks(before, tasks)) return;
+      published.set(id, tasks);
+      const group = watchers.get(id);
+      if (group) for (const watcher of group) Queue.offerUnsafe(watcher.owed, undefined);
+    });
 
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
   const save = Effect.fn("TeamleadProjectionStore.save")(function* (
@@ -541,7 +578,7 @@ const make = Effect.gen(function* () {
     yield* sql`INSERT INTO teamlead_history(environment_id,lead_id,revision,command_id,request_json,entry_json)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
     const group = watchers.get(key(scope));
-    if (group) for (const wake of group) Queue.offerUnsafe(wake, undefined);
+    if (group) for (const watcher of group) Queue.offerUnsafe(watcher.saved, undefined);
     yield* sql.afterCommit(PubSub.publish(saved, scope).pipe(Effect.asVoid));
     return revision;
   });
@@ -917,6 +954,7 @@ const make = Effect.gen(function* () {
     commits,
     getSession,
     snapshot,
+    publishOwed,
     getPlan,
     latestVersion,
     getAttempt,

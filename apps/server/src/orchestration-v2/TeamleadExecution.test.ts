@@ -25,13 +25,16 @@ import {
   type TeamleadAttempt,
   type TeamleadCommand,
   type TeamleadScope,
+  type TeamleadUpdate,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import { accepted } from "./TeamleadProjection.ts";
 import * as Execution from "./TeamleadExecution.ts";
@@ -2235,3 +2238,60 @@ it.effect(
     );
   },
 );
+
+it.effect("sends subscribers a new snapshot once a decision reaches the lead", () => {
+  const workers = settle(() => "completed");
+  return Effect.gen(function* () {
+    const execution = yield* Execution.TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const sql = yield* SqlClient.SqlClient;
+    yield* execution.command(
+      {
+        ...start,
+        expectedRevision: 0,
+        commandId: CommandId.make("propose"),
+        action: { _tag: "propose", plan: { ...plan, tasks: [plan.tasks[0]!] } },
+      },
+      lead,
+    );
+    yield* execution.command(start, human);
+    const updates = yield* Queue.unbounded<TeamleadUpdate>();
+    yield* store.subscribe(scope).pipe(
+      Stream.runForEach((update) => Queue.offer(updates, update)),
+      Effect.forkScoped,
+    );
+    const first = yield* Queue.take(updates);
+    if (first._tag !== "snapshot") return assert.fail("A subscription starts with a snapshot.");
+    assert.deepEqual(first.owed, [plan.tasks[0]!.taskId]);
+    // The lead's provider took a wake naming the review, which commits nothing to the session.
+    const { owed } = yield* store.owedDecisions(scope);
+    const attemptId = RunAttemptId.make("wake-attempt:taken");
+    yield* store.carryWake(
+      scope,
+      attemptId,
+      owed.map((decision) => decision.key),
+    );
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES ('wake-run:taken', ${scope.leadThreadId}, 1, 'codex', 'completed',
+        '2026-12-01T00:00:00.000Z', '{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id,
+        run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+      VALUES (${attemptId}, ${scope.leadThreadId}, 'wake-run:taken', 1, 'node', 'codex',
+        'provider-thread', 'completed', '{}')`;
+    yield* execution.keepWakeLive(scope);
+    assert.deepEqual(yield* Queue.take(updates), { ...first, owed: [] });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.provideMerge(
+        Execution.layer,
+        Layer.mergeAll(
+          Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          landingSupport,
+          Layer.succeed(Execution.WorkerRuntime, workers),
+        ),
+      ),
+    ),
+  );
+});

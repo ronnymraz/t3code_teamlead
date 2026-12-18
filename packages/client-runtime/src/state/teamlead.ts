@@ -78,6 +78,8 @@ const initial: TeamleadState = {
 const ttl = 5 * 60_000;
 const matches = (a: TeamleadScope, b: TeamleadScope) =>
   a.environmentId === b.environmentId && a.leadThreadId === b.leadThreadId;
+const sameTasks = (a: readonly string[] = [], b: readonly string[] = []) =>
+  a.length === b.length && a.every((task, index) => task === b[index]);
 const scopeKey = (scope: TeamleadScope) =>
   threadKey({ environmentId: scope.environmentId, threadId: scope.leadThreadId });
 
@@ -143,7 +145,13 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
       )
         return;
       const previous = state.snapshot;
-      if (previous && (previous.session?.revision ?? 0) === revision && state.status === "live")
+      // The server sends the same revision again when only what the lead is owed changed.
+      if (
+        previous &&
+        (previous.session?.revision ?? 0) === revision &&
+        state.status === "live" &&
+        sameTasks(previous.owed, snapshot.owed)
+      )
         return;
       retries = 0;
       retry?.interruptUnsafe();

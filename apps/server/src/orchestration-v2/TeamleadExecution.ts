@@ -1064,6 +1064,7 @@ const make = Effect.gen(function* () {
       scope.leadThreadId,
       Effect.gen(function* () {
         const { owed, withheld, inFlight } = yield* store.owedDecisions(scope);
+        yield* store.publishOwed(scope, owed);
         const due = teamleadWakeDue(
           owed.length > 0,
           withheld.length > 0,

@@ -283,6 +283,17 @@ describe("Teamlead projection", () => {
       yield* live(2);
     }),
   );
+  it.effect("applies a snapshot of the same revision that changes what the lead is owed", () =>
+    Effect.gen(function* () {
+      const { updates, live, until, read } = yield* fixture();
+      yield* Queue.offer(updates, snapshot(1));
+      yield* live(1);
+      const owed = [TeamleadTaskId.make("task")];
+      yield* Queue.offer(updates, { ...snapshot(1), owed });
+      yield* until((state) => state.snapshot?.owed?.length === 1);
+      expect(read()).toMatchObject({ status: "live", snapshot: { ...snapshot(1), owed } });
+    }),
+  );
   it.effect("coalesces invalidations without publishing stale or foreign snapshots", () =>
     Effect.gen(function* () {
       const { updates, reads, live, read } = yield* fixture();
