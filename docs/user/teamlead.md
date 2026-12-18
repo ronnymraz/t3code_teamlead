@@ -22,7 +22,7 @@ Inspect the finished worker’s commit and checks. If no reviewer is assigned, c
 
 ### When dependencies conflict
 
-If the accepted results of a task's dependencies change the same files in different ways, the task does not start and **Needs you** shows **Prerequisites conflict** with up to 20 of the conflicting files. The held task does not use a worker slot, so other tasks keep running. Conflicting results are not merged automatically, and the task does not fall back to the commit you confirmed. Ask the lead to add a task with a reviewer that merges the conflicting results, and to add that task to the held task's dependencies. Once its result is accepted, the held task starts from a commit that contains it.
+If the accepted results of a task's dependencies change the same files in different ways, the task does not start and **Needs you** shows **Prerequisites conflict** with up to 20 of the conflicting files. The held task does not use a worker slot, so other tasks keep running. Conflicting results are not merged automatically, and the task does not fall back to the commit you confirmed. The lead is asked to add a task with a reviewer that merges the conflicting results and to add that task to the held task's dependencies, or to report the conflict to you. Once that task's result is accepted, the held task starts from a commit that contains it.
 
 If a dependency's accepted result changes after a dependent task started, the dependent task's acceptance and landing authorization are withdrawn and **Needs you** shows **Prerequisites changed**. Choose **Retry** to start the task again from the current results.
 
@@ -31,6 +31,12 @@ If a dependency's accepted result changes after a dependent task started, the de
 Only the assigned reviewer can approve a result while the review gate is in place. By default, the reviewer uses a different provider. Check the plan before approving a weaker requirement, such as a different model from the same provider or the same model. With automatic acceptance on, approval also accepts the commit. Otherwise, choose **Accept result** after approval.
 
 To remove the requirement for this result, expand the task and choose **Revoke review**. Once the reviewer stops, you can choose **Accept without independent review**. To get a fresh review instead, choose **Assign reviewer**, select a reviewer and choose **Approve and assign**. Both options are also available when review is blocked.
+
+## What the lead is asked to decide
+
+TeamLead starts workers and reviewers, records review verdicts and starts tasks whose dependencies are accepted without a turn from the lead. The lead is sent a message only for a decision: a failed attempt or a rejected result within the correction limits, a reached limit, a result with no reviewer assigned, a held task or a dependency that changed after a task started. Each decision is sent once, and decisions that arrive together are sent in one message. The message waits in the lead's queue behind your own messages, while the team is halted and while the queue is paused after a server restart. Until the lead acts, the decision is also listed under **Needs you**.
+
+A cancelled attempt, or one that finished without a commit, is listed under **Needs you** as **Stopped** or **Finished without a commit**. The lead is not asked about it. Expand the task and choose **Retry** to start it again.
 
 ## Authorize a Git operation
 
@@ -44,7 +50,7 @@ TeamLead cannot authorize an operation if it cannot verify a self-hosted SSH ori
 
 Choose **Stop** in the lead thread to stop that team. Other teams keep running.
 
-If the lead crashes, workers running separately keep going and notify the lead when they finish. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. For a task in an approved plan, expand the failed task under **Team** and choose **Retry**. A retry starts a new thread and worktree from the task's starting commit. If the failed attempt was correcting a rejected result, the retry starts from the rejected commit instead, even if the correction failed during setup. It keeps the review findings and notes unless you replace the notes. For older delegations without an approved plan, the lead can resume work in the original worker thread.
+If the lead crashes, workers running separately keep going. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. For a task in an approved plan, expand the failed task under **Team** and choose **Retry**. A retry starts a new thread and worktree from the task's starting commit. If the failed attempt was correcting a rejected result, the retry starts from the rejected commit instead, even if the correction failed during setup. It keeps the review findings and notes unless you replace the notes. For older delegations without an approved plan, the lead can resume work in the original worker thread.
 
 For a rejected result, add any notes and choose **Request correction**. The new worker starts from the rejected commit with the task brief, review findings and prior notes. If the results of the task's dependencies changed since then, or the rejected commit no longer contains them, the new worker starts from the current results of its dependencies instead, with the same findings and notes. Once the new worker starts, TeamLead stops the previous worker and keeps its branch and worktree. You can still open its thread in **History**. If a reviewer was assigned, the corrected result gets a fresh review.
 
