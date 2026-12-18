@@ -41,6 +41,7 @@ export type LeadAnswerOutcome =
  * start takes it from here at its final decision, and only while the lead's call still waits.
  */
 export interface LeadAnswerOffer {
+  readonly threadId: ThreadId;
   readonly answers: ProviderUserInputAnswers;
   readonly outcome: Deferred.Deferred<LeadAnswerOutcome>;
 }
@@ -76,7 +77,7 @@ export class ThreadCommandExecutor extends Context.Service<
       threadIds: ReadonlyArray<ThreadId>,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
-    /** Ends the thread's delivery in flight, as Stop does. */
+    /** Ends the thread's delivery in flight and refuses a lead's answer waiting to start, as Stop does. */
     readonly stopDeliveries: (threadId: ThreadId) => Effect.Effect<void>;
     /** False when another answer to the same question already waits. */
     readonly offerLeadAnswer: (
@@ -191,6 +192,30 @@ export const make = Effect.gen(function* () {
       yield* Effect.forEach(
         stops.get(threadId) ?? [],
         (stopped) => Deferred.succeed(stopped, undefined),
+        { discard: true },
+      );
+      const stopped = yield* Ref.modify(
+        offers,
+        (
+          current,
+        ): readonly [ReadonlyArray<LeadAnswerOffer>, ReadonlyMap<MessageId, LeadAnswerOffer>] => {
+          const next = new Map(current);
+          const waiting: Array<LeadAnswerOffer> = [];
+          for (const [messageId, offer] of current) {
+            if (offer.threadId !== threadId) continue;
+            next.delete(messageId);
+            waiting.push(offer);
+          }
+          return [waiting, next];
+        },
+      );
+      yield* Effect.forEach(
+        stopped,
+        (offer) =>
+          Deferred.succeed(offer.outcome, {
+            _tag: "refused",
+            reason: "The worker was stopped, so the answer was not sent.",
+          }),
         { discard: true },
       );
     }),

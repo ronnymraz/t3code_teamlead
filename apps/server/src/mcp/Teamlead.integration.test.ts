@@ -1529,6 +1529,26 @@ const restartRows = [
       "A person's message to this worker is queued and goes first, so the answer was not sent. Answer again when the worker is idle.",
     ],
   },
+  // Stop of the worker ends an answer waiting for its turn start, and the call says so.
+  {
+    name: "message answer stop",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "finish turns",
+      "lead answer waiting",
+      "stop worker",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "answer 2 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: assignment"],
+    question: "open",
+    answers: ["The worker was stopped, so the answer was not sent."],
+  },
   // A hold that lands while the answer's turn starts refuses it; the task keeps its own run.
   {
     name: "message answer hold",

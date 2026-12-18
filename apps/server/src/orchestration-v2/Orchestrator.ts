@@ -19926,6 +19926,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         mapDispatchError(command),
       );
       const offer = {
+        threadId: command.threadId,
         answers: Object.fromEntries(
           Object.entries(decoded).map(([questionId, answer]) => [
             questionId,
