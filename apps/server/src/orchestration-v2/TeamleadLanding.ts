@@ -139,6 +139,12 @@ const blocked = (message = "Cannot verify TeamLead landing. Stop and refresh.") 
   new TeamleadError({ code: "landing-blocked", message });
 const isSha = Schema.is(TeamleadSha);
 const isTeamleadError = Schema.is(TeamleadError);
+/**
+ * A pull request merge: the host merges the reviewed head onto its base branch as the base stands
+ * then, with its own out-of-date and conflict checks.
+ */
+const mergesPullRequest = (target: Target) =>
+  target.operation === "merge" && !target.repositoryId.startsWith("local:");
 const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError((e) => (isTeamleadError(e) ? e : blocked())));
 const firstLine = (text: string) =>
@@ -650,13 +656,10 @@ const make = Effect.gen(function* () {
     }).pipe(boundary);
     return { confirm };
   }, boundary);
-  const verify = (
-    scope: TeamleadScope,
-    target: Target,
-    authorizeAtRevision?: number,
-    destinationTip: "read" | "ignored" = "read",
-  ) =>
-    inspect(scope, target, authorizeAtRevision, destinationTip).pipe(
+  // Using an authorized target: a pull request merge does not need the authorized tip (the user's
+  // decision e-9), whether the lead checks it before the merge or the merge guard checks it.
+  const verify = (scope: TeamleadScope, target: Target) =>
+    inspect(scope, target, undefined, mergesPullRequest(target) ? "ignored" : "read").pipe(
       Effect.flatMap(({ confirm }) => confirm),
     );
   // A worktree that has the destination checked out, or is rebasing it, as Git's own branch
@@ -1190,9 +1193,7 @@ const make = Effect.gen(function* () {
         target.result.resultSha !== pr.headSha
       )
         return yield* invalidate(session, target, "Pull request target or head changed.");
-      // The user decided that a moved base branch does not stop an approved pull request merge:
-      // the host's own checks for an out-of-date or conflicting pull request apply.
-      const { sourceBranch } = yield* verify(session.scope, target, undefined, "ignored");
+      const { sourceBranch } = yield* verify(session.scope, target);
       if (sourceBranch !== pr.headBranch)
         return yield* invalidate(
           session,
@@ -1219,7 +1220,10 @@ const make = Effect.gen(function* () {
     prepareLanding,
     resolveLandings,
     verify: Effect.fn("TeamleadLanding.verify")((scope, target, authorizeAtRevision) =>
-      verify(scope, target, authorizeAtRevision).pipe(Effect.asVoid),
+      (authorizeAtRevision === undefined
+        ? verify(scope, target)
+        : inspect(scope, target, authorizeAtRevision).pipe(Effect.flatMap(({ confirm }) => confirm))
+      ).pipe(Effect.asVoid),
     ),
     inspect: Effect.fn("TeamleadLanding.inspectForDecision")((scope, target, authorizeAtRevision) =>
       inspect(scope, target, authorizeAtRevision).pipe(

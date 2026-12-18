@@ -2521,20 +2521,39 @@ it.live.each([
               JSON.stringify(after),
             );
           }
-          // t75.3: using an approved pull request merge does not need main at the authorized tip;
-          // the host's own checks apply. Authorizing one still reads it (t53.2).
+          // t75.3, t80.1: using an approved pull request merge does not need main at the authorized
+          // tip; the host's own checks apply. The lead's check before the merge follows the same
+          // rule and keeps the approval. Authorizing one still reads the tip (t53.2).
+          const moveMain = Effect.gen(function* () {
+            const movedMain = (yield* run(
+              "--git-dir=" + bare,
+              "commit-tree",
+              "refs/heads/main^{tree}",
+              "-p",
+              "refs/heads/main",
+              "-m",
+              "moved",
+            )).stdout.trim();
+            yield* run("--git-dir=" + bare, "update-ref", "refs/heads/main", movedMain);
+          });
           yield* signMerge;
-          const movedMain = (yield* run(
-            "--git-dir=" + bare,
-            "commit-tree",
-            "refs/heads/main^{tree}",
-            "-p",
-            "refs/heads/main",
-            "-m",
-            "moved",
-          )).stdout.trim();
-          yield* run("--git-dir=" + bare, "update-ref", "refs/heads/main", movedMain);
+          yield* moveMain;
           yield* wsMerge(42);
+          assert.deepEqual((yield* session).tasks[0]!.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "landed",
+          });
+          yield* run("--git-dir=" + bare, "update-ref", "refs/heads/main", expectedBaseSha);
+          yield* signMerge;
+          yield* moveMain;
+          const leadCheck = yield* call("teamlead_check_landing", { target: destination }).pipe(
+            Effect.provideService(TeamleadExecution, fake),
+          );
+          assert.isNotTrue(leadCheck.isError, JSON.stringify(leadCheck));
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          const checkedMerge = yield* leadMerge(42);
+          assert.isNotTrue(checkedMerge.isError, JSON.stringify(checkedMerge));
+          assert.equal(writes.at(-1), 42);
           assert.deepEqual((yield* session).tasks[0]!.landingCheck?.landing, {
             sha: result.resultSha,
             state: "landed",
