@@ -20544,6 +20544,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (stored.event.type !== "run.updated") return;
       const threadId = stored.event.threadId;
       const run = stored.event.payload;
+      // A queued turn that carried a lead's answer ended without it, as when a person cancels it:
+      // the staged answer goes and its lead hears why.
+      if (
+        run.status === "cancelled" &&
+        isReservedChild(threadId) &&
+        run.userMessageId.startsWith("async-answer:")
+      ) {
+        const requestId = RuntimeRequestId.make(run.userMessageId.slice("async-answer:".length));
+        const request = yield* projectionStore
+          .getRuntimeRequest(threadId, requestId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        yield* endLeadAnswer(
+          { threadId, requestId },
+          request?.status === "pending"
+            ? "The worker's queued turn with your answer was cancelled, so your answer was not sent."
+            : "A person answered the question first, so your answer was not sent.",
+        );
+      }
       // Take parent and child locks sequentially, never nested: delegation holds the parent
       // while writing child events, so nesting parent inside child would invert the order.
       // The keyed semaphores are neither reentrant nor deadlock-aware.

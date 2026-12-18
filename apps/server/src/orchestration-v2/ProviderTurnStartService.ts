@@ -1411,9 +1411,10 @@ export const layer: Layer.Layer<
                     yield* retire("starting");
                     return undefined;
                   }
+                  // Not marked held back: work a person runs during the hold must not retire it.
                   if (verdict === "hold" && !control.leadStopped && !control.retired) {
                     yield* writeRun("starting", {
-                      run: { ...run, status: "queued", queuePosition: 1, heldBackAt: now },
+                      run: { ...run, status: "queued", queuePosition: 1 },
                     });
                     yield* holdAnswer(control);
                     return undefined;
@@ -3509,16 +3510,17 @@ export const layer: Layer.Layer<
         if (current === undefined || target === undefined) return;
         const stopped = why !== "answer changed" && why.stopped;
         if (answer !== undefined && (why === "answer changed" || stopped)) {
-          yield* retire("running", {
-            run: current,
-            attempt: runningAttempt,
-            node: runningRootNode,
-          });
+          // Dropped before the retire, which would otherwise report the turn's end as the reason.
           yield* endAnswer(
             stopped
               ? "Stop came before your answer reached the worker, so it was not sent."
               : "The question was answered or closed before your answer reached the worker.",
           );
+          yield* retire("running", {
+            run: current,
+            attempt: runningAttempt,
+            node: runningRootNode,
+          });
           return;
         }
         yield* writeRun(
@@ -3529,7 +3531,8 @@ export const layer: Layer.Layer<
               status: "queued",
               queuePosition: 1,
               startedAt: null,
-              ...(sentByAPerson ? {} : { heldBackAt: now }),
+              // A lead's answer is never superseded, so it is not marked held back.
+              ...(sentByAPerson || answer !== undefined ? {} : { heldBackAt: now }),
               ...(stopped ? { queueHeld: true } : {}),
             },
             attempt: { ...runningAttempt, status: "pending", startedAt: null },

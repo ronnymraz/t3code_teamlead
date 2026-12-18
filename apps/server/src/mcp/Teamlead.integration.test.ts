@@ -286,7 +286,9 @@ type RestartStep =
   /** The lead answers the worker's question in the background. */
   | "lead answer in background"
   /** Every lead answer call so far has returned. */
-  | "await lead answers";
+  | "await lead answers"
+  /** The user cancels the worker's queued turn that carries the lead's answer. */
+  | "cancel answer turn";
 
 interface RestartRow {
   readonly name: string;
@@ -2156,6 +2158,67 @@ const restartRows = [
       "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
     ],
     notSent: ["Use the second approach"],
+  },
+  // Other work a person runs on the worker during the hold does not replace the held answer.
+  {
+    name: "held message answer after a person's turn",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "hold start feedback read",
+      "lead answer waiting",
+      "deliver in background",
+      "await start feedback read",
+      "take control",
+      "release start feedback read",
+      "deliver",
+      "fresh prompt",
+      "deliver",
+      "complete worker",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 completed", "fresh 3 completed", "answer 4 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: fresh", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+  },
+  // A person who cancels the queued turn that carries the held answer drops it, and the lead hears.
+  {
+    name: "held message answer turn cancelled",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "hold start feedback read",
+      "lead answer waiting",
+      "deliver in background",
+      "await start feedback read",
+      "take control",
+      "release start feedback read",
+      "deliver",
+      "cancel answer turn",
+      "deliver",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running", "dropped 2 queued"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
+    starts: [0, 0],
+    task: "cancelled",
+    provider: ["worker: assignment"],
+    question: "open",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
   },
   // The same for a live answer: the hold lands after the lead's call staged it.
   {
@@ -4133,6 +4196,20 @@ it.live.each([
             case "await lead answers":
               for (const call of answerCalls) yield* Fiber.await(call);
               break;
+            case "cancel answer turn": {
+              const queued = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+                (candidate) =>
+                  candidate.status === "queued" &&
+                  candidate.userMessageId === "async-answer:worker-question",
+              )!;
+              yield* orchestrator.dispatch({
+                type: "queued-run.cancel",
+                commandId: CommandId.make("cancel-answer-turn"),
+                threadId: childThreadId,
+                runId: queued.id,
+              });
+              break;
+            }
             case "stop lead alone":
               yield* orchestrator.dispatch({
                 type: "thread.stop",
