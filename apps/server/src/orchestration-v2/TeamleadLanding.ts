@@ -207,9 +207,12 @@ const make = Effect.gen(function* () {
   const columns = sql`a.lead_id AS lead, t.thread_id AS child, a.attempt_id AS attempt,
     json_extract(t.payload_json,'$.worktreePath') AS cwd`;
   const rows = sql`SELECT ${columns} ${attempts} WHERE ${owned}`;
-  // A worker shows a result while its latest run completed and nothing else runs or waits there.
+  // As in cancelledBeforeStart, a retired run that never started supersedes no result.
   const lastRun = sql`JOIN orchestration_v2_projection_runs last ON last.thread_id=t.thread_id
-        AND last.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)`;
+        AND last.ordinal=(SELECT max(r.ordinal) FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id=t.thread_id AND NOT (r.status='cancelled'
+            AND json_type(r.payload_json,'$.startedAt') IS 'null'
+            AND json_type(r.payload_json,'$.restartContinuationOfRunId') IS NULL))`;
   const settled = sql`a.is_current=1 AND a.active=0 AND last.status='completed' AND t.deleted_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
           WHERE r.thread_id=t.thread_id AND r.status IN ('queued','preparing','starting','running','waiting'))
@@ -377,8 +380,7 @@ const make = Effect.gen(function* () {
           SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,
             json_extract(t.payload_json,'$.branch') AS branch
           FROM orchestration_v2_projection_threads t
-          JOIN orchestration_v2_projection_runs last ON last.thread_id=t.thread_id
-            AND last.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)
+          ${lastRun}
           WHERE t.thread_id=${reviewer.threadId} AND t.deleted_at IS NULL
             AND last.run_id=${reviewer.runId} AND last.status='completed'
             AND json_extract(last.payload_json,'$.providerInstanceId')=${reviewer.providerInstanceId}
