@@ -3915,13 +3915,17 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   // Ends the lead's oldest running provider turn. Its provider reports the end from a fiber of its
   // own, which a drain does not wait for, so a running run's stored end is awaited; a turn a Stop
   // already ended has no run to wait for.
-  const endTurn = Effect.gen(function* () {
-    const [running] = (yield* lead).runs.filter((run) => run.status === "running");
-    const afterSequence = yield* events.latestSequence();
-    yield* held.endTurn(team.threadId);
-    if (running !== undefined) yield* runEnd(team.threadId, afterSequence, running.id);
-    yield* quiet;
-  });
+  const endTurnAs = (outcome?: "dropped") =>
+    Effect.gen(function* () {
+      const [running] = (yield* lead).runs.filter((run) => run.status === "running");
+      const afterSequence = yield* events.latestSequence();
+      yield* held.endTurn(team.threadId, outcome);
+      if (running !== undefined) yield* runEnd(team.threadId, afterSequence, running.id);
+      yield* quiet;
+    });
+  const endTurn = endTurnAs();
+  // As `endTurn`, for a provider that dropped the prompt before keeping it.
+  const dropTurn = endTurnAs("dropped");
   let step = 0;
   const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]) =>
     orchestrator.dispatch(command).pipe(Effect.andThen(quiet));
@@ -4047,6 +4051,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     restartWith,
     delayLeadEvents,
     endTurn,
+    dropTurn,
     personSays,
     personSaysNow,
     releaseQueue,
@@ -4587,8 +4592,7 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.endTurn;
       const a = yield* story.finish("a");
       assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
-      yield* story.held.endTurn(story.team.threadId, "dropped");
-      yield* story.quiet;
+      yield* story.dropTurn;
       yield* story.restart;
       yield* story.restart;
       // The next wake waits for a release, so a provider that keeps dropping it cannot loop.
@@ -5261,8 +5265,7 @@ describe("lead wakes, counted at the lead's provider", () => {
             legacy = yield* sendLegacyCompletion(story);
             yield* story.quiet;
             if (outcome === "dropped") {
-              yield* story.held.endTurn(story.team.threadId, "dropped");
-              yield* story.quiet;
+              yield* story.dropTurn;
             }
           }
           const before = outcome === "dropped" ? [plan, legacy!] : [plan];
@@ -5373,8 +5376,7 @@ describe("lead wakes, counted at the lead's provider", () => {
             else {
               yield* sendLegacyCompletion(story);
               yield* story.quiet;
-              yield* story.held.endTurn(story.team.threadId, "dropped");
-              yield* story.quiet;
+              yield* story.dropTurn;
             }
             yield* upgradedFromBeforeWakes(story, cut === "dropped" ? "sent" : "queued");
             if (result === "accepted") {
