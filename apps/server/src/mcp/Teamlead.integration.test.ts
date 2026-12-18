@@ -3268,6 +3268,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     readonly dependsOn?: readonly string[];
   }>,
   maxParallelism: number,
+  correctionCycles?: number,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const git = yield* GitVcsDriver.GitVcsDriver;
@@ -3338,7 +3339,13 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
   const plan = decodePlan({
     version: 1,
     brief: "Stacked",
-    limits: { workers: [worker], reviewers: [review], maxTasks: 5, requireReview: false },
+    limits: {
+      workers: [worker],
+      reviewers: [review],
+      maxTasks: 5,
+      requireReview: false,
+      ...(correctionCycles === undefined ? {} : { correctionCycles }),
+    },
     baseSha,
     maxParallelism,
     tasks: tasks.map(({ taskId, dependsOn = [] }) => ({
@@ -3783,6 +3790,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   taskIds: readonly string[] = ["a"],
   /** The first server stops between committing a decision and queueing its wake. */
   stopsBeforeWake = false,
+  correctionCycles?: number,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const events = yield* EventSinkV2;
@@ -3792,6 +3800,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   const team = yield* stackedTeam(
     taskIds.map((taskId) => ({ taskId })),
     taskIds.length,
+    correctionCycles,
   );
   const service = (yield* OrchestratorMcpService.OrchestratorMcpService).workers;
   let stopping = stopsBeforeWake;
@@ -4072,16 +4081,19 @@ const wakeRow = <E>(
     readonly tracer?: Tracer.Tracer;
     /** The first server stops before it queues any wake. */
     readonly stopsBeforeWake?: boolean;
+    readonly correctionCycles?: number;
   } = {},
 ) =>
   it.live(name, () => {
     const held = heldProvider();
     const setup = teamleadLayer(options.continueThreads ?? false, false, held);
-    const story = wakeStory(setup, held, options.tasks, options.stopsBeforeWake).pipe(
-      Effect.flatMap(body),
-      Effect.provide(setup.layer),
-      Effect.scoped,
-    );
+    const story = wakeStory(
+      setup,
+      held,
+      options.tasks,
+      options.stopsBeforeWake,
+      options.correctionCycles,
+    ).pipe(Effect.flatMap(body), Effect.provide(setup.layer), Effect.scoped);
     return options.tracer ? story.pipe(Effect.withTracer(options.tracer)) : story;
   });
 
@@ -5426,6 +5438,31 @@ describe("lead wakes, counted at the lead's provider", () => {
         });
         assert.deepEqual(yield* story.sent, [plan, story.review(a), correction(a), correction(a)]);
       }),
+  );
+
+  // t82-2: a person's fresh rejection at the correction limit is its own decision, which the lead
+  // is sent once, though it already knew the limit its own rejection reached.
+  wakeRow(
+    "sends a fresh rejection at the correction limit once",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        yield* story.command(
+          { _tag: "review", review: { result: a, verdict: "changes-requested" } },
+          lead(story),
+        );
+        yield* story.endTurn;
+        yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+        yield* story.command({
+          _tag: "review",
+          review: { result: a, verdict: "changes-requested", summary: "Still failing" },
+        });
+        yield* story.restart;
+        yield* story.releaseQueue;
+        const limit = `- a: attempt ${a.attemptId} reached the correction limit. Report it to the user and wait.`;
+        assert.deepEqual(yield* story.sent, [plan, limit]);
+      }),
+    { correctionCycles: 0 },
   );
 
   // t59-2: a fresh verdict from the lead with new findings is its own.

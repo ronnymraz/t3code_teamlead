@@ -141,6 +141,19 @@ describe("teamleadProgress", () => {
       ).decisions;
     expect(recorded(4)).toEqual([["correct", `second:correct:1:second-1:${resultSha}:4`]]);
     expect(recorded(6)).toEqual([["correct", `second:correct:1:second-1:${resultSha}:6`]]);
+    // So is the limit a rejection reaches; a failure's limit keeps one key per attempt.
+    const atLimit = (revision: number) =>
+      summary(
+        session({
+          second: {
+            currentAttempt: rejected,
+            review: { ...value.tasks[1]!.review!, revision },
+            rejectionCount: 2,
+          },
+        }),
+      ).decisions;
+    expect(atLimit(4)).toEqual([["limit", `second:limit:1:second-1:${resultSha}:4`]]);
+    expect(atLimit(6)).toEqual([["limit", `second:limit:1:second-1:${resultSha}:6`]]);
     const limited = session({
       first: {
         currentAttempt: attempt("first", { status: "failed", resultSha: undefined }),
@@ -266,9 +279,12 @@ describe("teamleadProgress", () => {
       failureCount: 2,
       inputsChanged: true,
     };
-    for (const dependent of [rejected, failed]) {
+    for (const [dependent, key] of [
+      [rejected, `dependent:limit:1:dependent-1:${resultSha}:`],
+      [failed, "dependent:limit:1:dependent-1"],
+    ] as const) {
       const value = session({ first: accepted, dependent });
-      expect(summary(value).decisions).toEqual([["limit", "dependent:limit:1:dependent-1"]]);
+      expect(summary(value).decisions).toEqual([["limit", key]]);
       expect(teamleadProgress(value, plan).outcomes.get(moved.taskId)?.kind).toBe("limit");
     }
   });

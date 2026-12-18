@@ -312,11 +312,11 @@ export function teamleadProgress(
       const lead = (kind: "correct" | "retry" | "limit" | "inputs-changed" | "review") =>
         decide({
           // A correction answers one recorded rejection of one commit, so a later rejection,
-          // of another commit or after an approval, is a new decision.
+          // of another commit or after an approval, is a new decision; so is the limit it reaches.
           key:
             kind === "review"
               ? [attemptKey(kind, attempt), attempt.resultSha].join(":")
-              : kind === "correct"
+              : kind === "correct" || (kind === "limit" && !failed(attempt))
                 ? [attemptKey(kind, attempt), attempt.resultSha, task.review?.revision ?? ""].join(
                     ":",
                   )
