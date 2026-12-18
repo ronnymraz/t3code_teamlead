@@ -44,6 +44,7 @@ import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionW
 import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
 import { ProviderRuntimeRecoveryService } from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
+import { runMigrations } from "../persistence/Migrations.ts";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import { OrchestrationEffectWorkerV2 } from "../orchestration-v2/EffectWorker.ts";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
@@ -3858,16 +3859,20 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   );
   // The server stops and starts again. The second recovery is what a second runtime would run.
   const sessions = yield* ProviderSessionManagerV2;
-  const restart = Effect.gen(function* () {
-    yield* Scope.close(server.scope, Exit.void);
-    stopping = false;
-    yield* sessions.closeInstance(instanceId);
-    yield* held.stop;
-    yield* recovery.reconcile("startup");
-    server = yield* serve;
-    yield* server.execution.recover;
-    yield* quiet;
-  });
+  // `upgrade` runs while no server runs, as a new build's migrations do.
+  const restartWith = <E, R>(upgrade: Effect.Effect<void, E, R>) =>
+    Effect.gen(function* () {
+      yield* Scope.close(server.scope, Exit.void);
+      stopping = false;
+      yield* sessions.closeInstance(instanceId);
+      yield* held.stop;
+      yield* upgrade;
+      yield* recovery.reconcile("startup");
+      server = yield* serve;
+      yield* server.execution.recover;
+      yield* quiet;
+    });
+  const restart = restartWith(Effect.void);
   const endTurn = held.endTurn(team.threadId).pipe(Effect.andThen(quiet));
   let step = 0;
   const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]) =>
@@ -3971,6 +3976,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     resume,
     quiet,
     restart,
+    restartWith,
     endTurn,
     personSays,
     releaseQueue,
@@ -4002,12 +4008,14 @@ const wakeRow = <E>(
     readonly tasks?: readonly string[];
     /** Sees every span the server opens, from its layers' first fiber on. */
     readonly tracer?: Tracer.Tracer;
+    /** The first server stops before it queues any wake. */
+    readonly stopsBeforeWake?: boolean;
   } = {},
 ) =>
   it.live(name, () => {
     const held = heldProvider();
     const setup = teamleadLayer(options.continueThreads ?? false, false, held);
-    const story = wakeStory(setup, held, options.tasks).pipe(
+    const story = wakeStory(setup, held, options.tasks, options.stopsBeforeWake).pipe(
       Effect.flatMap(body),
       Effect.provide(setup.layer),
       Effect.scoped,
@@ -4762,11 +4770,23 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.releaseQueue;
       const listed = resent(correction(a), "revise to plan version 2: update a");
       assert.deepEqual(yield* story.sent, [plan, correction(a), listed]);
-      yield* story.command(reviseA("Fix the array test."), lead(story));
+      const { revision } = yield* story.team.session;
+      const repeat = yield* commandAs(story, "same-edit", revision, reviseA("Fix the array test."));
+      assert.equal(repeat.revision, revision);
       assert.equal((yield* story.team.session).planVersion, 2);
       // A different edit for the same delivery is the lead's own change.
       yield* story.command(reviseA("Fix both tests."), lead(story));
       assert.equal((yield* story.team.session).planVersion, 3);
+      // t69-2: the repeat keeps its receipt; its id stays bound to it.
+      yield* story.restart;
+      assert.deepEqual(
+        yield* commandAs(story, "same-edit", revision, reviseA("Fix the array test.")),
+        repeat,
+      );
+      const reused = yield* Effect.flip(
+        commandAs(story, "same-edit", revision, reviseA("Fix the other test.")),
+      );
+      assert.isTrue(isTeamleadError(reused) && reused.code === "command-conflict");
     }),
   );
 
@@ -4867,6 +4887,57 @@ describe("lead wakes, counted at the lead's provider", () => {
     }),
   );
 
+  // t69-2: a review that changes nothing keeps its receipt, bound to its id alone.
+  wakeRow("keeps the receipt of a review the lead repeats unchanged", (story) =>
+    Effect.gen(function* () {
+      yield* story.endTurn;
+      const a = yield* losingAcceptance(story, story.finish("a"));
+      yield* story.restart;
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+      const pending = {
+        _tag: "review",
+        review: { result: a, verdict: "pending", summary: "check this" },
+      } as const;
+      yield* story.command(pending, lead(story));
+      const { revision } = yield* story.team.session;
+      const repeat = yield* commandAs(story, "dup", revision, pending);
+      assert.equal(repeat.revision, revision);
+      yield* story.command(
+        {
+          _tag: "decide",
+          decision: { taskId: TeamleadTaskId.make("a"), summary: "Wait", rationale: "Pending." },
+        },
+        lead(story),
+      );
+      yield* story.restart;
+      assert.deepEqual(yield* commandAs(story, "dup", revision, pending), repeat);
+      const approve = { _tag: "review", review: { result: a, verdict: "approved" } } as const;
+      const { revision: current } = yield* story.team.session;
+      const byPerson = yield* Effect.flip(
+        story.server().execution.command(
+          {
+            scope: story.team.owner,
+            commandId: CommandId.make("dup"),
+            expectedRevision: current,
+            action: approve,
+          },
+          story.human,
+        ),
+      );
+      assert.isTrue(isTeamleadError(byPerson) && byPerson.code === "command-conflict");
+      assert.equal((yield* story.team.task("a")).review?.verdict, "pending");
+      assert.deepEqual(yield* commandAs(story, "dup", revision, pending), repeat);
+      const reviews = (yield* (yield* Store.TeamleadProjectionStore).history({
+        scope: story.team.owner,
+        limit: 50,
+      })).entries.filter(
+        ({ change }) => change._tag === "command" && change.action._tag === "review",
+      );
+      assert.lengthOf(reviews, 1);
+    }),
+  );
+
   // t69-4: an edit list whose later edits change the task it adds is present as a whole.
   for (const later of ["update", "cancel"] as const)
     wakeRow(
@@ -4913,6 +4984,75 @@ describe("lead wakes, counted at the lead's provider", () => {
         }),
     );
 
+  // t69-5: a resend lists only what the lead recorded after the wake was first sent.
+  wakeRow("lists no action the lead recorded before a resent wake was first sent", (story) =>
+    Effect.gen(function* () {
+      const a = yield* story.finish("a");
+      yield* story.command(
+        {
+          _tag: "decide",
+          decision: {
+            taskId: TeamleadTaskId.make("a"),
+            summary: "Repair the tests",
+            rationale: "Required.",
+          },
+        },
+        lead(story),
+      );
+      yield* losingAcceptance(story, story.endTurn);
+      yield* story.restart;
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+    }),
+  );
+
+  // t69-1: an upgrade from before TeamLead wakes knew one result of a's attempt, and only that one.
+  wakeRow(
+    "sends a review of a later commit after an upgrade that knew an earlier one",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        yield* story.endTurn;
+        assert.deepEqual(yield* story.sent, [plan]);
+        const sql = yield* SqlClient.SqlClient;
+        const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
+        // The database as a server before TeamLead wakes left it: a's completion reached the lead.
+        yield* story.restartWith(
+          Effect.gen(function* () {
+            yield* sql`DROP TABLE teamlead_wakes`;
+            yield* sql`DROP TABLE IF EXISTS teamlead_receipts`;
+            yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
+            yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
+            yield* sql`UPDATE orchestration_v2_projection_subagents
+              SET completion_delivery_state = 'delivered',
+                payload_json = json_set(payload_json, '$.completionDelivery',
+                  json_object('state', 'delivered', 'observedByRunId', NULL))
+              WHERE subagent_id = ${delegationId}`;
+            assert.deepEqual((yield* runMigrations())[0], [154, "TeamleadWakes"]);
+          }),
+        );
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan]);
+        // The worker commits again; a person's approval of the older commit finds the newer one.
+        const cwd = yield* story.team.worktree("a");
+        yield* story.team.write("new.txt", "new result\n")(cwd);
+        const newer = { ...a, resultSha: yield* story.team.head(cwd) };
+        const stale = yield* Effect.flip(
+          story.team.command(
+            story.server().execution,
+            { _tag: "review", review: { result: a, verdict: "approved" } },
+            story.human,
+          ),
+        );
+        assert.isTrue(isTeamleadError(stale) && stale.code === "stale-result");
+        yield* story.quiet;
+        yield* story.restart;
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
+      }),
+    { stopsBeforeWake: true },
+  );
+
   // t61-1: an edit the lead makes on a decision's first delivery is its own.
   wakeRow("applies an edit the lead makes on a decision's first delivery", (story) =>
     Effect.gen(function* () {
@@ -4931,17 +5071,11 @@ describe("lead wakes, counted at the lead's provider", () => {
       const store = yield* Store.TeamleadProjectionStore;
       const latest = yield* store.getPlan({ scope: story.team.owner, planVersion });
       assert.equal(latest?.tasks.find((task) => task.taskId === "a")?.brief, "Check alpha");
+      // The refused start never reached the provider, so this first delivery lists nothing.
       const sent = yield* story.sent;
       assert.lengthOf(sent, 3);
       assert.include(sent[1], "Update the brief");
-      assert.equal(
-        sent[2],
-        resent(
-          correction(a),
-          "revise to plan version 2: update a",
-          "revise to plan version 3: update a",
-        ),
-      );
+      assert.equal(sent[2], correction(a));
     }),
   );
 

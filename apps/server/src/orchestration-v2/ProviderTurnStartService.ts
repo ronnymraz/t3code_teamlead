@@ -1320,7 +1320,7 @@ export const layer: Layer.Layer<
                     // What the lead owes changed while the session opened: start again from it.
                     yield* putBack(false);
                     return;
-                  } else yield* teamleadStore.carryWake(scope, attempt.id, wake.keys);
+                  }
                 }
                 return yield* effect;
               }),
@@ -3366,7 +3366,10 @@ export const layer: Layer.Layer<
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
           events,
-          ...(wake === undefined ? {} : { onlyIf: teamleadStore.stillOwed(wake.scope, wake.keys) }),
+          // The wake's decisions are carried by this attempt only if its running write commits.
+          ...(wake === undefined
+            ? {}
+            : { onlyIf: teamleadStore.carryWake(wake.scope, attempt.id, wake.keys) }),
         }),
       );
       if (!runningWrite?.committed) {
@@ -3696,9 +3699,30 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
+      const startingSession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
+      // A refusal before the prompt proves the provider never got the wake, so no send of it began.
+      const deliverySession =
+        wake === undefined
+          ? startingSession
+          : {
+              ...startingSession,
+              startTurn: (input: Parameters<typeof startingSession.startTurn>[0]) =>
+                startingSession.startTurn(input).pipe(
+                  Effect.tapError((error) =>
+                    refusedBeforePrompt(error)
+                      ? teamleadStore.uncarryWake(wake.scope, attempt.id).pipe(
+                          Effect.catchCause(() =>
+                            Effect.logWarning("Could not forget a refused TeamLead wake", {
+                              runId: run.id,
+                            }),
+                          ),
+                        )
+                      : Effect.void,
+                  ),
+                ),
+            };
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,

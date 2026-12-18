@@ -7,6 +7,7 @@ import * as ServerConfig from "../config.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import TeamleadWakes from "../persistence/Migrations/154_TeamleadWakes.ts";
+import TeamleadDeliveryRecords from "../persistence/Migrations/155_TeamleadDeliveryRecords.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -2122,6 +2123,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       assert.equal(attempt.status, "completed");
       // Before this upgrade nothing recorded a wake, and a settled session was not launchable.
       yield* sql`DROP TABLE teamlead_wakes`;
+      yield* sql`DROP TABLE teamlead_receipts`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
       if (completion === "delivered")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (
@@ -2132,6 +2134,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
               'completed', '2026-12-01T00:00:00.000Z', '{}', 'delivered'
             )`;
       yield* TeamleadWakes;
+      yield* TeamleadDeliveryRecords;
       wakes.length = 0;
       const before = checks;
       yield* restart;

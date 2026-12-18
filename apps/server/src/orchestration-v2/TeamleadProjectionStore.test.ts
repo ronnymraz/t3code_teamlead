@@ -139,6 +139,10 @@ it.effect(
         (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json, completion_delivery_state)
         VALUES ('legacy','lead','parent','codex','child','app_owned','completed','2026-12-16T00:00:00Z','{}','delivered')`;
         yield* runMigrations({ toMigrationInclusive: 151 });
+        // The current store also keeps the receipts of commands that changed nothing (migration 155).
+        yield* sql`CREATE TABLE teamlead_receipts (environment_id TEXT NOT NULL, lead_id TEXT NOT NULL,
+          command_id TEXT NOT NULL, request_json TEXT NOT NULL, revision INTEGER NOT NULL,
+          PRIMARY KEY (environment_id, lead_id, command_id))`;
         const store = yield* Store.TeamleadProjectionStore;
         assert.isNull(yield* store.getSession(scope));
         assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);

@@ -27,7 +27,6 @@ import {
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
-  failed,
   type TeamleadLeadDecision,
   type TeamleadProgress,
   teamleadProgress,
@@ -183,29 +182,30 @@ export class TeamleadProjectionStore extends Context.Service<
     /**
      * The lead's decisions it has not been told, from one snapshot. A decision is told once a
      * provider turn of a wake attempt that named it kept the prompt or that attempt's run
-     * completed, when the lead reviewed the task itself, or when a worker's completion reached the
-     * lead before TeamLead sent its own wakes. One a running wake names is not owed while it runs.
+     * completed, or when the lead reviewed the task itself. One a running wake names is not owed
+     * while it runs.
      */
     readonly owedDecisions: (scope: TeamleadScope) => Read<LeadOwed>;
     /**
-     * Whether exactly these decisions are owed now. Reads in the caller's transaction, so a
-     * write that commits only if it holds names nothing a newer commit took away.
+     * If exactly these decisions are owed, records that a wake attempt's prompt names them, with the
+     * session revision, in place of any earlier record of that attempt. Runs in the transaction of
+     * the attempt's running write, which commits only if this holds.
      */
-    readonly stillOwed: (scope: TeamleadScope, keys: readonly string[]) => Effect.Effect<boolean>;
+    readonly carryWake: (
+      scope: TeamleadScope,
+      runAttemptId: RunAttemptId,
+      keys: readonly string[],
+    ) => Effect.Effect<boolean>;
+    /** Forgets what a wake attempt carried, after its provider refused it before the prompt. */
+    readonly uncarryWake: (scope: TeamleadScope, runAttemptId: RunAttemptId) => Read<void>;
     /**
-     * The lead's own commands recorded since a wake first carried one of these decisions, oldest
-     * first. Empty unless an earlier wake carried one, so a first delivery lists none.
+     * The lead's own commands recorded after the first attempted send of a wake that carried one of
+     * these decisions, oldest first. Empty unless such a send exists, so a first delivery lists none.
      */
     readonly resentActions: (
       scope: TeamleadScope,
       keys: readonly string[],
     ) => Read<readonly TeamleadHistoryEntry[]>;
-    /** Records the decisions a wake attempt's prompt names, in place of any earlier record. */
-    readonly carryWake: (
-      scope: TeamleadScope,
-      runAttemptId: RunAttemptId,
-      keys: readonly string[],
-    ) => Read<void>;
     /** The lead's wake that is queued or starting, which names what is owed once it starts. */
     readonly leadQueue: (scope: TeamleadScope) => Read<LeadQueue>;
     /** Leads with a queued wake, which startup recovery checks are still owed something. */
@@ -403,8 +403,11 @@ const make = Effect.gen(function* () {
     actor: TeamleadActor,
   ) {
     const { scope, commandId } = command;
+    // A command id is bound once: by its history entry, or by its receipt when it changed nothing.
     const [row] = yield* sql<{ revision: number; request_json: string }>`
-      SELECT revision,request_json FROM teamlead_history WHERE ${owned(scope)} AND command_id = ${commandId}`;
+      SELECT revision,request_json FROM teamlead_history WHERE ${owned(scope)} AND command_id = ${commandId}
+      UNION ALL
+      SELECT revision,request_json FROM teamlead_receipts WHERE ${owned(scope)} AND command_id = ${commandId}`;
     if (!row) return null;
     if (row.request_json !== (yield* encodeRequest({ command, actor }))) {
       return yield* new TeamleadError({
@@ -482,27 +485,7 @@ const make = Effect.gen(function* () {
         AND w.decision_key IN ${sql.in(decisions.map((d) => d.key))}`;
     const told = new Set(rows.flatMap((row) => (row.told === 1 ? [row.decision_key] : [])));
     const running = new Set(rows.flatMap((row) => (row.running === 1 ? [row.decision_key] : [])));
-    // Before TeamLead sent its own wakes, a worker's completion reached the lead. Do not ask twice.
-    const completions = decisions.flatMap((d) =>
-      !told.has(d.key) &&
-      (d.kind === "review" || ((d.kind === "retry" || d.kind === "limit") && failed(d.attempt)))
-        ? [d.attempt.delegationId]
-        : [],
-    );
-    const delivered = new Set(
-      completions.length
-        ? (yield* sql<{ subagent_id: string }>`SELECT subagent_id
-            FROM orchestration_v2_projection_subagents
-            WHERE thread_id=${scope.leadThreadId} AND subagent_id IN ${sql.in(completions)}
-              AND completion_delivery_state IN ('claimed','delivered','acknowledged')`).map(
-            (row) => row.subagent_id,
-          )
-        : [],
-    );
-    const open = (d: TeamleadLeadDecision) =>
-      !told.has(d.key) &&
-      !running.has(d.key) &&
-      !("attempt" in d && delivered.has(d.attempt.delegationId));
+    const open = (d: TeamleadLeadDecision) => !told.has(d.key) && !running.has(d.key);
     return {
       owed: current.filter(open),
       withheld: held.filter(open),
@@ -680,8 +663,12 @@ const make = Effect.gen(function* () {
     if (isTeamleadError(plan)) return yield* plan;
     const session = projectCommand(previous, command, plan, actor, currentPlan);
     if (isTeamleadError(session)) return yield* session;
-    // Its effect is already present, so it records nothing and takes no revision.
-    if (session === previous) return { scope, commandId, revision: session.revision };
+    // Its effect is already present: it keeps only its receipt, with no history entry or revision.
+    if (session === previous) {
+      yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
+        VALUES (${scope.environmentId},${scope.leadThreadId},${commandId},${request},${session.revision})`;
+      return { scope, commandId, revision: session.revision };
+    }
     switch (action._tag) {
       case "revise":
       case "propose": {
@@ -865,50 +852,49 @@ const make = Effect.gen(function* () {
     return yield* sql.withTransaction(owed(scope)).pipe(NodeSqliteClient.readOnly);
   });
 
-  const stillOwed = (scope: TeamleadScope, keys: readonly string[]) =>
-    owed(scope).pipe(
-      Effect.map(
-        ({ owed: decisions }) =>
-          decisions.length === keys.length && decisions.every((d) => keys.includes(d.key)),
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning("Could not read the decisions owed to a TeamLead lead", error).pipe(
-          Effect.as(false),
-        ),
-      ),
-    );
-
   const resentActions = Effect.fn("TeamleadProjectionStore.resentActions")(function* (
     scope: TeamleadScope,
     keys: readonly string[],
   ) {
     if (!keys.length) return [];
-    // A cut run loses its start time, so the first delivery counts from when its wake was queued.
-    const [first] = yield* sql<{ since: string | null }>`SELECT min(r.requested_at) AS since
-      FROM teamlead_wakes w
-      JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=w.run_attempt_id
-      JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
-      WHERE ${owned(scope)} AND w.decision_key IN ${sql.in(keys)}`;
-    if (!first?.since) return [];
+    const [first] = yield* sql<{ revision: number | null }>`SELECT MIN(revision) AS revision
+      FROM teamlead_wakes
+      WHERE ${owned(scope)} AND run_attempt_id <> '' AND decision_key IN ${sql.in(keys)}`;
+    if (first?.revision == null) return [];
     const rows = yield* sql<{ entry_json: string }>`SELECT entry_json FROM teamlead_history
-      WHERE ${owned(scope)} AND command_id IS NOT NULL
-        AND julianday(json_extract(entry_json,'$.at')) >= julianday(${first.since})
+      WHERE ${owned(scope)} AND revision > ${first.revision} AND command_id IS NOT NULL
         AND json_extract(entry_json,'$.change.actor.kind')='agent'
         AND json_extract(entry_json,'$.change.actor.id')=${scope.leadThreadId}
       ORDER BY revision`;
     return yield* Effect.forEach(rows, (row) => decodeEntry(row.entry_json));
   });
 
-  const carryWake = Effect.fn("TeamleadProjectionStore.carryWake")(function* (
+  const carryWake = Effect.fn("TeamleadProjectionStore.carryWake")(
+    function* (scope: TeamleadScope, runAttemptId: RunAttemptId, keys: readonly string[]) {
+      const { owed: decisions } = yield* owed(scope);
+      if (decisions.length !== keys.length || decisions.some((d) => !keys.includes(d.key)))
+        return false;
+      const [session] = yield* sql<{ revision: number }>`SELECT revision FROM teamlead_sessions
+        WHERE ${owned(scope)}`;
+      yield* sql`DELETE FROM teamlead_wakes WHERE ${owned(scope)} AND run_attempt_id=${runAttemptId}`;
+      for (const key of keys)
+        yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id,revision)
+          VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId},${session?.revision ?? 0})`;
+      return true;
+    },
+    Effect.catch((error) =>
+      Effect.logWarning("Could not record the decisions a TeamLead wake names", error).pipe(
+        Effect.as(false),
+      ),
+    ),
+  );
+
+  const uncarryWake = Effect.fn("TeamleadProjectionStore.uncarryWake")(function* (
     scope: TeamleadScope,
     runAttemptId: RunAttemptId,
-    keys: readonly string[],
   ) {
     yield* sql`DELETE FROM teamlead_wakes WHERE ${owned(scope)} AND run_attempt_id=${runAttemptId}`;
-    for (const key of keys)
-      yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
-          VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId})`;
-  }, sql.withTransaction);
+  });
 
   const leadQueue = Effect.fn("TeamleadProjectionStore.leadQueue")(function* (
     scope: TeamleadScope,
@@ -952,9 +938,9 @@ const make = Effect.gen(function* () {
   return TeamleadProjectionStore.of({
     leadScope,
     owedDecisions,
-    stillOwed,
-    resentActions,
     carryWake,
+    uncarryWake,
+    resentActions,
     leadQueue,
     leadsWithQueuedWakes,
     subscribe,
