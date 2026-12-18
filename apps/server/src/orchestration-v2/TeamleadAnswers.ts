@@ -204,7 +204,7 @@ export const acceptAnswer = Effect.fn("TeamleadAnswers.acceptAnswer")(function* 
 });
 
 /** The records of a question an answer resolves, once a provider accepted it. */
-export const answerResolution = (input: {
+const answerResolution = (input: {
   readonly request: OrchestrationV2RuntimeRequest;
   readonly node: OrchestrationV2ExecutionNode | undefined;
   readonly item: OrchestrationV2TurnItem | undefined;
