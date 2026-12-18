@@ -828,12 +828,12 @@ const restartRows = [
     task: "interrupted",
     provider: ["lead: note"],
   },
-  // The cut worker's completion bookkeeping releases the lead's follow-up, which still waits.
+  // TeamLead no longer posts a completion that would release the held follow-up.
   {
     name: "unsent message disabled cut worker",
     steps: ["turns", "complete lead", "message lead", "follow-up", "crash", "deliver"],
     continueAfterRestart: false,
-    lead: ["lead 1 completed", "note 2 queued held", "step two 3 queued"],
+    lead: ["lead 1 completed", "note 2 queued held", "step two 3 queued held"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
@@ -1235,7 +1235,7 @@ const restartRows = [
       "mismatched pick step two",
       "deliver",
     ],
-    lead: ["lead 1 completed", "note 2 queued held", "step two 3 queued"],
+    lead: ["lead 1 completed", "note 2 queued held", "step two 3 queued held"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
@@ -3529,7 +3529,25 @@ it.live.each([
       });
       yield* fs.writeFileString(`${workspaceRoot}/uncommitted`, "local edits");
       const parentStatus = (yield* run("status", "--porcelain", "--branch")).stdout;
-      const execution = yield* TeamleadExecution;
+      // Restart rows script the lead queue themselves. The wake rows below drive automatic
+      // decisions separately, including decisions owed on restart.
+      const execution =
+        restart === undefined
+          ? yield* TeamleadExecution
+          : Context.get(
+              yield* Layer.build(
+                Layer.fresh(executionLayer).pipe(
+                  Layer.provide(
+                    Layer.succeed(WorkerRuntime, {
+                      ...service.workers,
+                      environmentId: owner.environmentId,
+                      wake: () => Effect.void,
+                    }),
+                  ),
+                ),
+              ),
+              TeamleadExecution,
+            );
       const store = yield* Store.TeamleadProjectionStore;
       const plan = planAt(expectedBaseSha);
       if (scenario === "dependencies") {
