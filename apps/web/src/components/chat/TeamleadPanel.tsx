@@ -1085,9 +1085,11 @@ function Attention({
     return (
       <li>
         <p className="font-medium">
-          {item.hold === "held"
-            ? gt`The lead's decisions are held. Send the lead a message or choose Resume thread to release them.`
-            : gt`The lead's decisions wait while the lead is in plan mode. Leave plan mode to send them.`}
+          {item.hold === "stopped"
+            ? gt`The lead's decisions are held after a Stop. Send the lead a message to release them.`
+            : item.hold === "held"
+              ? gt`The lead's decisions are held. Send the lead a message or choose Resume thread to release them.`
+              : gt`The lead's decisions wait while the lead is in plan mode. Leave plan mode to send them.`}
         </p>
       </li>
     );

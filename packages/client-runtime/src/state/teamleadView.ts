@@ -1,7 +1,5 @@
 import { OrchestratorMcpTerminalDelegatedTaskStatus } from "@t3tools/contracts";
 import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2Run,
   TeamleadAttempt,
   TeamleadCommand,
   TeamleadInputConflict,
@@ -14,11 +12,14 @@ import type {
   TeamleadTaskId,
 } from "@t3tools/contracts";
 import {
-  type TeamleadProgress,
+  type TeamleadLeadHold,
+  type TeamleadLeadThread,
+  teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
-  teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
+
+export type { TeamleadLeadThread };
 import * as Schema from "effect/Schema";
 
 const isTerminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
@@ -117,31 +118,6 @@ type Attention =
 
 export type TeamleadAttention = Attention &
   Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };
-
-/** What of the lead's own thread decides whether its decisions reach it. */
-export interface TeamleadLeadThread {
-  readonly interactionMode: OrchestrationV2AppThread["interactionMode"];
-  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "status" | "queueHeld" | "userMessageId">>;
-}
-
-export type TeamleadLeadHold = "held" | "plan";
-
-/**
- * Why the lead's decisions wait for a person: its wake is held after a Stop, a cut or failed
- * turn or a paused queue until a person messages the lead or resumes it, or it waits while the
- * lead is in plan mode. Decisions withheld by a halt or a person's control are no hold here.
- */
-function teamleadLeadHold(
-  progress: TeamleadProgress | undefined,
-  lead: TeamleadLeadThread,
-): TeamleadLeadHold | undefined {
-  if (!progress?.decisions.some((decision) => decision.kind !== "question")) return undefined;
-  const wakes = lead.runs.filter(
-    (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
-  );
-  if (wakes.some((run) => run.queueHeld === true)) return "held";
-  return wakes.length > 0 && lead.interactionMode === "plan" ? "plan" : undefined;
-}
 
 export function selectTeamlead(
   session: TeamleadSession,

@@ -1,4 +1,8 @@
 import {
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   OrchestratorMcpTerminalDelegatedTaskStatus,
   type TeamleadAttempt,
   type TeamleadAttemptRef,
@@ -11,6 +15,7 @@ import {
   type TeamleadTaskId,
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
@@ -371,4 +376,66 @@ export function teamleadProgress(
     decisions: approved ? decisions : [],
     serverStep: approved && !halted && serverStep,
   };
+}
+
+type StopRequest = Pick<
+  Extract<OrchestrationV2TurnItem, { readonly type: "run_interrupt_request" }>,
+  "type" | "status" | "startedAt" | "updatedAt"
+>;
+
+/** What of the lead's own thread decides whether its decisions reach it. */
+export interface TeamleadLeadThread {
+  readonly interactionMode: OrchestrationV2AppThread["interactionMode"];
+  readonly runs: ReadonlyArray<
+    Pick<OrchestrationV2Run, "status" | "queueHeld" | "userMessageId" | "requestedAt" | "startedAt">
+  >;
+  readonly messages: ReadonlyArray<
+    Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "scheduledTaskId">
+  >;
+  readonly turnItems: ReadonlyArray<
+    StopRequest | { readonly type: Exclude<OrchestrationV2TurnItem["type"], StopRequest["type"]> }
+  >;
+}
+
+export type TeamleadLeadHold = "stopped" | "held" | "plan";
+
+/**
+ * Why the lead's decisions wait for a person. Its wake is held after a Stop until a person's
+ * message, or after a cut or failed turn or a paused queue until a message or Resume, or waits in
+ * plan mode. The server retires a queued wake once nothing is owed, so one stands for a decision
+ * the provider has not received.
+ */
+export function teamleadLeadHold(
+  progress: TeamleadProgress | undefined,
+  lead: TeamleadLeadThread,
+): TeamleadLeadHold | undefined {
+  if (!progress?.decisions.some((decision) => decision.kind !== "question")) return undefined;
+  const wakes = lead.runs.filter(
+    (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
+  );
+  if (wakes.some((run) => run.queueHeld === true)) return stopHolds(lead) ? "stopped" : "held";
+  return wakes.length > 0 && lead.interactionMode === "plan" ? "plan" : undefined;
+}
+
+// As at turn start: a Stop holds until a person's message is sent after the last Stop.
+function stopHolds(lead: TeamleadLeadThread) {
+  let last: DateTime.Utc | undefined;
+  for (const item of lead.turnItems) {
+    if (item.type !== "run_interrupt_request" || item.status === "cancelled") continue;
+    const at = item.startedAt ?? item.updatedAt;
+    last = last === undefined ? at : DateTime.max(last, at);
+  }
+  if (last === undefined) return false;
+  const since = last;
+  const byPerson = new Set(
+    lead.messages.flatMap((message) =>
+      message.createdBy === "user" && message.scheduledTaskId === undefined ? [message.id] : [],
+    ),
+  );
+  return !lead.runs.some(
+    (run) =>
+      !(run.status === "cancelled" && run.startedAt === null) &&
+      !DateTime.isLessThan(run.requestedAt, since) &&
+      byPerson.has(run.userMessageId),
+  );
 }

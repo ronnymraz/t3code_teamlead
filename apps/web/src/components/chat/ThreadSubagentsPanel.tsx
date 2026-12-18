@@ -996,6 +996,8 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                       ? {
                           interactionMode: projection.thread.interactionMode,
                           runs: projection.runs,
+                          messages: projection.messages,
+                          turnItems: projection.turnItems,
                         }
                       : undefined
                   }

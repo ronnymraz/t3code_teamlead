@@ -22,6 +22,7 @@ import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -654,31 +655,61 @@ describe("Teamlead attention", () => {
     }
   });
   it("names what holds the lead's owed decisions and how a person releases them", () => {
+    const at = (minute: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 1, 0, minute));
     const wake = {
       status: "queued",
       queueHeld: true,
       userMessageId: MessageId.make(`${teamleadWakePrefix}lead:1`),
+      requestedAt: at(1),
+      startedAt: null,
     } as const;
-    const shown = (
-      changes: Parameters<typeof view>[0],
-      runs: TeamleadLeadThread["runs"],
-      interactionMode: "default" | "plan" = "default",
-    ) => {
-      const team = selectTeamlead(view(changes).session, plan, { interactionMode, runs });
+    const stop = {
+      type: "run_interrupt_request",
+      status: "completed",
+      startedAt: at(2),
+      updatedAt: at(2),
+    } as const;
+    const message = {
+      ...wake,
+      queueHeld: false,
+      status: "completed",
+      userMessageId: MessageId.make("message:person"),
+      requestedAt: at(3),
+      startedAt: at(3),
+    } as const;
+    const shown = (changes: Parameters<typeof view>[0], lead: Partial<TeamleadLeadThread>) => {
+      const team = selectTeamlead(view(changes).session, plan, {
+        interactionMode: "default",
+        runs: [wake],
+        messages: [],
+        turnItems: [],
+        ...lead,
+      });
       return [team.hold, team.needsYou.map(({ kind }) => kind)];
     };
-    expect(shown({}, [wake])).toEqual(["held", ["lead", "review"]]);
-    expect(shown({}, [{ ...wake, queueHeld: false }], "plan")).toEqual([
+    expect(shown({}, {})).toEqual(["held", ["lead", "review"]]);
+    // After a Stop only a person's message releases the lead, until one is sent.
+    expect(shown({}, { turnItems: [stop] })).toEqual(["stopped", ["lead", "review"]]);
+    const person = { id: message.userMessageId, createdBy: "user" } as const;
+    expect(shown({}, { turnItems: [stop], runs: [wake, message], messages: [person] })).toEqual([
+      "held",
+      ["lead", "review"],
+    ]);
+    const released = { ...wake, queueHeld: false } as const;
+    expect(shown({}, { runs: [released], interactionMode: "plan" })).toEqual([
       "plan",
       ["lead", "review"],
     ]);
     // A wake the queue will start, and a person's held message, hold nothing of the lead's.
-    expect(shown({}, [{ ...wake, queueHeld: false }])).toEqual([undefined, ["review"]]);
-    const message = { ...wake, userMessageId: MessageId.make("message:person") };
-    expect(shown({}, [message], "plan")).toEqual([undefined, ["review"]]);
+    expect(shown({}, { runs: [released] })).toEqual([undefined, ["review"]]);
+    const queuedByPerson = { ...wake, userMessageId: message.userMessageId };
+    expect(shown({}, { runs: [queuedByPerson], interactionMode: "plan" })).toEqual([
+      undefined,
+      ["review"],
+    ]);
     // With nothing left for the lead, a leftover wake holds nothing either.
     const pending = { review: { result, verdict: "pending" } };
-    expect(shown(pending, [wake])).toEqual([undefined, ["review"]]);
+    expect(shown(pending, {})).toEqual([undefined, ["review"]]);
   });
   it("asks for a person on held prerequisites and on results built from changed ones", () => {
     const conflict = {

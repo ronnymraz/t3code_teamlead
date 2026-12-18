@@ -17,6 +17,7 @@ import {
   type TeamleadUpdate,
 } from "@t3tools/contracts";
 import { teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as Schema from "effect/Schema";
@@ -219,7 +220,17 @@ it("gates a versioned start and exact landing target on live owner state", async
   await screen.rerender(
     panel({
       interactionMode: "default",
-      runs: [{ status: "queued", queueHeld: true, userMessageId: MessageId.make(wakeId) }],
+      runs: [
+        {
+          status: "queued",
+          queueHeld: true,
+          userMessageId: MessageId.make(wakeId),
+          requestedAt: DateTime.makeUnsafe(0),
+          startedAt: null,
+        },
+      ],
+      messages: [],
+      turnItems: [],
     }),
   );
   await expect
