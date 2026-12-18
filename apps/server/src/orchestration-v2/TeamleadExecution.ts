@@ -409,6 +409,28 @@ const make = Effect.gen(function* () {
     return (yield* store.getSession(scope))?.tasks.find((t) => t.taskId === taskId);
   });
 
+  // Landing re-observes the prerequisites first; it reports whether that changed TeamLead.
+  const landingPrerequisites = Effect.fn("TeamleadExecution.landingPrerequisites")(
+    function* (scope: TeamleadScope, taskId: TeamleadTaskId) {
+      const session = yield* store.getSession(scope);
+      const plan = session && (yield* store.getPlan({ scope, planVersion: session.planVersion }));
+      if (!session || !plan) return false;
+      yield* lock.withLock(scope.leadThreadId, refreshPrerequisites(scope, plan, taskId));
+      return (yield* store.getSession(scope))?.revision !== session.revision;
+    },
+    (effect) =>
+      boundary(effect).pipe(
+        Effect.tapError(Effect.logWarning),
+        Effect.mapError(
+          () =>
+            new TeamleadError({
+              code: "landing-blocked",
+              message: "Cannot verify the prerequisite results. Check their workers and retry.",
+            }),
+        ),
+      ),
+  );
+
   const reconcileReviews = Effect.fn("TeamleadExecution.reconcileReviews")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -998,10 +1020,19 @@ const make = Effect.gen(function* () {
       }
       const blocked = controlError(session, action, actor);
       if (blocked) return yield* blocked;
-      if (action._tag === "checkLanding")
+      if (action._tag === "checkLanding") {
+        yield* landingPrerequisites(scope, action.target.result.taskId);
         return yield* landing.request(input, actor, action.target);
-      if (action._tag === "authorizeLanding")
+      }
+      if (action._tag === "authorizeLanding") {
+        if (yield* landingPrerequisites(scope, action.target.result.taskId))
+          return yield* new TeamleadError({
+            code: "stale-revision",
+            message: "Its prerequisite results changed. Refresh the TeamLead plan.",
+            currentRevision: (yield* store.getSession(scope))?.revision ?? 0,
+          });
         yield* landing.verify(scope, action.target, input.expectedRevision);
+      }
       const target =
         action._tag === "propose"
           ? action.plan
@@ -1226,7 +1257,13 @@ const make = Effect.gen(function* () {
     return yield* boundary(store.getSession(scope));
   });
   return TeamleadExecution.of({
-    landing,
+    landing: {
+      ...landing,
+      verify: (scope, target, authorizeAtRevision) =>
+        landingPrerequisites(scope, target.result.taskId).pipe(
+          Effect.andThen(landing.verify(scope, target, authorizeAtRevision)),
+        ),
+    },
     status,
     command,
     recover: boundary(recover),

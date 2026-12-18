@@ -3642,6 +3642,51 @@ it.live(
 );
 
 it.live(
+  "refuses to land a dependent's result once a prerequisite's worker moves, at every landing step",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      yield* team.accept(execution, b);
+      const target = {
+        result: b,
+        operation: "cherry-pick",
+        repositoryId: "local:" + team.workspaceRoot + "/.git",
+        destinationRef: "refs/heads/main",
+        destinationTipSha: team.plan.baseSha,
+      } as const;
+      yield* team.command(execution, { _tag: "checkLanding", target }, human);
+      assert.equal((yield* team.task("b")).landingCheck?.status, "ready");
+      yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+      yield* execution.landing.verify(team.owner, target);
+      // The prerequisite's worker commits again; nothing has reconciled it yet.
+      const aCwd = yield* team.worktree("a");
+      yield* team.write("later.txt", "later\n")(aCwd);
+      // A push or merge guard runs its own landing service, without TeamLead's reconciliation.
+      const landing = yield* Landing.TeamleadLanding.pipe(Effect.provide(Landing.layer));
+      const refused = yield* landing.verify(team.owner, target).pipe(Effect.flip);
+      assert.deepInclude(refused, { code: "landing-blocked" });
+      assert.include(refused.message, "prerequisite a");
+      const invalidated = yield* team.task("b");
+      assert.isNull(invalidated.landingAuthorization);
+      assert.equal(invalidated.landingCheck?.status, "stale");
+      // TeamLead records the moved prerequisite before any landing step, which withdraws b.
+      yield* team.command(execution, { _tag: "checkLanding", target }, human).pipe(Effect.flip);
+      const stale = yield* team.task("b");
+      assert.isTrue(stale.inputsChanged);
+      assert.isNull(stale.acceptedResult);
+      assert.isNull((yield* team.task("a")).acceptedResult);
+      yield* execution.landing.verify(team.owner, target).pipe(Effect.flip);
+      yield* team.command(execution, { _tag: "authorizeLanding", target }, human).pipe(Effect.flip);
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live(
   "restarts a rejected dependent from the plan base after its last dependency is removed",
   () =>
     Effect.gen(function* () {

@@ -15,6 +15,7 @@ import {
   type TeamleadReceipt,
   type TeamleadScope,
   type TeamleadSession,
+  type TeamleadAttempt,
   type TeamleadAttemptId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -24,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
@@ -159,6 +161,34 @@ const make = Effect.gen(function* () {
     if (branch === "(detached)" || !status.includes("# branch.head " + branch))
       return "Worker branch changed.";
     if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
+    return null;
+  });
+  // A result lands only while every prerequisite it was built on, and theirs in turn, is still
+  // accepted with the pinned commit and its worker is still at that commit.
+  const prerequisiteIssue = Effect.fn("TeamleadLanding.prerequisites")(function* (
+    session: TeamleadSession,
+    attempt: TeamleadAttempt,
+  ) {
+    const seen = new Set<string>();
+    const queue = [...(attempt.inputs?.results ?? [])];
+    for (let ref = queue.shift(); ref; ref = queue.shift()) {
+      if (seen.has(ref.taskId)) continue;
+      seen.add(ref.taskId);
+      const task = session.tasks.find((t) => t.taskId === ref.taskId);
+      if (!accepted(task) || !Equal.equals(task?.acceptedResult, ref))
+        return `Prerequisite ${ref.taskId} is no longer accepted with the result this task was built on.`;
+      const [row] = yield* sql<{ cwd: string | null }>`
+        SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd FROM teamlead_attempts a
+        JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
+        WHERE a.environment_id=${environmentId} AND a.lead_id=${session.scope.leadThreadId}
+          AND a.attempt_id=${ref.attemptId} AND a.is_current=1 AND t.deleted_at IS NULL`;
+      const head = row?.cwd
+        ? yield* run(row.cwd, "rev-parse", "--verify", "HEAD").pipe(Effect.option)
+        : Option.none();
+      if (Option.getOrUndefined(head) !== ref.resultSha)
+        return `The worker of prerequisite ${ref.taskId} is missing or no longer at its accepted commit.`;
+      queue.push(...(task?.currentAttempt?.inputs?.results ?? []));
+    }
     return null;
   });
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
@@ -357,8 +387,10 @@ const make = Effect.gen(function* () {
     actor: TeamleadActor,
     target: Target,
   ) {
-    yield* current(input.scope, target);
-    const inspection = yield* inspect(input.scope, target);
+    const { session, task } = yield* current(input.scope, target);
+    const inspection =
+      (yield* prerequisiteIssue(session, task.currentAttempt!)) ??
+      (yield* inspect(input.scope, target));
     return yield* record(input, actor, target, typeof inspection === "string" ? inspection : null);
   }, boundary);
 
@@ -378,6 +410,8 @@ const make = Effect.gen(function* () {
       return yield* blocked(
         "A matching ready check and separate human authorization are required.",
       );
+    const issue = yield* prerequisiteIssue(session, task.currentAttempt!);
+    if (issue) return yield* invalidate(session, target, issue);
     const inspection = yield* inspect(scope, target);
     if (typeof inspection === "string") return yield* invalidate(session, target, inspection);
     if ((yield* current(scope, target)).session.revision !== session.revision)
