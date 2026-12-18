@@ -12,21 +12,21 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 
 Within those limits, the lead can add, split, reorder, reassign, cancel or restore tasks. Cancelled tasks still count toward the task limit. A change to the objective, starting commit, parallelism or limits needs your approval. Work continues under the current plan while you review the proposal. Choose **Decline** to keep the current plan.
 
-Each worker gets a separate Git worktree on the lead's machine. A task without dependencies starts from the commit you confirmed. A task with dependencies starts from that commit with the accepted results of its dependencies merged in, in the order the plan lists them. Uncommitted edits in your checkout stay there. If the starting commit changes, the lead asks you to confirm again.
+Each worker gets a separate Git worktree on the lead's machine. A task without dependencies starts from the commit you confirmed. A task with dependencies starts from that commit with the accepted results of its dependencies merged in, in the order the plan lists them. Uncommitted edits in your checkout stay there. If the starting commit changes, the lead asks you to confirm again. A worker does not start if a Git replacement (`git replace`) in the repository changes the files checked out for its starting commit.
 
 ## Answer questions and review changes
 
 Open **Needs you** in the TeamLead panel to find blocked workers. For a question that doesn’t block work, expand the task under **Team**. Choose **Reserve for me** to keep the lead from answering. Reserved questions appear under **Needs you**, where you can choose **Answer in thread** or **Release to lead**. Permission requests always open in the worker thread.
 
-Inspect the finished worker’s commit and checks. If no reviewer is assigned, choose **Request changes** or **Approve review**. **Accept result** confirms that exact commit and lets dependent tasks start. A task's result can be approved and accepted only while it was built on the current accepted results of the task's dependencies and still contains them. Adding or removing a dependency also counts as a change.
+Inspect the finished worker’s commit and checks. If no reviewer is assigned, choose **Request changes** or **Approve review**. **Accept result** confirms that exact commit and lets dependent tasks start. A task's result can be approved and accepted only while it was built on the current accepted results of the task's dependencies and still contains them. Adding or removing a dependency also counts as a change. Each of those results, and each result they were built on, must also still be checked out in its worker's worktree at the accepted commit with no uncommitted changes. While one is not, for example because its worktree was moved or removed, approval, acceptance and the tasks that depend on it wait, and acceptances already given are kept.
 
 ### When dependencies conflict
 
-If Git cannot combine the accepted results of a task's dependencies cleanly, the task does not start and **Needs you** shows **Prerequisites conflict** with up to 20 of the conflicting files. The held task does not use a worker slot, so other tasks keep running. Conflicting results are not merged automatically, and the task does not fall back to the commit you confirmed. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to the held task's dependencies. A task that depends on both conflicting tasks is held too. Once the resolution is accepted, the held task starts from a commit that contains it.
+If Git cannot combine the accepted results of a task's dependencies cleanly, the task does not start and **Needs you** shows **Prerequisites conflict** with up to 20 of the conflicting files. The held task does not use a worker slot, so other tasks keep running. Conflicting results are not merged automatically, and the task does not fall back to the commit you confirmed. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to the held task's dependencies. A task that depends on both conflicting tasks is held too. Once the resolution is accepted, the held task starts from a commit that contains it. A held task is also checked again when you approve a plan with a new starting commit.
 
 In a shallow clone, the history a dependent task needs can be missing, and the task is held with a note that its history is incomplete. Fetch the full history, for example with `git fetch --unshallow`, then expand the task and choose **Check again**. TeamLead does not fetch history itself.
 
-If a dependency's accepted result changes after a dependent task started, or the task's dependencies are edited, the task's acceptance, review approval and landing authorization are withdrawn. Once its attempt has ended, **Needs you** shows **Prerequisites changed**. Choose **Retry** to start the task again from the current results.
+If a dependency's accepted result changes after a dependent task started, or the task's dependencies are edited, the task's acceptance, review approval and landing authorization are withdrawn. Once its attempt has ended, **Needs you** shows **Prerequisites changed**. Choose **Retry** to start the task again from the current results. A dependent task that started before TeamLead recorded the results it was built on is treated the same way when the server starts.
 
 ### When a reviewer is assigned
 
@@ -36,7 +36,7 @@ To remove the requirement for this result, expand the task and choose **Revoke r
 
 ## Authorize a Git operation
 
-After the lead checks a target, verify the operation, result commit, repository, destination branch and current tip. Each check, authorization and use also confirms that the results the commit was built on are still accepted and unchanged. Only you can authorize the operation. Authorization does not run it. You can revoke it before use. If the target changes, review a fresh check.
+After the lead checks a target, verify the operation, result commit, repository, destination branch and current tip. Each check, authorization and use also confirms that the results the commit was built on are still accepted, unchanged and without uncommitted changes in their worktrees. Only you can authorize the operation. Authorization does not run it. You can revoke it before use. If the target changes, review a fresh check.
 
 For a new branch, **Authorize once** allows one attempt to create that branch on the existing origin, only while the branch is absent. Even a failed attempt needs a fresh check and authorization before retrying.
 
