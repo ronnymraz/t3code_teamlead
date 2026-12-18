@@ -165,7 +165,11 @@ export const makeCapturingCodexAdapter = (
           ensureThread: (threadInput) =>
             Effect.gen(function* () {
               const createdAt = yield* DateTime.now;
-              const nativeThreadId = `${driver}:${threadInput.threadId}`;
+              // A forced new native thread replaces a lost one, so it gets a fresh native id.
+              const nativeThreadId =
+                threadInput.forceNewNativeThread === true
+                  ? `${driver}:${threadInput.threadId}:replacement`
+                  : `${driver}:${threadInput.threadId}`;
               return {
                 id: ProviderThreadId.make(`provider-thread:${nativeThreadId}`),
                 driver,

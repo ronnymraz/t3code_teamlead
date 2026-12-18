@@ -43,6 +43,7 @@ import {
   TeamleadExecution,
 } from "../orchestration-v2/TeamleadExecution.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
 import { DeliverySettleBound } from "../orchestration-v2/ThreadCommandExecutor.ts";
 
@@ -214,6 +215,11 @@ type RestartStep =
   | "worker message question"
   /** Retry, with the user's Stop of the lead committing after its validation (t54 B4). */
   | "retry stopped mid-validate"
+  /** The next turn start on the lead or the worker loses its native session before the prompt. */
+  | "lose native session lead"
+  | "lose native session worker"
+  /** A scheduled prompt for the worker, which starts at once when the worker is idle. */
+  | "scheduled worker"
   /** The provider holds the next answer it receives until "release answer". */
   | "hold answer"
   | "await answer held"
@@ -259,6 +265,8 @@ interface RestartRow {
   readonly question?: "open" | "answered";
   /** Each lead answer call's outcome, in order: delivered, or the refusal it returned. */
   readonly answers?: ReadonlyArray<string>;
+  /** Text no provider input may contain, such as held work in rebuilt history. */
+  readonly notSent?: ReadonlyArray<string>;
 }
 
 // t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
@@ -1543,6 +1551,46 @@ const restartRows = [
       "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
+  // t57 B1: a replacement native session's history holds only what a provider accepted.
+  {
+    name: "halt native loss",
+    steps: [
+      "turns",
+      "complete lead",
+      "worker message",
+      "halt",
+      "deliver",
+      "lose native session lead",
+      "message lead",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "apply 2 queued", "note 3 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: note"],
+    notSent: ["Apply the first approach"],
+  },
+  {
+    name: "takeover native loss",
+    steps: [
+      "lead turn",
+      "deliver",
+      "finish turns",
+      "scheduled worker",
+      "take control",
+      "deliver",
+      "lose native session worker",
+      "redirect",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "check 2 queued", "redirect 3 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: redirect"],
+    notSent: ["Check progress"],
+  },
   // Lead decision 4 (t57 S1): a control command awaited inside a delivery's own provider call
   // goes ahead once the wait bound passes, so the two never wait on each other.
   {
@@ -2510,6 +2558,23 @@ it.live.each([
             Effect.Error<ReturnType<typeof answerLead>>
           >
         > = [];
+        // The next start on the thread fails as a lost native session does, before any prompt.
+        const loseNativeSession = (id: ThreadId) => {
+          providerHooks.beforeStart = (turnInput) => {
+            if (turnInput.threadId !== id) return Effect.void;
+            providerHooks.beforeStart = undefined;
+            return Effect.fail(
+              new ProviderAdapter.ProviderAdapterTurnStartError({
+                driver,
+                threadId: turnInput.threadId,
+                providerThreadId: turnInput.providerThread.id,
+                runId: turnInput.runId,
+                cause: { _tag: "AcpInputStreamEndedError" },
+                refusedBeforePrompt: true,
+              }),
+            );
+          };
+        };
         // A hold that must finish while a delivery is still in flight.
         const settleBound = Duration.millis(200);
         for (const step of restart.steps) {
@@ -3208,6 +3273,26 @@ it.live.each([
                 answers: { choice: "Use my approach" },
               });
               break;
+            case "lose native session lead":
+              loseNativeSession(threadId);
+              break;
+            case "lose native session worker":
+              loseNativeSession(childThreadId);
+              break;
+            case "scheduled worker":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("scheduled-check-worker"),
+                threadId: childThreadId,
+                messageId: MessageId.make("check"),
+                text: "Check progress",
+                attachments: [],
+                scheduledTaskId: ScheduledTaskId.make("task:check"),
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "queue_after_active" },
+              });
+              break;
             case "hold answer":
               providerHooks.beforeRespond = Deferred.succeed(answerHeld, undefined).pipe(
                 Effect.andThen(Deferred.await(answerRelease)),
@@ -3304,6 +3389,22 @@ it.live.each([
           ),
         );
         assert.deepEqual(answered, [...(restart.answers ?? [])]);
+        for (const text of restart.notSent ?? []) {
+          for (const turn of yield* Ref.get(capturedTurns)) assert.notInclude(turn.text, text);
+        }
+        // A lost native session was replaced, so the provider got rebuilt history.
+        for (const [lost, id] of [
+          ["lose native session lead", threadId],
+          ["lose native session worker", childThreadId],
+        ] as const) {
+          if (!restart.steps.includes(lost)) continue;
+          const { thread, providerThreads } = yield* orchestrator.getThreadProjection(id);
+          assert.match(
+            providerThreads.find((candidate) => candidate.id === thread.activeProviderThreadId)
+              ?.nativeThreadRef?.nativeId ?? "",
+            /:replacement$/,
+          );
+        }
         yield* execution.recover;
         const label = (
           runs: ReadonlyArray<OrchestrationV2Run>,

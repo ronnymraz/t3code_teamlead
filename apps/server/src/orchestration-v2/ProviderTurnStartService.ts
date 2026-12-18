@@ -463,6 +463,12 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+/** A steer the provider never read: still pending, or dropped by Stop. */
+const isUnreadSteer = (item: OrchestrationV2TurnItem) =>
+  item.type === "user_message" &&
+  (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") &&
+  item.status !== "completed";
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
@@ -2291,8 +2297,10 @@ export const layer: Layer.Layer<
           ...loadedProviderThread,
           contextUsage: handoffUsage,
         };
+        // A TeamLead thread's history holds only what a provider accepted; a missed run never was.
         const missedRuns = projection.runs.filter(
           (source) =>
+            target === undefined &&
             source.ordinal < run.ordinal &&
             source.providerThreadId === providerThread.id &&
             (source.status === "failed" ||
@@ -2404,7 +2412,8 @@ export const layer: Layer.Layer<
           const isIncludedRun = (source: OrchestrationV2Run) =>
             source.ordinal >= boundary &&
             source.ordinal < run.ordinal &&
-            source.status !== "rolled_back";
+            source.status !== "rolled_back" &&
+            (target === undefined || deliveredRunIds().has(source.id));
           const includedRunIds = new Set<OrchestrationV2Run["id"]>();
           let to = from;
           for (const source of projection.runs) {
@@ -2430,8 +2439,10 @@ export const layer: Layer.Layer<
                     projection.thread,
                   )
                 : []),
-              ...history.filter((item) =>
-                item.runId === null ? boundary === 0 : includedRunIds.has(item.runId),
+              ...history.filter(
+                (item) =>
+                  (item.runId === null ? boundary === 0 : includedRunIds.has(item.runId)) &&
+                  (target === undefined || !isUnreadSteer(item)),
               ),
             ],
             createdAt,
