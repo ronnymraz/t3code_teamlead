@@ -40,7 +40,7 @@ After the lead checks a target, verify the operation, result commit, repository,
 
 For a new branch, **Authorize once** allows one attempt to create that branch on the existing origin, only while the branch is absent. Even a failed attempt needs a fresh check and authorization before retrying.
 
-TeamLead cannot authorize an operation if it cannot verify a self-hosted SSH origin. Pull requests from superseded attempts are unsupported. Check the current worker and commit before approving a merge.
+TeamLead cannot authorize an operation if it cannot verify a self-hosted SSH origin. Pull requests from superseded attempts are unsupported. Check the current worker and commit before approving a merge. TeamLead merges a pull request only by a method that the host limits to the reviewed commit, so it does not merge on Bitbucket or Azure DevOps or by GitLab's rebase method; land those results with an authorized push instead.
 
 ## Stop or resume work
 
