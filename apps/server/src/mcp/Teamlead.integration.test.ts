@@ -197,7 +197,17 @@ type RestartStep =
   /** The lead answers the worker's question. */
   | "lead answer"
   /** The user resumes the lead's interrupted run of the worker's instruction, as the client's Resume does. */
-  | "resume apply";
+  | "resume apply"
+  /** The lead's MCP `t3_queue` edits the worker's queued "later". */
+  | "agent edit later"
+  /** The worker's MCP `t3_queue` promotes the lead's queued scheduled prompt to steer. */
+  | "agent promote check"
+  /** The worker's running assignment asks a question answered by message. */
+  | "worker message question"
+  /** The lead answers the reopened question again. */
+  | "lead answer again"
+  /** Retry, with the user's Stop of the lead committing after its validation (t54 B4). */
+  | "retry stopped mid-validate";
 
 interface RestartRow {
   readonly name: string;
@@ -220,7 +230,7 @@ interface RestartRow {
   /** The run whose turn the completed result names. */
   readonly resultBy?: string;
   /** The worker's question after its last step. */
-  readonly question?: "open" | "answered";
+  readonly question?: "open" | "answered" | "answered again";
 }
 
 // t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
@@ -1229,6 +1239,110 @@ const restartRows = [
     task: "interrupted",
     provider: ["lead: apply"],
   },
+  // t54 B4: a Stop that commits after Retry's validation still refuses it.
+  {
+    name: "stop during retry validation",
+    steps: ["turns", "crash", "retry stopped mid-validate"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    retry: "refused",
+  },
+  // t54 B1: an agent cannot rewrite a person's queued message on a TeamLead thread.
+  {
+    name: "takeover agent edit",
+    steps: [
+      "lead turn",
+      "deliver",
+      "take control",
+      "later",
+      "agent edit later",
+      "finish turns",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "later 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: later"],
+  },
+  // t54 B2: an agent's promotion to steer waits behind a person's queued message.
+  {
+    name: "agent promote behind note",
+    steps: [
+      "turns",
+      "complete lead",
+      "message lead",
+      "deliver",
+      "queue lead note",
+      "scheduled lead",
+      "agent promote check",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "note 2 running", "wait 3 queued", "check 4 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: note"],
+  },
+  // t54 B5: a hold withdraws the lead's answer, even when released before delivery.
+  {
+    name: "takeover released answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "lead answer",
+      "take control",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+    question: "open",
+  },
+  {
+    name: "takeover held message answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "lead answer",
+      "take control",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+    question: "open",
+  },
+  // t54 B6: the reopened question is the lead's to answer again after release.
+  {
+    name: "takeover answer again",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "lead answer",
+      "take control",
+      "release",
+      "lead answer again",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered again",
+  },
   // The lead's answer to a worker's question meets the same gate when it is sent.
   {
     name: "takeover held answer",
@@ -2116,6 +2230,13 @@ it.live.each([
           });
           yield* recovery.reconcile("shutdown");
         });
+        const callTool = (name: string, args: Record<string, unknown>, from = scope) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, from),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
         // The capturing adapter reports a turn's start through the provider event stream.
         const awaitProviderTurn = Effect.fn("Story.awaitProviderTurn")(function* (
           id: ThreadId,
@@ -2621,7 +2742,81 @@ it.live.each([
               if (step !== "scheduled send lead") assert.equal(sent.delivery, "steered");
               break;
             }
-            case "worker question": {
+            case "retry stopped mid-validate": {
+              const { revision } = (yield* store.getSession(owner))!;
+              const stopping = WorkerRuntime.of({
+                ...service.workers,
+                environmentId: owner.environmentId,
+                validate: (...args: Parameters<typeof service.workers.validate>) =>
+                  service.workers.validate(...args).pipe(
+                    Effect.tap(() =>
+                      orchestrator
+                        .dispatch({
+                          type: "thread.stop",
+                          commandId: CommandId.make("stop-mid-validate"),
+                          threadId,
+                        })
+                        .pipe(Effect.orDie),
+                    ),
+                  ),
+              });
+              const retried = yield* TeamleadExecution.pipe(
+                Effect.flatMap((fresh) =>
+                  fresh.command(
+                    {
+                      scope: owner,
+                      expectedRevision: revision,
+                      commandId: CommandId.make("retry-mid-stop"),
+                      action: { _tag: "retry", attempt },
+                    },
+                    human,
+                  ),
+                ),
+                Effect.provide(
+                  Layer.fresh(executionLayer).pipe(
+                    Layer.provide(Layer.succeed(WorkerRuntime, stopping)),
+                  ),
+                ),
+                Effect.result,
+              );
+              assert.equal(
+                Result.isFailure(retried) && retried.failure.message,
+                "The lead was stopped. Message the lead first.",
+              );
+              assert.equal((yield* store.getSession(owner))!.revision, revision);
+              break;
+            }
+            case "agent edit later": {
+              const later = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+                (candidate) => candidate.userMessageId === "later",
+              )!;
+              const edited = yield* callTool("t3_queue", {
+                action: "edit",
+                threadId: childThreadId,
+                queuedRunId: later.id,
+                text: "Changed by the agent",
+              });
+              // The message keeps its id, so a label shows whose text the provider got.
+              if (edited.isError !== true) labels.set("later", "agent edit");
+              break;
+            }
+            case "agent promote check": {
+              yield* awaitProviderTurn(threadId);
+              const { runs } = yield* orchestrator.getThreadProjection(threadId);
+              yield* callTool(
+                "t3_queue",
+                {
+                  action: "promote_to_steer",
+                  threadId,
+                  queuedRunId: runs.find((candidate) => candidate.userMessageId === "check")!.id,
+                  targetRunId: runs.find((candidate) => candidate.status === "running")!.id,
+                },
+                workerScope,
+              );
+              break;
+            }
+            case "worker question":
+            case "worker message question": {
               yield* awaitProviderTurn(childThreadId, first.userMessageId);
               const asking = yield* orchestrator.getThreadProjection(childThreadId);
               const assignment = asking.runs.find((candidate) => candidate.id === first.id)!;
@@ -2650,10 +2845,10 @@ it.live.each([
                       nativeRequestRef: null,
                       kind: "user_input",
                       status: "pending",
-                      responseCapability: {
-                        type: "live",
-                        providerSessionId: providerThread.providerSessionId!,
-                      },
+                      responseCapability:
+                        step === "worker message question"
+                          ? { type: "message" }
+                          : { type: "live", providerSessionId: providerThread.providerSessionId! },
                       createdAt: now,
                       resolvedAt: null,
                     },
@@ -2721,12 +2916,17 @@ it.live.each([
               break;
             }
             case "lead answer":
+            case "lead answer again":
+              // TeamLead records the question's current state as the lead's to answer.
+              if (step === "lead answer again") yield* execution.recover;
               yield* orchestrator
                 .dispatch({
                   type: "runtime-request.respond",
                   threadId: childThreadId,
                   requestId: RuntimeRequestId.make("worker-question"),
-                  commandId: CommandId.make("lead-answer"),
+                  commandId: CommandId.make(
+                    step === "lead answer" ? "lead-answer" : "lead-answer-again",
+                  ),
                   createdBy: "agent",
                   creationSource: "mcp",
                   answers: { choice: "Use the second approach" },
@@ -2836,7 +3036,7 @@ it.live.each([
                 ? [item.message]
                 : [],
             ),
-            restart.question === "open"
+            restart.question !== "answered"
               ? [
                   "A person took control of this worker before the lead's answer reached it, so the question is open again. The lead answered:\n\nWhich approach?\nUse the second approach",
                 ]
