@@ -4988,6 +4988,45 @@ describe("lead wakes, counted at the lead's provider", () => {
     }),
   );
 
+  // t74-4: a person's approval repeated after acceptance is the recorded verdict, not a change.
+  for (const restart of [false, true] as const)
+    wakeRow(
+      `keeps an accepted result when a person repeats its approval${restart ? " after a restart" : ""}`,
+      (story) =>
+        Effect.gen(function* () {
+          const a = yield* story.finish("a");
+          const approval = {
+            _tag: "review",
+            review: { result: a, verdict: "approved", summary: "review tested" },
+          } as const;
+          const asPerson = (commandId: string, expectedRevision: number) =>
+            story.server().execution.command(
+              {
+                scope: story.team.owner,
+                commandId: CommandId.make(commandId),
+                expectedRevision,
+                action: approval,
+              },
+              story.human,
+            );
+          yield* asPerson("first", (yield* story.team.session).revision);
+          yield* story.command({ _tag: "accept", result: a });
+          if (restart) yield* story.restart;
+          const { revision } = yield* story.team.session;
+          const repeat = yield* asPerson("rep", revision);
+          assert.equal(repeat.revision, revision);
+          assert.deepEqual(yield* asPerson("rep", revision), repeat);
+          assert.deepEqual((yield* story.team.task("a")).acceptedResult, a);
+          const reviews = (yield* (yield* Store.TeamleadProjectionStore).history({
+            scope: story.team.owner,
+            limit: 50,
+          })).entries.filter(
+            ({ change }) => change._tag === "command" && change.action._tag === "review",
+          );
+          assert.lengthOf(reviews, 1);
+        }),
+    );
+
   // t69-5: a resend lists only what the lead recorded after the wake was first sent.
   wakeRow("lists no action the lead recorded before a resent wake was first sent", (story) =>
     Effect.gen(function* () {

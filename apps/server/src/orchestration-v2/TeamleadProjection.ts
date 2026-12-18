@@ -579,6 +579,10 @@ export function projectCommand(
       const task = resultTask(session, action.review.result);
       if (isTeamleadError(task)) return task;
       if (task.reviewGate) return invalid("Only the assigned reviewer may submit this verdict.");
+      // The same verdict on the same commit with the same summary is already recorded, also once
+      // the result was accepted.
+      if (task.review && Equal.equals(Struct.omit(task.review, ["revision"]), action.review))
+        return previous;
       if (task.acceptedResult) return invalid("Result already accepted.");
       const reviewer = action.review.reviewerDelegationId;
       if (reviewer !== undefined) {
@@ -594,9 +598,6 @@ export function projectCommand(
         )
           return invalid("Reviewer must identify a completed review worker in this plan.");
       }
-      // The same verdict on the same commit with the same summary is already recorded.
-      if (task.review && Equal.equals(Struct.omit(task.review, ["revision"]), action.review))
-        return previous;
       return replace(session, {
         ...(action.review.verdict === "changes-requested"
           ? count(task, action.review.result.attemptId, "rejectionCount")
