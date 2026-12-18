@@ -2082,7 +2082,9 @@ it.effect.each(wakeScenarios)(
   },
 );
 
-it.effect.each(["unannounced", "delivered"] as const)(
+// A completion a server before TeamLead wakes sent: none, only its delivery flag, or a message the
+// lead's provider kept a turn for.
+it.effect.each(["unannounced", "flagged", "kept"] as const)(
   "asks the lead about an upgraded session's %s unreviewed result in one startup reconciliation",
   (completion) => {
     const { wakes, lead: leadThread, accept } = recordingLead();
@@ -2127,7 +2129,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
-      if (completion === "delivered")
+      if (completion !== "unannounced")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (
               subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at,
               payload_json, completion_delivery_state
@@ -2135,6 +2137,31 @@ it.effect.each(["unannounced", "delivered"] as const)(
               ${attempt.delegationId}, ${scope.leadThreadId}, 'node', 'codex', 'delegated',
               'completed', '2026-12-01T00:00:00.000Z', '{}', 'delivered'
             )`;
+      if (completion === "kept") {
+        yield* sql`INSERT INTO orchestration_v2_projection_messages
+            (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES ('legacy-completion', ${scope.leadThreadId}, 'legacy-run', 'user', 0,
+            '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', ${JSON.stringify({
+              text: "Delegated task reached a terminal state.",
+              delegatedCompletion: {
+                parentRunId: "plan-run",
+                generation: 1,
+                taskIds: [attempt.delegationId],
+              },
+            })})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES ('legacy-run', ${scope.leadThreadId}, 1, 'codex', 'completed',
+            '2026-12-01T00:00:00.000Z', ${JSON.stringify({ userMessageId: "legacy-completion" })})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id,
+            run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+          VALUES ('legacy-attempt', ${scope.leadThreadId}, 'legacy-run', 1, 'node', 'codex',
+            'provider-thread', 'completed', '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id,
+            thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+          VALUES ('legacy-turn', ${scope.leadThreadId}, 'provider-thread', 'node',
+            'legacy-attempt', 1, 'completed', '{}')`;
+      }
       yield* TeamleadWakes;
       yield* TeamleadDeliveryRecords;
       wakes.length = 0;
@@ -2142,7 +2169,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       yield* restart;
       assert.deepEqual(
         wakes.map((wake) => wake.text),
-        completion === "delivered"
+        completion === "kept"
           ? []
           : [
               `TeamLead needs your decision. Check teamlead_status, then act:\n- first: attempt ${attempt.attemptId} settled at ${attempt.resultSha} without a review gate. Review it.`,
@@ -2150,7 +2177,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       );
       yield* restart;
       yield* restart;
-      assert.lengthOf(wakes, completion === "delivered" ? 0 : 1);
+      assert.lengthOf(wakes, completion === "kept" ? 0 : 1);
       assert.equal(checks, before);
     }).pipe(
       Effect.provide(

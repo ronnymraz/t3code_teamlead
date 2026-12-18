@@ -5050,10 +5050,36 @@ describe("lead wakes, counted at the lead's provider", () => {
   );
 
   // The database as a server before TeamLead wakes left it, with a's completion sent to the lead.
+  // What a server before TeamLead wakes queued for the lead when a's worker finished, as
+  // ProviderContinuationService dispatches it. This server forms no completion cohort for a TeamLead
+  // worker, so the 153 database below gets the message's delegated-completion link.
+  const legacyMessage = MessageId.make("legacy-completion");
+  const sendLegacyCompletion = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    Effect.gen(function* () {
+      const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
+      const text = `Delegated task ${delegationId} reached a terminal state. Use task_status with taskId ${delegationId} to read the result.`;
+      yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("legacy-completion"),
+        threadId: story.team.threadId,
+        messageId: legacyMessage,
+        text,
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        dispatchMode: { type: "queue_after_active" },
+      });
+      return text;
+    });
+  // The database as a server before TeamLead wakes left it, with a's completion sent to the lead.
   const upgradedFromBeforeWakes = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
+      const lead = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+        story.team.threadId,
+      );
+      const [planRun] = lead.runs.toSorted((x, y) => x.ordinal - y.ordinal);
       yield* story.restartWith(
         Effect.gen(function* () {
           yield* sql`DROP TABLE teamlead_wakes`;
@@ -5062,11 +5088,17 @@ describe("lead wakes, counted at the lead's provider", () => {
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
           yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
           yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
+          // Its flags say delivered whatever the lead's provider did, so they prove nothing.
           yield* sql`UPDATE orchestration_v2_projection_subagents
             SET completion_delivery_state = 'delivered',
               payload_json = json_set(payload_json, '$.completionDelivery',
                 json_object('state', 'delivered', 'observedByRunId', NULL))
             WHERE subagent_id = ${delegationId}`;
+          yield* sql`UPDATE orchestration_v2_projection_messages
+            SET payload_json = json_set(payload_json, '$.delegatedCompletion',
+              json_object('parentRunId', ${planRun!.id}, 'generation', 1,
+                'taskIds', json_array(${delegationId})))
+            WHERE message_id = ${legacyMessage}`;
           assert.deepEqual((yield* runMigrations())[0], [154, "TeamleadWakes"]);
         }),
       );
@@ -5098,14 +5130,17 @@ describe("lead wakes, counted at the lead's provider", () => {
       Effect.gen(function* () {
         const a = yield* story.finish("a");
         yield* story.endTurn;
-        assert.deepEqual(yield* story.sent, [plan]);
+        const legacy = yield* sendLegacyCompletion(story);
+        yield* story.quiet;
+        yield* story.endTurn;
+        assert.deepEqual(yield* story.sent, [plan, legacy]);
         yield* upgradedFromBeforeWakes(story);
         yield* story.releaseQueue;
-        assert.deepEqual(yield* story.sent, [plan]);
+        assert.deepEqual(yield* story.sent, [plan, legacy]);
         const newer = yield* committedAgain(story, a);
         yield* story.restart;
         yield* story.releaseQueue;
-        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
+        assert.deepEqual(yield* story.sent, [plan, legacy, story.review(newer)]);
       }),
     { stopsBeforeWake: true },
   );
@@ -5117,17 +5152,63 @@ describe("lead wakes, counted at the lead's provider", () => {
       Effect.gen(function* () {
         const a = yield* story.finish("a");
         yield* story.endTurn;
+        const legacy = yield* sendLegacyCompletion(story);
+        yield* story.quiet;
+        yield* story.endTurn;
         const newer = yield* committedAgain(story, a);
-        assert.deepEqual(yield* story.sent, [plan]);
+        assert.deepEqual(yield* story.sent, [plan, legacy]);
         yield* upgradedFromBeforeWakes(story);
         yield* story.releaseQueue;
-        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
+        assert.deepEqual(yield* story.sent, [plan, legacy, story.review(newer)]);
         yield* story.restart;
         yield* story.releaseQueue;
-        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
+        assert.deepEqual(yield* story.sent, [plan, legacy, story.review(newer)]);
       }),
     { stopsBeforeWake: true },
   );
+
+  // t74-1: a completion sent before the upgrade that the lead's provider refused, never got or
+  // dropped told the lead nothing, whatever its delivery flags say.
+  for (const outcome of ["refused", "cut", "dropped"] as const)
+    wakeRow(
+      `sends a review after an upgrade whose lead's provider ${outcome === "cut" ? "never got" : outcome} the completion`,
+      (story) =>
+        Effect.gen(function* () {
+          const a = yield* story.finish("a");
+          yield* story.endTurn;
+          if (outcome === "refused") story.held.hooks.beforeStart = refuseOnce(story);
+          let legacy: string | undefined;
+          if (outcome === "cut") {
+            // The server stops as the lead's provider is about to take it.
+            const reached = yield* Deferred.make<void>();
+            story.held.hooks.beforeStart = Deferred.succeed(reached, undefined).pipe(
+              Effect.andThen(Effect.never),
+            );
+            const sending = yield* Effect.forkChild(
+              sendLegacyCompletion(story).pipe(Effect.andThen(story.quiet)),
+            );
+            yield* Deferred.await(reached);
+            yield* Fiber.interrupt(sending);
+            story.held.hooks.beforeStart = Effect.void;
+          } else {
+            legacy = yield* sendLegacyCompletion(story);
+            yield* story.quiet;
+            if (outcome === "dropped") {
+              yield* story.held.endTurn(story.team.threadId, "dropped");
+              yield* story.quiet;
+            }
+          }
+          const before = outcome === "dropped" ? [plan, legacy!] : [plan];
+          assert.deepEqual(yield* story.sent, before);
+          yield* upgradedFromBeforeWakes(story);
+          yield* story.releaseQueue;
+          assert.deepEqual(yield* story.sent, [...before, story.review(a)]);
+          yield* story.restart;
+          yield* story.releaseQueue;
+          assert.deepEqual(yield* story.sent, [...before, story.review(a)]);
+        }),
+      { stopsBeforeWake: true },
+    );
 
   // t61-1: an edit the lead makes on a decision's first delivery is its own.
   wakeRow("applies an edit the lead makes on a decision's first delivery", (story) =>
