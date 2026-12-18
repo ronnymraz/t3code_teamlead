@@ -9,6 +9,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
+  type RunId,
   type ThreadId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -147,13 +148,11 @@ export const isTeamleadRestartWork = (
   teamleadControlTarget(thread) !== undefined &&
   (run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined);
 
-/** When the work stopped: the end of the cut turn, or when a hold put the send back. */
-function restartWorkCutAt(runs: ReadonlyArray<OrchestrationV2Run>, work: OrchestrationV2Run) {
-  if (work.restartContinuationOfRunId === undefined) return work.heldBackAt;
-  return runs.find((run) => run.id === work.restartContinuationOfRunId)?.completedAt ?? undefined;
-}
-
-/** Work that ran after the cut supersedes it. */
+/**
+ * Work that ran after a cut turn supersedes its continuation. A put-back send is superseded only
+ * by work requested once it was put back: a person's message queued before it runs first without
+ * replacing it.
+ */
 export function restartWorkSuperseded(
   runs: ReadonlyArray<OrchestrationV2Run>,
   work: OrchestrationV2Run,
@@ -162,33 +161,15 @@ export function restartWorkSuperseded(
     const source = runs.find((run) => run.id === work.restartContinuationOfRunId);
     return source === undefined || supersedesRestartSource(runs, source);
   }
-  const cutAt = work.heldBackAt;
+  const heldBackAt = work.heldBackAt;
   return (
-    cutAt !== undefined &&
+    heldBackAt !== undefined &&
     runs.some(
       (run) =>
         run.id !== work.id &&
         run.status !== "queued" &&
         !cancelledBeforeStart(run) &&
-        (run.completedAt === null || DateTime.isGreaterThan(run.completedAt, cutAt)),
-    )
-  );
-}
-
-/** A person's message sent after the cut and still queued goes before the work. */
-export function restartWorkWaits(
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  sentByPerson: (run: OrchestrationV2Run) => boolean,
-  work: OrchestrationV2Run,
-): boolean {
-  const cutAt = restartWorkCutAt(runs, work);
-  return (
-    cutAt !== undefined &&
-    runs.some(
-      (run) =>
-        run.status === "queued" &&
-        sentByPerson(run) &&
-        DateTime.isGreaterThan(run.requestedAt, cutAt),
+        !DateTime.isLessThan(run.requestedAt, heldBackAt),
     )
   );
 }
@@ -204,19 +185,32 @@ export const sentByPerson = (message: QueueMessage | undefined) =>
 /**
  * On a TeamLead thread, work a person did not send waits while a person's message is queued,
  * held or not. A buffered provider wake does not: it carries output the provider already produced.
+ * The continuation of a cut turn waits only for a person's message sent after the cut.
  */
 export function waitsForPerson(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
-): (message: QueueMessage | undefined) => boolean {
-  const messageOf = (run: OrchestrationV2Run) =>
-    projection.messages.find((message) => message.id === run.userMessageId);
-  const personQueued =
-    teamleadControlTarget(projection.thread) !== undefined &&
-    projection.runs.some((run) => run.status === "queued" && sentByPerson(messageOf(run)));
-  return (message) =>
-    personQueued &&
-    !sentByPerson(message) &&
-    !(message !== undefined && isBufferedProviderNotification(message));
+): (message: QueueMessage | undefined, restartContinuationOfRunId?: RunId) => boolean {
+  const queuedByPerson =
+    teamleadControlTarget(projection.thread) === undefined
+      ? []
+      : projection.runs.filter(
+          (run) =>
+            run.status === "queued" &&
+            sentByPerson(projection.messages.find((message) => message.id === run.userMessageId)),
+        );
+  return (message, restartContinuationOfRunId) => {
+    if (
+      queuedByPerson.length === 0 ||
+      sentByPerson(message) ||
+      (message !== undefined && isBufferedProviderNotification(message))
+    )
+      return false;
+    if (restartContinuationOfRunId === undefined) return true;
+    const cutAt = projection.runs.find((run) => run.id === restartContinuationOfRunId)?.completedAt;
+    return (
+      cutAt != null && queuedByPerson.some((run) => DateTime.isGreaterThan(run.requestedAt, cutAt))
+    );
+  };
 }
 
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(

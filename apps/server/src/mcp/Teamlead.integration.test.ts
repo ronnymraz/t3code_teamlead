@@ -105,6 +105,8 @@ type RestartStep =
   | "turns"
   /** Only the lead has a turn running; the provider never accepted the worker's assignment. */
   | "lead turn"
+  /** The provider accepts the worker's assignment. */
+  | "worker turn"
   /** The lead queues an unattended MCP follow-up for itself. */
   | "follow-up"
   /** The lead's running turn ends while the worker keeps running. */
@@ -113,6 +115,8 @@ type RestartStep =
   | "message lead"
   /** The worker sends the idle lead an instruction over MCP, which starts at once. */
   | "worker message"
+  /** The worker's MCP instruction to the idle lead queues behind the person's queued message. */
+  | "worker message queued"
   /** TeamLead sends the lead a decision as a system notification queued after its active run. */
   | "wake lead"
   /** The user resumes the lead's or the worker's held queue, as the client's Resume does. */
@@ -120,6 +124,8 @@ type RestartStep =
   | "resume worker queue"
   /** The effect worker runs every pending effect; provider starts reach the capturing adapter. */
   | "deliver"
+  /** Every running turn ends, then the queued-run sweep moves each queue. */
+  | "finish turns"
   /** The user queues a follow-up for the worker. */
   | "later"
   /** The user picks the worker's queued follow-up with Send now. */
@@ -169,7 +175,8 @@ interface RestartRow {
   /** Pending provider starts on the lead and on the worker. */
   readonly starts: readonly [lead: number, worker: number];
   readonly task: TeamleadAttempt["status"];
-  readonly retry?: "admitted" | "refused";
+  /** A lead whose only message is still queued has no turn that ran, so it admits no work. */
+  readonly retry?: "admitted" | "refused" | "unavailable";
   /** Assign reviewer starts a reviewer for the worker's completed result. */
   readonly review?: true;
   /** Each turn the provider received, as `thread: label`, through the capturing adapter. */
@@ -717,6 +724,114 @@ const restartRows = [
     starts: [0, 0],
     task: "interrupted",
     provider: [],
+  },
+  // t43 B3: a lead whose first message is still queued has no executed run to queue behind.
+  {
+    name: "first message wake",
+    steps: ["crash", "wake lead", "deliver"],
+    lead: ["lead 1 queued held", "wake 2 queued held"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    retry: "unavailable",
+    provider: ["worker: assignment"],
+  },
+  {
+    name: "first message wake disabled",
+    steps: ["crash", "wake lead", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 queued held", "wake 2 queued held"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    retry: "unavailable",
+    provider: [],
+  },
+  {
+    name: "first message worker message",
+    steps: ["crash", "worker turn", "worker message queued", "deliver"],
+    lead: ["lead 1 queued held", "apply 2 queued held"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    retry: "unavailable",
+    provider: [],
+  },
+  // t43 B4: a send a hold put back waits for a person's message queued before it.
+  {
+    name: "halt wake note resume",
+    steps: [
+      "turns",
+      "complete lead",
+      "wake lead",
+      "message lead",
+      "halt",
+      "deliver",
+      "release",
+      "deliver",
+      "finish turns",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "wake 2 running", "note 3 completed"],
+    worker: ["assignment 1 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["lead: note", "lead: wake"],
+  },
+  {
+    name: "takeover later push back release",
+    steps: [
+      "lead turn",
+      "later",
+      "take control",
+      "push back",
+      "release",
+      "deliver",
+      "finish turns",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 running", "later 2 completed"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: later", "worker: assignment"],
+  },
+  {
+    name: "takeover later push back restart",
+    steps: ["lead turn", "later", "take control", "push back", "crash", "release", "deliver"],
+    lead: ["lead 1 cancelled", "continue lead 2 running"],
+    worker: ["assignment 1 queued", "later 2 queued held"],
+    starts: [0, 0],
+    task: "starting",
+    provider: ["lead: continue lead"],
+  },
+  {
+    name: "takeover later push back resume",
+    steps: [
+      "lead turn",
+      "later",
+      "take control",
+      "push back",
+      "crash",
+      "release",
+      "resume worker queue",
+      "deliver",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 running"],
+    worker: ["assignment 1 queued", "later 2 running"],
+    starts: [0, 0],
+    task: "starting",
+    provider: ["worker: later", "lead: continue lead"],
+  },
+  // t43 S2: a continuation dispatched after Resume waits for a person's message sent after the cut.
+  {
+    name: "halt note continue late",
+    steps: ["turns", "halt", "crash", "redirect", "crash", "release", "continue", "deliver"],
+    lead: ["lead 1 cancelled", "redirect 2 queued held", "continue lead 3 queued held"],
+    worker: ["assignment 1 cancelled", "continue assignment 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: continue assignment"],
   },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
@@ -1581,6 +1696,9 @@ it.live.each([
               yield* runTurn(threadId, "lead-message");
               if (step === "turns") yield* runTurn(childThreadId, first.userMessageId);
               break;
+            case "worker turn":
+              yield* runTurn(childThreadId, first.userMessageId);
+              break;
             case "follow-up": {
               const sent = yield* service.sendToThread(scope, {
                 threadId,
@@ -1630,14 +1748,15 @@ it.live.each([
                 dispatchMode: { type: "start_immediately" },
               });
               break;
-            case "worker message": {
+            case "worker message":
+            case "worker message queued": {
               const sent = yield* service.sendToThread(workerScope, {
                 threadId,
                 message: "Apply the first approach",
                 mode: "auto",
                 clientRequestId: "apply",
               });
-              assert.equal(sent.status, "starting");
+              assert.equal(sent.status, step === "worker message" ? "starting" : "queued");
               labels.set(sent.messageId, "apply");
               break;
             }
@@ -1670,6 +1789,36 @@ it.live.each([
               break;
             case "deliver":
               yield* (yield* OrchestrationEffectWorkerV2).drain();
+              break;
+            case "finish turns":
+              for (const id of [threadId, childThreadId]) {
+                const projection = yield* orchestrator.getThreadProjection(id);
+                const now = yield* DateTime.now;
+                for (const running of projection.runs.filter((run) => run.status === "running")) {
+                  for (const turn of projection.providerTurns.filter(
+                    (candidate) =>
+                      candidate.runAttemptId === running.activeAttemptId &&
+                      candidate.completedAt === null,
+                  )) {
+                    yield* projections.apply({
+                      type: "provider-turn.updated",
+                      id: EventId.make("finished-" + turn.id),
+                      threadId: id,
+                      occurredAt: now,
+                      payload: { ...turn, status: "completed", completedAt: now },
+                    });
+                  }
+                  yield* projections.apply({
+                    type: "run.updated",
+                    id: EventId.make("finished-" + running.id),
+                    threadId: id,
+                    runId: running.id,
+                    occurredAt: now,
+                    payload: { ...running, status: "completed", completedAt: now },
+                  });
+                }
+              }
+              yield* orchestrator.resumeQueuedRuns;
               break;
             case "send now later":
               assert.isTrue(Result.isSuccess(yield* sendNow(childThreadId, "later")));
@@ -1959,6 +2108,14 @@ it.live.each([
           const gate = (yield* store.getSession(owner))!.tasks[0]!.reviewGate;
           assert.equal(gate?.status, "running");
           assert.isDefined(gate?.reviewer?.child);
+          return;
+        }
+        if (restart.retry === "unavailable") {
+          const refused = yield* service.workers.validate(owner, plan, "admit").pipe(Effect.flip);
+          assert.equal(
+            refused.message,
+            "An available TeamLead thread in default mode is required.",
+          );
           return;
         }
         if (restart.retry === undefined) {
