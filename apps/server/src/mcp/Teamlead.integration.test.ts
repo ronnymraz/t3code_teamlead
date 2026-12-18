@@ -1949,7 +1949,7 @@ const restartRows = [
       "worker message question",
       "complete worker",
       "stop lead only",
-      "lead answer",
+      "lead answer waiting",
       "deliver",
       "finish turns",
     ],
