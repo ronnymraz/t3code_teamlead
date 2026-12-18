@@ -658,7 +658,7 @@ export const layer: Layer.Layer<
         readonly attempt: OrchestrationV2RunAttempt;
         readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly signal: string;
-        readonly status: "completed" | "failed" | "starting";
+        readonly status: "completed" | "failed" | "cancelled" | "starting";
         readonly now: DateTime.Utc;
         readonly startedAt?: DateTime.Utc;
         readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
@@ -1128,6 +1128,8 @@ export const layer: Layer.Layer<
       // A hold can land after the outbox committed a start or while its session opens.
       // Put the same unstarted run back under queue control before releasing the dispatch lock.
       const target = teamleadControlTarget(projection.thread);
+      // A TeamLead start whose recorded inputs were withdrawn is retired before delivery.
+      const assignedWorker = pinnedStart(run) === undefined ? undefined : target?.workerId;
       const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
         !target
           ? effect
@@ -1138,6 +1140,32 @@ export const layer: Layer.Layer<
                   target.leadId,
                   target.workerId,
                 );
+                if (
+                  assignedWorker !== undefined &&
+                  !(yield* projectionStore.teamleadAssignmentCurrent(target.leadId, assignedWorker))
+                ) {
+                  yield* writeBeforeStart({
+                    run,
+                    rootNode,
+                    attempt,
+                    turnItems: projection.turnItems,
+                    signal: "teamlead-withdrawn",
+                    status: "cancelled",
+                    now: yield* DateTime.now,
+                    providerInstanceId: run.providerInstanceId,
+                    itemProviderThreadId: providerThread.id,
+                    item: {
+                      type: "error",
+                      title: "TeamLead withdrew this work before it started",
+                      failure: makeProviderFailure({
+                        class: "validation_error",
+                        message:
+                          "The prerequisite results this work was built on changed before its agent started, so TeamLead cancelled it.",
+                      }),
+                    },
+                  });
+                  return undefined;
+                }
                 if (!control.holds(message.id, message)) return yield* effect;
                 yield* eventSink.writeIfRunCurrent({
                   threadId,

@@ -5204,6 +5204,63 @@ it.live.each([
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
 
+// t60.7: a pending start whose inputs TeamLead already withdrew is retired before delivery.
+it.live.each(["dependent", "reviewer"] as const)(
+  "retires a pending %s start whose prerequisites TeamLead withdrew before delivery",
+  (worker) => {
+    const started: ThreadId[] = [];
+    const { layer } = teamleadLayer(true, false, {
+      startTurn: (threadId) => Effect.sync(() => void started.push(threadId)),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const effects = yield* OrchestrationEffectWorkerV2;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      if (worker === "reviewer")
+        yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const task = yield* team.task("b");
+      const pinned = worker === "dependent" ? task.currentAttempt! : task.reviewGate!.reviewer!;
+      const child = pinned.child!.threadId;
+      assert.equal((yield* team.preparedChild(child)).runs[0]?.status, "starting");
+      // a's worker commits; TeamLead records the move while the start waits in the outbox.
+      yield* team.write("later.txt", "later\n")(yield* team.worktree("a"));
+      yield* execution.reconcile(team.owner);
+      assert.isTrue((yield* team.task("b")).inputsChanged);
+      yield* effects.drain();
+      const projection = yield* orchestrator.getThreadProjection(child);
+      assert.equal(projection.runs[0]?.status, "cancelled");
+      assert.notInclude(started, child);
+      assert.include(JSON.stringify(projection.turnItems), "TeamLead withdrew this work");
+      yield* execution.reconcile(team.owner);
+      if (worker === "reviewer") {
+        assert.deepInclude((yield* team.task("b")).reviewGate, {
+          status: "blocked",
+          reasonCode: "prerequisites",
+        });
+        return;
+      }
+      const stale = (yield* team.task("b")).currentAttempt!;
+      assert.equal(stale.status, "cancelled");
+      // Retried on a's current result once it is accepted again.
+      const a2 = { ...a, resultSha: (yield* team.task("a")).currentAttempt!.resultSha! };
+      yield* team.accept(execution, a2);
+      const { planVersion, taskId, attemptId } = stale;
+      yield* team.command(execution, {
+        _tag: "retry",
+        attempt: { planVersion, taskId, attemptId },
+      });
+      assert.deepEqual((yield* team.task("b")).currentAttempt?.inputs?.results, [a2]);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
 // t53.2: a landing authorization reads origin's destination after it takes the lead's lock.
 it.live.each(["push", "merge"] as const)(
   "refuses a remote %s authorization when origin's destination moves while it waits for the lead's lock",
