@@ -185,6 +185,17 @@ export const ProviderEvents = {
       }),
     ),
 
+  /** Codex reports a turn's start in whole seconds: the second the turn started in, or the next. */
+  codexTurnRunning: (threadId: ThreadId, second: "same" | "next") =>
+    builder(threadId, `turn running from the ${second} whole second`, (turn) => {
+      const whole = Math.floor(DateTime.toEpochMillis(turn.startedAt) / 1000) * 1000;
+      const startedAt = DateTime.makeUnsafe(second === "same" ? whole : whole + 1000);
+      return Effect.succeed({
+        events: [providerTurn({ ...turn, startedAt }, "running", null)],
+        ingested: providerTurnIs(turn, "running"),
+      });
+    }),
+
   assistantMessage: (threadId: ThreadId, text: string) =>
     builder(
       threadId,

@@ -1,5 +1,9 @@
 import { isReviewer } from "./TeamleadReviewer.ts";
-import { isReservedChild } from "./TeamleadExecution.ts";
+import {
+  isReservedChild,
+  isTeamleadRestartWork,
+  teamleadControlTarget,
+} from "./TeamleadExecution.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -7,6 +11,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type RunAttemptId,
+  type RunId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -233,25 +238,28 @@ export const make = Effect.gen(function* () {
       for (const attempt of projection.attempts) {
         if (unaccepted.has(attempt.runId)) runIdByAttempt.set(attempt.id, attempt.runId);
       }
-      // The recovery projection omits ended provider turns, such as one a steer replaced.
-      accept(
-        (yield* projections
-          .getThreadRecords(projection.thread.id, ["providerTurns"], {
-            providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
-              unaccepted.has(runId) ? [attemptId] : [],
-            ),
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          )).providerTurns,
-      );
+      // The recovery projection omits ended provider turns, such as one a steer replaced. Recovery
+      // resends a cut reviewer on the attempt whose live turn it ended, so there an ended turn can
+      // be an earlier delivery's and only a live turn proves the resend arrived.
+      if (!isReviewer(projection.thread.id))
+        accept(
+          (yield* projections
+            .getThreadRecords(projection.thread.id, ["providerTurns"], {
+              providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
+                unaccepted.has(runId) ? [attemptId] : [],
+              ),
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            )).providerTurns,
+        );
       return {
         ...projection,
         runs: projection.runs.map((run) =>
@@ -454,18 +462,21 @@ export const make = Effect.gen(function* () {
         retryableMessageIds.has(run.userMessageId),
       );
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
-      const unattendedRuns = continueAfterRestart
-        ? unstartedRuns.filter((run) =>
-            queuedMessages.some(
-              (message) =>
-                message.id === run.userMessageId &&
-                !retryableMessageIds.has(message.id) &&
-                message.notification === undefined &&
-                message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
-            ),
-          )
-        : [];
+      const unattended = new Set(
+        continueAfterRestart
+          ? queuedMessages
+              .filter(
+                (message) =>
+                  !retryableMessageIds.has(message.id) &&
+                  message.notification === undefined &&
+                  message.delegatedCompletion === undefined &&
+                  (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+              )
+              .map((message) => message.id)
+          : [],
+      );
+      const unattendedRuns = unstartedRuns.filter((run) => unattended.has(run.userMessageId));
+      const target = teamleadControlTarget(projection.thread);
       // A reviewer cannot take a follow-up message. Resend its original read-only
       // assignment on the same run, through the bounded outbox path below.
       const reviewer = isReviewer(projection.thread.id);
@@ -517,14 +528,38 @@ export const make = Effect.gen(function* () {
           });
           continue;
         }
-        resentRuns.push(
-          run.status === "running" ? { ...run, status: "starting", startedAt: null } : run,
-        );
+        const restart =
+          run.status === "running" ? { ...run, status: "starting" as const, startedAt: null } : run;
+        if (target) {
+          const control = yield* projections
+            .getTeamleadControl(target.leadId, target.workerId)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            );
+          const message = queuedMessages.find((candidate) => candidate.id === run.userMessageId);
+          if (control.holds(run.userMessageId, message ?? { createdBy: "agent" })) {
+            // The held prompt keeps its run, unsent, until release decides it.
+            resentRuns.push({ ...restart, status: "queued", queuePosition: 1, heldBackAt: now });
+            continue;
+          }
+        }
+        resentRuns.push(restart);
         resends.push({
           id: `effect:restart-resend:${run.id}:${commandId}`,
           commandId: resendCommandId,
           threadId: projection.thread.id,
-          request: { type: "provider-turn.start", runId: run.id },
+          request: {
+            type: "provider-turn.start",
+            runId: run.id,
+            ...(target ? { aheadOfQueue: true } : {}),
+          },
         });
       }
       for (const run of resentRuns) {
@@ -620,6 +655,8 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
+        // The queue decides held restart work before anything else once released.
+        if (isTeamleadRestartWork(projection.thread, run)) continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
@@ -722,9 +759,49 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      const continuationRun =
+        continueAfterRestart && trigger === "startup"
+          ? restartContinuationRun(
+              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
+              now,
+            )
+          : undefined;
+      // prepareForShutdown queues a continuation while sessions are live. The session release
+      // that follows it hides the run from restartContinuationRun, so read what was queued.
+      const preparedContinuations = new Set<RunId>();
+      if (target && continueAfterRestart) {
+        for (const run of runs) {
+          const prepared = yield* outbox.get(`effect:restart-continuation:${run.id}`).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "reconcile",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          );
+          if (
+            Option.isSome(prepared) &&
+            (prepared.value.status === "pending" || prepared.value.status === "running") &&
+            prepared.value.request.type === "provider-runtime.continue" &&
+            prepared.value.request.sourceRunId === run.id
+          )
+            preparedContinuations.add(run.id);
+        }
+      }
       const cutReviews = reviewer ? resentRuns : [];
       for (const run of [...runs, ...cutReviews]) {
         const resending = cutReviews.includes(run);
+        // The ordinary continuation path expects a cancelled source and provider turn.
+        // Without a continuation, keep TeamLead's interruption visible for manual retry.
+        const lostStatus =
+          target &&
+          !resending &&
+          continuationRun?.id !== run.id &&
+          !preparedContinuations.has(run.id)
+            ? "interrupted"
+            : "cancelled";
         if (!resending)
           events.push({
             id: yield* allocateEventId(),
@@ -733,7 +810,7 @@ export const make = Effect.gen(function* () {
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+            payload: { ...run, status: lostStatus, queuePosition: null, completedAt: now },
           });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -749,7 +826,7 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: now },
+            payload: { ...attempt, status: lostStatus, completedAt: now },
           });
         }
         for (const node of projection.nodes.filter(
@@ -770,7 +847,7 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
+            payload: { ...node, status: lostStatus, completedAt: now },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -789,7 +866,7 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: now },
+            payload: { ...providerTurn, status: lostStatus, completedAt: now },
           });
         }
         for (const message of projection.messages.filter(
@@ -1043,13 +1120,6 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
-        continueAfterRestart && trigger === "startup"
-          ? restartContinuationRun(
-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
-              now,
-            )
-          : undefined;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (

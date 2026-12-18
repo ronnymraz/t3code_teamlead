@@ -133,6 +133,7 @@ import type {
   ProjectionRecordFilter,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
+  cancelledBeforeStart,
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
   delegatedTaskRuns,
@@ -1195,7 +1196,9 @@ function threadDetailPullRequests(
 
 function workerBranchProvenance(runs: ReadonlyArray<OrchestrationV2Run>) {
   // Only Teamlead pins the initial worktree. Its generated name can change before the worker starts.
-  const preparation = runs[0]?.ordinal === 1 ? runs[0].workspacePreparation : undefined;
+  const preparation = runs.find(
+    (run) => run.id === IdAllocator.derive.run({ threadId: run.threadId, ordinal: 1 }),
+  )?.workspacePreparation;
   return preparation?.type === "worktree" &&
     preparation.verifyBaseCommit &&
     preparation.branch === undefined
@@ -2790,13 +2793,27 @@ const make = Effect.gen(function* () {
 
   const workerFailure = (error: OrchestratorMcpFailure) =>
     new TeamleadError({ code: "invalid-transition", message: error.message });
+  /**
+   * A Stop of the lead holds TeamLead admission until a person's message starts the lead or a
+   * person resumes the team. The delivery fence reads the same state.
+   */
+  const leadStopped = (scope: TeamleadScope) =>
+    threadManagement
+      .teamleadLeadStopped(scope.leadThreadId)
+      .pipe(
+        Effect.mapError((error) =>
+          workerFailure(failure("orchestration_error", errorMessage(error))),
+        ),
+      );
+
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
     plan: TeamleadPlan,
-    reviewOnly = false,
+    reviewOnly: boolean,
   ) {
     const parent = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
-      latestRunLimit: 1,
+      runStatuses: [],
+      includeLatestExecutedRun: true,
     }).pipe(Effect.mapError(workerFailure));
     const run = parent.runs[0];
     if (
@@ -2805,12 +2822,27 @@ const make = Effect.gen(function* () {
       parent.thread.archivedAt !== null ||
       parent.thread.interactionMode === "plan" ||
       !run?.rootNodeId ||
-      !["running", "waiting", "completed", "starting"].includes(run.status)
+      !["running", "waiting", "completed", "starting", "interrupted", "cancelled"].includes(
+        run.status,
+      )
     ) {
       return yield* TeamleadExecution.denied(
         "An available TeamLead thread in default mode is required.",
       );
     }
+    if (yield* leadStopped(scope))
+      return yield* TeamleadExecution.denied("The lead was stopped. Message the lead first.");
+    const { turnItems } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
+      turnItemRunIds: [run.id],
+      turnItemTypes: ["system_notice"],
+    }).pipe(Effect.mapError(workerFailure));
+    // A queued restart continuation can leave its cancelled source as the latest executed run.
+    const recovery = IdAllocator.derive.runSignalTurnItem({
+      runId: run.id,
+      signal: "server-recovery",
+    });
+    if (run.status === "cancelled" && !turnItems.some((item) => item.id === recovery))
+      return yield* TeamleadExecution.denied("TeamLead thread is unavailable.");
     const project = yield* requireProject(parent.thread.projectId).pipe(
       Effect.mapError(workerFailure),
     );
@@ -3082,8 +3114,7 @@ const make = Effect.gen(function* () {
           completionWake: "always",
         } as const;
       }).pipe(Effect.result);
-      if (!(yield* canLaunch))
-        return { ...attempt, status: "cancelled", workState: "result_available" };
+      if (!(yield* canLaunch)) return attempt;
       if (prepared._tag === "Failure") {
         if (review) return yield* prepared.failure;
         return { ...attempt, status: "failed", workState: "result_available" };
@@ -3093,6 +3124,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.tapError(Effect.logWarning), Effect.result);
       delegated = yield* lookup;
       if (!delegated) {
+        if (result._tag === "Success" && !result.success.storedEvents.length) return attempt;
         if (result._tag === "Failure") {
           if (review)
             return yield* new TeamleadError({
@@ -3108,12 +3140,14 @@ const make = Effect.gen(function* () {
         });
       }
     }
+    // The assignment is the worker's first run, pinned by the id it got when it was created. Its
+    // ordinal moves after work that ran before it, as any queued run's does.
+    const assignmentRunId = IdAllocator.derive.run({ threadId: childThreadId, ordinal: 1 });
     const child = yield* loadThreadRecords(childThreadId, ["runs"], {
-      latestRunLimit: 1,
-      includeFirstRun: true,
+      runIds: [assignmentRunId],
     }).pipe(Effect.mapError(workerFailure));
-    const run = child.runs[0];
-    if (!run || run.ordinal !== 1)
+    const run = child.runs.find((candidate) => candidate.id === assignmentRunId);
+    if (!run)
       return yield* new TeamleadError({ code: "not-found", message: "Missing worker run." });
     const cwd = child.thread.worktreePath;
     const preparation = run.workspacePreparation;
@@ -3280,7 +3314,8 @@ const make = Effect.gen(function* () {
       resultSha &&
       lastRun &&
       lastRun.status === "completed" &&
-      controls.runs.every((r) => r.ordinal <= lastRun.ordinal) &&
+      // Work a restart queued and newer work then retired never ran, so it changed nothing.
+      controls.runs.every((r) => r.ordinal <= lastRun.ordinal || cancelledBeforeStart(r)) &&
       lastRun.providerInstanceId === attempt.providerInstanceId &&
       lastRun.modelSelection.instanceId === attempt.providerInstanceId &&
       resultProvider?.providerInstanceId === attempt.providerInstanceId &&
@@ -3353,7 +3388,19 @@ const make = Effect.gen(function* () {
   });
 
   return OrchestratorMcpService.of({
-    workers: { validate, reconcile },
+    workers: {
+      validate,
+      reconcile,
+      leadStopped,
+      resumeQueue: (threadId) =>
+        threadManagement
+          .resumeTeamleadQueue(threadId)
+          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
+      resumeQueues: threadManagement.resumeTeamleadQueues.pipe(
+        Effect.mapError(threadManagementFailure),
+        Effect.mapError(workerFailure),
+      ),
+    },
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -4185,6 +4232,8 @@ const make = Effect.gen(function* () {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
       const current = yield* readTask(scope, input.taskId);
       const childThreadId = current.childThreadId;
+      if (childThreadId && TeamleadExecution.isReservedChild(childThreadId))
+        return yield* failure("invalid_request", "Only the user can cancel a supervised worker.");
       if (childThreadId === null) {
         // The task runs in a linked environment: its thread there is stopped through the link.
         const subagents = yield* loadTasks(scope.thread.threadId, [input.taskId]);
@@ -4996,6 +5045,11 @@ const make = Effect.gen(function* () {
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       const key = yield* requestKey(input.clientRequestId);
+      if (TeamleadExecution.isReservedChild(input.threadId))
+        return yield* failure(
+          "invalid_request",
+          "Only the user can interrupt a supervised worker.",
+        );
       // A peer from before `stop` drops it when decoding, so it interrupts
       // the run instead, as this call did then.
       if (input.stop === true) {

@@ -54,6 +54,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import { handoffRefusal } from "./ProviderHandoff.ts";
 import { readMessageMediaSizes } from "../assets/MessageMediaSizes.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -698,6 +699,11 @@ export const RunExecutionServiceV2Error = Schema.Union([
 ]);
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
+const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+// A TeamLead fence refused the start at its handoff, so nothing reached the provider.
+const isFencedStart = (error: unknown) =>
+  isTurnStartError(error) && handoffRefusal(error) !== undefined;
+
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
@@ -723,6 +729,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
   readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterTurnInput["readLatestProviderTurnOrdinal"];
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** MCP app context read before a TeamLead start's delivery, which then reads none. */
+  readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
@@ -2563,10 +2571,9 @@ export const layer: Layer.Layer<
           (providerEventFiber) =>
             Effect.gen(function* () {
               yield* touchMcpCredential;
-              const appContext = yield* McpAppModelContext.forProvider(
-                mcpAppModelContext,
-                input.run.threadId,
-              );
+              const appContext =
+                input.appContext ??
+                (yield* McpAppModelContext.forProvider(mcpAppModelContext, input.run.threadId));
               // Ingestion can settle the run during the context read. A failed
               // ownership read fails the start below.
               const shouldStart =
@@ -2669,10 +2676,16 @@ export const layer: Layer.Layer<
             ),
           ),
           Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
-              runId: input.run.id,
-              cause,
-            }).pipe(
+            // A TeamLead hold or Stop that came after the start was decided is no failure.
+            (isFencedStart(Cause.squash(cause))
+              ? Effect.logDebug("orchestration V2 provider turn start fenced", {
+                  runId: input.run.id,
+                })
+              : Effect.logError("orchestration V2 provider turn start failed", {
+                  runId: input.run.id,
+                  cause,
+                })
+            ).pipe(
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
               Effect.flatMap((providerThread) =>

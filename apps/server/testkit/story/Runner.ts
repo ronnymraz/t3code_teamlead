@@ -30,6 +30,7 @@ import * as EventSink from "../../src/orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../src/orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../../src/orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as ProviderSessionManager from "../../src/orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../ProviderReplayHarness.ts";
 import * as Calls from "./Calls.ts";
 import { isRecord } from "./Match.ts";
@@ -131,6 +132,7 @@ const run = Effect.fn("Story.run")(function* (
     runtime,
     ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService,
   );
+  const providerSessions = Context.get(runtime, ProviderSessionManager.ProviderSessionManagerV2);
   const sql = Context.get(runtime, SqlClient.SqlClient);
   const previewActivity = Context.get(runtime, PreviewAgentActivity.PreviewAgentActivity);
 
@@ -281,6 +283,8 @@ const run = Effect.fn("Story.run")(function* (
             : step.args;
         return yield* calls.check(step.op, args);
       }
+      case "NoCall":
+        return yield* calls.none(step.op);
       case "Answer": {
         yield* step.answer(calls);
         return yield* settle;
@@ -432,6 +436,14 @@ const run = Effect.fn("Story.run")(function* (
           .pipe(Effect.mapError((cause) => new StepFailed({ message: cause.message })));
         if (step.trigger === "startup") yield* orchestrator.recoverDelegatedTasks;
         return yield* settle;
+      }
+      case "Shutdown": {
+        yield* recovery.prepareForShutdown.pipe(
+          Effect.ensuring(providerSessions.shutdown),
+          Effect.andThen(recovery.reconcile("shutdown")),
+          Effect.mapError((cause) => new StepFailed({ message: cause.message })),
+        );
+        return;
       }
     }
   });

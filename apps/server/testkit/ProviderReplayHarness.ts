@@ -209,6 +209,10 @@ export interface ProviderReplayLayerOptions {
   readonly wrapProjectionStore?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape;
+  /** Lets a test hold a settings read, such as the one a provider call makes after preparing. */
+  readonly wrapServerSettings?: (
+    settings: ServerSettings.ServerSettingsService["Service"],
+  ) => ServerSettings.ServerSettingsService["Service"];
   readonly managedPolicy?: ManagedPolicyDocument;
   readonly worktreeSetup?: {
     readonly pending: ThreadWorktreeRestore["Service"]["pendingSetup"];
@@ -313,7 +317,8 @@ export function layerWithRegistry<Error>(
       };
     }),
   );
-  const layerServerSettings = Layer.unwrap(
+  const wrapServerSettings = options.wrapServerSettings;
+  const layerBaseServerSettings = Layer.unwrap(
     Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
       ServerSettings.layerTest(
         {
@@ -332,6 +337,13 @@ export function layerWithRegistry<Error>(
       ),
     ),
   ).pipe(Layer.orDie);
+  const layerServerSettings =
+    wrapServerSettings === undefined
+      ? layerBaseServerSettings
+      : Layer.effect(
+          ServerSettings.ServerSettingsService,
+          Effect.map(ServerSettings.ServerSettingsService, wrapServerSettings),
+        ).pipe(Layer.provide(layerBaseServerSettings));
   const wrapProjectionStore = options.wrapProjectionStore;
   // Projection writes go through the event sink's own store; the graph reads through this one.
   const layerProjectionStore =

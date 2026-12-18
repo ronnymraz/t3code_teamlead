@@ -3,6 +3,7 @@ import {
   TeamleadError,
   teamleadReviewerFor,
   type RunId,
+  type TeamleadActor,
   type TeamleadAttempt,
   type TeamleadAttemptRef,
   type TeamleadCommand,
@@ -40,6 +41,10 @@ export function reviewing(task: TeamleadTask) {
 
 export function occupied(task: TeamleadTask) {
   return reviewing(task) || !!(task.currentAttempt && active(task.currentAttempt));
+}
+
+export function userControlled(task: TeamleadTask) {
+  return task.currentAttempt?.control === "user" || task.reviewGate?.reviewer?.control === "user";
 }
 
 export function reviewTarget(attempt: TeamleadAttempt) {
@@ -106,11 +111,59 @@ function resultTask(session: TeamleadSession, ref: TeamleadResultRef) {
   return task;
 }
 
+export function controlError(
+  session: TeamleadSession | null,
+  action: TeamleadCommand["action"],
+  actor: TeamleadActor,
+) {
+  const human = actor.kind === "user";
+  if (!human && ["takeControl", "releaseControl", "halt", "resume"].includes(action._tag))
+    return new TeamleadError({
+      code: "forbidden",
+      message: "Only a user can change team control.",
+    });
+  if (!session) return;
+  if (session.halted && (!human || ["retry", "approveAndStart", "propose"].includes(action._tag)))
+    return new TeamleadError({ code: "forbidden", message: "Resume the team first." });
+  const controlled = session.tasks.some((task) => {
+    if (!userControlled(task)) return false;
+    switch (action._tag) {
+      case "propose":
+        return true;
+      case "retry":
+        return task.taskId === action.attempt.taskId;
+      case "attachReviewer":
+        return (
+          task.reviewGate?.reviewer?.control === "user" && task.taskId === action.result.taskId
+        );
+      case "review":
+        return (
+          !human &&
+          (task.taskId === action.review.result.taskId ||
+            task.currentAttempt?.delegationId === action.review.reviewerDelegationId)
+        );
+      case "accept":
+        return !human && task.taskId === action.result.taskId;
+      case "decide":
+        return !human && task.taskId === action.decision.taskId;
+      case "checkLanding":
+        return !human && task.taskId === action.target.result.taskId;
+      default:
+        return false;
+    }
+  });
+  if (controlled)
+    return new TeamleadError({ code: "forbidden", message: "Release worker control first." });
+}
+
 export function projectCommand(
   previous: TeamleadSession | null,
   command: TeamleadCommand,
   plan: TeamleadPlan,
+  actor: TeamleadActor,
 ): TeamleadSession | TeamleadError {
+  const blocked = controlError(previous, command.action, actor);
+  if (blocked) return blocked;
   const { action, scope } = command;
   if (action._tag === "propose") {
     if (plan.version <= (previous?.planVersion ?? 0) || previous?.tasks.some(occupied)) {
@@ -121,12 +174,21 @@ export function projectCommand(
       revision: command.expectedRevision + 1,
       planVersion: plan.version,
       startApproval: null,
+      halted: false,
       tasks: plan.tasks.map((t) => emptyTask(t.taskId)),
     };
   }
   if (!previous) return invalid("Propose a plan first.");
   const session = { ...previous, revision: previous.revision + 1 };
   switch (action._tag) {
+    case "halt":
+    case "resume": {
+      if (!session.startApproval || session.planVersion !== action.planVersion)
+        return invalid("Control requires the current approved plan.");
+      const halted = action._tag === "halt";
+      if (!!session.halted === halted) return invalid("Team already has this state.");
+      return { ...session, halted };
+    }
     case "approveAndStart":
       if (action.planVersion !== plan.version || session.startApproval)
         return invalid("Plan is stale or already approved.");
@@ -211,6 +273,25 @@ export function projectCommand(
         !session.tasks.some((t) => t.taskId === action.decision.taskId)
         ? invalid("Decision references an unknown task.")
         : session;
+    case "takeControl":
+    case "releaseControl": {
+      const task = session.tasks.find((t) => t.taskId === action.attempt.taskId);
+      if (!task) return invalid("Attempt is no longer current.");
+      const gate = task.reviewGate;
+      const reviewer = gate?.reviewer && matches(gate.reviewer, action.attempt);
+      const attempt = reviewer ? gate.reviewer : task.currentAttempt;
+      if (!attempt || !matches(attempt, action.attempt))
+        return invalid("Attempt is no longer current.");
+      const control = action._tag === "takeControl" ? "user" : "lead";
+      if ((attempt.control ?? "lead") === control) return invalid("Worker already has this owner.");
+      if (control === "user" && task.acceptedResult) return invalid("Result already accepted.");
+      if (reviewer)
+        return replace(session, {
+          ...task,
+          reviewGate: { ...gate, reviewer: { ...attempt, control } },
+        });
+      return replace(session, { ...task, currentAttempt: { ...attempt, control } });
+    }
     case "cancel":
     case "retry":
     case "reserveQuestion":
@@ -355,18 +436,23 @@ function eligibleTask(session: TeamleadSession) {
   const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
   return (spec: TeamleadPlan["tasks"][number]) =>
     tasks.get(spec.taskId)?.currentAttempt === null &&
-    spec.dependsOn.every((id) => accepted(tasks.get(id)));
+    spec.dependsOn.every((id) => {
+      const dependency = tasks.get(id);
+      return dependency && !userControlled(dependency) && accepted(dependency);
+    });
 }
 
 export function launchable(session: TeamleadSession, plan: TeamleadPlan) {
   return (
+    !session.halted &&
     session.startApproval !== null &&
     (session.tasks.some(
       (t) =>
-        reviewing(t) ||
-        (t.reviewGate &&
-          t.currentAttempt?.status === "completed" &&
-          t.reviewGate.status === "pending"),
+        !userControlled(t) &&
+        (reviewing(t) ||
+          (t.reviewGate &&
+            t.currentAttempt?.status === "completed" &&
+            t.reviewGate.status === "pending")),
     ) ||
       (!session.tasks.some(occupied) && plan.tasks.some(eligibleTask(session))))
   );
@@ -400,6 +486,7 @@ export function projectAttempt(
   }
   const old = task.currentAttempt;
   if (reserve) {
+    if (session.halted || attempt.control === "user") return invalid("Worker launch is suspended.");
     if (
       old ||
       attempt.status !== "queued" ||
@@ -419,6 +506,7 @@ export function projectAttempt(
   } else if (
     !matches(old, attempt) ||
     old.delegationId !== attempt.delegationId ||
+    old.control !== attempt.control ||
     (old.child && !Equal.equals(old.child, attempt.child)) ||
     (old.childRunId && old.childRunId !== attempt.childRunId) ||
     (old.actualBaseSha && old.actualBaseSha !== attempt.actualBaseSha) ||
@@ -534,6 +622,10 @@ export function projectGate(
     !prior ||
     task.acceptedResult ||
     gate.status === "waived" ||
+    (prior.reviewer?.control ?? "lead") !== (gate.reviewer?.control ?? "lead") ||
+    ((session.halted || userControlled(task)) &&
+      prior.status !== "revoked" &&
+      prior.status !== "blocked") ||
     !Equal.equals(prior.policy, gate.policy) ||
     (prior.status === "revoked" && gate.status !== "revoked") ||
     (prior.status === "blocked" && gate.status !== "blocked") ||

@@ -169,7 +169,23 @@ export const make = (quiescence: QuiescenceTracker) => {
       return Deferred.done(call.deferred, outcome(call.view));
     });
 
-  return { suspend, check, answer, pending };
+  /** Fails while a call to `op` is pending, so a story can pin the order of two calls. */
+  const none = (op: ProviderOp) =>
+    Effect.suspend(() => {
+      const early = pending().filter((call) => matchesOp(call, op));
+      return early.length === 0
+        ? Effect.void
+        : Effect.fail(
+            new StepFailed({
+              message: `${describeOp(op)} was called before the story expected it`,
+              label: describeOp(op),
+              expected: "no pending call",
+              actual: early.map(describeCall).join(", "),
+            }),
+          );
+    });
+
+  return { suspend, check, answer, pending, none };
 };
 
 export type Calls = ReturnType<typeof make>;

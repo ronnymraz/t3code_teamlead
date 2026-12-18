@@ -11,7 +11,7 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,11 +19,28 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { handoffRefusal, ProviderHandoff } from "./ProviderHandoff.ts";
+import { resolutionEvents } from "./TeamleadAnswers.ts";
+import {
+  deliveryGate,
+  fenceOf,
+  fenceRefusal,
+  TeamleadDeliveryFenced,
+} from "./TeamleadDeliveryFence.ts";
+import {
+  answerRequestId,
+  questionNotice,
+  sentByPerson,
+  teamleadControlTarget,
+  teamleadDelivery,
+} from "./TeamleadExecution.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const INTERRUPT_CONFIRMATION_TIMEOUT = "2 seconds";
 
@@ -107,6 +124,7 @@ export const layer: Layer.Layer<
   ProviderTurnControlServiceV2,
   never,
   | EventSink.EventSinkV2
+  | IdAllocator.IdAllocatorV2
   | McpAppModelContext.McpAppModelContext
   | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
@@ -114,9 +132,11 @@ export const layer: Layer.Layer<
   ProviderTurnControlServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -434,7 +454,12 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          yield* loaded.session.value
+          // The TeamLead gate: a held steer is declined back to the queue; one into a run Stop
+          // reached, or that Stop ends in flight, is declined too, and its follow-up drops it. A
+          // hold or Stop after this decision finds the fence's counters moved at the handoff.
+          const thread = yield* projections.getThreadShell(input.threadId);
+          const target = thread === null ? undefined : teamleadControlTarget(thread);
+          const submit = loaded.session.value
             .steerTurn({
               threadId: input.threadId,
               runId: run.id,
@@ -465,6 +490,21 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              // A TeamLead fence refused it before the adapter call: the steer goes back to the queue.
+              Effect.catchIf(
+                (cause) => handoffRefusal(cause) !== undefined,
+                (cause) =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      steerDeclined: true,
+                      cause:
+                        fenceRefusal(handoffRefusal(cause))?.message ?? "The steer was not sent.",
+                    }),
+                  ),
+              ),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(
@@ -495,6 +535,193 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+          if (thread === null || target === undefined) return yield* submit;
+          const declined = (cause: string) =>
+            new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "steer",
+              providerTurnId: input.providerTurnId,
+              steerDeclined: true,
+              cause,
+            });
+          // A person's answer on a TeamLead thread, which this steer hands over and resolves.
+          const requestId = answerRequestId(message);
+          const answerKey =
+            requestId === undefined ? undefined : { threadId: input.threadId, requestId };
+          const [answer] = answerKey === undefined ? [] : yield* projections.getAnswers(answerKey);
+          const claim = answer?.author === "person" ? `steer:${answer.commandId}` : undefined;
+          let claimed = false;
+          // The answer this steer was for was dismissed or replaced: its text is never sent as
+          // a plain steer, and no follow-up turn takes it on.
+          let answerGone = answerKey !== undefined && answer === undefined;
+          const retire = Effect.gen(function* () {
+            const { turnItems } = yield* projections.getThreadRecords(
+              input.threadId,
+              ["turnItems"],
+              {
+                turnItemTypes: ["user_message"],
+                turnItemStatuses: ["pending"],
+                turnItemRunIds: [run.id],
+              },
+            );
+            const item = turnItems.find(
+              (candidate) =>
+                candidate.type === "user_message" && candidate.messageId === message.id,
+            );
+            if (item === undefined) return;
+            const now = yield* DateTime.now;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                  type: "turn-item.updated",
+                  threadId: input.threadId,
+                  runId: run.id,
+                  ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                  occurredAt: now,
+                  payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+                },
+              ],
+            });
+          });
+          if (answerGone) return yield* retire;
+          yield* dispatch
+            .deliver(
+              input.threadId,
+              Effect.gen(function* () {
+                // Read before the decision's reads, as at a turn start's final gate.
+                const fenceThreads =
+                  target.workerId === undefined
+                    ? ([input.threadId] as const)
+                    : ([input.threadId, target.leadId] as const);
+                const fence = fenceOf(
+                  fenceThreads,
+                  yield* projections.getDeliveryEpochs(fenceThreads),
+                  sentByPerson(message),
+                  target.leadId,
+                );
+                // A notice to the lead about a worker's question also depends on that worker.
+                const asked =
+                  target.workerId === undefined
+                    ? questionNotice(input.threadId, message)
+                    : undefined;
+                const [askedEpochs] =
+                  asked === undefined ? [] : yield* projections.getDeliveryEpochs([asked.threadId]);
+                const control = yield* projections.getTeamleadControl(
+                  target.leadId,
+                  target.workerId,
+                );
+                if (
+                  teamleadDelivery({ control, thread, runs: [], messages: [], message }) !==
+                  undefined
+                )
+                  return yield* new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    steerDeclined: true,
+                    cause: "TeamLead control holds this message until release.",
+                  });
+                if (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
+                  return yield* declined("Stop reached this run before the steer was sent.");
+                // A lead's answer reaches its worker only as the idle worker's next turn.
+                if (answer?.author === "lead")
+                  return yield* declined(
+                    "The lead's answer starts the worker's next turn instead.",
+                  );
+                // Under the fence's locks, right before the adapter call: the notice still has
+                // what it was decided on (that worker's hold counter and control, the question's
+                // reservation and state), and the steer takes the answer it carries.
+                const before = Effect.gen(function* () {
+                  if (asked !== undefined) {
+                    const [worker] = yield* projections.getDeliveryEpochs([asked.threadId]);
+                    const current = yield* projections.getTeamleadControl(target.leadId);
+                    const request = yield* projections.getRuntimeRequest(
+                      asked.threadId,
+                      asked.requestId,
+                    );
+                    if (
+                      worker?.hold !== askedEpochs?.hold ||
+                      current.holds(message.id, message) ||
+                      request?.status !== "pending"
+                    )
+                      return yield* new TeamleadDeliveryFenced({
+                        threadId: input.threadId,
+                        stopped: false,
+                      });
+                  }
+                  if (answerKey !== undefined && answer !== undefined && claim !== undefined) {
+                    if (
+                      (yield* projections.claimAnswer(answerKey, {
+                        claim,
+                        commandId: answer.commandId,
+                        author: answer.author,
+                      })) === undefined
+                    ) {
+                      answerGone = true;
+                      return yield* new TeamleadDeliveryFenced({
+                        threadId: input.threadId,
+                        stopped: false,
+                        changed: true,
+                      });
+                    }
+                    claimed = true;
+                  }
+                });
+                // The session manager checks the fence right before the adapter call.
+                yield* submit.pipe(
+                  Effect.provideService(
+                    ProviderHandoff,
+                    deliveryGate({ dispatch, read: projections.getDeliveryEpochs, fence, before }),
+                  ),
+                );
+              }),
+            )
+            .pipe(
+              Effect.catchTags({
+                TeamleadDeliveryStopped: () =>
+                  Effect.fail(declined("Stop ended this steer before the provider confirmed it.")),
+              }),
+              // Not accepted: the answer waits staged for the turn its steer becomes, or a retry.
+              Effect.tapCause(() =>
+                answerKey !== undefined && claim !== undefined && claimed
+                  ? projections
+                      .unclaimAnswer(answerKey, claim)
+                      .pipe(Effect.ignoreCause({ log: true }))
+                  : Effect.void,
+              ),
+              Effect.catchIf(
+                () => answerGone,
+                () => retire,
+              ),
+            );
+          if (answerGone) return;
+          // The provider confirmed it: the answer's question resolves, and rebuilt history may
+          // show it.
+          if (answerKey !== undefined && claim !== undefined && claimed && answer !== undefined) {
+            const context = yield* projections.getRuntimeResponseContext(
+              input.threadId,
+              answerKey.requestId,
+            );
+            if (context.request !== undefined)
+              yield* eventSink
+                .write({
+                  onlyIf: projections.acceptAnswer(answerKey, claim),
+                  events: yield* resolutionEvents({
+                    threadId: input.threadId,
+                    request: context.request,
+                    node: context.node,
+                    item: context.item,
+                    response: answer.response,
+                    now: yield* DateTime.now,
+                    eventId: idAllocator.allocate.event({ threadId: input.threadId }),
+                  }),
+                })
+                .pipe(Effect.ignoreCause({ log: true }));
+          }
+          yield* projections
+            .recordAcceptedInput({ threadId: input.threadId, messageId: message.id, runId: run.id })
+            .pipe(Effect.catchCause((cause) => Effect.logWarning(cause)));
         },
         (effect, input) =>
           effect.pipe(
@@ -512,4 +739,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(ThreadCommandExecutor.layer));

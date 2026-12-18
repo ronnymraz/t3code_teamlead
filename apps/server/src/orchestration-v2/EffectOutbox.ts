@@ -62,6 +62,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-turn.start"),
     runId: RunId,
+    /** On a TeamLead thread: a user's Send now pick, or the resend of an unaccepted start. */
+    aheadOfQueue: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.interrupt"),
@@ -69,6 +71,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
     subagent: Schema.optional(Schema.Struct({ id: NodeId, nativeTaskId: Schema.String })),
+    /** A TeamLead Stop, which runs ahead of an answer or a turn start in flight on its thread. */
+    overtakesSubmission: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.steer"),
@@ -492,6 +496,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             AND NOT (
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
+            )
+            -- A TeamLead Stop does not wait for an answer or a turn start in flight either. IS,
+            -- not =: an ordinary interrupt has no flag, and NULL here would unblock it too.
+            AND NOT (
+              candidate.effect_type = 'provider-turn.interrupt'
+              AND json_extract(candidate.payload_json, '$.overtakesSubmission') IS 1
+              AND active.effect_type IN ('runtime-request.respond', 'provider-turn.start')
             )
         )
       `;

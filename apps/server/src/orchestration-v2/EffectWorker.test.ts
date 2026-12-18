@@ -1,4 +1,6 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
   CheckpointId,
   CheckpointScopeId,
@@ -74,6 +76,7 @@ function makeExecutorLayer(input: {
     ),
     ProviderTurnControlService.layer.pipe(
       Layer.provide(McpAppModelContext.layer.pipe(Layer.provide(layerDatabase))),
+      Layer.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer))),
       Layer.provide(baseRuntime),
     ),
     Layer.succeed(

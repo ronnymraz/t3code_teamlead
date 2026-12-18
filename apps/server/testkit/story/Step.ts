@@ -33,6 +33,7 @@ export type Step =
   | { readonly _tag: "When"; readonly commands: ReadonlyArray<CommandBuilder> }
   | { readonly _tag: "Rejected"; readonly errorTag: RejectionTag; readonly message?: RegExp }
   | { readonly _tag: "Call"; readonly op: ProviderOp; readonly args?: unknown }
+  | { readonly _tag: "NoCall"; readonly op: ProviderOp }
   | {
       readonly _tag: "Answer";
       readonly op: ProviderOp;
@@ -72,7 +73,8 @@ export type Step =
       readonly _tag: "Reconcile";
       readonly trigger: "startup" | "shutdown";
       readonly abortInFlightCalls: boolean;
-    };
+    }
+  | { readonly _tag: "Shutdown" };
 
 /** Story steps may be grouped; the runner flattens groups so reports point at the inner step. */
 export type Steps = Step | ReadonlyArray<Step>;
@@ -100,6 +102,12 @@ export const call = <Name extends ProviderOpName>(
   op: ProviderOp<Name>,
   args?: CallMatcher<Name>,
 ): Step => ({ _tag: "Call", op, ...(args === undefined ? {} : { args }) });
+
+/** Checks that no call to `op` is pending yet, for stories that pin the order of two calls. */
+export const noCall = <Name extends ProviderOpName>(op: ProviderOp<Name>): Step => ({
+  _tag: "NoCall",
+  op,
+});
 
 /** Names one call of `op`, for answering concurrent calls out of order. */
 export const tag = <Name extends ProviderOpName>(
@@ -174,6 +182,13 @@ export const reconcile = (
   trigger,
   abortInFlightCalls: options.abortInFlightCalls === true,
 });
+
+/**
+ * The server's shutdown finalizer: continuations are prepared while sessions are live, sessions
+ * are released, then recovery runs. The effect worker has stopped, so nothing prepared runs until
+ * the next startup.
+ */
+export const shutdown = (): Step => ({ _tag: "Shutdown" });
 
 /** The provider receives a turn on `threadId`, accepts it, and reports it running. */
 export const turnStarts = (

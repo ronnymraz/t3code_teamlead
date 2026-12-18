@@ -20,8 +20,11 @@ import {
   TeamleadTaskId,
   ThreadId,
   type TeamleadAttempt,
+  type TeamleadCommand,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -75,6 +78,9 @@ it.effect(
     let done = false;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      leadStopped: () => Effect.succeed(false),
+      resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
         Effect.suspend(() => {
@@ -259,6 +265,9 @@ it.effect(
     let dispatches = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      leadStopped: () => Effect.succeed(false),
+      resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt) =>
         Effect.gen(function* () {
@@ -382,6 +391,9 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     let verified = false;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
+      leadStopped: () => Effect.succeed(false),
+      resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
       validate: () => Effect.void,
       reconcile: (_, __, task, attempt, _canLaunch, cancel) =>
         Effect.gen(function* () {
@@ -552,6 +564,9 @@ it.effect.each([
   "verification",
   "dispatch",
   "dispatch exhausted",
+  "halt pending",
+  "take reviewer",
+  "halt running",
   "cancel",
   "changed",
 ] as const)("preserves independent review identity and recovery across %s", (scenario) => {
@@ -574,6 +589,9 @@ it.effect.each([
   let complete = false;
   const workers = Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
+    leadStopped: () => Effect.succeed(false),
+    resumeQueue: () => Effect.void,
+    resumeQueues: Effect.void,
     validate: () => Effect.void,
     reconcile: Effect.fn("fixture.reconcile")(
       function* (
@@ -602,12 +620,12 @@ it.effect.each([
         if (
           task.taskId === "first" &&
           ((scenario === "cancel" && cancel) ||
-            (scenario === "verification" &&
+            ((scenario === "verification" || scenario === "halt pending") &&
               !target &&
               attempt.status === "completed" &&
               !failures) ||
             (scenario === "dispatch exhausted" && target && !cancel) ||
-            (scenario === "dispatch" && target && !failures))
+            ((scenario === "dispatch" || scenario === "take reviewer") && target && !failures))
         ) {
           failures++;
           return yield* new TeamleadError({
@@ -665,6 +683,45 @@ it.effect.each([
       { ...start, action: { ...start.action, confirmReviewers: true } },
       human,
     );
+    const control = Effect.fn("fixture.control")(function* (action: TeamleadCommand["action"]) {
+      return yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make(action._tag),
+          expectedRevision: (yield* read).revision,
+          action,
+        },
+        human,
+      );
+    });
+    if (scenario === "halt pending" || scenario === "take reviewer") {
+      const pending = (yield* read).tasks[0]!.reviewGate!;
+      const reviewer = pending.reviewer;
+      assert.equal(pending.status, scenario === "halt pending" ? "pending" : "running");
+      const attempt = reviewer && {
+        taskId: reviewer.taskId,
+        attemptId: reviewer.attemptId,
+        planVersion: reviewer.planVersion,
+      };
+      yield* control(attempt ? { _tag: "takeControl", attempt } : { _tag: "halt", planVersion: 1 });
+      const held = yield* read;
+      const before = checks;
+      yield* TestClock.adjust("21 seconds");
+      yield* execution.recover;
+      assert.deepEqual(yield* read, held);
+      if (!attempt) assert.equal(checks, before);
+      assert.lengthOf(launches, 9);
+      yield* control(
+        attempt ? { _tag: "releaseControl", attempt } : { _tag: "resume", planVersion: 1 },
+      );
+      yield* execution.recover;
+      const resumed = (yield* read).tasks[0]!.reviewGate!;
+      assert.equal(resumed.reviewer?.status, "running");
+      if (attempt) assert.equal(resumed.reviewer?.attemptId, attempt.attemptId);
+      assert.lengthOf(new Set(launches), 10);
+      assert.lengthOf(launches, 10);
+      return;
+    }
     if (scenario === "dispatch exhausted") {
       const pending = (yield* read).tasks[0]!.reviewGate!;
       assert.equal(pending.status, "running");
@@ -695,16 +752,34 @@ it.effect.each([
     );
     assert.lengthOf(launches, 10);
     const first = running.tasks[0]!;
+    const ref = (index: number) => {
+      const { attemptId, planVersion, taskId } = running.tasks[index]!.currentAttempt!;
+      return { attemptId, planVersion, taskId };
+    };
+    if (scenario === "halt running") {
+      yield* control({ _tag: "halt", planVersion: 1 });
+      complete = true;
+      yield* execution.observe(first.reviewGate!.reviewer!.child!.threadId)!;
+      assert.isNull((yield* read).tasks[0]?.acceptedResult);
+      yield* control({ _tag: "takeControl", attempt: ref(0) });
+      yield* control({ _tag: "resume", planVersion: 1 });
+      assert.isNull((yield* read).tasks[0]?.acceptedResult);
+      assert.isTrue(accepted((yield* read).tasks[1]));
+      yield* control({ _tag: "releaseControl", attempt: ref(0) });
+      const done = yield* read;
+      assert.isTrue(accepted(done.tasks[0]));
+      assert.equal(done.tasks[2]?.rejectionCount, 1);
+      yield* execution.recover;
+      assert.deepEqual(yield* read, done);
+      assert.lengthOf(launches, 10);
+      return;
+    }
     const target = first.reviewGate!.target!;
     const result = {
       taskId: target.taskId,
       planVersion: target.planVersion,
       attemptId: target.attemptId,
       resultSha: target.resultSha,
-    };
-    const ref = (index: number) => {
-      const { attemptId, planVersion, taskId } = running.tasks[index]!.currentAttempt!;
-      return { attemptId, planVersion, taskId };
     };
     const revoke = (index: number, expectedRevision: number) =>
       execution.command(
@@ -881,3 +956,136 @@ it.effect.each([
     ),
   );
 });
+
+it.effect(
+  "serializes takeover with dispatch and resumes eligible work without retrying lost turns",
+  () =>
+    Effect.gen(function* () {
+      const preparing = yield* Deferred.make<TeamleadAttempt>();
+      const ready = yield* Deferred.make<void>();
+      const launches: string[] = [];
+      const resumed: ThreadId[] = [];
+      let interrupted = false;
+      const workers = Execution.WorkerRuntime.of({
+        environmentId: scope.environmentId,
+        leadStopped: () => Effect.succeed(false),
+        resumeQueue: (id) =>
+          Effect.sync(() => {
+            resumed.push(id);
+          }),
+        resumeQueues: Effect.void,
+        validate: () => Effect.void,
+        reconcile: (owner, _, task, attempt, canLaunch) =>
+          Effect.gen(function* () {
+            if (!attempt.child) {
+              if (owner.leadThreadId === scope.leadThreadId && task.taskId === "first") {
+                yield* Deferred.succeed(preparing, attempt);
+                yield* Deferred.await(ready);
+              }
+              if (!(yield* canLaunch)) return attempt;
+              launches.push(`${owner.leadThreadId}:${task.taskId}`);
+            }
+            const lost =
+              interrupted && task.taskId === "first" && owner.leadThreadId === scope.leadThreadId;
+            return {
+              ...attempt,
+              child: {
+                environmentId: scope.environmentId,
+                threadId: IdAllocator.derive.delegatedTaskThread({
+                  commandId: Execution.workerCommandId(attempt.attemptId),
+                }),
+              },
+              childRunId: RunId.make(attempt.attemptId),
+              actualBaseSha: baseSha,
+              status: lost ? ("interrupted" as const) : ("running" as const),
+              workState: lost ? ("result_available" as const) : ("working" as const),
+            };
+          }),
+      });
+      const runtime = Execution.layer.pipe(
+        Layer.provide([landingSupport, Layer.succeed(Execution.WorkerRuntime, workers)]),
+      );
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((session) => session!));
+      const proposal = {
+        ...start,
+        commandId: CommandId.make("proposal"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan },
+      } as const;
+      const control = (expectedRevision: number, action: TeamleadCommand["action"]) => ({
+        scope,
+        expectedRevision,
+        commandId: CommandId.make(`${action._tag}-${expectedRevision}`),
+        action,
+      });
+      const attempt = yield* Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        yield* execution.command(proposal, lead);
+        const starting = yield* execution.command(start, human).pipe(Effect.forkChild);
+        const { attemptId, taskId, planVersion } = yield* Deferred.await(preparing);
+        const ref = { attemptId, taskId, planVersion };
+        const take = control(3, { _tag: "takeControl", attempt: ref });
+        assert.equal((yield* execution.command(take, lead).pipe(Effect.flip)).code, "forbidden");
+        const receipt = yield* execution.command(take, human);
+        yield* Deferred.succeed(ready, undefined);
+        yield* Fiber.join(starting);
+        assert.isEmpty(launches);
+        assert.deepEqual(yield* execution.command(take, human), receipt);
+        assert.equal((yield* read).tasks[0]?.currentAttempt?.control, "user");
+        const halt = control(4, { _tag: "halt", planVersion });
+        const release = control(4, { _tag: "releaseControl", attempt: ref });
+        yield* execution.command(halt, human);
+        assert.equal(
+          (yield* execution.command(release, human).pipe(Effect.flip)).code,
+          "stale-revision",
+        );
+        const other = { ...scope, leadThreadId: ThreadId.make("other") };
+        yield* execution.command(
+          { ...proposal, scope: other },
+          { ...lead, id: other.leadThreadId },
+        );
+        yield* execution.command({ ...start, scope: other }, human);
+        assert.deepEqual(launches, ["other:first"]);
+        return ref;
+      }).pipe(Effect.provide(runtime));
+      yield* Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        yield* execution.recover;
+        yield* execution.command(start, human);
+        assert.deepEqual(launches, ["other:first"]);
+        const resume = control(5, { _tag: "resume", planVersion: 1 });
+        yield* execution.command(resume, human);
+        assert.deepEqual(launches, ["other:first"]);
+        const release = control(6, { _tag: "releaseControl", attempt });
+        const receipts = yield* Effect.all(
+          [execution.command(release, human), execution.command(release, human)],
+          { concurrency: 2 },
+        );
+        assert.deepEqual(receipts[0], receipts[1]);
+        assert.deepEqual(launches, ["other:first", "lead:first"]);
+        const first = (yield* read).tasks[0]!.currentAttempt!;
+        assert.equal(first.attemptId, attempt.attemptId);
+        yield* execution.command(
+          control((yield* read).revision, { _tag: "halt", planVersion: 1 }),
+          human,
+        );
+        interrupted = true;
+        yield* execution.observe(first.child!.threadId)!;
+        assert.equal((yield* read).tasks[0]?.currentAttempt?.status, "interrupted");
+        assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+        yield* execution.command(resume, human);
+        assert.isTrue((yield* read).halted);
+        resumed.length = 0;
+        yield* execution.command(
+          control((yield* read).revision, { _tag: "resume", planVersion: 1 }),
+          human,
+        );
+        assert.include(resumed, first.child!.threadId);
+        yield* execution.recover;
+        assert.deepEqual(launches, ["other:first", "lead:first", "lead:other"]);
+        assert.isNull((yield* read).tasks[1]?.currentAttempt);
+        assert.equal((yield* read).tasks[0]?.currentAttempt?.status, "interrupted");
+      }).pipe(Effect.provide(runtime));
+    }).pipe(Effect.provide(Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);

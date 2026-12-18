@@ -40,6 +40,11 @@ export interface StoryProviderConfig {
   readonly continuationKey?: string;
   readonly planSelectionTransition?: ProviderAdapter.ProviderAdapter["Service"]["planSelectionTransition"];
   readonly needsOwnTurn?: ProviderAdapter.ProviderAdapter["Service"]["needsOwnTurn"];
+  /**
+   * startTurn has its turn before the story answers the call, so a story can report it running
+   * while the call is still open, as a provider that reports a turn before it acknowledges does.
+   */
+  readonly reportsTurnBeforeStartReturns?: true;
 }
 
 /** The latest turn a thread started; `Story.emit` sends provider events into its session. */
@@ -234,6 +239,7 @@ export const make = (input: {
           : {}),
         startTurn: Effect.fn("Story.StubAdapter.startTurn")(function* (turn) {
           const startedAt = yield* DateTime.now;
+          if (input.config.reportsTurnBeforeStartReturns === true) rememberTurn(turn, startedAt);
           yield* calls.suspend("startTurn", {
             nativeLeadHistory: turn.nativeLeadHistory,
             orchestration: t3CodeOrchestrationSections(true, turn.appThread),
@@ -247,7 +253,7 @@ export const make = (input: {
             providerThreadId: turn.providerThread.id,
             raw: turn,
           });
-          rememberTurn(turn, startedAt);
+          if (input.config.reportsTurnBeforeStartReturns !== true) rememberTurn(turn, startedAt);
         }),
         compactThread: Effect.fn("Story.StubAdapter.compactThread")(function* (turn) {
           const startedAt = yield* DateTime.now;

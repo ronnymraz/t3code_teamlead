@@ -183,6 +183,7 @@ const delegate = OrchestratorMcpDelegateTaskResult.fields;
 export const TeamleadAttempt = Schema.Struct({
   ...TeamleadAttemptRef.fields,
   delegationId: NodeId,
+  control: Schema.optionalKey(Schema.Literals(["lead", "user"])),
   child: Schema.NullOr(Child),
   childRunId: Schema.NullOr(RunId),
   providerInstanceId: ProviderInstanceId,
@@ -311,6 +312,7 @@ export const TeamleadSession = Schema.Struct({
   revision: PositiveInt,
   planVersion: PositiveInt,
   startApproval: Schema.NullOr(TeamleadStartApproval),
+  halted: Schema.optionalKey(Schema.Boolean),
   tasks: Schema.Array(TeamleadTask).check(Schema.isMaxLength(maxTasks)),
 });
 export type TeamleadSession = typeof TeamleadSession.Type;
@@ -324,6 +326,10 @@ const sharedActions = [
   }),
   Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
   Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("takeControl", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("releaseControl", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("halt", { planVersion: PositiveInt }),
+  Schema.TaggedStruct("resume", { planVersion: PositiveInt }),
   Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("reserveQuestion", questionTarget),

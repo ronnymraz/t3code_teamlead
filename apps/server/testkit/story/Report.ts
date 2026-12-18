@@ -40,6 +40,8 @@ export const describeStep = (step: Step): string => {
         : `${step.errorTag} ${String(step.message)}`;
     case "Call":
       return `${describeOp(step.op)}${step.args === undefined ? "" : ` ${summarize(step.args)}`}`;
+    case "NoCall":
+      return `no ${describeOp(step.op)} yet`;
     case "Answer":
       return `${describeOp(step.op)} → ${step.summary}`;
     case "Emit":
@@ -62,6 +64,8 @@ export const describeStep = (step: Step): string => {
       return `+${typeof step.by === "string" ? step.by : String(step.by)}`;
     case "Reconcile":
       return step.abortInFlightCalls ? `${step.trigger} (abort in-flight calls)` : step.trigger;
+    case "Shutdown":
+      return "graceful shutdown";
   }
 };
 

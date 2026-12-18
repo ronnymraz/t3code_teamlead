@@ -30,11 +30,12 @@ import {
   continuationFailedBeforePrompt,
   isAwaitedWork,
   isRestartContinuationSource,
-  cancelledBeforeStart,
   isRestartNoteSource,
   neverStarted,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
+  restartThreadBlockReason,
+  supersedesRestartSource,
 } from "./RestartBackgroundNote.ts";
 
 const CONTINUE_PROMPT =
@@ -55,11 +56,8 @@ function restartContinuationBlockReason(
 ) {
   const { thread } = projection;
   if (mode === "continue" && isReviewer(thread.id)) return "reviewer";
-  if (thread.archivedAt !== null) return "archived";
-  if (thread.deletedAt !== null) return "deleted";
-  if (thread.settledOverride === "settled") return "settled";
-  if (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
-    return "snoozed";
+  const threadReason = restartThreadBlockReason(thread, now);
+  if (threadReason) return threadReason;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
   if (
     !settled &&
@@ -289,16 +287,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       isRestartNoteSource(source, projection.providerTurns),
     );
     if (reason) return yield* skip(reason);
-    if (
-      projection.runs.some(
-        (run) =>
-          run.id !== source.id &&
-          run.status !== "queued" &&
-          !cancelledBeforeStart(run) &&
-          runRanAfter(run, source),
-      )
-    )
-      return yield* skip("newer-run");
+    if (supersedesRestartSource(projection.runs, source)) return yield* skip("newer-run");
     if (projection.thread.providerInstanceId !== source.providerInstanceId)
       return yield* skip("provider-changed");
     // A turn that keeps crashing the server would otherwise restart it forever.
