@@ -5044,6 +5044,101 @@ it.live.each([
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
 
+// t53.2: a landing authorization reads origin's destination after it takes the lead's lock.
+it.live.each(["push", "merge"] as const)(
+  "refuses a remote %s authorization when origin's destination moves while it waits for the lead's lock",
+  (operation) => {
+    const { tap, layer } = tappedTeamlead();
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const store = yield* Store.TeamleadProjectionStore;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam([{ taskId: "a" }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const origin = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-origin-" }),
+      );
+      yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+      yield* team.git(
+        team.workspaceRoot,
+        "--git-dir=" + origin,
+        "fetch",
+        team.workspaceRoot,
+        "main:refs/heads/main",
+      );
+      yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+      const target = {
+        result: a,
+        operation,
+        repositoryId: "file:" + origin,
+        destinationRef: "refs/heads/main",
+        destinationTipSha: team.plan.baseSha,
+      } as const;
+      yield* team.command(execution, { _tag: "checkLanding", target }, human);
+      const check = (yield* team.task("a")).landingCheck;
+      assert.equal(check?.status, "ready", check?.reason);
+      // Signals after the last read before the lock: push ancestry, or the merge's push URL.
+      const reached = yield* Deferred.make<void>();
+      tap.execute = (input) =>
+        input.args.includes(operation === "push" ? "merge-base" : "--push")
+          ? git.execute(input).pipe(Effect.tap(() => Deferred.succeed(reached, undefined)))
+          : git.execute(input);
+      const holding = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      yield* executor
+        .withLock(
+          team.threadId,
+          Deferred.succeed(holding, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(holding);
+      const pending = yield* team
+        .command(execution, { _tag: "authorizeLanding", target }, human)
+        .pipe(Effect.result, Effect.forkScoped);
+      yield* Deferred.await(reached);
+      // Another commit reaches origin's main while the authorization waits for the lock.
+      const other = (yield* team.git(
+        team.workspaceRoot,
+        "commit-tree",
+        `${team.plan.baseSha}^{tree}`,
+        "-p",
+        team.plan.baseSha,
+        "-m",
+        "other",
+      )).stdout.trim();
+      yield* team.git(team.workspaceRoot, "push", origin, `${other}:refs/heads/main`);
+      yield* Deferred.succeed(release, undefined);
+      const authorized = yield* Fiber.join(pending);
+      tap.execute = undefined;
+      assert.isTrue(Result.isFailure(authorized), "authorized a moved destination");
+      if (Result.isFailure(authorized))
+        assert.include(authorized.failure.message, "Destination tip changed");
+      assert.isNull((yield* team.task("a")).landingAuthorization);
+      assert.equal((yield* team.task("a")).landingCheck?.status, "stale");
+      const history = (yield* store.history({ scope: team.owner, limit: 50 })).entries;
+      assert.isFalse(
+        history.some(
+          ({ change }) => change._tag === "command" && change.action._tag === "authorizeLanding",
+        ),
+      );
+      // The next check reads origin's current tip.
+      const moved = { ...target, destinationTipSha: other };
+      yield* team.command(execution, { _tag: "checkLanding", target: moved }, human);
+      if (operation === "push") {
+        assert.include((yield* team.task("a")).landingCheck?.reason ?? "", "fast-forward");
+        return;
+      }
+      yield* team.command(execution, { _tag: "authorizeLanding", target: moved }, human);
+      assert.deepEqual((yield* team.task("a")).landingAuthorization, moved);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
 it.live("refuses to land a result when a replacement hides a prerequisite's staged change", () =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;

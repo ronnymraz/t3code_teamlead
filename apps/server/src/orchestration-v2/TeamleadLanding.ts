@@ -8,6 +8,7 @@ import {
   CommandId,
   TeamleadError,
   TeamleadSha,
+  type GitCommandError,
   type TeamleadActor,
   type TeamleadCommand,
   type TeamleadLandingCheck,
@@ -61,9 +62,9 @@ export class TeamleadLanding extends Context.Service<
       authorizeAtRevision?: number,
     ) => Effect.Effect<void, TeamleadError>;
     /**
-     * Reads the slow part of a check: the target's checkout, its repository and a remote
-     * destination. `confirm` is the final observation; run it after taking any locks, right before
-     * the decision is recorded.
+     * Reads the slow part of a check: the target's checkout and its repository. `confirm` is the
+     * final observation, which also reads the destination; run it after taking any locks, right
+     * before the decision is recorded.
      */
     readonly inspect: (
       scope: TeamleadScope,
@@ -277,9 +278,9 @@ const make = Effect.gen(function* () {
     },
     (effect) => boundary(effect.pipe(Effect.tapError(Effect.logWarning))),
   );
-  // The slow part of a check: the target's checkout and repository, and a remote destination. It
-  // returns the final observation, which reads the target's worker, a local destination tip, the
-  // checkout and every prerequisite again, at once, right before the decision.
+  // The slow part of a check: the target's checkout and repository. It returns the final
+  // observation: the destination tip, local or advertised by origin, then the target's worker, the
+  // checkout and every prerequisite at once, right before the decision.
   const inspectTarget = Effect.fn("TeamleadLanding.inspectTarget")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -347,30 +348,47 @@ const make = Effect.gen(function* () {
           ? "Destination already exists. Request approval for its current tip."
           : "Destination tip changed or disappeared.";
     const local = target.operation !== "push" && target.repositoryId.startsWith("local:");
+    const changedRepository =
+      "Destination repository changed. TeamLead requires the worker origin.";
     let pushUrl: string | undefined;
+    let destination: Effect.Effect<string | null, TeamleadError | GitCommandError>;
     if (local) {
       if (target.repositoryId !== "local:" + common) return issue("Local repository changed.");
+      destination = run(
+        cwd,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        target.destinationRef,
+      ).pipe(
+        Effect.map((s) =>
+          tipIssue(
+            s
+              .split("\n")
+              .find((line) => line.endsWith(" " + target.destinationRef))
+              ?.split(" ")[0] ?? "",
+          ),
+        ),
+      );
     } else {
       const localIssue = yield* status;
       if (localIssue) return issue(localIssue);
       const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
-      if (id !== target.repositoryId)
-        return issue("Destination repository changed. TeamLead requires the worker origin.");
-      const advertised = yield* git.execute({
-        operation: "TeamleadLanding.destination",
-        cwd,
-        args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
-        allowNonZeroExit: true,
-      });
-      if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
-        return yield* blocked("Cannot read the destination. Check access to origin and retry.");
-      if ((yield* readUrl) !== url)
-        return issue("Destination repository changed. TeamLead requires the worker origin.");
+      if (id !== target.repositoryId) return issue(changedRepository);
       if (target.operation === "merge" && (yield* origin(cwd, true)).id !== id)
         return issue("TeamLead cannot merge with different fetch and push repositories.");
       if (target.operation === "push") pushUrl = url;
-      let tip: string | null = null;
-      if (advertised.exitCode !== 2 || advertised.stdout !== "") {
+      // Origin's tip is read in the final observation, after any locks, from the URL read here.
+      destination = Effect.gen(function* () {
+        const advertised = yield* git.execute({
+          operation: "TeamleadLanding.destination",
+          cwd,
+          args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
+          allowNonZeroExit: true,
+        });
+        if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
+          return yield* blocked("Cannot read the destination. Check access to origin and retry.");
+        if ((yield* readUrl) !== url) return changedRepository;
+        if (advertised.exitCode === 2 && advertised.stdout === "") return tipIssue(null);
         const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
         if (
           advertised.exitCode !== 0 ||
@@ -379,10 +397,9 @@ const make = Effect.gen(function* () {
           extra.length
         )
           return yield* blocked("Cannot verify the advertised destination ref. Retry the check.");
-        tip = sha;
-      }
-      const remoteIssue = tipIssue(tip);
-      if (remoteIssue) return issue(remoteIssue);
+        return tipIssue(sha);
+      });
+      const tip = target.destinationTipSha;
       if (target.operation === "push" && tip !== null) {
         const ancestry = yield* git
           .execute({
@@ -410,33 +427,15 @@ const make = Effect.gen(function* () {
           return yield* blocked("Cannot verify push ancestry. Fetch the destination and retry.");
       }
     }
-    const localTip = run(
-      cwd,
-      "for-each-ref",
-      "--format=%(objectname) %(refname)",
-      target.destinationRef,
-    ).pipe(
-      Effect.map(
-        (s) =>
-          s
-            .split("\n")
-            .find((line) => line.endsWith(" " + target.destinationRef))
-            ?.split(" ")[0] ?? "",
-      ),
-    );
     return Effect.gen(function* () {
-      const [prerequisites, changed, tip, [latest]] = yield* Effect.all(
-        [
-          observe(scope, plan, target.result.taskId),
-          status,
-          local ? localTip : Effect.succeed(target.destinationTipSha),
-          checkout,
-        ],
+      // Local state is read after origin answers, so a change during that wait is seen.
+      const moved = yield* destination;
+      const [prerequisites, changed, [latest]] = yield* Effect.all(
+        [observe(scope, plan, target.result.taskId), status, checkout],
         { concurrency: "unbounded" },
       );
       if (prerequisites._tag === "unavailable") return prerequisites.reason;
       if (changed) return changed;
-      const moved = tipIssue(tip);
       if (moved) return moved;
       if (!Equal.equals(row, latest)) return "Worker changed during verification. Check again.";
       return { pushUrl, sourceBranch: row.published ?? branch } satisfies Ready;
