@@ -32,6 +32,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
@@ -145,6 +146,12 @@ const isTeamleadError = Schema.is(TeamleadError);
  */
 const mergesPullRequest = (target: Target) =>
   target.operation === "merge" && !target.repositoryId.startsWith("local:");
+/**
+ * The reflog message of TeamLead's own move of a local destination, naming its claim. Only this
+ * entry attributes a landing whose outcome was lost to that claim.
+ */
+const claimTag = (claim: TeamleadLandingCheck) =>
+  `TeamLead landing of ${claim.target.result.taskId} as ${claim.landing?.sha} (claim ${claim.checkedAt})`;
 const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError((e) => (isTeamleadError(e) ? e : blocked())));
 const firstLine = (text: string) =>
@@ -717,23 +724,49 @@ const make = Effect.gen(function* () {
             allowNonZeroExit: true,
           })
           .pipe(Effect.map((result) => result.exitCode === 0));
-  // What a local landing whose outcome was lost did, read from the destination: landed when the
-  // branch is at the new tip or has moved on from it, and otherwise nothing was landed.
+  // Whether the destination's reflog has the entry TeamLead's own move for this claim wrote.
+  const movedByClaim = Effect.fn("TeamleadLanding.movedByClaim")(function* (
+    repository: string,
+    claim: TeamleadLandingCheck,
+  ) {
+    const entries = yield* git.execute({
+      operation: "TeamleadLanding.reflog",
+      cwd: repository,
+      args: ["log", "-g", "-n", "1000", "--format=%H%x00%gs", claim.target.destinationRef, "--"],
+      allowNonZeroExit: true,
+      maxOutputBytes: 1024 * 1024,
+    });
+    return (
+      entries.exitCode === 0 &&
+      entries.stdout.split("\n").includes(`${claim.landing?.sha}\0${claimTag(claim)}`)
+    );
+  });
+  // What a local landing whose outcome was lost did. Only the reflog entry its own move wrote shows
+  // that it landed; a destination that contains the result without it is not attributed to it.
   const recovered = Effect.fn("TeamleadLanding.recovered")(function* (
     repository: string,
     target: Target & { readonly destinationTipSha: TeamleadSha },
+    claim: TeamleadLandingCheck,
     landed: TeamleadSha,
   ) {
     const ref = target.destinationRef;
     const tip = target.destinationTipSha;
-    const now = yield* refTip(repository, ref);
-    if (now !== null && now !== tip && (yield* contains(repository, landed, now)))
+    if (yield* movedByClaim(repository, claim))
       return { state: "landed", reason: `Landed as ${landed}.` } satisfies Outcome;
-    const moved =
-      now === tip ? `${ref} was not moved.` : `${ref} is now at ${now ?? "nothing"}, not ${tip}.`;
+    const now = yield* refTip(repository, ref);
+    if (now === tip)
+      return {
+        state: "unchanged",
+        reason: `${ref} was not moved. Nothing was landed. Check the target again.`,
+      } satisfies Outcome;
+    if (now !== null && (yield* contains(repository, landed, now)))
+      return {
+        state: "unchanged",
+        reason: `${ref} is at ${now}, which contains ${landed}, but its history does not show TeamLead's own move, so TeamLead records no landing. Check the target again.`,
+      } satisfies Outcome;
     return {
       state: "unchanged",
-      reason: `${moved} Nothing was landed. Check the target again.`,
+      reason: `${ref} is now at ${now ?? "nothing"}, not ${tip}. Nothing was landed. Check the target again.`,
     } satisfies Outcome;
   });
   // Git refused TeamLead's own move of the destination, so TeamLead landed nothing, whatever the
@@ -944,41 +977,56 @@ const make = Effect.gen(function* () {
       const unread = blocked(
         `TeamLead claimed this landing as ${landed} but could not read what Git did. Check ${target.destinationRef} before you continue; TeamLead reads it again when this landing is checked again or the server restarts.`,
       );
-      // Git's compare-and-swap moves the destination only while it is at the authorized tip.
+      // Git's compare-and-swap moves the destination only while it is at the authorized tip, and its
+      // reflog entry names this claim.
+      const ref = target.destinationRef;
       const written = yield* git
         .execute({
           operation: "TeamleadLanding.land",
           cwd: repository,
           allowNonZeroExit: true,
-          args: [
-            "update-ref",
-            "-m",
-            `TeamLead landing of ${target.result.taskId}`,
-            target.destinationRef,
-            landed,
-            tip,
-          ],
+          args: ["update-ref", "--create-reflog", "-m", claimTag(claim), ref, landed, tip],
         })
         .pipe(Effect.mapError(() => unread));
-      const result: Outcome =
-        written.exitCode === 0
-          ? { state: "landed", reason: `Landed as ${landed}.` }
-          : yield* refused(repository, local, landed, gitFailure(written.stderr)).pipe(
-              Effect.mapError(() => unread),
-            );
+      if (written.exitCode === 0) {
+        yield* store
+          .recordLandingOutcome(
+            scope,
+            claim,
+            outcomeCheck(claim, { state: "landed", reason: `Landed as ${landed}.` }, checkedAt),
+          )
+          .pipe(
+            Effect.mapError(() =>
+              blocked(
+                `Landed as ${landed}, but TeamLead could not record the landing. Do not land it again; TeamLead records it when this landing is checked again or the server restarts.`,
+              ),
+            ),
+          );
+        return landed;
+      }
+      // Git refused the move. That is recorded before the branch is read again, so a failed read
+      // loses only where the branch is.
+      const failure = gitFailure(written.stderr);
+      const refusal: Outcome = {
+        state: "unchanged",
+        reason: `Git did not move ${ref} from ${tip}, so TeamLead landed nothing. Git stopped: ${failure} Check the target again.`,
+      };
+      const recorded = outcomeCheck(claim, refusal, checkedAt);
       yield* store
-        .recordLandingOutcome(scope, claim, outcomeCheck(claim, result, checkedAt))
+        .recordLandingOutcome(scope, claim, recorded)
         .pipe(
           Effect.mapError(() =>
             blocked(
-              result.state === "landed"
-                ? `Landed as ${landed}, but TeamLead could not record the landing. Do not land it again; TeamLead records it when this landing is checked again or the server restarts.`
-                : `${result.reason} TeamLead could not record this outcome; it records it when this landing is checked again or the server restarts.`,
+              `${refusal.reason} TeamLead could not record this outcome; it records it when this landing is checked again or the server restarts.`,
             ),
           ),
         );
-      if (result.state !== "landed") return yield* blocked(result.reason);
-      return landed;
+      const detailed = yield* refused(repository, local, landed, failure).pipe(Effect.option);
+      if (Option.isNone(detailed)) return yield* blocked(refusal.reason);
+      yield* store
+        .recordLandingOutcome(scope, recorded, outcomeCheck(claim, detailed.value, checkedAt))
+        .pipe(Effect.ignore);
+      return yield* blocked(detailed.value.reason);
     }).pipe(boundary);
     return { land };
   }, boundary);
@@ -1003,7 +1051,12 @@ const make = Effect.gen(function* () {
               : "TeamLead stopped before it recorded the pull request merge, so it does not know whether the host merged it. Check the pull request, then check the target again.",
         };
       } else {
-        const read = yield* recovered(target.repositoryId.slice("local:".length), target, sha);
+        const read = yield* recovered(
+          target.repositoryId.slice("local:".length),
+          target,
+          claim,
+          sha,
+        );
         result =
           read.state === "landed"
             ? read

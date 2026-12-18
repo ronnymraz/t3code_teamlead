@@ -755,14 +755,17 @@ export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLan
   );
 }
 
-/** Replaces a landing claim with what its write did. */
+/**
+ * Replaces a landing claim with what its write did, or an outcome just recorded with the same
+ * outcome in more detail. Anything else recorded in between stays.
+ */
 export function projectLandingOutcome(
   session: TeamleadSession,
-  claim: TeamleadLandingCheck,
+  previous: TeamleadLandingCheck,
   outcome: TeamleadLandingCheck,
 ) {
-  const task = session.tasks.find((t) => t.taskId === claim.target.result.taskId);
-  if (!task || !Equal.equals(pendingLanding(task), claim))
+  const task = session.tasks.find((t) => t.taskId === previous.target.result.taskId);
+  if (!task || !Equal.equals(task.landingCheck, previous))
     return new TeamleadError({
       code: "invalid-transition",
       message: "The landing claim is no longer recorded.",

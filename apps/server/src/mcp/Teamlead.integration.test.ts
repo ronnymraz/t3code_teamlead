@@ -6278,77 +6278,164 @@ it.live.each([
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
 
-// t66.1-2: a claim records the exact transition before Git is written, so TeamLead records what
-// happened from the destination when it could not record the outcome or stopped before writing.
-it.live.each(["could not record the outcome", "stopped before the write"] as const)(
-  "records a claimed landing from its destination when TeamLead %s",
-  (situation) => {
-    const { tap, layer } = tappedTeamlead();
-    return Effect.gen(function* () {
-      const execution = yield* TeamleadExecution;
-      const git = yield* GitVcsDriver.GitVcsDriver;
-      const sql = yield* SqlClient.SqlClient;
-      const team = yield* stackedTeam([{ taskId: "a" }], 1);
-      const human = { kind: "user", id: "human" } as const;
-      yield* team.start(execution);
-      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
-      yield* team.accept(execution, a);
-      const root = team.workspaceRoot;
-      const tip = yield* team.head(root);
-      const target = {
-        ...landingTarget(team, a),
-        operation: "merge",
-        destinationTipSha: tip,
-      } as const;
-      yield* team.command(execution, { _tag: "checkLanding", target }, human);
-      yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-      // The user works on another branch there, so no worktree has main checked out.
-      yield* team.git(root, "switch", "-c", "work");
-      const write = (input: Parameters<typeof git.execute>[0]) =>
-        input.operation === "TeamleadLanding.land";
-      if (situation === "could not record the outcome") {
-        // Storage refuses every TeamLead write once Git has landed.
-        tap.execute = (input) =>
-          write(input)
-            ? git.execute(input).pipe(
-                Effect.tap(() =>
-                  sql`CREATE TEMP TRIGGER refuse_teamlead BEFORE UPDATE ON teamlead_sessions
-                    BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`.pipe(Effect.orDie),
-                ),
+// t66.1-2, t80.2: a claim records the exact transition before Git is written. TeamLead records
+// Git's refusal before it reads the branch again, and after a lost outcome it records a landing
+// only where the branch's reflog shows its own move for that claim, never from the branch
+// containing the result alone. It never moves another writer's tip.
+it.live.each([
+  "could not record the outcome",
+  "stopped before the write",
+  "stopped before the write while another writer moved main onto the result",
+  "saw Git refuse the move and could not read main again",
+  "saw Git refuse the move and could not record it",
+] as const)("records a claimed landing from its destination when TeamLead %s", (situation) => {
+  const { tap, layer } = tappedTeamlead();
+  return Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const sql = yield* SqlClient.SqlClient;
+    const team = yield* stackedTeam([{ taskId: "a" }], 1);
+    const human = { kind: "user", id: "human" } as const;
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    const root = team.workspaceRoot;
+    const tip = yield* team.head(root);
+    const target = {
+      ...landingTarget(team, a),
+      operation: "merge",
+      destinationTipSha: tip,
+    } as const;
+    yield* team.command(execution, { _tag: "checkLanding", target }, human);
+    yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+    // The user works on another branch there, so no worktree has main checked out.
+    yield* team.git(root, "switch", "-c", "work");
+    const write = (input: Parameters<typeof git.execute>[0]) =>
+      input.operation === "TeamleadLanding.land";
+    const main = team
+      .git(root, "rev-parse", "refs/heads/main")
+      .pipe(Effect.map((r) => r.stdout.trim()));
+    // Another writer's commit on top of a's result that keeps the base's files, moved onto main.
+    const onto = team
+      .git(root, "commit-tree", `${tip}^{tree}`, "-p", a.resultSha, "-m", "concurrent")
+      .pipe(
+        Effect.map((made) => made.stdout.trim()),
+        Effect.tap((made) => team.git(root, "update-ref", "refs/heads/main", made)),
+        Effect.orDie,
+      );
+    const refuseStorage = sql`CREATE TEMP TRIGGER refuse_teamlead BEFORE UPDATE ON teamlead_sessions
+      BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`.pipe(Effect.orDie);
+    const check = () => team.task("a").pipe(Effect.map((task) => task.landingCheck));
+    if (situation === "could not record the outcome") {
+      // Storage refuses every TeamLead write once Git has landed.
+      tap.execute = (input) =>
+        write(input)
+          ? git.execute(input).pipe(Effect.tap(() => refuseStorage))
+          : git.execute(input);
+      const landed = yield* landByLead(team, target);
+      const moved = yield* main;
+      assert.notEqual(moved, tip);
+      // Reported as a landing, not a refusal.
+      assert.isTrue(landed.isError);
+      assert.include(JSON.stringify(landed), `Landed as ${moved}, but TeamLead could not record`);
+      yield* sql`DROP TRIGGER refuse_teamlead`;
+      assert.equal((yield* check())?.landing?.state, "claimed");
+      yield* execution.recover;
+      // main's reflog shows TeamLead's own move for this claim.
+      assert.deepEqual((yield* check())?.landing, { sha: moved, state: "landed" });
+      assert.equal((yield* check())?.reason, `Landed as ${moved}.`);
+      return;
+    }
+    if (situation.startsWith("stopped before the write")) {
+      // The server stops after the claim, before Git is written.
+      let concurrent: string | undefined;
+      tap.execute = (input) =>
+        write(input)
+          ? situation === "stopped before the write"
+            ? Effect.interrupt
+            : onto.pipe(
+                Effect.tap((made) => Effect.sync(() => void (concurrent = made))),
+                Effect.andThen(Effect.interrupt),
               )
-            : git.execute(input);
-        const landed = yield* landByLead(team, target);
-        const main = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
-        assert.notEqual(main, tip);
-        // Reported as a landing, not a refusal.
-        assert.isTrue(landed.isError);
-        assert.include(JSON.stringify(landed), `Landed as ${main}, but TeamLead could not record`);
-        yield* sql`DROP TRIGGER refuse_teamlead`;
-        assert.equal((yield* team.task("a")).landingCheck?.landing?.state, "claimed");
-        yield* execution.recover;
-        const check = (yield* team.task("a")).landingCheck;
-        assert.deepEqual(check?.landing, { sha: main, state: "landed" });
-        assert.equal(check?.reason, `Landed as ${main}.`);
+          : git.execute(input);
+      const stopped = yield* execution.landing.land(team.owner, target).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(stopped));
+      assert.equal((yield* check())?.landing?.state, "claimed");
+      yield* execution.recover;
+      const recovered = yield* check();
+      assert.isUndefined(recovered?.landing);
+      assert.include(recovered?.reason, "TeamLead stopped before it recorded this landing.");
+      if (concurrent === undefined) {
+        assert.include(recovered?.reason, "refs/heads/main was not moved. Nothing was landed.");
+        assert.equal(yield* main, tip);
         return;
       }
-      // The server stops after the claim, before Git is written.
-      tap.execute = (input) => (write(input) ? Effect.interrupt : git.execute(input));
-      const stopped = yield* execution.landing.land(team.owner, target).pipe(Effect.exit);
-      const main = team
-        .git(root, "rev-parse", "refs/heads/main")
-        .pipe(Effect.map((r) => r.stdout.trim()));
-      assert.isTrue(Exit.isFailure(stopped));
-      assert.equal(yield* main, tip);
-      assert.equal((yield* team.task("a")).landingCheck?.landing?.state, "claimed");
+      // main contains a's result, but only by the other writer, whose tip stays.
+      assert.include(
+        recovered?.reason,
+        `refs/heads/main is at ${concurrent}, which contains ${a.resultSha}, but its history does not show TeamLead's own move, so TeamLead records no landing.`,
+      );
+      assert.equal(yield* main, concurrent);
+      return;
+    }
+    // Another writer moves main onto the result just before TeamLead's move, which Git refuses.
+    let concurrent = "";
+    let refusedWrite = false;
+    tap.execute = (input) => {
+      if (write(input))
+        return onto.pipe(
+          Effect.tap((made) => Effect.sync(() => void (concurrent = made))),
+          Effect.andThen(git.execute(input)),
+          Effect.tap(() =>
+            Effect.suspend(() => {
+              refusedWrite = true;
+              return situation === "saw Git refuse the move and could not record it"
+                ? refuseStorage
+                : Effect.void;
+            }),
+          ),
+        );
+      // The first read of main after the refusal fails.
+      if (
+        refusedWrite &&
+        situation === "saw Git refuse the move and could not read main again" &&
+        input.args[0] === "for-each-ref"
+      ) {
+        refusedWrite = false;
+        return git.execute({ ...input, args: ["rev-parse", "--verify", "refs/heads/unavailable"] });
+      }
+      return git.execute(input);
+    };
+    const landed = yield* landByLead(team, target);
+    const text = JSON.stringify(landed);
+    assert.isTrue(landed.isError, text);
+    assert.notInclude(text, "landedSha");
+    assert.include(text, `Git did not move refs/heads/main`);
+    assert.include(text, "TeamLead landed nothing.");
+    assert.equal(yield* main, concurrent);
+    if (situation === "saw Git refuse the move and could not read main again") {
+      // The refusal was recorded before the read that failed; only the detail is missing.
+      const refusal = yield* check();
+      assert.isUndefined(refusal?.landing);
+      assert.include(refusal?.reason, `Git did not move refs/heads/main from ${tip}`);
       yield* execution.recover;
-      const check = (yield* team.task("a")).landingCheck;
-      assert.isUndefined(check?.landing);
-      assert.include(check?.reason, "TeamLead stopped before it recorded this landing.");
-      assert.include(check?.reason, "refs/heads/main was not moved. Nothing was landed.");
-      assert.equal(yield* main, tip);
-    }).pipe(Effect.provide(layer), Effect.scoped);
-  },
-);
+      assert.deepEqual(yield* check(), refusal);
+      assert.equal(yield* main, concurrent);
+      return;
+    }
+    assert.include(text, "TeamLead could not record this outcome");
+    yield* sql`DROP TRIGGER refuse_teamlead`;
+    assert.equal((yield* check())?.landing?.state, "claimed");
+    yield* execution.recover;
+    const recovered = yield* check();
+    assert.isUndefined(recovered?.landing);
+    assert.include(
+      recovered?.reason,
+      `refs/heads/main is at ${concurrent}, which contains ${a.resultSha}, but its history does not show TeamLead's own move, so TeamLead records no landing.`,
+    );
+    assert.equal(yield* main, concurrent);
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
 
 // t70.4, t75.4: a push takes the same revision-checked claim as a local landing, right before Git
 // pushes. A stopped team or an authorization revoked after the guard pushes nothing; a stop
