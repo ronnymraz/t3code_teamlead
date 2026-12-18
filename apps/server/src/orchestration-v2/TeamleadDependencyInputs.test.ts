@@ -47,13 +47,13 @@ const git = (cwd: string, ...args: string[]) => gitWith(cwd, args);
 const sha = (cwd: string, rev: string) =>
   git(cwd, "rev-parse", rev).pipe(Effect.map((r) => r.out as TeamleadSha));
 
-const fixture = Effect.gen(function* () {
+const repository = Effect.fn(function* (objectFormat: "sha1" | "sha256") {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cwd = yield* fs.realPath(
     yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-deps-" }),
   );
-  yield* git(cwd, "init", "-q", "-b", "main");
+  yield* git(cwd, "init", "-q", "-b", "main", `--object-format=${objectFormat}`);
   yield* git(cwd, "config", "user.email", "test@test.invalid");
   yield* git(cwd, "config", "user.name", "Test");
   const commit = Effect.fn(function* (from: string, branch: string, file: string, body: string) {
@@ -87,6 +87,7 @@ const fixture = Effect.gen(function* () {
   });
   return { cwd, base, commit, bulkCommit, refs, fs, path };
 });
+const fixture = repository("sha1");
 
 const ref = (taskId: string, resultSha: TeamleadSha, attempt = "1"): TeamleadResultRef => ({
   planVersion: 1,
@@ -115,11 +116,11 @@ const rejection = <A, R>(
     Effect.map((e) => (e._tag === "TeamleadDependencyInputRejected" ? e.reason : e._tag)),
   );
 
-it.effect(
-  "builds one starting commit with both accepted prerequisites the original base lacks, writing no refs",
-  () =>
+it.effect.each(["sha1", "sha256"] as const)(
+  "builds one starting commit with both accepted prerequisites the original base lacks, writing no refs (%s)",
+  (objectFormat) =>
     Effect.gen(function* () {
-      const { cwd, base, commit, refs } = yield* fixture;
+      const { cwd, base, commit, refs } = yield* repository(objectFormat);
       const a = yield* commit(base, "task-a", "a.txt", "a\n");
       const b = yield* commit(base, "task-b", "b.txt", "b\n");
       yield* git(cwd, "checkout", "-q", "main");
@@ -213,7 +214,7 @@ it.effect(
 
 it.effect("verifies the binding, the starting commit and that a result contains it", () =>
   Effect.gen(function* () {
-    const { cwd, base, commit } = yield* fixture;
+    const { cwd, base, commit, fs, path } = yield* fixture;
     const a = yield* commit(base, "task-a", "a.txt", "a\n");
     const b = yield* commit(base, "task-b", "b.txt", "b\n");
     const prepared = yield* prepare(cwd, base, [ref("a", a), ref("b", b)]);
@@ -242,6 +243,13 @@ it.effect("verifies the binding, the starting commit and that a result contains 
         offCandidate: "result-not-on-candidate",
       },
     );
+
+    // Git keeps an existing object when it writes the same id again, so a damaged starting
+    // commit stays damaged however often it is rebuilt.
+    const object = (id: string) => path.join(cwd, ".git", "objects", id.slice(0, 2), id.slice(2));
+    yield* fs.remove(object(prepared.candidateSha));
+    yield* fs.copyFile(object(a), object(prepared.candidateSha));
+    assert.equal(yield* rejection(verify({ resultSha: undefined })), "candidate-mismatch");
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 

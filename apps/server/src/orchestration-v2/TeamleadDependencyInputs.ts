@@ -154,22 +154,30 @@ const make = Effect.gen(function* () {
   const gitError = (stage: string) => (cause: unknown) =>
     new TeamleadDependencyGitError({ stage, cause });
 
-  const commonDir = Effect.fnUntraced(function* (cwd: string) {
+  const repository = Effect.fnUntraced(function* (cwd: string) {
     const result = yield* driver
       .execute({
         operation: "TeamleadDependencyInputs",
         cwd,
-        args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        args: ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-object-format"],
         env: { LC_ALL: "C" },
         allowNonZeroExit: true,
         timeoutMs: 60_000,
       })
       .pipe(Effect.mapError(gitError("reading the repository")));
-    if (result.exitCode !== 0 || result.stdoutTruncated)
+    const [dir, objectFormat, ...extra] = result.stdout.replace(/\n$/u, "").split("\n");
+    if (
+      result.exitCode !== 0 ||
+      result.stdoutTruncated ||
+      !dir ||
+      !/^[a-z0-9]+$/u.test(objectFormat ?? "") ||
+      extra.length
+    )
       return yield* gitError("reading the repository")(result.stderr);
-    return yield* fs
-      .realPath(result.stdout.replace(/\n$/u, ""))
+    const common = yield* fs
+      .realPath(dir)
       .pipe(Effect.mapError(gitError("reading the repository")));
+    return { common, objectFormat };
   });
 
   /**
@@ -178,7 +186,7 @@ const make = Effect.gen(function* () {
    * conflict, write to a checkout or change the commit a set of inputs produces.
    */
   const isolate = Effect.fnUntraced(function* (cwd: string) {
-    const common = yield* commonDir(cwd);
+    const { common, objectFormat } = yield* repository(cwd);
     const dir = yield* fs
       .makeTempDirectoryScoped({ prefix: "t3-teamlead-inputs-" })
       .pipe(Effect.flatMap(fs.realPath), Effect.mapError(gitError("isolating the merge")));
@@ -188,9 +196,12 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(gitError("isolating the merge")));
     yield* Effect.all([
       fs.writeFileString(path.join(dir, "HEAD"), "ref: refs/heads/main\n"),
+      // The objects are read and written in the project's hash, such as SHA-256.
       fs.writeFileString(
         path.join(dir, "config"),
-        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        objectFormat === "sha1"
+          ? "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+          : `[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectFormat = ${objectFormat}\n`,
       ),
       fs.makeDirectory(path.join(dir, "refs")),
       fs.makeDirectory(path.join(dir, "objects")),
@@ -292,6 +303,7 @@ const make = Effect.gen(function* () {
           )
         : new Set(results.map((d) => d.resultSha));
     let candidate: string = planBaseSha;
+    let mergedTree: string | undefined;
     const steps: TeamleadDependencyStep[] = [];
     for (const d of results) {
       const step = (outcome: TeamleadDependencyStep["outcome"]) =>
@@ -317,6 +329,7 @@ const make = Effect.gen(function* () {
         });
       if (yield* isAncestor(repo, candidate, d.resultSha)) {
         candidate = d.resultSha;
+        mergedTree = undefined;
         step("fast-forward");
         continue;
       }
@@ -383,7 +396,21 @@ const make = Effect.gen(function* () {
           GIT_COMMITTER_DATE: date,
         },
       );
+      mergedTree = tree;
       step("merged");
+    }
+    // Git writes no object that already exists, so a damaged object stored under the candidate's
+    // id would go unnoticed. Read the stored commit back; Git checks its hash as it parses it.
+    if (mergedTree !== undefined) {
+      const stored = yield* repo.git("reading the candidate", [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        `${candidate}^{tree}`,
+      ]);
+      if (stored.exitCode !== 0 || stored.stdout.trim() !== mergedTree)
+        return yield* reject("candidate-mismatch");
     }
     return { candidateSha: candidate as TeamleadSha, steps };
   });
