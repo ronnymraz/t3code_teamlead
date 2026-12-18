@@ -30,7 +30,9 @@ If a dependency's accepted result changes after a dependent task started, or the
 
 ### When a reviewer is assigned
 
-The reviewer can inspect Git history and run checks in a separate read-only worktree. Tests that write to the checkout need a temporary output directory outside it. Claude reviewers need Claude Code's native sandbox. If it cannot start, the review is blocked. Reviewers also receive a limited excerpt of the worker's answered questions for that attempt, including who answered them.
+The reviewer can inspect Git history and run checks in a separate read-only worktree. Tests that write to the checkout need a temporary output directory outside it. Reviewers also receive a limited excerpt of the worker's answered questions for that attempt, including who answered them.
+
+Claude reviewers load your Claude settings and the project's `CLAUDE.md` with user and project hooks disabled. Checks require Claude Code's native sandbox. If the sandbox is unavailable, the review may fail to start. On macOS inside another sandbox, the reviewer can start but commands may fail. The reviewer then reports which checks it could not verify.
 
 Only the assigned reviewer can approve a result while the review gate is in place. By default, the reviewer uses a different provider. Check the plan before approving a weaker requirement, such as a different model from the same provider or the same model. With automatic acceptance on, approval also accepts the commit. Otherwise, choose **Accept result** after approval. Before it records an approval, TeamLead checks again that the reviewer's run is still its last and its worktree is unchanged at the reviewed commit, and that the worker's worktree still holds the reviewed commit on its branch without uncommitted changes; otherwise the review is blocked.
 
