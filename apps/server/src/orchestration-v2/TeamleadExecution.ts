@@ -216,7 +216,7 @@ function wakeLine(decision: TeamleadLeadDecision) {
   }
 }
 
-export const wakeText = (decisions: readonly TeamleadLeadDecision[]) =>
+const wakeText = (decisions: readonly TeamleadLeadDecision[]) =>
   [
     "TeamLead needs your decision. Check teamlead_status, then act:",
     ...decisions.map((decision) => `- ${wakeLine(decision)}`),
