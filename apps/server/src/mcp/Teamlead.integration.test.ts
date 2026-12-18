@@ -3006,8 +3006,8 @@ const heldProvider = () => {
 const teamleadLayer = (
   continueThreadsAfterServerUpdate = true,
   correction = false,
-  capture = false,
   held?: ReturnType<typeof heldProvider>,
+  restart?: RestartRow,
 ) => {
   const capturedTurns = Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]);
   const providerHooks: CapturingHooks = {};
@@ -3070,7 +3070,27 @@ const teamleadLayer = (
   const quiescence = Quiescence.makeController();
   const layer = Layer.mergeAll(
     OrchestratorMcpService.layer,
-    OrchestratorMcpService.layerTeamlead,
+    // Restart rows script the lead queue. Disable automatic decisions in that fixture while
+    // sharing the thread dispatcher that settles answers with the orchestrator.
+    restart === undefined
+      ? OrchestratorMcpService.layerTeamlead
+      : executionLayer.pipe(
+          Layer.provide(
+            Layer.effect(
+              WorkerRuntime,
+              Effect.gen(function* () {
+                const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+                return WorkerRuntime.of({
+                  ...service.workers,
+                  environmentId: EnvironmentId.make("env-local"),
+                  wake: () => Effect.void,
+                });
+              }),
+            ),
+          ),
+          Layer.provide(Store.layer),
+          Layer.provide(OrchestratorMcpService.layer),
+        ),
     Store.layer,
     Layer.merge(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -3190,7 +3210,7 @@ const teamleadLayer = (
         adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
           [{ instanceId, driver }, reviewer, { ...alias, driver }, alternate, same].map(
             ({ instanceId: id, driver }) =>
-              capture && id === instanceId
+              restart?.provider !== undefined && id === instanceId
                 ? makeCapturingCodexAdapter(capturedTurns, {
                     response: "ok",
                     modelSelection: { instanceId, model },
@@ -3335,7 +3355,8 @@ it.live.each([
     } = teamleadLayer(
       restart?.continueAfterRestart !== false,
       scenario === "review correction",
-      restart?.provider !== undefined,
+      undefined,
+      restart,
     );
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -3529,25 +3550,7 @@ it.live.each([
       });
       yield* fs.writeFileString(`${workspaceRoot}/uncommitted`, "local edits");
       const parentStatus = (yield* run("status", "--porcelain", "--branch")).stdout;
-      // Restart rows script the lead queue themselves. The wake rows below drive automatic
-      // decisions separately, including decisions owed on restart.
-      const execution =
-        restart === undefined
-          ? yield* TeamleadExecution
-          : Context.get(
-              yield* Layer.build(
-                Layer.fresh(executionLayer).pipe(
-                  Layer.provide(
-                    Layer.succeed(WorkerRuntime, {
-                      ...service.workers,
-                      environmentId: owner.environmentId,
-                      wake: () => Effect.void,
-                    }),
-                  ),
-                ),
-              ),
-              TeamleadExecution,
-            );
+      const execution = yield* TeamleadExecution;
       const store = yield* Store.TeamleadProjectionStore;
       const plan = planAt(expectedBaseSha);
       if (scenario === "dependencies") {
@@ -8743,7 +8746,7 @@ const wakeRow = <E>(
 ) =>
   it.live(name, () => {
     const held = heldProvider();
-    const setup = teamleadLayer(options.continueThreads ?? false, false, false, held);
+    const setup = teamleadLayer(options.continueThreads ?? false, false, held);
     const story = wakeStory(
       setup,
       held,
@@ -10596,7 +10599,7 @@ const personFirstRows = [
 ] as const;
 const personFirst = ({ cut, first }: { readonly cut: string; readonly first: string }) => {
   const held = heldProvider();
-  const setup = teamleadLayer(false, false, false, held);
+  const setup = teamleadLayer(false, false, held);
   return Effect.gen(function* () {
     const story = yield* wakeStory(setup, held, ["a"], cut === "before the wake");
     if (first === "person") yield* story.personSays("Check the tests first");
