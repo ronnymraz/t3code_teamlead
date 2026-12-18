@@ -2124,6 +2124,8 @@ it.effect.each(["unannounced", "delivered"] as const)(
       // Before this upgrade nothing recorded a wake, and a settled session was not launchable.
       yield* sql`DROP TABLE teamlead_wakes`;
       yield* sql`DROP TABLE teamlead_receipts`;
+      yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
+      yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
       if (completion === "delivered")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (
@@ -2242,7 +2244,8 @@ it.effect(
   },
 );
 
-it.effect("sends subscribers a new snapshot once a decision reaches the lead", () => {
+// t72-4: every change to what the lead is owed takes a later sequence, so no two states share one.
+it.effect("sends subscribers each change to what the lead is owed, in order", () => {
   const workers = settle(() => "completed");
   return Effect.gen(function* () {
     const execution = yield* Execution.TeamleadExecution;
@@ -2265,25 +2268,47 @@ it.effect("sends subscribers a new snapshot once a decision reaches the lead", (
     );
     const first = yield* Queue.take(updates);
     if (first._tag !== "snapshot") return assert.fail("A subscription starts with a snapshot.");
-    assert.deepEqual(first.owed, [plan.tasks[0]!.taskId]);
-    // The lead's provider took a wake naming the review, which commits nothing to the session.
-    const { owed } = yield* store.owedDecisions(scope);
-    const attemptId = RunAttemptId.make("wake-attempt:taken");
-    yield* store.carryWake(
-      scope,
-      attemptId,
-      owed.map((decision) => decision.key),
-    );
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-      VALUES ('wake-run:taken', ${scope.leadThreadId}, 1, 'codex', 'completed',
-        '2026-12-01T00:00:00.000Z', '{}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id,
-        run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
-      VALUES (${attemptId}, ${scope.leadThreadId}, 'wake-run:taken', 1, 'node', 'codex',
-        'provider-thread', 'completed', '{}')`;
+    const owed = [plan.tasks[0]!.taskId];
+    assert.deepEqual(first.owed, owed);
+    const keys = (yield* store.owedDecisions(scope)).owed.map((decision) => decision.key);
+    // A wake's run that ends as this one does: refused before its prompt, or taken.
+    const wakeRun = (attemptId: RunAttemptId, ordinal: number, status: string) =>
+      Effect.gen(function* () {
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run:${attemptId}`}, ${scope.leadThreadId}, ${ordinal}, 'codex', ${status},
+            '2026-12-01T00:00:00.000Z', '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id,
+            run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+          VALUES (${attemptId}, ${scope.leadThreadId}, ${`run:${attemptId}`}, 1, 'node', 'codex',
+            'provider-thread', ${status}, '{}')`;
+      });
+    const refused = RunAttemptId.make("wake-attempt:refused");
+    yield* store.carryWake(scope, refused, keys);
+    yield* wakeRun(refused, 1, "running");
+    const inFlight = yield* store.snapshot(scope);
+    assert.deepEqual(inFlight.owed, []);
+    assert.isAbove(inFlight.sequence ?? 0, first.sequence ?? 0);
+    assert.deepEqual(yield* Queue.take(updates), inFlight);
+    // The provider refused the wake before its prompt, which commits nothing to the session.
+    yield* store.uncarryWake(scope, refused);
+    const again = yield* store.snapshot(scope);
+    assert.deepEqual(again.owed, owed);
+    assert.isAbove(again.sequence ?? 0, inFlight.sequence ?? 0);
+    assert.deepEqual(yield* Queue.take(updates), again);
+    // The next wake reaches the lead.
+    const taken = RunAttemptId.make("wake-attempt:taken");
+    yield* store.carryWake(scope, taken, keys);
+    yield* wakeRun(taken, 2, "completed");
     yield* execution.keepWakeLive(scope);
-    assert.deepEqual(yield* Queue.take(updates), { ...first, owed: [] });
+    const told = yield* store.snapshot(scope);
+    assert.deepEqual(told.owed, []);
+    assert.deepEqual(yield* Queue.take(updates), told);
+    assert.deepEqual(yield* store.owedDecisions(scope), {
+      owed: [],
+      withheld: [],
+      inFlight: false,
+    });
   }).pipe(
     Effect.scoped,
     Effect.provide(

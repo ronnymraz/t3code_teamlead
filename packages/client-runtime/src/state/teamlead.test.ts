@@ -298,7 +298,7 @@ describe("Teamlead projection", () => {
     }),
   );
   // t69-3: a refresh read while a wake was in flight returns after the server sent newer state.
-  it.effect("keeps the newer of two snapshots of one revision in either order", () =>
+  it.effect("keeps the newer of two snapshots of one revision in any order", () =>
     Effect.gen(function* () {
       const { session } = view({});
       const inFlight: TeamleadSnapshot = {
@@ -327,21 +327,29 @@ describe("Teamlead projection", () => {
         messages: [],
         turnItems: [],
       };
-      for (const refreshFirst of [false, true]) {
+      // Which reply arrives first, and whether it is the newer one. t72-4: the subscription sends
+      // the in-flight state, then the outstanding refresh returns the refused one.
+      for (const [first, newer] of [
+        ["refresh", "refresh"],
+        ["subscription", "subscription"],
+        ["subscription", "refresh"],
+      ] as const) {
         yield* Effect.gen(function* () {
           const { updates, reads, live, read } = yield* fixture();
           yield* Queue.offer(updates, snapshot(1));
           yield* live(1);
           yield* Queue.offer(updates, changed(2));
           const refresh = yield* Queue.take(reads);
-          if (refreshFirst) {
-            yield* Deferred.succeed(refresh, refused);
+          const byRefresh = newer === "refresh" ? refused : inFlight;
+          const bySubscription = newer === "refresh" ? inFlight : refused;
+          if (first === "refresh") {
+            yield* Deferred.succeed(refresh, byRefresh);
             yield* live(2);
-            yield* Queue.offer(updates, inFlight);
+            yield* Queue.offer(updates, bySubscription);
           } else {
-            yield* Queue.offer(updates, refused);
+            yield* Queue.offer(updates, bySubscription);
             yield* live(2);
-            yield* Deferred.succeed(refresh, inFlight);
+            yield* Deferred.succeed(refresh, byRefresh);
           }
           // The next refresh starts only after the earlier reply and update were applied.
           yield* Queue.offer(updates, changed(3));

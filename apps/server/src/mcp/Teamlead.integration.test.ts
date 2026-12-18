@@ -72,6 +72,7 @@ import {
   type TeamleadCommand,
   type TeamleadResultRef,
   type TeamleadScope,
+  type TeamleadSnapshot,
   TeamleadTaskId,
   type TeamleadUpdate,
   TeamleadAttemptId,
@@ -3807,6 +3808,8 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     markHttpListening: Effect.void,
     enqueueCommand: (effect) => effect,
   });
+  // While set, the runtime follows the lead thread's own events only once it opens.
+  let leadEvents: Deferred.Deferred<void> | undefined;
   // One server's TeamLead runtime: its worker runs startup recovery, then follows the events.
   const serve = Effect.gen(function* () {
     const scope = yield* Scope.make();
@@ -3823,6 +3826,13 @@ const wakeStory = Effect.fn("Story.wake")(function* (
       Effect.provideService(TeamleadExecution, {
         ...execution,
         recover: execution.recover.pipe(Effect.ensuring(Deferred.succeed(recovered, undefined))),
+        observe: (threadId) => {
+          const observation = execution.observe(threadId);
+          const gate = leadEvents;
+          return observation && gate && threadId === team.threadId
+            ? Deferred.await(gate).pipe(Effect.andThen(observation))
+            : observation;
+        },
       }),
       Effect.provideService(Quiescence.Quiescence, setup.quiescence.tracker),
     );
@@ -3873,6 +3883,14 @@ const wakeStory = Effect.fn("Story.wake")(function* (
       yield* quiet;
     });
   const restart = restartWith(Effect.void);
+  // Delays the runtime's following of the lead thread's events until the returned release.
+  const delayLeadEvents = Effect.map(Deferred.make<void>(), (gate) => {
+    leadEvents = gate;
+    return Effect.suspend(() => {
+      leadEvents = undefined;
+      return Deferred.succeed(gate, undefined);
+    }).pipe(Effect.asVoid);
+  });
   const endTurn = held.endTurn(team.threadId).pipe(Effect.andThen(quiet));
   let step = 0;
   const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]) =>
@@ -3977,6 +3995,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     quiet,
     restart,
     restartWith,
+    delayLeadEvents,
     endTurn,
     personSays,
     releaseQueue,
@@ -5000,6 +5019,8 @@ describe("lead wakes, counted at the lead's provider", () => {
         Effect.gen(function* () {
           yield* sql`DROP TABLE teamlead_wakes`;
           yield* sql`DROP TABLE IF EXISTS teamlead_receipts`;
+          yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
+          yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
           yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
           yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
           yield* sql`UPDATE orchestration_v2_projection_subagents
@@ -5223,6 +5244,58 @@ describe("lead wakes, counted at the lead's provider", () => {
     Effect.flatMap(Store.TeamleadProjectionStore, (store) =>
       Effect.map(store.snapshot(story.team.owner), (snapshot) => snapshot.owed),
     );
+  // t72-2: a subscription opened as a wake starts hears that a refusal left its decision owed, while
+  // the runtime has not yet followed the lead's events, so Needs you offers the release.
+  wakeRow("tells a subscription opened as a wake starts that its refusal left it owed", (story) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* Store.TeamleadProjectionStore;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const effects = yield* OrchestrationEffectWorkerV2;
+        const a = yield* story.finish("a");
+        // The setting is off: the cut plan turn is not continued and the queue holds a's review.
+        yield* story.restart;
+        assert.deepEqual(yield* owedTasks(story), [a.taskId]);
+        const received = yield* Ref.make<readonly TeamleadSnapshot[]>([]);
+        const opened = yield* Deferred.make<void>();
+        const scope = yield* Effect.scope;
+        story.held.hooks.beforeStart = store.subscribe(story.team.owner).pipe(
+          Stream.runForEach((update) =>
+            update._tag === "snapshot"
+              ? Ref.update(received, (all) => [...all, update]).pipe(
+                  Effect.andThen(Deferred.succeed(opened, undefined)),
+                )
+              : Effect.void,
+          ),
+          Effect.forkIn(scope),
+          Effect.andThen(Deferred.await(opened)),
+          Effect.andThen(refuseOnce(story)),
+        );
+        const release = yield* story.delayLeadEvents;
+        yield* story.releaseQueueNow;
+        yield* effects.drain();
+        yield* release;
+        yield* story.quiet;
+        const snapshots = yield* Ref.get(received);
+        assert.deepEqual(
+          snapshots.map((snapshot) => snapshot.owed),
+          [[], [a.taskId]],
+        );
+        const latest = snapshots.at(-1)!;
+        const projection = yield* orchestrator.getThreadProjection(story.team.threadId);
+        assert.equal(
+          teamleadLeadHold(
+            teamleadProgress(latest.session!, story.team.plan),
+            { ...projection, interactionMode: projection.thread.interactionMode },
+            latest.owed ?? [],
+          ),
+          "held",
+        );
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      }),
+    ),
+  );
   wakeRow("names a message as the release of a lead's decisions held after a Stop", (story) =>
     Effect.gen(function* () {
       yield* story.endTurn;

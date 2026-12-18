@@ -78,7 +78,8 @@ const initial: TeamleadState = {
 const ttl = 5 * 60_000;
 const matches = (a: TeamleadScope, b: TeamleadScope) =>
   a.environmentId === b.environmentId && a.leadThreadId === b.leadThreadId;
-// By session revision, then by the lead thread's events, which move what the lead is owed.
+// By session revision, then by the server's delivery sequence, which also advances when only what
+// the lead is owed changes. Older servers send no sequence.
 const snapshotOrder = (a: TeamleadSnapshot, b: TeamleadSnapshot) =>
   (a.session?.revision ?? 0) - (b.session?.revision ?? 0) || (a.sequence ?? 0) - (b.sequence ?? 0);
 const scopeKey = (scope: TeamleadScope) =>

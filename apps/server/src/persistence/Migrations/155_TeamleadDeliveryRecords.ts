@@ -16,6 +16,10 @@ export default Effect.gen(function* () {
   // The session revision when a wake attempt's running write committed. A later resend lists the
   // lead's actions after it; rows recorded before this migration start no list.
   yield* sql`ALTER TABLE teamlead_wakes ADD COLUMN revision INTEGER`;
+  // The tasks owed to the lead as last recorded, and a sequence that advances in the transaction
+  // of every change to them or to the session. Snapshots carry both; startup records each lead's.
+  yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN owed_json TEXT NOT NULL DEFAULT '[]'`;
+  yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN delivery_sequence INTEGER NOT NULL DEFAULT 0`;
   // A completion sent to the lead before TeamLead wakes names no commit. It counts as telling the
   // lead of the current result only if the attempt's history records that commit and no other (none
   // for a failure), so a commit refreshed in since is still sent. The keys are those

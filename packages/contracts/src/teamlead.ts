@@ -580,11 +580,11 @@ export type TeamleadHistoryPage = typeof TeamleadHistoryPage.Type;
 export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   scope: TeamleadScope,
   session: Schema.NullOr(TeamleadSession),
-  /** Tasks whose decision the lead has not received yet. */
+  /** Tasks whose decision the lead has not received yet, as the server last recorded them. */
   owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
   /**
-   * The lead thread's latest event when this was read. Snapshots of one revision are ordered by
-   * it, since what the lead is owed changes with those events.
+   * Advances in the transaction of every change to the session or to `owed`, so of two snapshots
+   * the newer has the larger one. Older servers send none; their snapshots order by revision.
    */
   sequence: Schema.optionalKey(NonNegativeInt),
 }).check(

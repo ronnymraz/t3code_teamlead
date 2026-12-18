@@ -7,7 +7,7 @@ import { runMigrations } from "../Migrations.ts";
 
 it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDeliveryRecords", (it) => {
   it.effect(
-    "keeps a 154 database's wakes, adds command receipts and marks only the results a lead was told of",
+    "keeps a 154 database's wakes, adds receipts and the delivery record, and marks only the results a lead was told of",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -74,6 +74,10 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDelivery
             { decision_key: `e:review:1:e-1:${x}`, run_attempt_id: "attempt-1", revision: null },
           ],
         );
+        // Nothing is recorded as owed until startup records it; the sequence starts there.
+        assert.deepEqual(yield* sql`SELECT owed_json, delivery_sequence FROM teamlead_sessions`, [
+          { owed_json: "[]", delivery_sequence: 0 },
+        ]);
         yield* sql`INSERT INTO teamlead_receipts VALUES ('env','lead','dup','{}',4)`;
         assert.isEmpty(
           yield* sql`INSERT OR IGNORE INTO teamlead_receipts VALUES ('env','lead','dup','{}',5)

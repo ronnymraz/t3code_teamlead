@@ -21,7 +21,7 @@ import {
   TeamleadSession,
   type TeamleadSnapshot,
   type TeamleadReviewGate,
-  type TeamleadTaskId,
+  TeamleadTaskId,
   type TeamleadUpdate,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -63,9 +63,12 @@ const EntryJson = Schema.fromJsonString(TeamleadHistoryEntry);
 const RequestJson = Schema.fromJsonString(
   Schema.Struct({ command: TeamleadCommand, actor: TeamleadActor }),
 );
+const OwedJson = Schema.fromJsonString(Schema.Array(TeamleadTaskId));
 const isTeamleadError = Schema.is(TeamleadError);
 const decodeAttempt = Schema.decodeEffect(AttemptJson);
 const decodeEntry = Schema.decodeEffect(EntryJson);
+const decodeOwed = Schema.decodeEffect(OwedJson);
+const encodeOwed = Schema.encodeEffect(OwedJson);
 const decodePlan = Schema.decodeEffect(PlanJson);
 const decodeSession = Schema.decodeEffect(SessionJson);
 const decodeTeamleadHistoryInput = Schema.decodeEffect(TeamleadHistoryInput);
@@ -77,8 +80,9 @@ const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
 
-const sameTasks = (a: readonly TeamleadTaskId[] = [], b: readonly TeamleadTaskId[] = []) =>
-  a.length === b.length && a.every((task, index) => task === b[index]);
+const owedTasks = (decisions: readonly TeamleadLeadDecision[]) => [
+  ...new Set(decisions.map((d) => d.taskId)),
+];
 
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${teamleadWakePrefix}${leadThreadId}:${wakeId}`);
@@ -125,16 +129,11 @@ export class TeamleadProjectionStore extends Context.Service<
      */
     readonly commits: Effect.Effect<Stream.Stream<TeamleadScope>, never, Scope.Scope>;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
-    /** The session with the tasks whose decision the lead has not received yet. */
-    readonly snapshot: (scope: TeamleadScope) => Read<TeamleadSnapshot>;
     /**
-     * Sends subscribers a new snapshot when the tasks owed to the lead changed. A wake's delivery
-     * changes them without a session commit.
+     * The session with the tasks whose decision the lead has not received yet, as last recorded,
+     * and the delivery sequence that orders snapshots.
      */
-    readonly publishOwed: (
-      scope: TeamleadScope,
-      owed: readonly TeamleadLeadDecision[],
-    ) => Effect.Effect<void>;
+    readonly snapshot: (scope: TeamleadScope) => Read<TeamleadSnapshot>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
     readonly latestVersion: (scope: TeamleadScope) => Read<number>;
     readonly getAttempt: (
@@ -185,6 +184,12 @@ export class TeamleadProjectionStore extends Context.Service<
      * while it runs.
      */
     readonly owedDecisions: (scope: TeamleadScope) => Read<LeadOwed>;
+    /**
+     * As `owedDecisions`, and records the owed tasks for snapshots if they changed. The lead thread's
+     * own events change them without a TeamLead write, so the wake pass that follows those events
+     * records them.
+     */
+    readonly recordOwed: (scope: TeamleadScope) => Read<LeadOwed>;
     /**
      * If exactly these decisions are owed, records that a wake attempt's prompt names them, with the
      * session revision, in place of any earlier record of that attempt. Runs in the transaction of
@@ -244,22 +249,22 @@ const make = Effect.gen(function* () {
     return yield* sql.withTransaction(load(scope)).pipe(NodeSqliteClient.readOnly);
   });
 
-  // A subscriber's hints: a session commit, and a change in what the lead is owed.
-  type Watcher = { readonly saved: Queue.Queue<void>; readonly owed: Queue.Queue<void> };
-  const watchers = new Map<string, Set<Watcher>>();
+  // Each subscriber's hint that the session or what the lead is owed changed.
+  const watchers = new Map<string, Set<Queue.Queue<void>>>();
   const saved = yield* PubSub.unbounded<TeamleadScope>();
   const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
+  const notify = (scope: TeamleadScope) => {
+    const group = watchers.get(key(scope));
+    if (group) for (const watcher of group) Queue.offerUnsafe(watcher, undefined);
+  };
   const subscribe = (scope: TeamleadScope) =>
     Stream.unwrap(
       Effect.gen(function* () {
         const id = key(scope);
-        const watcher = {
-          saved: yield* Queue.sliding<void>(1),
-          owed: yield* Queue.sliding<void>(1),
-        };
+        const watcher = yield* Queue.sliding<void>(1);
         yield* Effect.acquireRelease(
           Effect.sync(() => {
-            const group = watchers.get(id) ?? new Set<Watcher>();
+            const group = watchers.get(id) ?? new Set<Queue.Queue<void>>();
             watchers.set(id, group);
             group.add(watcher);
             return group;
@@ -270,36 +275,35 @@ const make = Effect.gen(function* () {
               if (!group.size) watchers.delete(id);
             }),
         );
-        // Both reads queue on the writer behind any enclosing transaction, including a
-        // save before registration. A wake is only a hint and can precede rollback.
+        // Every read queues on the writer behind any enclosing transaction, including a save
+        // before registration. A hint can precede rollback.
         const first = yield* sql.withTransaction(readSnapshot(scope));
-        let last = first.session?.revision ?? 0;
-        let owedTasks = first.owed;
-        const commits = Stream.fromQueue(watcher.saved).pipe(
-          Stream.mapEffect(
-            () =>
-              sql<{
-                revision: number;
-              }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`,
-          ),
-          Stream.map((rows) => rows[0]?.revision ?? 0),
-          Stream.filter((revision) => revision > last),
-          Stream.map((revision): TeamleadUpdate => {
-            last = revision;
-            return { _tag: "changed", scope, revision };
-          }),
-        );
-        const deliveries = Stream.fromQueue(watcher.owed).pipe(
-          Stream.mapEffect(() => sql.withTransaction(readSnapshot(scope))),
-          Stream.filter((snapshot) => !sameTasks(snapshot.owed, owedTasks)),
-          Stream.map((snapshot): TeamleadUpdate => {
-            owedTasks = snapshot.owed;
-            last = Math.max(last, snapshot.session?.revision ?? 0);
-            return snapshot;
-          }),
-        );
+        let revision = first.session?.revision ?? 0;
+        let sent = first.sequence;
+        // Every change advances the sequence. A new revision is a hint, for which the client reads
+        // the session; a change only to what the lead is owed is sent whole.
+        const unchanged: readonly TeamleadUpdate[] = [];
+        const next = Effect.gen(function* () {
+          const [row] = yield* sql<{ revision: number; delivery_sequence: number }>`
+            SELECT revision, delivery_sequence FROM teamlead_sessions WHERE ${owned(scope)}`;
+          if (!row || row.delivery_sequence <= sent) return unchanged;
+          if (row.revision > revision) {
+            revision = row.revision;
+            sent = row.delivery_sequence;
+            return [{ _tag: "changed", scope, revision } satisfies TeamleadUpdate];
+          }
+          const snapshot = yield* sql.withTransaction(readSnapshot(scope));
+          revision = Math.max(revision, snapshot.session?.revision ?? 0);
+          sent = snapshot.sequence;
+          return [snapshot];
+        });
         return Stream.succeed<TeamleadUpdate>(first).pipe(
-          Stream.concat(Stream.merge(commits, deliveries)),
+          Stream.concat(
+            Stream.fromQueue(watcher).pipe(
+              Stream.mapEffect(() => next),
+              Stream.flattenIterable,
+            ),
+          ),
         );
       }),
     );
@@ -447,14 +451,12 @@ const make = Effect.gen(function* () {
   // completed without one that dropped it; a start time is no proof, as the server writes it
   // before calling the provider. While the attempt's run runs they are in flight: told, or owed
   // again if it ends without delivery. An empty attempt marks a decision learned another way.
-  const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (
+  const none: LeadOwed = { owed: [], withheld: [], inFlight: false };
+  const owedFor = Effect.fn("TeamleadProjectionStore.owedFor")(function* (
     scope: TeamleadScope,
-    loaded?: TeamleadSession | null,
+    session: TeamleadSession,
+    plan: TeamleadStoredPlan,
   ) {
-    const none: LeadOwed = { owed: [], withheld: [], inFlight: false };
-    const session = loaded === undefined ? yield* load(scope) : loaded;
-    const plan = session && (yield* getPlan(session));
-    if (!session || !plan) return none;
     const lead = (progress: TeamleadProgress) =>
       progress.decisions.filter((d) => d.kind !== "question");
     const current = lead(teamleadProgress(session, plan));
@@ -491,42 +493,40 @@ const make = Effect.gen(function* () {
       inFlight: decisions.some((d) => running.has(d.key)),
     } satisfies LeadOwed;
   });
+  const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (scope: TeamleadScope) {
+    const session = yield* load(scope);
+    const plan = session && (yield* getPlan(session));
+    return session && plan ? yield* owedFor(scope, session, plan) : none;
+  });
+  // Records the tasks owed to the lead and advances the sequence that orders its snapshots, in the
+  // caller's transaction. A subscriber's read waits on the writer for that transaction.
+  const deliver = Effect.fn("TeamleadProjectionStore.deliver")(function* (
+    scope: TeamleadScope,
+    tasks: readonly TeamleadTaskId[],
+  ) {
+    yield* sql`UPDATE teamlead_sessions SET owed_json=${yield* encodeOwed(tasks)},
+      delivery_sequence=delivery_sequence+1 WHERE ${owned(scope)}`;
+    notify(scope);
+  });
 
   // Needs you shows a lead's hold only for a decision the lead has not received.
   const readSnapshot = Effect.fn("TeamleadProjectionStore.readSnapshot")(function* (
     scope: TeamleadScope,
   ) {
     const session = yield* load(scope);
-    const { owed: decisions } = yield* owed(scope, session);
-    // What the lead is owed changes with a session revision or with an event on its thread, so the
-    // two order the snapshots. A thread keeps its latest event when older ones are pruned.
-    const [latest] = yield* sql<{ sequence: number | null }>`SELECT MAX(sequence) AS sequence
-      FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
-      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
-        AND stream_id = ${scope.leadThreadId}`;
+    const [row] = yield* sql<{ owed_json: string; delivery_sequence: number }>`
+      SELECT owed_json, delivery_sequence FROM teamlead_sessions WHERE ${owned(scope)}`;
     return {
       _tag: "snapshot",
       scope,
       session,
-      owed: [...new Set(decisions.map((d) => d.taskId))],
-      sequence: latest?.sequence ?? 0,
+      owed: row ? yield* decodeOwed(row.owed_json) : [],
+      sequence: row?.delivery_sequence ?? 0,
     } satisfies TeamleadSnapshot;
   });
   const snapshot = Effect.fn("TeamleadProjectionStore.snapshot")(function* (scope: TeamleadScope) {
     return yield* sql.withTransaction(readSnapshot(scope)).pipe(NodeSqliteClient.readOnly);
   });
-  // The tasks owed to each lead as last published, so subscribers hear only of a change.
-  const published = new Map<string, readonly TeamleadTaskId[]>();
-  const publishOwed = (scope: TeamleadScope, decisions: readonly TeamleadLeadDecision[]) =>
-    Effect.sync(() => {
-      const id = key(scope);
-      const tasks = [...new Set(decisions.map((d) => d.taskId))];
-      const before = published.get(id);
-      if (before !== undefined && sameTasks(before, tasks)) return;
-      published.set(id, tasks);
-      const group = watchers.get(id);
-      if (group) for (const watcher of group) Queue.offerUnsafe(watcher.owed, undefined);
-    });
 
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
   const save = Effect.fn("TeamleadProjectionStore.save")(function* (
@@ -566,8 +566,7 @@ const make = Effect.gen(function* () {
     }
     yield* sql`INSERT INTO teamlead_history(environment_id,lead_id,revision,command_id,request_json,entry_json)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
-    const group = watchers.get(key(scope));
-    if (group) for (const watcher of group) Queue.offerUnsafe(watcher.saved, undefined);
+    yield* deliver(scope, owedTasks((yield* owedFor(scope, session, plan)).owed));
     yield* sql.afterCommit(PubSub.publish(saved, scope).pipe(Effect.asVoid));
     return revision;
   });
@@ -849,6 +848,27 @@ const make = Effect.gen(function* () {
     return yield* sql.withTransaction(owed(scope)).pipe(NodeSqliteClient.readOnly);
   });
 
+  const recordOwed = Effect.fn("TeamleadProjectionStore.recordOwed")(function* (
+    scope: TeamleadScope,
+  ) {
+    const current = Effect.gen(function* () {
+      const result = yield* owed(scope);
+      const [row] = yield* sql<{ owed_json: string }>`SELECT owed_json FROM teamlead_sessions
+        WHERE ${owned(scope)}`;
+      const tasks = owedTasks(result.owed);
+      return { result, tasks, changed: !!row && row.owed_json !== (yield* encodeOwed(tasks)) };
+    });
+    const read = yield* sql.withTransaction(current).pipe(NodeSqliteClient.readOnly);
+    if (!read.changed) return read.result;
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const { result, tasks, changed } = yield* current;
+        if (changed) yield* deliver(scope, tasks);
+        return result;
+      }),
+    );
+  });
+
   const resentActions = Effect.fn("TeamleadProjectionStore.resentActions")(function* (
     scope: TeamleadScope,
     keys: readonly string[],
@@ -877,6 +897,8 @@ const make = Effect.gen(function* () {
       for (const key of keys)
         yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id,revision)
           VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId},${session?.revision ?? 0})`;
+      // Once this running write commits, everything the lead was owed is in flight.
+      yield* deliver(scope, []);
       return true;
     },
     Effect.catch((error) =>
@@ -891,7 +913,8 @@ const make = Effect.gen(function* () {
     runAttemptId: RunAttemptId,
   ) {
     yield* sql`DELETE FROM teamlead_wakes WHERE ${owned(scope)} AND run_attempt_id=${runAttemptId}`;
-  });
+    yield* deliver(scope, owedTasks((yield* owed(scope)).owed));
+  }, sql.withTransaction);
 
   const leadQueue = Effect.fn("TeamleadProjectionStore.leadQueue")(function* (
     scope: TeamleadScope,
@@ -935,6 +958,7 @@ const make = Effect.gen(function* () {
   return TeamleadProjectionStore.of({
     leadScope,
     owedDecisions,
+    recordOwed,
     carryWake,
     uncarryWake,
     resentActions,
@@ -944,7 +968,6 @@ const make = Effect.gen(function* () {
     commits,
     getSession,
     snapshot,
-    publishOwed,
     getPlan,
     latestVersion,
     getAttempt,
