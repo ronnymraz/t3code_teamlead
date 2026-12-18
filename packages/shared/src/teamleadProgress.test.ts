@@ -10,7 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { teamleadProgress } from "./teamleadProgress.ts";
 
 const decodeAttempt = Schema.decodeUnknownSync(TeamleadAttempt);
-const decodeSession = Schema.decodeSync(TeamleadSession);
+const decodeSession = Schema.decodeUnknownSync(TeamleadSession);
 const baseSha = "a".repeat(40);
 const resultSha = "b".repeat(40);
 const worker = {
@@ -61,7 +61,7 @@ const attempt = (taskId: string, fields: Record<string, unknown> = {}) =>
     ),
   );
 const session = (
-  tasks: Record<string, Partial<TeamleadTask>>,
+  tasks: Record<string, Partial<Record<keyof TeamleadTask, unknown>>>,
   fields: Partial<TeamleadSession> = {},
 ): TeamleadSession =>
   decodeSession({
@@ -218,6 +218,67 @@ describe("teamleadProgress", () => {
         session({ first: accepted, dependent: { currentAttempt: moved, inputsChanged: true } }),
       ).decisions,
     ).toEqual([["inputs-changed", "dependent:inputs:1:dependent-1"]]);
+    // A reviewer still running stays the server's to follow, whatever its task shows.
+    const target = { planVersion: 1, taskId: moved.taskId, attemptId: moved.attemptId, resultSha };
+    const reviewer = attempt("dependent", {
+      attemptId: "dependent-review",
+      delegationId: "review-delegation",
+      status: "running",
+      workState: "working",
+      resultSha: undefined,
+    });
+    const reviewing = session({
+      first: accepted,
+      dependent: {
+        currentAttempt: moved,
+        inputsChanged: true,
+        reviewGate: {
+          policy: { providerInstanceId: "opus", model: "m", autoAccept: false },
+          status: "running",
+          target: { ...target, runId: "run", branch: "t3/dependent", driver: "codex" },
+          reviewer,
+        },
+      },
+    });
+    expect(summary(reviewing)).toMatchObject({ serverStep: true, status: "working" });
+    // A reached limit is the person's, even when prerequisites changed too.
+    const rejected = {
+      currentAttempt: moved,
+      review: { verdict: "changes-requested" as const, result: target },
+      rejectionCount: 2,
+      inputsChanged: true,
+    };
+    const failed = {
+      currentAttempt: attempt("dependent", { status: "failed", resultSha: undefined }),
+      failureCount: 2,
+      inputsChanged: true,
+    };
+    for (const dependent of [rejected, failed]) {
+      const value = session({ first: accepted, dependent });
+      expect(summary(value).decisions).toEqual([["limit", "dependent:limit:1:dependent-1"]]);
+      expect(teamleadProgress(value, plan).outcomes.get(moved.taskId)?.kind).toBe("limit");
+    }
+  });
+
+  it("asks nobody to review an implementation that left its starting commit unchanged", () => {
+    const unchanged = attempt("first", { actualBaseSha: resultSha });
+    expect(summary(session({ first: { currentAttempt: unchanged } }))).toMatchObject({
+      tasks: { first: { kind: "user" } },
+      decisions: [],
+    });
+    expect(
+      teamleadProgress(session({ first: { currentAttempt: unchanged } }), plan).outcomes.get(
+        unchanged.taskId,
+      )?.kind,
+    ).toBe("stopped");
+    // A review-only worker reports without a commit of its own.
+    const reviewOnly = {
+      ...plan,
+      tasks: plan.tasks.map((t) => ({ ...t, worker: { ...t.worker, role: "review" as const } })),
+    };
+    expect(
+      summary(session({ first: { currentAttempt: unchanged } }), reviewOnly).decisions,
+    ).toEqual([["review", `first:review:1:first-1:${resultSha}`]]);
   });
 
   it("reports complete and stranded sessions without a step for anyone", () => {

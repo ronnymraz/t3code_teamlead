@@ -623,10 +623,27 @@ describe("Teamlead attention", () => {
     for (const changes of [
       { currentAttempt: { ...attempt, status: "cancelled" } },
       { currentAttempt: noResult },
+      // An implementation that left its starting commit unchanged has nothing to review.
+      { currentAttempt: { ...attempt, actualBaseSha: attempt.resultSha } },
     ]) {
       const team = stopped(changes);
       expect(team.needsYou.map(({ kind }) => kind)).toEqual(["stopped"]);
       expect(team.progress?.status).toBe("user");
+    }
+    // A reached limit is the person's alone; changed prerequisites do not add a second item.
+    for (const changes of [
+      { currentAttempt: failed, failureCount: 2, inputsChanged: true },
+      {
+        review: { result, verdict: "changes-requested" },
+        rejectionCount: 2,
+        inputsChanged: true,
+      },
+    ]) {
+      const team = stopped(changes);
+      expect(team.needsYou.map(({ kind }) => kind)).toEqual(["limit"]);
+      expect(teamleadProgress(team.session, bounded).decisions.map(({ kind }) => kind)).toEqual([
+        "limit",
+      ]);
     }
   });
   it("asks for a person on held prerequisites and on results built from changed ones", () => {

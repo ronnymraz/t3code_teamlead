@@ -11,7 +11,7 @@ import type {
   TeamleadTask,
   TeamleadTaskId,
 } from "@t3tools/contracts";
-import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
+import { teamleadOutcome, teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import * as Schema from "effect/Schema";
 
 const isTerminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
@@ -142,8 +142,7 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
   if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
   if (proposal && !proposal.stale)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
-  const limit = current?.limits?.correctionCycles;
-  for (const { task, attempt, settled, result, review, accepted, signoff, spec } of tasks) {
+  for (const { task, attempt, result, signoff, spec, state } of tasks) {
     if (spec?.cancelled) continue;
     const conflict = task.inputConflict;
     if (conflict)
@@ -155,17 +154,14 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
     if (attempt && attempt.taskId === task.taskId) {
       const id = [task.taskId, attempt.attemptId];
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
-      const failed = attempt.status === "failed" || attempt.status === "interrupted";
-      if (
-        limit !== undefined &&
-        (task.failureCount ?? 0) > limit &&
-        (failed || attempt.status === "cancelled")
-      )
-        add({ kind: "limit", attempt }, ...id);
-      else if (failed) add({ kind: "failure", attempt }, ...id);
-      // Nobody moves a stopped attempt or one that finished without a commit until a person does.
-      else if (!task.inputsChanged && (attempt.status === "cancelled" || (settled && !result)))
-        add({ kind: "stopped", attempt }, ...id);
+      const outcome = teamleadOutcome(task, spec, current?.limits);
+      // Until its prerequisites are accepted again, their own items stand for this task.
+      if (outcome && state?.kind !== "blocked") {
+        const { kind } = outcome;
+        if (kind === "review" || kind === "changes-requested" || kind === "accept") {
+          if (result) add({ kind, result }, ...id, result.resultSha);
+        } else add({ kind, attempt }, ...id, result?.resultSha);
+      }
       const approval = attempt.pendingApproval;
       if (approval)
         add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
@@ -188,27 +184,6 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
             question.requestId,
           );
         }
-      }
-      const status = task.reviewGate?.status;
-      // Its result cannot be accepted until a retry starts from the current prerequisites.
-      if (task.inputsChanged) {
-        if (isTerminal(attempt.status)) add({ kind: "inputs-changed", attempt }, ...id);
-      } else if (status === "blocked" || (status === "revoked" && settled)) {
-        add({ kind: "review-blocked", attempt }, ...id, result?.resultSha);
-      } else if (settled && result && !accepted && (!status || status === "settled")) {
-        const kind =
-          review?.verdict === "approved"
-            ? "accept"
-            : review?.verdict === "changes-requested"
-              ? "changes-requested"
-              : "review";
-        if (
-          kind === "changes-requested" &&
-          limit !== undefined &&
-          (task.rejectionCount ?? 0) > limit
-        )
-          add({ kind: "limit", attempt }, ...id, result.resultSha);
-        else add({ kind, result }, ...id, result.resultSha);
       }
     }
     const target = task.landingCheck?.target ?? task.landingAuthorization;

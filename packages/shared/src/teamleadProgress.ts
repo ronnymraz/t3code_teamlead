@@ -3,6 +3,7 @@ import {
   type TeamleadAttempt,
   type TeamleadAttemptRef,
   type TeamleadInputConflict,
+  type TeamleadLimits,
   type TeamleadResultRef,
   type TeamleadSession,
   type TeamleadStoredPlan,
@@ -116,6 +117,60 @@ export function correctionLimitReached(task: TeamleadTask, cycles: number) {
 }
 
 /**
+ * What a stopped or settled attempt needs next, by the one precedence the server and the panel
+ * share. A reached limit is a person's and outranks changed prerequisites, which in turn
+ * outrank a rejection: the task row still shows the changed prerequisites. Nothing is owed
+ * while the attempt runs, a review gate is working or the result is accepted.
+ */
+export type TeamleadOutcome = {
+  readonly kind:
+    | "limit"
+    | "failure"
+    | "stopped"
+    | "inputs-changed"
+    | "review-blocked"
+    | "changes-requested"
+    | "accept"
+    | "review";
+  readonly attempt: TeamleadAttempt;
+};
+
+export function teamleadOutcome(
+  task: TeamleadTask,
+  spec: TeamleadTaskSpec | undefined,
+  limits: TeamleadLimits | undefined,
+): TeamleadOutcome | undefined {
+  const attempt = task.currentAttempt;
+  if (!attempt || attempt.taskId !== task.taskId || active(attempt)) return undefined;
+  const outcome = (kind: TeamleadOutcome["kind"]) => ({ kind, attempt });
+  if (limits && correctionLimitReached(task, limits.correctionCycles)) return outcome("limit");
+  if (attempt.status === "failed" || attempt.status === "interrupted") return outcome("failure");
+  if (attempt.status === "cancelled") return outcome("stopped");
+  if (task.inputsChanged) return outcome("inputs-changed");
+  if (accepted(task)) return undefined;
+  const gate = task.reviewGate;
+  if (gate?.status === "blocked" || gate?.status === "revoked") return outcome("review-blocked");
+  if (gate && gate.status !== "settled") return undefined;
+  if (rejected(task, attempt)) return outcome("changes-requested");
+  const review = task.review;
+  if (
+    review &&
+    matchesAttempt(attempt, review.result) &&
+    review.result.resultSha === attempt.resultSha
+  )
+    return review.verdict === "approved" ? outcome("accept") : undefined;
+  if (gate) return undefined;
+  // An implementation that left its starting commit unchanged has nothing to review.
+  const base = attempt.actualBaseSha ?? attempt.baseSha;
+  if (
+    !attempt.resultSha ||
+    (spec?.worker.role === "implementation" && base !== undefined && attempt.resultSha === base)
+  )
+    return outcome("stopped");
+  return outcome("review");
+}
+
+/**
  * A decision only the lead can take next. The key names one durable occurrence, so a session
  * that keeps needing the same decision never asks for it twice.
  */
@@ -143,6 +198,7 @@ export type TeamleadTaskState =
 export interface TeamleadProgress {
   readonly status: "unapproved" | "halted" | "working" | "lead" | "user" | "complete" | "stranded";
   readonly tasks: ReadonlyMap<TeamleadTaskId, TeamleadTaskState>;
+  readonly outcomes: ReadonlyMap<TeamleadTaskId, TeamleadOutcome>;
   readonly decisions: readonly TeamleadLeadDecision[];
   /**
    * The server has a step to take or a reviewer to follow. No active attempt row surfaces
@@ -185,24 +241,17 @@ export function teamleadProgress(
     decisions.push(decision);
     return { kind: "lead", decision: decision.kind };
   };
-  // A stopped attempt or a rejected result: the lead corrects it within its limits.
-  const recover = (
-    taskId: TeamleadTaskId,
-    task: TeamleadTask,
-    attempt: TeamleadAttempt,
-    kind: "correct" | "retry",
-  ): TeamleadTaskState => {
-    // A cancelled attempt was stopped by a person or by the lead itself; neither needs a wake.
-    if (!limits || attempt.status === "cancelled") return { kind: "user" };
-    if (correctionLimitReached(task, limits.correctionCycles))
-      return decide({ key: attemptKey("limit", attempt), taskId, kind: "limit", attempt });
-    return decide({ key: attemptKey(kind, attempt), taskId, kind, attempt });
-  };
+  const outcomes = new Map<TeamleadTaskId, TeamleadOutcome>();
 
   for (const spec of plan.tasks) {
     const { taskId } = spec;
     const task = rows.get(taskId);
     const attempt = task?.currentAttempt ?? null;
+    // A live reviewer is the server's to follow or retire, whatever its task shows.
+    if (task && !userControlled(task) && (reviewing(task) || task.reviewGate?.status === "running"))
+      serverStep = true;
+    const outcome = task && !spec.cancelled ? teamleadOutcome(task, spec, limits) : undefined;
+    if (outcome) outcomes.set(taskId, outcome);
     const classify = (): TeamleadTaskState => {
       if (spec.cancelled) return { kind: "cancelled" };
       if (!task || userControlled(task)) return { kind: "user" };
@@ -238,35 +287,46 @@ export function teamleadProgress(
           });
         return { kind: "working" };
       }
-      if (failed(attempt)) return recover(taskId, task, attempt, "retry");
-      if (task.inputsChanged) {
-        // Until every prerequisite has an accepted result again, the prerequisites move first.
-        if (!dependencyInputs(session, spec)) return blocked();
-        return limits
-          ? decide({ key: attemptKey("inputs", attempt), taskId, kind: "inputs-changed", attempt })
-          : { kind: "user" };
+      const lead = (kind: "correct" | "retry" | "limit" | "inputs-changed" | "review") =>
+        decide({
+          key:
+            kind === "review"
+              ? [attemptKey(kind, attempt), attempt.resultSha].join(":")
+              : attemptKey(kind === "inputs-changed" ? "inputs" : kind, attempt),
+          taskId,
+          kind,
+          attempt,
+        });
+      switch (outcome?.kind) {
+        case "limit":
+          // A cancelled attempt was stopped by a person or by the lead itself.
+          return attempt.status === "cancelled" ? { kind: "user" } : lead("limit");
+        case "failure":
+          return limits ? lead("retry") : { kind: "user" };
+        case "inputs-changed":
+          // Until every prerequisite has an accepted result again, the prerequisites move first.
+          if (!dependencyInputs(session, spec)) return blocked();
+          return limits ? lead("inputs-changed") : { kind: "user" };
+        case "changes-requested":
+          return limits ? lead("correct") : { kind: "user" };
+        case "review":
+          return lead("review");
+        case undefined:
+          break;
+        default:
+          return { kind: "user" };
       }
       const gate = task.reviewGate;
       if (gate?.status === "pending") return start();
       if (reviewing(task)) {
         const reviewer = gate?.reviewer;
-        return step(
-          reviewer?.pendingApproval || reviewer?.questions.some((q) => q.status === "pending")
-            ? { kind: "user" }
-            : { kind: "working" },
-        );
+        return reviewer?.pendingApproval || reviewer?.questions.some((q) => q.status === "pending")
+          ? { kind: "user" }
+          : { kind: "working" };
       }
       // A running gate whose reviewer stopped settles on the server's next pass.
-      if (gate?.status === "running") return step({ kind: "starting" });
-      if (rejected(task, attempt)) return recover(taskId, task, attempt, "correct");
-      if (gate || task.review?.result.attemptId === attempt.attemptId || !attempt.resultSha)
-        return { kind: "user" };
-      return decide({
-        key: [attemptKey("review", attempt), attempt.resultSha].join(":"),
-        taskId,
-        kind: "review",
-        attempt,
-      });
+      if (gate?.status === "running") return { kind: "starting" };
+      return { kind: "user" };
     };
     tasks.set(taskId, classify());
   }
@@ -290,6 +350,7 @@ export function teamleadProgress(
   return {
     status,
     tasks,
+    outcomes,
     decisions: approved ? decisions : [],
     serverStep: approved && !halted && serverStep,
   };
