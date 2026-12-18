@@ -4898,6 +4898,66 @@ describe("lead wakes, counted at the lead's provider", () => {
     }),
   );
 
+  // t61-4: a correction answers one recorded rejection of one commit.
+  wakeRow(
+    "sends a correction for a rejection of a newer commit the lead had not rejected",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        // Before its wake starts, the lead rejects the commit itself and a person approves it.
+        yield* story.command(
+          { _tag: "review", review: { result: a, verdict: "changes-requested" } },
+          lead(story),
+        );
+        yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+        yield* story.endTurn;
+        assert.deepEqual(yield* story.sent, [plan]);
+        // The worker commits again; a stale review finds the newer commit, which the lead reviews.
+        const cwd = yield* story.team.worktree("a");
+        yield* story.team.write("new.txt", "new result\n")(cwd);
+        const newer = { ...a, resultSha: yield* story.team.head(cwd) };
+        const stale = yield* Effect.flip(
+          story.team.command(
+            story.server().execution,
+            { _tag: "review", review: { result: a, verdict: "approved" } },
+            story.human,
+          ),
+        );
+        assert.isTrue(isTeamleadError(stale) && stale.code === "stale-result");
+        yield* story.quiet;
+        assert.deepEqual(yield* story.sent, [plan, story.review(newer)]);
+        yield* story.endTurn;
+        yield* story.command({
+          _tag: "review",
+          review: { result: newer, verdict: "changes-requested", summary: "A different failure" },
+        });
+        yield* story.restart;
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan, story.review(newer), correction(newer)]);
+      }),
+  );
+  wakeRow(
+    "sends a correction for a rejection that follows an approval of the same commit",
+    (story) =>
+      Effect.gen(function* () {
+        yield* story.endTurn;
+        const a = yield* story.finish("a");
+        yield* story.command({
+          _tag: "review",
+          review: { result: a, verdict: "changes-requested" },
+        });
+        yield* story.endTurn;
+        assert.deepEqual(yield* story.sent, [plan, story.review(a), correction(a)]);
+        yield* story.endTurn;
+        yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+        yield* story.command({
+          _tag: "review",
+          review: { result: a, verdict: "changes-requested" },
+        });
+        assert.deepEqual(yield* story.sent, [plan, story.review(a), correction(a), correction(a)]);
+      }),
+  );
+
   // t61-5: an addition the plan already has changes nothing, so its validation is not replayed.
   wakeRow("accepts a task addition the lead repeats for a resent correction", (story) =>
     Effect.gen(function* () {

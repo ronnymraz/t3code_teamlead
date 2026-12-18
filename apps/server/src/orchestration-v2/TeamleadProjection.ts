@@ -611,12 +611,13 @@ export function projectCommand(
           return invalid("Reviewer must identify a completed review worker in this plan.");
       }
       // The same verdict on the same commit with the same summary is already recorded.
-      if (Equal.equals(task.review, action.review)) return previous;
+      if (task.review && Equal.equals(Struct.omit(task.review, ["revision"]), action.review))
+        return previous;
       return replace(session, {
         ...(action.review.verdict === "changes-requested"
           ? count(task, action.review.result.attemptId, "rejectionCount")
           : task),
-        review: action.review,
+        review: { ...action.review, revision: session.revision },
       });
     }
     case "accept": {
@@ -1020,6 +1021,7 @@ export function projectGate(
       reviewerDelegationId: reviewer.delegationId,
       verdict: verdict.verdict,
       summary: verdict.summary,
+      revision: next.revision,
     },
     acceptedResult: verdict.verdict === "approved" && gate.policy.autoAccept ? result : null,
   });

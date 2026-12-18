@@ -124,10 +124,23 @@ describe("teamleadProgress", () => {
     });
     expect(summary(value).decisions).toEqual([
       ["retry", "first:retry:1:first-1"],
-      ["correct", "second:correct:1:second-1"],
+      ["correct", `second:correct:1:second-1:${resultSha}:`],
     ]);
     expect(summary(value).status).toBe("lead");
     expect(summary(value).serverStep).toBe(false);
+    // A correction answers one recorded rejection: a later one of the same commit is new.
+    const recorded = (revision: number) =>
+      summary(
+        session({
+          second: {
+            currentAttempt: rejected,
+            review: { ...value.tasks[1]!.review!, revision },
+            rejectionCount: 1,
+          },
+        }),
+      ).decisions;
+    expect(recorded(4)).toEqual([["correct", `second:correct:1:second-1:${resultSha}:4`]]);
+    expect(recorded(6)).toEqual([["correct", `second:correct:1:second-1:${resultSha}:6`]]);
     const limited = session({
       first: {
         currentAttempt: attempt("first", { status: "failed", resultSha: undefined }),

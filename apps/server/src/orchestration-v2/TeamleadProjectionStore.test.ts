@@ -489,7 +489,7 @@ it.effect(
       yield* store.commitCommand(command(11, { _tag: "authorizeLanding", target }), actor);
       const task = (yield* store.getSession(scope))?.tasks[0];
       assert.deepStrictEqual(task?.landingAuthorization, target);
-      assert.deepStrictEqual(task?.review, review);
+      assert.deepStrictEqual(task?.review, { ...review, revision: 8 });
       assert.strictEqual(task?.currentAttempt?.executedModel, "actual");
       yield* store.commitCommand(command(12, { _tag: "revokeLanding", target }), actor);
       assert.isNull((yield* store.getSession(scope))?.tasks[0]?.landingAuthorization);

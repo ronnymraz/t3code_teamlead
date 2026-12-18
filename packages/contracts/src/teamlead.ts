@@ -382,6 +382,12 @@ export const TeamleadReview = Schema.Struct({
   reviewerDelegationId: Schema.optionalKey(NodeId),
 });
 export type TeamleadReview = typeof TeamleadReview.Type;
+/** A verdict as recorded, with the session revision that recorded it. */
+export const TeamleadRecordedReview = Schema.Struct({
+  ...TeamleadReview.fields,
+  revision: Schema.optionalKey(PositiveInt),
+});
+export type TeamleadRecordedReview = typeof TeamleadRecordedReview.Type;
 
 const landingFields = {
   repositoryId: TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),
@@ -425,7 +431,7 @@ export type TeamleadLandingCheck = typeof TeamleadLandingCheck.Type;
 export const TeamleadTask = Schema.Struct({
   taskId: TeamleadTaskId,
   currentAttempt: Schema.NullOr(TeamleadAttempt),
-  review: Schema.NullOr(TeamleadReview),
+  review: Schema.NullOr(TeamleadRecordedReview),
   reviewGate: Schema.optionalKey(TeamleadReviewGate),
   correction: Schema.optionalKey(TeamleadCorrection),
   failureCount: Schema.optionalKey(NonNegativeInt),
