@@ -1346,13 +1346,18 @@ export const layer: Layer.Layer<
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
-      const resumeSource = manualResume
+      const unsentSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
-      const unsentResumeMessage =
-        resumeSource !== undefined
-          ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
+      const unsentSourceMessage =
+        unsentSource !== undefined
+          ? projection.messages.find((source) => source.id === unsentSource.userMessageId)
           : undefined;
+      // A wake's decisions are bound when a wake starts, so a Resume of an unsent wake never
+      // replays it: the Resume is a prompted turn, and the released wake names what is owed then.
+      const wakeSource = unsentSourceMessage !== undefined && isLeadWake(unsentSourceMessage);
+      const resumeSource = wakeSource ? undefined : unsentSource;
+      const unsentResumeMessage = wakeSource ? undefined : unsentSourceMessage;
       // A lead's wake says what the gate above found owed.
       const { wake } = pinned;
       const startMessage =
@@ -1365,7 +1370,11 @@ export const layer: Layer.Layer<
                 ? {}
                 : { notification: { ...message.notification, detail: wake.text } }),
             };
-      const providerMessage = unsentResumeMessage ?? startMessage;
+      const providerMessage =
+        unsentResumeMessage ??
+        (wakeSource && startMessage.text === ""
+          ? { ...startMessage, text: RESUME_PROMPT }
+          : startMessage);
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -3105,6 +3114,7 @@ export const layer: Layer.Layer<
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
         manualResume &&
+        !wakeSource &&
         unsentResumeMessage === undefined &&
         session.resumeTurn === undefined &&
         !carriesPendingContext
@@ -3702,7 +3712,7 @@ export const layer: Layer.Layer<
           subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
         ),
         providerTurnOrdinal: nextProviderTurnOrdinal(projection, providerThread.id, attempt.id),
-        resume: manualResume && unsentResumeMessage === undefined,
+        resume: manualResume && !wakeSource && unsentResumeMessage === undefined,
         nativeLeadHistory: nativeLeadHistory(),
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||
