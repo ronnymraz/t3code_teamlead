@@ -905,7 +905,7 @@ const LEAD_ANSWER_START_BOUND = Duration.minutes(2);
  * is told after the commit. A dismissal stages nothing and only ends the waiting answer.
  */
 interface AnswerStage {
-  readonly answer?: Omit<TeamleadAnswers.Answer, "state" | "released" | "claim">;
+  readonly answer?: Omit<TeamleadAnswers.Answer, "state" | "claim">;
   readonly replaced?: TeamleadAnswers.Answer;
 }
 
@@ -4475,8 +4475,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     options?: { readonly restartWorkOnly?: boolean },
   ) {
-    // Before the queue moves, so the turn that carries a held answer finds it deliverable.
-    yield* deliverHeldAnswers(threadId);
     yield* threadDispatch
       .withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true, ...options }))
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
@@ -19188,16 +19186,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 text: guestSend.text,
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
-        cancelUnsettledEffects = yield* dispatchMessage(
-          dispatched,
-          events,
-          effects,
-          // A held lead answer sent again by message continues the worker's task.
-          leadAnswerRequestId(command.threadId, {
-            id: command.messageId,
-            createdBy: command.createdBy,
-          }) !== undefined,
-        );
+        cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         // A person's message to a stopped lead lifts its Stop.
         if (
@@ -20235,8 +20224,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   /**
    * Hands a lead's staged live answer to the worker's provider. Its gate claims the answer under
-   * the delivery fence, so one attempt at a time sends it; an answer a hold keeps, or that another
-   * attempt took, belongs to that state. Only the attempt that claimed it records the outcome.
+   * the delivery fence, so one attempt at a time sends it; an answer a hold or Stop dropped, or that
+   * another attempt took, is not its to send. Only the attempt that claimed it records the outcome.
    */
   const deliverLeadAnswer = Effect.fn("Orchestrator.deliverLeadAnswer")(function* (
     answer: TeamleadAnswers.Answer,
@@ -20289,9 +20278,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           stopped: false,
           changed: true,
         });
-        if (
-          !(yield* projectionStore.leadMayAnswer({ ...key, leadId, released: answer.released }))
-        ) {
+        if (!(yield* projectionStore.leadMayAnswer({ ...key, leadId }))) {
           yield* dropAnswer(
             key,
             { states: ["staged"], commandId: answer.commandId },
@@ -20419,8 +20406,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /**
    * A lead's answer is staged by its command and resolves the question only once a provider
    * accepts it: a live answer through this call's own delivery, an answer by message through the
-   * idle worker's next turn, which this call waits for. A hold that comes first keeps the answer
-   * until Release or Resume, and the call returns that it is held instead of waiting.
+   * idle worker's next turn, which this call waits for. A hold that comes first drops the answer,
+   * and the call returns that it was not sent; the question stays open.
    */
   const answerAsLead = Effect.fn("Orchestrator.answerAsLead")(function* (
     command: Extract<DispatchCommand, { readonly type: "runtime-request.respond" }>,
@@ -20436,8 +20423,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (waiter === undefined)
       return yield* refused("Another answer to this question is on its way to the worker.");
     const key = { threadId: command.threadId, requestId: command.requestId };
-    // Withdraws only this call's own answer, and only while no hold keeps it and no delivery took
-    // it; another call's answer, or a refused call's, is never touched.
+    // Withdraws only this call's own answer, and only while no delivery took it; another call's
+    // answer, or a refused call's, is never touched.
     const withdraw = projectionStore.dropAnswer(key, {
       states: ["staged"],
       commandId: command.commandId,
@@ -20485,103 +20472,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
   });
-
-  /**
-   * Hands on a lead's answer through the capability its question has now: a live answer to the
-   * provider, an answer by message as the idle worker's next turn. An answer nothing can carry
-   * any more is dropped, and its lead told.
-   */
-  const deliverAnswer = Effect.fn("Orchestrator.deliverAnswer")(function* (
-    answer: TeamleadAnswers.Answer,
-  ) {
-    const key = { threadId: answer.threadId, requestId: answer.requestId };
-    const end = (reason: string) =>
-      dropAnswer(key, { states: ["staged"], commandId: answer.commandId }, reason);
-    const context = yield* projectionStore.getRuntimeResponseContext(key.threadId, key.requestId);
-    const capability = context.request?.responseCapability;
-    if (
-      context.request?.status !== "pending" ||
-      capability === undefined ||
-      answer.leadId === undefined ||
-      !(yield* projectionStore.leadMayAnswer({
-        ...key,
-        leadId: answer.leadId,
-        released: answer.released,
-      }))
-    )
-      return yield* end(
-        "The question was answered or closed before your answer reached the worker.",
-      );
-    if (capability.type === "live") return yield* deliverLeadAnswer(answer);
-    if (capability.type !== "message")
-      return yield* end("The question can no longer take an answer, so your answer was not sent.");
-    const messageId = MessageId.make(`async-answer:${key.requestId}`);
-    const { runs, messages } = yield* projectionStore.getThreadRecords(
-      key.threadId,
-      ["runs", "messages"],
-      { runForMessageId: messageId, messageIds: [messageId] },
-    );
-    const carrier = messages.find((message) => message.id === messageId)?.runId;
-    // The queued turn that carries it starts when the queue moves.
-    if (runs.some((run) => run.id === carrier && (run.status === "queued" || isActiveRun(run))))
-      return;
-    const replies = answerReplies(context.item, answer.response.answers ?? {});
-    if (replies.length === 0)
-      return yield* end("The question can no longer take an answer, so your answer was not sent.");
-    yield* dispatchWithReceipt({
-      type: "message.dispatch",
-      commandId: CommandId.make(`server:held-answer:${answer.commandId}`),
-      threadId: key.threadId,
-      messageId,
-      text: replies.join("\n\n"),
-      attachments: [],
-      createdBy: "agent",
-      creationSource: "mcp",
-      dispatchMode: { type: "queue_after_active" },
-    });
-  });
-
-  /**
-   * Release and Resume hand on each lead answer they held, once its worker is no longer held: a
-   * worker's Release its own, the lead's queue every worker's, including one a retry replaced. The
-   * sweep takes only held answers: one a delivery claimed stays with that delivery.
-   */
-  const deliverHeldAnswers = Effect.fn("Orchestrator.deliverHeldAnswers")(
-    function* (threadId: ThreadId) {
-      const shell = yield* projectionStore.getThreadShell(threadId);
-      const target = shell === null ? undefined : teamleadControlTarget(shell);
-      if (target === undefined) return;
-      const held = (yield* projectionStore.getAnswers(
-        target.workerId === undefined ? { leadId: threadId } : { threadId },
-      )).filter(
-        (answer) =>
-          answer.author === "lead" && answer.state === "held" && answer.leadId !== undefined,
-      );
-      for (const answer of held) {
-        const worker =
-          answer.threadId === threadId
-            ? shell
-            : yield* projectionStore.getThreadShell(answer.threadId);
-        const control = yield* projectionStore.getTeamleadControl(
-          answer.leadId!,
-          worker === null ? undefined : teamleadControlTarget(worker)?.workerId,
-        );
-        if (control.halted || control.heldWorker) continue;
-        const staged = yield* projectionStore.unholdAnswer(answer);
-        if (staged === undefined) continue;
-        yield* deliverAnswer(staged).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to deliver a held lead answer", {
-              threadId: answer.threadId,
-              requestId: answer.requestId,
-              cause,
-            }),
-          ),
-        );
-      }
-    },
-    Effect.catchCause((cause) => Effect.logWarning("Failed to read held lead answers", cause)),
-  );
 
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
     Effect.fn("Orchestrator.interruptRunFollowingRestart")(function* (command) {
@@ -20725,7 +20615,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (carried)
           yield* dropAnswer(
             key,
-            { states: ["staged", "held"], commandId: answer.commandId },
+            { states: ["staged"], commandId: answer.commandId },
             run.status === "cancelled"
               ? "The worker's queued turn with your answer was cancelled, so your answer was not sent."
               : // Only Stop interrupts a live turn outside recovery.
@@ -20925,7 +20815,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: CommandId.make(`server:lead-answer-dropped:${dropped.commandId}`),
         threadId: dropped.leadId,
         messageId: MessageId.make(`message:lead-answer-dropped:${dropped.commandId}`),
-        text: `Your held answer to question ${dropped.requestId} of worker thread ${dropped.threadId} was not sent. ${dropped.reason}`,
+        text: `Your answer to question ${dropped.requestId} of worker thread ${dropped.threadId} was not sent. ${dropped.reason}`,
         notification: {
           source: {
             kind: "delegated_task",
@@ -20934,7 +20824,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           // Not "updated": that is a question wake, which drops once the question closes.
           outcome: "cancelled",
-          summary: "A held answer was not sent",
+          summary: "An answer was not sent",
         },
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
@@ -20943,7 +20833,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     },
     Effect.catchCause((cause) =>
-      Effect.logWarning("Failed to tell a lead its held answer was not sent", cause),
+      Effect.logWarning("Failed to tell a lead its answer was not sent", cause),
     ),
   );
   yield* Stream.fromQueue(threadDispatch.droppedLeadAnswers).pipe(
@@ -21084,14 +20974,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   /**
-   * A restart ended every delivery in flight, so no claim outlives it. A held lead answer keeps
-   * waiting for Release or Resume. Any other answer follows the turn that carries it: while
-   * recovery kept that turn queued or sends it again, the answer waits staged for it; otherwise it
-   * is accepted if that turn shows its provider took it, and dropped (its lead told) if not.
+   * A restart ended every delivery in flight, so no claim outlives it. An answer follows the turn
+   * that carries it: while recovery kept that turn queued or sends it again, the answer waits
+   * staged for it; otherwise it is accepted if that turn shows its provider took it, and dropped
+   * (its lead told) if not.
    */
   const recoverAnswers = Effect.gen(function* () {
     for (const answer of yield* projectionStore.getAnswers("all")) {
-      if (answer.state === "held") continue;
       const key = { threadId: answer.threadId, requestId: answer.requestId };
       const messageId = MessageId.make(`async-answer:${answer.requestId}`);
       const { runs, messages } = yield* projectionStore.getThreadRecords(

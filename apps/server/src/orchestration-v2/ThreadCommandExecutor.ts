@@ -18,10 +18,9 @@ export class TeamleadDeliveryStopped extends Schema.TaggedError<TeamleadDelivery
   }
 }
 
-/** What became of an answer: it reached the provider, waits out a hold, or was not sent. */
+/** What became of an answer: it reached the provider, or was not sent. */
 export type AnswerOutcome =
   | { readonly _tag: "delivered" }
-  | { readonly _tag: "held"; readonly reason: string }
   | { readonly _tag: "refused"; readonly reason: string };
 
 /** A lead's answer dropped with no call of the lead waiting on it, so the lead hears by a notice. */

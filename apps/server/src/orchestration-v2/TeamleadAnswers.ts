@@ -26,10 +26,10 @@ export const AnswerResponse = Schema.Struct({
 export type AnswerResponse = typeof AnswerResponse.Type;
 
 /**
- * staged: waiting for a delivery. held: a hold keeps a lead's answer until Release or Resume.
- * claimed: the delivery attempt `claim` is handing it to the provider, and only it moves it on.
+ * staged: waiting for a delivery. claimed: the delivery attempt `claim` is handing it to the
+ * provider, and only it moves it on.
  */
-export type AnswerState = "staged" | "held" | "claimed";
+export type AnswerState = "staged" | "claimed";
 
 /**
  * An answer to a question on a TeamLead thread, from the command that sends it until a provider
@@ -48,8 +48,6 @@ export interface Answer {
   /** The Stop counters of the worker and the lead a lead's answer was decided under. */
   readonly stops: { readonly worker: number; readonly lead: number };
   readonly state: AnswerState;
-  /** A person lifted the hold that kept this lead's answer, by Release or Resume. */
-  readonly released: boolean;
   readonly claim: string | undefined;
 }
 
@@ -68,7 +66,6 @@ interface AnswerRow {
   readonly worker_stop_epoch: number;
   readonly lead_stop_epoch: number;
   readonly state: AnswerState;
-  readonly released: number;
   readonly claim: string | null;
 }
 
@@ -87,7 +84,6 @@ const fromRows = (rows: ReadonlyArray<AnswerRow>) =>
       response,
       stops: { worker: row.worker_stop_epoch, lead: row.lead_stop_epoch },
       state: row.state,
-      released: row.released === 1,
       claim: row.claim ?? undefined,
     })),
   );
@@ -102,14 +98,14 @@ const first = (rows: ReadonlyArray<AnswerRow>) =>
 export const stageAnswer = Effect.fn("TeamleadAnswers.stageAnswer")(function* (
   sql: SqlClient.SqlClient,
   input: {
-    readonly answer?: Omit<Answer, "state" | "released" | "claim">;
+    readonly answer?: Omit<Answer, "state" | "claim">;
     readonly replaces?: CommandId;
   },
 ) {
   const { answer, replaces } = input;
   if (replaces !== undefined)
     yield* sql`DELETE FROM teamlead_answers WHERE command_id = ${replaces}
-      AND state IN ('staged', 'held')`;
+      AND state = 'staged'`;
   if (answer === undefined) return;
   yield* sql`INSERT INTO teamlead_answers (thread_id, request_id, author, lead_id, command_id,
       response_json, worker_stop_epoch, lead_stop_epoch)
@@ -135,19 +131,16 @@ export const readAnswers = (sql: SqlClient.SqlClient, where: AnswerFilter) =>
           : sql`thread_id = ${where.threadId} AND request_id = ${where.requestId}`
   }`.pipe(Effect.flatMap(fromRows));
 
-/** In a Halt or Take control commit: the lead's staged answers to the held threads wait. */
-export const holdAnswers = (sql: SqlClient.SqlClient, threadIds: ReadonlyArray<ThreadId>) =>
+/**
+ * In a Halt or Take control commit: the lead's answers to the held threads that no delivery has
+ * taken yet are dropped, and their questions stay open. One already in its adapter call finishes.
+ */
+export const dropHeldAnswers = (sql: SqlClient.SqlClient, threadIds: ReadonlyArray<ThreadId>) =>
   threadIds.length === 0
     ? Effect.succeed([])
-    : sql<AnswerRow>`UPDATE teamlead_answers SET state = 'held'
+    : sql<AnswerRow>`DELETE FROM teamlead_answers
         WHERE author = 'lead' AND state = 'staged' AND thread_id IN ${sql.in(threadIds)}
         RETURNING *`.pipe(Effect.flatMap(fromRows));
-
-/** A held answer whose hold a person lifted can be delivered again. */
-export const unholdAnswer = (sql: SqlClient.SqlClient, key: AnswerKey) =>
-  sql<AnswerRow>`UPDATE teamlead_answers SET state = 'staged', released = 1
-    WHERE thread_id = ${key.threadId} AND request_id = ${key.requestId} AND state = 'held'
-    RETURNING *`.pipe(Effect.flatMap(first));
 
 /** One delivery attempt takes a staged answer; any other attempt finds it gone. */
 export const claimAnswer = (sql: SqlClient.SqlClient, key: AnswerKey, claim: string) =>
@@ -188,7 +181,7 @@ export const dropStoppedAnswers = (sql: SqlClient.SqlClient, threadIds: Readonly
   threadIds.length === 0
     ? Effect.succeed([])
     : sql<AnswerRow>`DELETE FROM teamlead_answers
-        WHERE author = 'lead' AND state IN ('staged', 'held')
+        WHERE author = 'lead' AND state = 'staged'
           AND (thread_id IN ${sql.in(threadIds)} OR lead_id IN ${sql.in(threadIds)})
         RETURNING *`.pipe(Effect.flatMap(fromRows));
 

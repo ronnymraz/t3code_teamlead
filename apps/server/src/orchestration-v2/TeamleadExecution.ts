@@ -40,7 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Schema from "effect/Schema";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { holdAnswers } from "./TeamleadAnswers.ts";
+import { dropHeldAnswers } from "./TeamleadAnswers.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import {
   active,
@@ -157,13 +157,12 @@ export const isTeamleadRestartWork = (thread: TeamleadThread, run: Orchestration
 /**
  * Work that ran after a cut turn supersedes its continuation. A put-back send is superseded only
  * by work requested once it was put back: a person's message queued before it runs first without
- * replacing it. An answer to a question is never superseded: it waits out a hold and goes on.
+ * replacing it.
  */
 export function restartWorkSuperseded(
   runs: ReadonlyArray<OrchestrationV2Run>,
   work: OrchestrationV2Run,
 ): boolean {
-  if (answerRequestId({ id: work.userMessageId }) !== undefined) return false;
   if (work.restartContinuationOfRunId !== undefined) {
     const source = runs.find((run) => run.id === work.restartContinuationOfRunId);
     return source === undefined || supersedesRestartSource(runs, source);
@@ -329,21 +328,10 @@ export const leadAnswerRefusal = (
           : "A retry replaced this worker, so its question no longer takes the lead's answer.";
 
 /** Why a lead's answer is refused while another answer to the same question is in flight. */
-export const answerInFlightRefusal = (answer: {
-  readonly author: "lead" | "person";
-  readonly state: "staged" | "held" | "claimed";
-}) =>
+export const answerInFlightRefusal = (answer: { readonly author: "lead" | "person" }) =>
   answer.author === "person"
     ? "A person answered this question, so your answer was not sent."
-    : answer.state === "held"
-      ? "Your earlier answer to this question is held, so this answer was not sent. Do not answer again."
-      : "Another answer to this question is on its way to the worker.";
-
-/** What the lead's call says when a hold keeps its answer from the worker until it is lifted. */
-export const leadAnswerHeld = (control: { readonly halted: boolean }) =>
-  control.halted
-    ? "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again."
-    : "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.";
+    : "Another answer to this question is on its way to the worker.";
 
 /** Why Send now or Steer refuses held work. */
 export const heldRefusal = (control: {
@@ -1174,12 +1162,12 @@ const make = Effect.gen(function* () {
             return yield* denied("The lead was stopped. Message the lead first.");
           const accepted = yield* store.commitCommand(input, actor);
           yield* raiseEpochs(sql, heldThreads, "hold");
-          // The lead's answers not yet handed to a held worker wait for Release or Resume.
-          const heldAnswers = yield* holdAnswers(sql, heldThreads);
+          // The lead's answers not yet handed to a held worker are dropped; the questions stay open.
+          const droppedAnswers = yield* dropHeldAnswers(sql, heldThreads);
           // Resume also lifts a Stop of the lead, as a person's message to it does.
           if (action._tag === "resume") yield* liftStop(sql, scope.leadThreadId);
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
-          return { accepted, heldAnswers };
+          return { accepted, droppedAnswers };
         }),
       );
       // The orchestrator takes the parent before the child. Control changes use the
@@ -1199,15 +1187,26 @@ const make = Effect.gen(function* () {
         action._tag === "attachReviewer" ||
         action._tag === "retry" ||
         action._tag === "propose";
-      const { accepted: receipt, heldAnswers } = yield* changesAssignment
+      const { accepted: receipt, droppedAnswers } = yield* changesAssignment
         ? lock.withLock(scope.leadThreadId, commit)
         : commit;
-      // A lead's call still waiting on an answer the hold keeps returns now, saying so.
-      for (const answer of heldAnswers)
-        yield* dispatch.settleAnswer(answer.commandId, {
-          _tag: "held",
-          reason: leadAnswerHeld({ halted: action._tag === "halt" }),
-        });
+      // The lead hears once: its call still waiting on the answer returns, or else a notice.
+      const reason = leadAnswerRefusal(
+        { halted: action._tag === "halt", heldWorker: action._tag === "takeControl" },
+        "hold",
+      );
+      for (const answer of droppedAnswers)
+        if (
+          !(yield* dispatch.settleAnswer(answer.commandId, { _tag: "refused", reason })) &&
+          answer.leadId !== undefined
+        )
+          yield* dispatch.tellLeadLater({
+            threadId: answer.threadId,
+            requestId: answer.requestId,
+            leadId: answer.leadId,
+            commandId: answer.commandId,
+            reason,
+          });
       if (action._tag === "takeControl") {
         const attempt = session?.tasks.find(
           (t) => t.taskId === action.attempt.taskId,

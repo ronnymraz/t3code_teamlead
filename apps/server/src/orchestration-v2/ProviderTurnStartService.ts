@@ -1372,7 +1372,7 @@ export const layer: Layer.Layer<
                   input.choice === undefined
                     ? undefined
                     : Option.getOrUndefined(DateTime.make(input.choice.chosenAt));
-                const decided = teamleadDelivery({
+                const verdict = teamleadDelivery({
                   control,
                   thread: projection.thread,
                   runs,
@@ -1384,9 +1384,6 @@ export const layer: Layer.Layer<
                     ? {}
                     : { order: { aheadOfQueue: input.choice.aheadOfQueue, chosenAt } }),
                 });
-                // Newer work never supersedes an answer: it waits out a hold and goes on.
-                const verdict =
-                  answerKey !== undefined && decided === "retire" ? undefined : decided;
                 if (answerKey !== undefined && (verdict !== undefined || final)) {
                   const [staged] = yield* projectionStore.getAnswers(answerKey);
                   // Dropped or withdrawn, and whoever did it told its sender; or another attempt
@@ -1396,80 +1393,52 @@ export const layer: Layer.Layer<
                     return undefined;
                   }
                   const lead = staged.author === "lead";
-                  if (lead && verdict === "hold" && (control.leadStopped || control.retired)) {
-                    yield* endAnswer(leadAnswerRefusal(control, verdict), {
-                      states: ["staged", "held"],
-                    });
+                  // A hold or Stop drops a lead's answer; its question stays open.
+                  if (lead && verdict === "hold") {
+                    yield* endAnswer(leadAnswerRefusal(control, verdict), { states: ["staged"] });
                     yield* retire("starting");
                     return undefined;
                   }
-                  // A hold keeps the answer: back to the queue as held-back work, which nothing
-                  // supersedes, until Release or Resume.
-                  if (verdict === "hold") {
-                    yield* writeRun("starting", {
-                      run: { ...run, status: "queued", queuePosition: 1, heldBackAt: now },
-                    });
-                    return undefined;
-                  }
-                  // A person's message queued first goes first; the answer waits behind it.
-                  if (verdict === "wait") {
-                    yield* writeRun(
-                      "starting",
-                      { run: { ...run, status: "queued", queuePosition: 1 } },
-                      CommandId.make(
-                        `${personFirstPutBack}${run.id}:${DateTime.toEpochMillis(now)}`,
-                      ),
-                    );
-                    return undefined;
-                  }
-                  // The hold that kept it ended, so this start takes it on.
-                  const current =
-                    staged.state === "held"
-                      ? yield* projectionStore.unholdAnswer(answerKey)
-                      : staged;
-                  if (current === undefined) {
-                    yield* retire("starting");
-                    return undefined;
-                  }
-                  if (
-                    lead &&
-                    target.workerId !== undefined &&
-                    !(yield* projectionStore.leadMayAnswer({
-                      threadId,
-                      requestId: answerKey.requestId,
-                      leadId: target.leadId,
-                      released: current.released,
-                    }))
-                  ) {
-                    yield* endAnswer(
-                      "The question was answered or closed before your answer reached the worker.",
-                      { states: ["staged"] },
-                    );
-                    yield* retire("starting");
-                    return undefined;
-                  }
-                  answer = current;
-                  // Stop can end the start after its provider reported the turn, which delivered
-                  // it; any other end of an attempt that claimed it leaves the question open.
-                  yield* Effect.addFinalizer(() =>
-                    Effect.gen(function* () {
-                      if (!claimed) return;
-                      claimed = false;
-                      const { providerTurns } = yield* projectionStore.getThreadRecords(
+                  if (verdict === undefined) {
+                    if (
+                      lead &&
+                      target.workerId !== undefined &&
+                      !(yield* projectionStore.leadMayAnswer({
                         threadId,
-                        ["providerTurns"],
-                        { providerTurnAttemptId: attempt.id },
+                        requestId: answerKey.requestId,
+                        leadId: target.leadId,
+                      }))
+                    ) {
+                      yield* endAnswer(
+                        "The question was answered or closed before your answer reached the worker.",
+                        { states: ["staged"] },
                       );
-                      yield* providerTurns.some(isDeliveredProviderTurn)
-                        ? acceptAnswer
-                        : endAnswer(
-                            "The worker's turn did not start, so your answer did not reach it. The question stays open.",
-                            { states: ["claimed"], claim: attempt.id },
-                          );
-                    }).pipe(Effect.ignoreCause({ log: true })),
-                  );
+                      yield* retire("starting");
+                      return undefined;
+                    }
+                    answer = staged;
+                    // Stop can end the start after its provider reported the turn, which delivered
+                    // it; any other end of an attempt that claimed it leaves the question open.
+                    yield* Effect.addFinalizer(() =>
+                      Effect.gen(function* () {
+                        if (!claimed) return;
+                        claimed = false;
+                        const { providerTurns } = yield* projectionStore.getThreadRecords(
+                          threadId,
+                          ["providerTurns"],
+                          { providerTurnAttemptId: attempt.id },
+                        );
+                        yield* providerTurns.some(isDeliveredProviderTurn)
+                          ? acceptAnswer
+                          : endAnswer(
+                              "The worker's turn did not start, so your answer did not reach it. The question stays open.",
+                              { states: ["claimed"], claim: attempt.id },
+                            );
+                      }).pipe(Effect.ignoreCause({ log: true })),
+                    );
+                  }
                 }
-                if (verdict === undefined || answer !== undefined) {
+                if (verdict === undefined) {
                   if (epochs !== undefined && fenceThreads !== undefined) {
                     if (asked !== undefined && askedEpochs !== undefined)
                       notice = { ...asked, hold: askedEpochs.hold };
@@ -3517,9 +3486,9 @@ export const layer: Layer.Layer<
         return;
       }
       // Nothing reached the provider. After a hold the work goes back to the queue to be decided
-      // again, an answer with it (the hold's commit holds a lead's answer); after a Stop it waits
-      // there as Stop leaves a queue. A start whose answer another state took is retired: whoever
-      // took it (a Stop, a person's answer, another attempt) settles it.
+      // again, a person's answer with it; after a Stop it waits there as Stop leaves a queue. A
+      // start whose answer another state took is retired: whoever took it (a hold or Stop of a
+      // lead's answer, a person's answer, another attempt) settles it.
       const refuseHandoff = Effect.fn("ProviderTurnStartService.refuseHandoff")(function* (
         why: { readonly stopped: boolean } | "answer changed",
       ) {
@@ -3530,7 +3499,10 @@ export const layer: Layer.Layer<
         const current = records.runs.find((candidate) => candidate.id === runId);
         if (current === undefined || target === undefined) return;
         const stopped = why !== "answer changed" && why.stopped;
-        if (answer !== undefined && (why === "answer changed" || stopped)) {
+        if (
+          answer !== undefined &&
+          (why === "answer changed" || stopped || answer.author === "lead")
+        ) {
           yield* retire("running", {
             run: current,
             attempt: runningAttempt,
@@ -3583,11 +3555,7 @@ export const layer: Layer.Layer<
               if (
                 answer.author === "lead" &&
                 target.workerId !== undefined &&
-                !(yield* projectionStore.leadMayAnswer({
-                  ...answerKey,
-                  leadId: target.leadId,
-                  released: answer.released,
-                }))
+                !(yield* projectionStore.leadMayAnswer({ ...answerKey, leadId: target.leadId }))
               ) {
                 yield* endAnswer(
                   "The question was answered or closed before your answer reached the worker.",

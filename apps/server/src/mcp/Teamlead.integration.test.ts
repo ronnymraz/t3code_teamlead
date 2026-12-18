@@ -288,7 +288,6 @@ type RestartStep =
   /** Every lead answer call so far has returned. */
   | "await lead answers"
   /** The user cancels the worker's queued turn that carries the lead's answer. */
-  | "cancel answer turn"
   /** The lead promotes the worker's queued answer turn to steer its running turn, over MCP. */
   | "lead promote answer"
   /** The user promotes the worker's queued answer turn to steer its running turn. */
@@ -1617,8 +1616,8 @@ const restartRows = [
     question: "open",
     answers: ["The worker was stopped, so your answer was not sent."],
   },
-  // t71 S1 (user decision): a hold that lands before the answer's turn starts keeps the answer
-  // queued until Release, and the lead's call says it is held; the task keeps its own run.
+  // t71 S1 (user decision e-12): a hold that lands before the answer's turn starts drops the
+  // answer and cancels its turn; the lead's call says so and the question stays open.
   {
     name: "message answer hold",
     steps: [
@@ -1631,13 +1630,13 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 completed"],
-    worker: ["assignment 1 completed", "answer 2 queued"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
     starts: [0, 0],
-    task: "starting",
+    task: "completed",
     provider: ["worker: assignment"],
     question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
   // t57 B1: a replacement native session's history holds only what a provider accepted.
@@ -1898,14 +1897,14 @@ const restartRows = [
       "finish turns",
       "deliver",
     ],
-    lead: ["lead 1 completed", "dropped 2 queued"],
+    lead: ["lead 1 completed"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
     notSent: ["Use the second approach"],
   },
@@ -2094,8 +2093,8 @@ const restartRows = [
     task: "running",
     provider: ["worker: assignment"],
   },
-  // t71 B1 and the user's decision on held answers: Take control at the handoff of the turn that
-  // carries a lead's answer keeps the answer queued until Release, and the lead's call says so.
+  // t71 B1 and user decision e-12: Take control at the handoff of the turn that carries a lead's
+  // answer drops the answer and cancels its turn, and the lead's call says so.
   {
     name: "take control at message answer handoff",
     steps: [
@@ -2112,18 +2111,18 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 running"],
-    worker: ["assignment 1 completed", "answer 2 queued"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
     starts: [0, 0],
-    task: "starting",
+    task: "completed",
     provider: ["worker: assignment"],
     question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
-  // A held answer is delivered once after Release.
+  // Release sends nothing the hold dropped: the question waits for a new answer.
   {
-    name: "held message answer delivered after release",
+    name: "dropped message answer then release",
     steps: [
       "lead turn",
       "deliver",
@@ -2140,19 +2139,18 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 running"],
-    worker: ["assignment 1 completed", "answer 2 running"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
     starts: [0, 0],
-    task: "running",
-    provider: ["worker: assignment", "worker: answer"],
-    question: "answered",
+    task: "completed",
+    provider: ["worker: assignment"],
+    question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
-  // A person who answers during the hold wins: the lead's answer is dropped, the lead is told,
-  // and Release delivers only the person's answer.
+  // A person who answers during the hold sends the only answer.
   {
-    name: "held message answer then person answers",
+    name: "dropped message answer then person answers",
     steps: [
       "lead turn",
       "deliver",
@@ -2169,20 +2167,20 @@ const restartRows = [
       "release",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
     notSent: ["Use the second approach"],
   },
-  // Other work a person runs on the worker during the hold does not replace the held answer.
+  // Work a person runs on the worker during the hold, and Release after it, send no dropped answer.
   {
-    name: "held message answer after a person's turn",
+    name: "dropped message answer after a person's turn",
     steps: [
       "lead turn",
       "deliver",
@@ -2202,48 +2200,18 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 running"],
-    worker: ["assignment 1 completed", "fresh 3 completed", "answer 4 running"],
+    worker: ["assignment 1 completed", "answer 2 cancelled", "fresh 3 completed"],
     starts: [0, 0],
-    task: "running",
-    provider: ["worker: assignment", "worker: fresh", "worker: answer"],
-    question: "answered",
-    answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
-    ],
-  },
-  // A person who cancels the queued turn that carries the held answer drops it, and the lead hears.
-  {
-    name: "held message answer turn cancelled",
-    steps: [
-      "lead turn",
-      "deliver",
-      "worker message question",
-      "complete worker",
-      "hold start feedback read",
-      "lead answer waiting",
-      "deliver in background",
-      "await start feedback read",
-      "take control",
-      "release start feedback read",
-      "deliver",
-      "cancel answer turn",
-      "deliver",
-      "release",
-      "deliver",
-    ],
-    lead: ["lead 1 running", "dropped 2 queued"],
-    worker: ["assignment 1 completed", "answer 2 cancelled"],
-    starts: [0, 0],
-    task: "cancelled",
-    provider: ["worker: assignment"],
+    task: "completed",
+    provider: ["worker: assignment", "worker: fresh"],
     question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
   // The same for a live answer: the hold lands after the lead's call staged it.
   {
-    name: "held live answer delivered after release",
+    name: "dropped live answer then release",
     steps: [
       "lead turn",
       "deliver",
@@ -2262,14 +2230,14 @@ const restartRows = [
     worker: ["assignment 1 running"],
     starts: [0, 0],
     task: "running",
-    provider: ["worker: assignment", "worker: answer"],
-    question: "answered",
+    provider: ["worker: assignment"],
+    question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
   {
-    name: "held live answer then person answers",
+    name: "dropped live answer then person answers",
     steps: [
       "lead turn",
       "deliver",
@@ -2285,20 +2253,20 @@ const restartRows = [
       "release",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
     notSent: ["Use the second approach"],
   },
   // t71 B3: a turn start that a lost native session refused before its prompt does not resolve
-  // the lead's answer. Take control while the replacement session opens holds the answer, the
-  // question stays open, and the person's own answer wins.
+  // the lead's answer. Take control while the replacement session opens drops the answer, the
+  // question stays open, and the person's own answer goes out.
   {
     name: "take control during answer replacement",
     steps: [
@@ -2317,14 +2285,14 @@ const restartRows = [
       "person answer",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
     notSent: ["Use the second approach"],
   },
@@ -2346,14 +2314,14 @@ const restartRows = [
       "person answer",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again.",
+      "The team is halted, so the question stays open for the person in control. Answer again after Resume.",
     ],
     notSent: ["Use the second approach"],
   },
@@ -2417,10 +2385,10 @@ const restartRows = [
     question: "answered",
     answers: ["delivered"],
   },
-  // t78 B1: a held answer turn cannot become a steer, by the lead over MCP or by a person. It waits
-  // for an idle worker; the person who reserved the question answers it, and only that arrives.
+  // t78 B1 under e-12: the hold dropped the answer and cancelled its turn, so promoting that turn
+  // to steer is refused, by the lead over MCP or by a person. Only the person's answer arrives.
   {
-    name: "promote held answer by lead",
+    name: "promote dropped answer by lead",
     steps: [
       "lead turn",
       "deliver",
@@ -2438,22 +2406,20 @@ const restartRows = [
       "person answer",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "fresh 3 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: fresh", "worker: steer answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
-    promotions: [
-      "The lead's answer to a question starts the worker's next turn once the worker is idle, so it cannot steer a running turn.",
-    ],
+    promotions: ["Queued run <answer run> is not queued."],
     notSent: ["Use the second approach"],
   },
   {
-    name: "promote held answer by person",
+    name: "promote dropped answer by person",
     steps: [
       "lead turn",
       "deliver",
@@ -2470,18 +2436,16 @@ const restartRows = [
       "person answer",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "fresh 3 running"],
     starts: [0, 0],
-    task: "cancelled",
+    task: "running",
     provider: ["worker: assignment", "worker: fresh", "worker: steer answer"],
     question: "answered",
     answers: [
-      "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again.",
+      "The team is halted, so the question stays open for the person in control. Answer again after Resume.",
     ],
-    promotions: [
-      "The lead's answer to a question starts the worker's next turn once the worker is idle, so it cannot steer a running turn.",
-    ],
+    promotions: ["Queued run <answer run> is not queued."],
     notSent: ["Use the second approach"],
   },
   // t78 B2: a notice about a worker's question that was decided before Take control of that
@@ -2628,10 +2592,10 @@ const restartRows = [
     question: "answered",
     answers: ["delivered"],
   },
-  // t78 B4: a second lead answer refused while the first is held leaves the first alone, and
-  // Release delivers the first once.
+  // t78 B4 under e-12: the hold dropped the first answer, a second one is refused while the hold
+  // lasts, and Release sends neither.
   {
-    name: "second lead answer while message answer held",
+    name: "second lead answer after message answer dropped",
     steps: [
       "lead turn",
       "deliver",
@@ -2645,18 +2609,18 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 running"],
-    worker: ["assignment 1 completed", "answer 2 running"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
     starts: [0, 0],
-    task: "running",
-    provider: ["worker: assignment", "worker: answer"],
-    question: "answered",
+    task: "completed",
+    provider: ["worker: assignment"],
+    question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
-      "Your earlier answer to this question is held, so this answer was not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
   {
-    name: "second lead answer while live answer held",
+    name: "second lead answer after live answer dropped",
     steps: [
       "lead turn",
       "deliver",
@@ -2675,17 +2639,17 @@ const restartRows = [
     worker: ["assignment 1 running"],
     starts: [0, 0],
     task: "running",
-    provider: ["worker: assignment", "worker: answer"],
-    question: "answered",
+    provider: ["worker: assignment"],
+    question: "open",
     answers: [
-      "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again.",
-      "Your earlier answer to this question is held, so this answer was not sent. Do not answer again.",
+      "The team is halted, so the question stays open for the person in control. Answer again after Resume.",
+      "The team is halted, so the question stays open for the person in control. Answer again after Resume.",
     ],
   },
-  // t78 B5: a held answer survives a restart in either continuation setting and is delivered
-  // after Release or Resume, through the capability the question has then.
+  // t78 B5 under e-12: the hold dropped the answer, so neither a restart in either continuation
+  // setting nor Release or Resume after it sends anything; the question stays open.
   {
-    name: "held message answer after crash",
+    name: "dropped message answer after crash",
     steps: [
       "lead turn",
       "deliver",
@@ -2699,17 +2663,17 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 cancelled", "continue lead 2 running"],
-    worker: ["assignment 1 completed", "answer 2 running"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
     starts: [0, 0],
-    task: "running",
-    provider: ["worker: assignment", "worker: answer", "lead: continue lead"],
-    question: "answered",
+    task: "completed",
+    provider: ["worker: assignment", "lead: continue lead"],
+    question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
   {
-    name: "held message answer after graceful restart without continuation",
+    name: "dropped message answer after graceful restart without continuation",
     continueAfterRestart: false,
     steps: [
       "lead turn",
@@ -2724,19 +2688,19 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 interrupted"],
-    worker: ["assignment 1 completed", "answer 2 running"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
     starts: [0, 0],
-    task: "running",
-    provider: ["worker: assignment", "worker: answer"],
-    question: "answered",
+    task: "completed",
+    provider: ["worker: assignment"],
+    question: "open",
     answers: [
-      "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again.",
+      "The team is halted, so the question stays open for the person in control. Answer again after Resume.",
     ],
   },
   // A live question whose turn the restart cut is dismissed with the task that settled
-  // interrupted, so the held answer is dropped and the lead told why.
+  // interrupted.
   {
-    name: "held live answer after graceful restart",
+    name: "dropped live answer after graceful restart",
     steps: [
       "lead turn",
       "deliver",
@@ -2751,18 +2715,18 @@ const restartRows = [
       "release",
       "deliver",
     ],
-    lead: ["lead 1 cancelled", "dropped 2 running"],
+    lead: ["lead 1 cancelled", "continue lead 2 running"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
-    provider: ["worker: assignment", "lead: dropped"],
+    provider: ["worker: assignment", "lead: continue lead"],
     question: "answered",
     answers: [
-      "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again.",
+      "The team is halted, so the question stays open for the person in control. Answer again after Resume.",
     ],
   },
   {
-    name: "held live answer after crash without continuation",
+    name: "dropped live answer after crash without continuation",
     continueAfterRestart: false,
     steps: [
       "lead turn",
@@ -2778,20 +2742,20 @@ const restartRows = [
       "release",
       "deliver",
     ],
-    lead: ["lead 1 interrupted", "dropped 2 running"],
+    lead: ["lead 1 interrupted"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
-    provider: ["worker: assignment", "lead: dropped"],
+    provider: ["worker: assignment"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
-  // A question the restart left open (the task waits on the person's queued message) takes the
-  // held live answer as a message after Release, behind the person's message.
+  // A question the restart left open (the task waits on the person's queued message) gets no
+  // dropped answer after Release: only the person's message runs.
   {
-    name: "held live answer by message after crash",
+    name: "dropped live answer by message after crash",
     steps: [
       "lead turn",
       "deliver",
@@ -2813,13 +2777,13 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 cancelled", "continue lead 2 completed"],
-    worker: ["assignment 1 interrupted", "later 2 completed", "answer 3 running"],
+    worker: ["assignment 1 interrupted", "later 2 completed"],
     starts: [0, 0],
-    task: "running",
-    provider: ["worker: assignment", "lead: continue lead", "worker: later", "worker: answer"],
-    question: "answered",
+    task: "completed",
+    provider: ["worker: assignment", "lead: continue lead", "worker: later"],
+    question: "open",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
   },
   // t78 B6: on a TeamLead worker a person's answer resolves the question only once a provider
@@ -2842,14 +2806,14 @@ const restartRows = [
       "person answer again",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
     notSent: ["Use the second approach"],
   },
@@ -2869,14 +2833,14 @@ const restartRows = [
       "person answer again",
       "deliver",
     ],
-    lead: ["lead 1 running", "dropped 2 queued"],
+    lead: ["lead 1 running"],
     worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 failed", "answer 4 running"],
     starts: [0, 0],
     task: "failed",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
     answers: [
-      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
     ],
     notSent: ["Use the second approach"],
   },
@@ -4736,20 +4700,6 @@ it.live.each([
             case "await lead answers":
               for (const call of answerCalls) yield* Fiber.await(call);
               break;
-            case "cancel answer turn": {
-              const queued = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
-                (candidate) =>
-                  candidate.status === "queued" &&
-                  candidate.userMessageId === "async-answer:worker-question",
-              )!;
-              yield* orchestrator.dispatch({
-                type: "queued-run.cancel",
-                commandId: CommandId.make("cancel-answer-turn"),
-                threadId: childThreadId,
-                runId: queued.id,
-              });
-              break;
-            }
             case "stop lead alone":
               yield* orchestrator.dispatch({
                 type: "thread.stop",
@@ -4951,10 +4901,9 @@ it.live.each([
             case "lead promote answer":
             case "person promote answer": {
               const { runs } = yield* orchestrator.getThreadProjection(childThreadId);
+              // The answer's turn, which a hold that dropped the answer has cancelled.
               const queuedRunId = runs.find(
-                (candidate) =>
-                  candidate.status === "queued" &&
-                  candidate.userMessageId === "async-answer:worker-question",
+                (candidate) => candidate.userMessageId === "async-answer:worker-question",
               )!.id;
               const targetRunId = runs.find((candidate) => candidate.status === "running")!.id;
               if (step === "lead promote answer") {
@@ -4964,7 +4913,11 @@ it.live.each([
                   queuedRunId,
                   targetRunId,
                 });
-                promotions.push(promoted.isError === true ? toolRefusal(promoted) : "steered");
+                promotions.push(
+                  promoted.isError === true
+                    ? toolRefusal(promoted).replace(queuedRunId, "<answer run>")
+                    : "steered",
+                );
               } else {
                 const promoted = yield* orchestrator
                   .dispatch({
@@ -4976,7 +4929,9 @@ it.live.each([
                   })
                   .pipe(Effect.result);
                 promotions.push(
-                  Result.isSuccess(promoted) ? "steered" : String(dispatchRefusal(promoted)),
+                  Result.isSuccess(promoted)
+                    ? "steered"
+                    : String(dispatchRefusal(promoted)).replace(queuedRunId, "<answer run>"),
                 );
               }
               break;

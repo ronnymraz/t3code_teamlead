@@ -1167,20 +1167,13 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<ReadonlyArray<TeamleadAnswers.Answer>, ProjectionStoreV2Error>;
   /**
    * The lead may still answer the question: it is pending, lead-answerable and its worker's
-   * attempt is current and live. For an answer a person released from its hold, the release is
-   * the person's go-ahead, so a turn and task a restart cut do not count. Holds are the delivery
-   * fence's to judge.
+   * attempt is current and live. Holds are the delivery fence's to judge.
    */
   readonly leadMayAnswer: (input: {
     readonly threadId: ThreadId;
     readonly requestId: RuntimeRequestId;
     readonly leadId: ThreadId;
-    readonly released?: boolean;
   }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** A held answer whose hold ended is staged again; undefined when it is not held. */
-  readonly unholdAnswer: (
-    key: TeamleadAnswers.AnswerKey,
-  ) => Effect.Effect<TeamleadAnswers.Answer | undefined, ProjectionStoreV2Error>;
   /** One delivery attempt claims a staged answer; undefined when another state has it. */
   readonly claimAnswer: (
     key: TeamleadAnswers.AnswerKey,
@@ -1196,7 +1189,7 @@ export interface ProjectionStoreV2Shape {
     key: TeamleadAnswers.AnswerKey,
     from: Parameters<typeof TeamleadAnswers.dropAnswer>[2],
   ) => Effect.Effect<TeamleadAnswers.Answer | undefined, ProjectionStoreV2Error>;
-  /** Removes the staged and held lead answers a Stop of these threads reaches. */
+  /** Removes the staged lead answers a Stop of these threads reaches. */
   readonly dropStoppedAnswers: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<ReadonlyArray<TeamleadAnswers.Answer>, ProjectionStoreV2Error>;
@@ -8957,9 +8950,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         JOIN orchestration_v2_projection_runs run ON run.thread_id=n.thread_id AND run.run_id=n.run_id
         JOIN json_each(a.attempt_json,'$.questions') q
         WHERE a.lead_id=${input.leadId} AND a.child_thread_id=${input.threadId} AND a.is_current=1
-          AND (${input.released === true ? 1 : 0} = 1 OR (
-            run.status NOT IN ('failed','cancelled','interrupted','rolled_back')
-            AND json_extract(a.attempt_json,'$.status') NOT IN ('failed','cancelled','interrupted')))
+          AND run.status NOT IN ('failed','cancelled','interrupted','rolled_back')
+          AND json_extract(a.attempt_json,'$.status') NOT IN ('failed','cancelled','interrupted')
           AND a.cancel_requested=0 AND a.active=1
           AND r.runtime_request_id=${input.requestId} AND r.kind='user_input' AND r.status='pending'
           AND json_extract(q.value,'$.requestId')=r.runtime_request_id
@@ -8968,9 +8960,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows.length > 0),
         Effect.mapError(controlReadError(input.threadId)),
       );
-
-    const unholdAnswer: ProjectionStoreV2Shape["unholdAnswer"] = (key) =>
-      TeamleadAnswers.unholdAnswer(sql, key).pipe(Effect.mapError(controlReadError(key.threadId)));
 
     const claimAnswer: ProjectionStoreV2Shape["claimAnswer"] = (key, claim) =>
       TeamleadAnswers.claimAnswer(sql, key, claim).pipe(
@@ -13472,7 +13461,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getAcceptedInputs: readOnReader(getAcceptedInputs),
       getAnswers: readOnReader(getAnswers),
       leadMayAnswer: readOnReader(leadMayAnswer),
-      unholdAnswer,
       claimAnswer,
       unclaimAnswer,
       dropAnswer,

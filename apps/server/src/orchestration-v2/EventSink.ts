@@ -240,7 +240,7 @@ export interface EventSinkV2Shape {
      * replaces the lead's answer it names in the same commit.
      */
     readonly stageAnswer?: {
-      readonly answer?: Omit<Answer, "state" | "released" | "claim">;
+      readonly answer?: Omit<Answer, "state" | "claim">;
       readonly replaces?: CommandId;
     };
     /** A person's message to this lead lifts its Stops in the commit that sends it. */
