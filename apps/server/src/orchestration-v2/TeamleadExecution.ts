@@ -70,6 +70,8 @@ const boundary = <A>(
 
 export interface Workers {
   readonly environmentId: EnvironmentId;
+  /** A Stop of the lead holds admission until a person messages the lead. */
+  readonly leadStopped: (scope: TeamleadScope) => Operation<boolean>;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   /** Moves every TeamLead queue its control state allows, as a Release would. */
   readonly resumeQueues: Operation<void>;
@@ -314,6 +316,7 @@ const make = Effect.gen(function* () {
     if (
       !session ||
       session.halted ||
+      (yield* workers.leadStopped(scope)) ||
       session.planVersion !== plan.version ||
       session.startApproval?.planVersion !== plan.version ||
       session.startApproval.confirmedBaseSha !== plan.baseSha
@@ -1058,6 +1061,15 @@ const make = Effect.gen(function* () {
               AND r.status='pending' AND r.kind='user_input'`;
             if (!rows.length) return yield* invalid("Question is no longer pending.");
           }
+          // Admission checked Stop before its slow checks; under the lead's lock it holds now.
+          if (
+            (action._tag === "propose" ||
+              action._tag === "approveAndStart" ||
+              action._tag === "retry" ||
+              action._tag === "attachReviewer") &&
+            (yield* workers.leadStopped(scope))
+          )
+            return yield* denied("The lead was stopped. Message the lead first.");
           const accepted = yield* store.commitCommand(input, actor);
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
           return accepted;

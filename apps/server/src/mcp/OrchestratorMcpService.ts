@@ -2793,6 +2793,47 @@ const make = Effect.gen(function* () {
 
   const workerFailure = (error: OrchestratorMcpFailure) =>
     new TeamleadError({ code: "invalid-transition", message: error.message });
+  /**
+   * A Stop of the lead holds TeamLead admission until a person messages the lead: the lead's
+   * latest turn is a person's message, or one was sent after every Stop. `run` is the lead's
+   * latest executed run. A later wake or agent turn does not lift it.
+   */
+  const leadStopped = Effect.fn("OrchestratorMcpService.leadStopped")(function* (
+    scope: TeamleadScope,
+    run: OrchestrationV2Run,
+  ) {
+    const { turnItems } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
+      turnItemRunIds: [run.id],
+      turnItemTypes: ["run_interrupt_request"],
+    });
+    // Dispatch refuses a reservation under a lead run that a Stop reached.
+    if (turnItems.some((item) => item.status !== "cancelled")) return true;
+    const { turnItems: stops } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
+      turnItemTypes: ["run_interrupt_request"],
+    });
+    const stoppedAt = stops.flatMap((item) =>
+      item.status === "cancelled" ? [] : [item.startedAt ?? item.updatedAt],
+    );
+    if (stoppedAt.length === 0) return false;
+    const latest = yield* loadThreadRecords(scope.leadThreadId, ["messages"], {
+      messageIds: [run.userMessageId],
+    });
+    if (latest.messages.some(TeamleadExecution.sentByPerson)) return false;
+    const { runs } = yield* loadThreadRecords(scope.leadThreadId, ["runs"]);
+    const since = runs.filter(
+      (candidate) =>
+        !cancelledBeforeStart(candidate) &&
+        stoppedAt.every((at) => !DateTime.isLessThan(candidate.requestedAt, at)),
+    );
+    const { messages } =
+      since.length === 0
+        ? { messages: [] }
+        : yield* loadThreadRecords(scope.leadThreadId, ["messages"], {
+            messageIds: since.map((candidate) => candidate.userMessageId),
+          });
+    return !messages.some(TeamleadExecution.sentByPerson);
+  }, Effect.mapError(workerFailure));
+
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
     plan: TeamleadPlan,
@@ -2817,15 +2858,12 @@ const make = Effect.gen(function* () {
         "An available TeamLead thread in default mode is required.",
       );
     }
+    if (yield* leadStopped(scope, run))
+      return yield* TeamleadExecution.denied("The lead was stopped. Message the lead first.");
     const { turnItems } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
       turnItemRunIds: [run.id],
-      turnItemTypes: ["system_notice", "run_interrupt_request"],
+      turnItemTypes: ["system_notice"],
     }).pipe(Effect.mapError(workerFailure));
-    // Dispatch refuses a reservation under a lead run that a Stop reached.
-    if (
-      turnItems.some((item) => item.type === "run_interrupt_request" && item.status !== "cancelled")
-    )
-      return yield* TeamleadExecution.denied("The lead was stopped. Message the lead first.");
     // A queued restart continuation can leave its cancelled source as the latest executed run.
     const recovery = IdAllocator.derive.runSignalTurnItem({
       runId: run.id,
@@ -2833,37 +2871,6 @@ const make = Effect.gen(function* () {
     });
     if (run.status === "cancelled" && !turnItems.some((item) => item.id === recovery))
       return yield* TeamleadExecution.denied("TeamLead thread is unavailable.");
-    // A Stop holds until a person messages the lead: the lead's latest turn is a person's
-    // message, or one was sent after every Stop. A later wake or agent turn does not lift it.
-    const { turnItems: stops } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
-      turnItemTypes: ["run_interrupt_request"],
-    }).pipe(Effect.mapError(workerFailure));
-    const stoppedAt = stops.flatMap((item) =>
-      item.status === "cancelled" ? [] : [item.startedAt ?? item.updatedAt],
-    );
-    if (stoppedAt.length > 0) {
-      const latest = yield* loadThreadRecords(scope.leadThreadId, ["messages"], {
-        messageIds: [run.userMessageId],
-      }).pipe(Effect.mapError(workerFailure));
-      if (!latest.messages.some(TeamleadExecution.sentByPerson)) {
-        const { runs } = yield* loadThreadRecords(scope.leadThreadId, ["runs"]).pipe(
-          Effect.mapError(workerFailure),
-        );
-        const since = runs.filter(
-          (candidate) =>
-            !cancelledBeforeStart(candidate) &&
-            stoppedAt.every((at) => !DateTime.isLessThan(candidate.requestedAt, at)),
-        );
-        const { messages } =
-          since.length === 0
-            ? { messages: [] }
-            : yield* loadThreadRecords(scope.leadThreadId, ["messages"], {
-                messageIds: since.map((candidate) => candidate.userMessageId),
-              }).pipe(Effect.mapError(workerFailure));
-        if (!messages.some(TeamleadExecution.sentByPerson))
-          return yield* TeamleadExecution.denied("The lead was stopped. Message the lead first.");
-      }
-    }
     const project = yield* requireProject(parent.thread.projectId).pipe(
       Effect.mapError(workerFailure),
     );
@@ -3412,6 +3419,16 @@ const make = Effect.gen(function* () {
     workers: {
       validate,
       reconcile,
+      leadStopped: (scope) =>
+        loadThreadRecords(scope.leadThreadId, ["runs"], {
+          runStatuses: [],
+          includeLatestExecutedRun: true,
+        }).pipe(
+          Effect.mapError(workerFailure),
+          Effect.flatMap(({ runs }) =>
+            runs[0] === undefined ? Effect.succeed(false) : leadStopped(scope, runs[0]),
+          ),
+        ),
       resumeQueue: (threadId) =>
         threadManagement
           .resumeTeamleadQueue(threadId)
