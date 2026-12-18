@@ -12,6 +12,8 @@ import {
   fencedPutBack,
   personFirstPutBack,
   reservedWorker,
+  isLeadWake,
+  wakeWaits,
   restartWorkSuperseded,
   sentByPerson,
   supersededRefusal,
@@ -26,6 +28,7 @@ import {
   TeamleadDeliveryFenced,
 } from "./TeamleadDeliveryFence.ts";
 import * as TeamleadAnswers from "./TeamleadAnswers.ts";
+import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -550,6 +553,8 @@ export interface OrchestratorV2Shape {
   /** Whether a Stop of this lead waits for a person's message or Resume to lift it. */
   readonly teamleadLeadStopped: (leadId: ThreadId) => Effect.Effect<boolean, OrchestratorV2Error>;
   readonly resumeTeamleadQueues: Effect.Effect<void, OrchestratorV2Error>;
+  /** Starts a TeamLead lead's next queued run as its run end would, without a failure's hold. */
+  readonly moveTeamleadQueue: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
@@ -2008,6 +2013,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  const teamleadStore = yield* TeamleadProjectionStore;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -2918,6 +2924,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  // A queued lead wake waits while a hold (takeover, halt) is all that keeps its decisions back.
+  const wakeWithheld = Effect.fn("Orchestrator.wakeWithheld")(
+    function* (projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">) {
+      if (projection.thread.teamleadRole !== "lead") return false;
+      const queuedWake = projection.runs.some(
+        (run) =>
+          run.status === "queued" &&
+          projection.messages.some(
+            (message) => message.id === run.userMessageId && isLeadWake(message),
+          ),
+      );
+      if (!queuedWake) return false;
+      const scope = yield* teamleadStore.leadScope(projection.thread.id);
+      if (scope === null) return false;
+      const { owed, withheld } = yield* teamleadStore.owedDecisions(scope);
+      return owed.length === 0 && withheld.length > 0;
+    },
+    Effect.catch((cause) =>
+      // The turn start decides an unreadable wake.
+      Effect.logWarning("Could not read a TeamLead lead's withheld decisions", cause).pipe(
+        Effect.as(false),
+      ),
+    ),
+  );
+
   const teamleadHold = (thread: Parameters<typeof teamleadControlTarget>[0]) => {
     const target = teamleadControlTarget(thread);
     if (!target) return Effect.undefined;
@@ -3025,10 +3056,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection = yield* readCommandProjection(threadId, recentRuns);
       }
       const hold = yield* teamleadHold(projection.thread);
+      const withheld = yield* wakeWithheld(projection);
       const held = (run: OrchestrationV2Run) => {
         if (!hold) return false;
         const message = projection.messages.find((m) => m.id === run.userMessageId);
-        if (!message || hold.holds(message.id, message)) return true;
+        if (
+          !message ||
+          hold.holds(message.id, message) ||
+          wakeWaits(projection.thread, message, withheld)
+        )
+          return true;
         // A Resume sends its cut run's unsent message, so that message's hold applies too.
         const source = unsentManualContinuationSource(run, projection);
         const replayed = projection.messages.find((m) => m.id === source?.userMessageId);
@@ -17751,8 +17788,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
     }
     const cohort = input.parentRun?.delegatedCompletion;
+    // TeamLead reconciles its own workers and reviewers, and wakes the lead only for a decision.
     if (
-      (input.task.childThreadId && isReviewer(input.task.childThreadId)) ||
+      (input.task.childThreadId && isReservedChild(input.task.childThreadId)) ||
       input.parentRun === undefined ||
       input.parentProjection.thread.archivedAt !== null ||
       input.parentProjection.thread.deletedAt !== null ||
@@ -21041,7 +21079,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.catchCause((cause) => Effect.logWarning("Failed to recover TeamLead answers", cause)),
   );
 
+  // A server before TeamLead wakes queued its workers' and reviewers' completions for their lead.
+  // TeamLead wakes the lead only for what such a result leaves to decide, so an undelivered one is
+  // withdrawn before anything can start it: its queued message is cancelled, or keeps only the
+  // ordinary tasks it also named. A message a provider turn already carried stays as it is.
+  const retireTeamleadCompletions = Effect.gen(function* () {
+    for (const leadThreadId of yield* teamleadStore.leadThreads) {
+      const { subagents } = yield* projectionStore.getThreadRecords(leadThreadId, ["subagents"], {
+        omitSettledSubagents: true,
+      });
+      for (const task of subagents) {
+        const state = task.completionDelivery?.state;
+        if (
+          task.origin !== "app_owned" ||
+          !task.childThreadId ||
+          !isReservedChild(task.childThreadId) ||
+          !(
+            state === "claimed" ||
+            (state === "pending" && isTerminalDelegatedTaskStatus(task.status))
+          )
+        )
+          continue;
+        yield* dispatchWithReceipt({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make(`server:teamlead-completion-retire:${task.id}`),
+          parentThreadId: leadThreadId,
+          taskId: task.id,
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to withdraw a TeamLead completion", {
+              threadId: leadThreadId,
+              taskId: task.id,
+              cause,
+            }),
+          ),
+        );
+      }
+    }
+  });
+
   const recoverDelegatedTasks = Effect.gen(function* () {
+    yield* retireTeamleadCompletions.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to withdraw TeamLead completions during recovery", { cause }),
+      ),
+    );
     yield* recoverAnswers;
     // Settle unread steers first. Stop can discard one without another run update to notify the parent.
     yield* projectionStore.getRecoveryThreadIds("unread-steers").pipe(
@@ -21337,6 +21419,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return stoppedLead(lead);
     }),
     resumeTeamleadQueues,
+    moveTeamleadQueue: Effect.fn("OrchestratorV2.moveTeamleadQueue")(function* (threadId) {
+      yield* threadDispatch
+        .withLock(threadId, startNextQueuedRun(threadId))
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,
@@ -21638,6 +21725,7 @@ export const layer: Layer.Layer<
   | RuntimePolicyV2
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
+  | TeamleadProjectionStore
   | ThreadForkServiceV2
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.

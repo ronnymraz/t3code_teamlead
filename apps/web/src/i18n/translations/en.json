@@ -10294,6 +10294,26 @@
   "a520d2aeb4737f3f": "TeamLead lead: plans the work with you and runs tasks in worker threads.",
   "7bde58ccb12946d1": "TeamLead lead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "The accepted result of ",
+    ["inputTaskId"],
+    " conflicts with the other prerequisites."
+  ],
+  "f06c825571ae597c": [
+    "The accepted result of ",
+    ["inputTaskId"],
+    " shares no history with the plan base."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " more file"],
+        "other": [["count"], " more files"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Terminal excerpt, ", ["label"]],
   "f983c86e40757526": ["Line ", ["lineStart"]],
   "5ab46cb99970414f": "Captured terminal output",
@@ -10593,6 +10613,7 @@
   "153dca26049e2574": "Finished",
   "1d1eab2bbb405001": ["Correction of attempt ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Superseded by attempt ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Prerequisites",
   "8bcb2174415df170": "Result",
   "e2d822a16278d7de": "Open worker",
   "923f23c203c37117": "Tasks",
@@ -12256,6 +12277,11 @@
   "b0e67819483ba238": "Failed to copy mention",
   "95acc5776c80a51d": "Open a chat for this project and try again.",
   "da538f16f19de0d3": "Loading…",
+  "ece7a8759457ca66": "Halted",
+  "f10c1cf6198c9055": "Working",
+  "a069b8e067b76254": "Waiting for you",
+  "a0bd7ab02b3ff689": "Complete",
+  "a5767a106d3016c8": "No task can continue",
   "f514e4bdbb7087ce": "Proposal",
   "bf1eaad21319e24e": "Team",
   "297f415036fbc412": "History",
@@ -14405,6 +14431,9 @@
   "2d1a5f9429b12bf0": "Hide drafts",
   "76182af1ca82e194": "Approved",
   "b2278352631abb42": "Changes requested",
+  "83dbb679081fe73d": "Waiting for the lead",
+  "e192af6f29d5c85c": "The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that merges the conflicting results and add it to this task's dependencies.",
+  "5480e665c4158035": "Its prerequisite results changed after this attempt started. Retry it to start from the current results.",
   "a25e7c6111a27da9": ["Failures ", ["count"], " of ", ["limit"]],
   "0f9576e6fe330b00": ["Rejections ", ["count"], " of ", ["limit"]],
   "e2a544133f483dc2": "Accept without independent review",
@@ -14414,9 +14443,16 @@
   "fa9bd1a16bc85e25": "Answer in thread",
   "9984d70c2c98ed0e": "Notes for the next attempt",
   "b4fd1b3fbc6f34d0": "Request correction",
+  "fe348bc361b8f133": "Waiting for prerequisites",
+  "9cee7c0cadf0390f": "Waiting for a free slot",
+  "9907ec46e4be9659": "Prerequisites conflict",
+  "57c57f9313c52402": "Prerequisites changed",
   "d427a8aee03faad8": "Accepted without review",
   "9db30902441e85e6": "Reviewing",
   "57760afbb4e4c303": "Cancel attempt",
+  "378cf8d5f1db8f74": "The lead's decisions are held after a Stop. Send the lead a message to release them.",
+  "9b524ac443953907": "The lead's decisions are held. Send the lead a message or choose Resume thread to release them.",
+  "1ae769f0b7e875ca": "The lead's decisions wait while the lead is in plan mode. Leave plan mode to send them.",
   "13887104a504a19b": "Review proposal",
   "c473aaf93dfb864c": "Review plan",
   "cd510d9826cff631": "Question",
@@ -18089,6 +18125,8 @@
   "8b47a54db7cec7b7": ["Usage access for ", ["provider"]],
   "35ec87449559ba42": "Setup",
   "e08e4b7b6a81417a": "Correction limit reached",
+  "b9a61d06383cb30b": "Stopped",
+  "a739a60d5a3259d8": "Finished without a commit",
   "a97a2bca7216d622": "Open approval",
   "5534e6a895e3f8bf": "Release to lead",
   "6ee5645abf2ec4d0": "Reserve for me",

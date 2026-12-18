@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { TeamleadScope, ThreadId } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -6,6 +6,8 @@ import * as Stream from "effect/Stream";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import { TeamleadExecution } from "./TeamleadExecution.ts";
+
+type Change = { readonly threadId: ThreadId } | { readonly committed: TeamleadScope };
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -19,29 +21,45 @@ export const layer = Layer.effectDiscard(
       yield* startup.awaitCommandReady;
       // Include changes committed while the durable reservations are being recovered.
       const afterSequence = yield* events.latestSequence();
+      // From the store the execution writes to, so no commit is followed on another instance.
+      const commits = yield* execution.commits;
       yield* execution.recover;
-      yield* events.stream({ afterSequence }).pipe(
-        Stream.runForEach(({ event }) => {
+      const threads = events.stream({ afterSequence }).pipe(
+        Stream.map(({ event }) =>
+          event.type === "subagent.updated"
+            ? event.payload.origin === "provider_native"
+              ? event.threadId
+              : event.payload.childThreadId
+            : event.type === "run.created" ||
+                event.type === "run.updated" ||
+                event.type === "thread.metadata-updated" ||
+                event.type === "thread.interaction-mode-updated" ||
+                event.type === "thread.unarchived" ||
+                event.type === "runtime-request.updated" ||
+                event.type === "provider-thread.updated"
+              ? event.threadId
+              : null,
+        ),
+        Stream.filter((threadId) => threadId !== null),
+        Stream.map((threadId): Change => ({ threadId })),
+      );
+      yield* Stream.merge(
+        threads,
+        commits.pipe(Stream.map((committed): Change => ({ committed }))),
+      ).pipe(
+        Stream.runForEach((change) => {
           retryMs = 1000;
-          const child =
-            event.type === "subagent.updated"
-              ? event.payload.origin === "provider_native"
-                ? event.threadId
-                : event.payload.childThreadId
-              : event.type === "run.created" ||
-                  event.type === "run.updated" ||
-                  event.type === "thread.metadata-updated" ||
-                  event.type === "runtime-request.updated" ||
-                  event.type === "provider-thread.updated"
-                ? event.threadId
-                : null;
-          if (!child || pending.has(child)) return Effect.void;
-          const observation = execution.observe(child);
+          const threadId = "committed" in change ? change.committed.leadThreadId : change.threadId;
+          if (pending.has(threadId)) return Effect.void;
+          const observation =
+            "committed" in change
+              ? execution.keepWakeLive(change.committed)
+              : execution.observe(threadId);
           if (!observation) return Effect.void;
-          pending.add(child);
+          pending.add(threadId);
           return runner.run(
-            child,
-            Effect.sync(() => pending.delete(child)).pipe(
+            threadId,
+            Effect.sync(() => pending.delete(threadId)).pipe(
               Effect.andThen(observation),
               Effect.tapError(Effect.logWarning),
               Effect.ignore,
@@ -49,7 +67,7 @@ export const layer = Layer.effectDiscard(
           );
         }),
       );
-    });
+    }).pipe(Effect.scoped);
     yield* follow.pipe(
       Effect.matchCauseEffect({
         onFailure: (cause) => Effect.logError("Teamlead event stream failed", cause),

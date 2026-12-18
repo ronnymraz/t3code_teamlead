@@ -12,12 +12,16 @@ import {
   answerRequestId as answerMessageRequestId,
   fencedPutBack,
   leadAnswerRefusal,
+  isLeadWake,
+  isReservedTask,
+  teamleadWakeAtStart,
   personFirstPutBack,
   questionNotice,
   sentByPerson,
   teamleadControlTarget,
   teamleadDelivery,
 } from "./TeamleadExecution.ts";
+import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
@@ -42,6 +46,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type TeamleadScope,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   parseGoalCommand,
@@ -117,6 +122,7 @@ import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   ContextHandoffBackgroundWorkError,
@@ -127,6 +133,7 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
+  cancelledBeforeStart,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   stoppedRunIdsOnProviderThread,
@@ -496,6 +503,7 @@ export const layer: Layer.Layer<
   | RuntimePolicy.RuntimePolicyV2
   | TurnItemPositionStore.TurnItemPositionStoreV2
   | TaskFolders.TaskFolders
+  | TeamleadProjectionStore
   | ThreadWorktreeRestore
 > = Layer.effect(
   ProviderTurnStartServiceV2,
@@ -512,6 +520,7 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const teamleadStore = yield* TeamleadProjectionStore;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -1154,14 +1163,40 @@ export const layer: Layer.Layer<
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
-      const resumeSource = manualResume
+      const unsentSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
-      const unsentResumeMessage =
-        resumeSource !== undefined
-          ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
+      const unsentSourceMessage =
+        unsentSource !== undefined
+          ? projection.messages.find((source) => source.id === unsentSource.userMessageId)
           : undefined;
-      const providerMessage = unsentResumeMessage ?? message;
+      // A completion a server before TeamLead wakes sent the lead names TeamLead tasks, which the
+      // wake rule now presents, so a Resume replays only the ordinary tasks it also names.
+      const legacyTasks =
+        projection.thread.teamleadRole === "lead"
+          ? unsentSourceMessage?.delegatedCompletion?.taskIds
+          : undefined;
+      const ordinaryTasks = legacyTasks?.filter((taskId) => !isReservedTask(taskId));
+      // A wake's decisions are bound when a wake starts, so a Resume of an unsent wake never
+      // replays it: the Resume is a prompted turn, and the released wake names what is owed then.
+      const wakeSource =
+        unsentSourceMessage !== undefined &&
+        (isLeadWake(unsentSourceMessage) || ordinaryTasks?.length === 0);
+      const resumeSource = wakeSource ? undefined : unsentSource;
+      const unsentResumeMessage =
+        wakeSource || unsentSourceMessage === undefined
+          ? undefined
+          : ordinaryTasks === undefined || ordinaryTasks.length === legacyTasks?.length
+            ? unsentSourceMessage
+            : {
+                ...unsentSourceMessage,
+                text: ordinaryTasks
+                  .map(
+                    (taskId) =>
+                      `Delegated task ${taskId} reached a terminal state. Use task_status with taskId ${taskId} to read the result.`,
+                  )
+                  .join("\n\n"),
+              };
       // A hold can land after the outbox committed a start or while its session opens. The
       // TeamLead gate decides again before the session opens and at the running write, judging what
       // is sent (a Resume's unsent source). Its final pass also reads the fence counters the start
@@ -1169,7 +1204,7 @@ export const layer: Layer.Layer<
       const target = teamleadControlTarget(projection.thread);
       // A TeamLead turn whose message answers a question carries that answer's record.
       const answerRequestId = target === undefined ? undefined : answerMessageRequestId(message);
-      const sentByAPerson = sentByPerson(message) && sentByPerson(providerMessage);
+      const sentByAPerson = sentByPerson(message) && sentByPerson(unsentResumeMessage ?? message);
       const fenceThreads =
         target === undefined
           ? undefined
@@ -1313,6 +1348,117 @@ export const layer: Layer.Layer<
           });
         yield* dispatch.settleAnswer(answer.commandId, { _tag: "delivered" });
       }).pipe(Effect.ignoreCause({ log: true }));
+      // Back in the queue, which moves on to whatever may start instead.
+      const putBack = Effect.fn("ProviderTurnStartService.putBack")(function* (held: boolean) {
+        const now = yield* DateTime.now;
+        return yield* writeRun(
+          "starting",
+          {
+            run: {
+              ...run,
+              status: "queued",
+              queuePosition: 1,
+              ...(held ? { queueHeld: true } : {}),
+            },
+          },
+          CommandId.make(`${personFirstPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
+        );
+      });
+      // A lead's wake names what the lead owes when it starts. The first check below fixes that
+      // set and the prompt; the running write commits only if exactly that set is still owed.
+      const wakeLead =
+        target !== undefined && target.workerId === undefined && isLeadWake(message)
+          ? target.leadId
+          : undefined;
+      const pinned: {
+        wake?: {
+          readonly scope: TeamleadScope;
+          readonly keys: readonly string[];
+          readonly text: string;
+        };
+      } = {};
+      const decideWake = Effect.fn("ProviderTurnStartService.decideWake")(function* (
+        leadThreadId: ThreadId,
+      ) {
+        const scope = yield* teamleadStore.leadScope(leadThreadId);
+        const { owed, withheld, release } =
+          scope === null
+            ? { owed: [], withheld: [], release: null }
+            : yield* teamleadStore.owedDecisions(scope);
+        const thread = yield* projectionStore.getThreadShell(leadThreadId);
+        const others = projection.runs.filter((candidate) => candidate.id !== runId);
+        const previous = latestExecutedRun(others);
+        const { turnItems } =
+          previous === null
+            ? { turnItems: [] }
+            : yield* projectionStore.getThreadRecords(leadThreadId, ["turnItems"], {
+                turnItemRunIds: [previous.id],
+                turnItemTypes: ["system_notice"],
+              });
+        // As admission does: a Stop holds until a person's message was sent after every Stop.
+        const { turnItems: stops } = yield* projectionStore.getThreadRecords(
+          leadThreadId,
+          ["turnItems"],
+          { turnItemTypes: ["run_interrupt_request"] },
+        );
+        const lastStop = stops.reduce<DateTime.Utc | undefined>((latest, item) => {
+          if (item.type !== "run_interrupt_request" || item.status === "cancelled") return latest;
+          const at = item.startedAt ?? item.updatedAt;
+          return latest === undefined ? at : DateTime.max(latest, at);
+        }, undefined);
+        // Only the messages of the runs requested since the last Stop can release it.
+        const since =
+          lastStop === undefined
+            ? []
+            : others.filter(
+                (candidate) =>
+                  !cancelledBeforeStart(candidate) &&
+                  !DateTime.isLessThan(candidate.requestedAt, lastStop),
+              );
+        const messagedSince =
+          since.length > 0 &&
+          [
+            ...(yield* projectionStore.getMessagesById(
+              leadThreadId,
+              since.map((candidate) => candidate.userMessageId),
+            )).values(),
+          ].some(sentByPerson);
+        const recovery =
+          previous === null
+            ? undefined
+            : idAllocator.derive.runSignalTurnItem({
+                runId: previous.id,
+                signal: "server-recovery",
+              });
+        // Only the first check fixes the text; the second compares what is owed.
+        const resent =
+          scope === null || pinned.wake !== undefined || !owed.length
+            ? []
+            : yield* teamleadStore.resentActions(
+                scope,
+                owed.map((d) => d.key),
+              );
+        return {
+          scope,
+          decision: teamleadWakeAtStart({
+            owed,
+            withheld,
+            planMode: thread?.interactionMode === "plan",
+            stopped: lastStop !== undefined && !messagedSince,
+            // A pause or release is the lead's, so it outlives the wake run that showed it.
+            paused: release === "held",
+            released: run.queueHeld === false || release === "released",
+            previous:
+              previous === null
+                ? null
+                : {
+                    status: previous.status,
+                    continued: turnItems.some((item) => item.id === recovery),
+                  },
+            resent,
+          }),
+        };
+      });
       const unlessHeld = <A, E>(deliver: () => Effect.Effect<A, E>, final = false) =>
         !target
           ? deliver()
@@ -1378,7 +1524,7 @@ export const layer: Layer.Layer<
                   runs,
                   messages,
                   message,
-                  also: providerMessage === message ? [] : [providerMessage],
+                  also: unsentResumeMessage === undefined ? [] : [unsentResumeMessage],
                   run,
                   ...(input.choice === undefined || chosenAt === undefined
                     ? {}
@@ -1439,6 +1585,28 @@ export const layer: Layer.Layer<
                   }
                 }
                 if (verdict === undefined) {
+                  if (wakeLead !== undefined) {
+                    const { scope, decision } = yield* decideWake(wakeLead);
+                    if (decision._tag === "retire") {
+                      yield* retire("starting");
+                      return undefined;
+                    }
+                    if (decision._tag !== "start" || scope === null) {
+                      yield* putBack(decision._tag === "hold");
+                      return undefined;
+                    }
+                    const { wake } = pinned;
+                    if (wake === undefined)
+                      pinned.wake = { scope, keys: decision.keys, text: decision.text };
+                    else if (
+                      wake.keys.length !== decision.keys.length ||
+                      wake.keys.some((key) => !decision.keys.includes(key))
+                    ) {
+                      // What the lead owes changed while the session opened: start again from it.
+                      yield* putBack(false);
+                      return undefined;
+                    }
+                  }
                   if (epochs !== undefined && fenceThreads !== undefined) {
                     if (asked !== undefined && askedEpochs !== undefined)
                       notice = { ...asked, hold: askedEpochs.hold };
@@ -1509,6 +1677,23 @@ export const layer: Layer.Layer<
         });
         if (!retired.committed) return;
       }
+      // A lead's wake says what the gate above found owed.
+      const { wake } = pinned;
+      const startMessage =
+        wake === undefined
+          ? message
+          : {
+              ...message,
+              text: wake.text,
+              ...(message.notification === undefined
+                ? {}
+                : { notification: { ...message.notification, detail: wake.text } }),
+            };
+      const providerMessage =
+        unsentResumeMessage ??
+        (wakeSource && startMessage.text === ""
+          ? { ...startMessage, text: RESUME_PROMPT }
+          : startMessage);
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -3264,6 +3449,7 @@ export const layer: Layer.Layer<
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
         manualResume &&
+        !wakeSource &&
         unsentResumeMessage === undefined &&
         session.resumeTurn === undefined &&
         !carriesPendingContext
@@ -3463,6 +3649,36 @@ export const layer: Layer.Layer<
           }
         }
       }
+      // The wake's message and its row in the thread show the text the provider gets.
+      const wakeItem =
+        wake === undefined
+          ? undefined
+          : projection.turnItems.find(
+              (item) => item.type === "notification" && item.runId === runId,
+            );
+      if (wake !== undefined) {
+        events.push({
+          id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+          type: "message.updated",
+          threadId: projection.thread.id,
+          runId: run.id,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...startMessage, updatedAt: now },
+        });
+        if (wakeItem?.type === "notification")
+          events.push({
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "turn-item.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...wakeItem, detail: wake.text, updatedAt: now },
+          });
+      }
       // Read before the final gate, so a TeamLead start's decision and its provider calls sit
       // close together.
       const appContext =
@@ -3477,12 +3693,19 @@ export const layer: Layer.Layer<
             activeAttemptId: attempt.id,
             expectedStatus: "starting",
             events,
+            // The wake's decisions are carried by this attempt only if its running write commits.
+            ...(wake === undefined
+              ? {}
+              : { onlyIf: teamleadStore.carryWake(wake.scope, attempt.id, wake.keys) }),
             // A person's message starting on the lead lifts a Stop of the lead.
             ...(target?.leadId === threadId && sentByAPerson ? { liftsStop: threadId } : {}),
           }),
         true,
       );
       if (!runningWrite?.committed) {
+        // A commit took away something the wake names as it started: it starts again from what
+        // is owed then.
+        if (runningWrite !== undefined && wake !== undefined) yield* putBack(false);
         return;
       }
       // Nothing reached the provider. After a hold the work goes back to the queue to be decided
@@ -4003,9 +4226,30 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
+      const startingSession = carriesPendingContext
         ? makeDeliverySession(providerSession, startWithHandoffs)
         : providerSession;
+      // A refusal before the prompt proves the provider never got the wake, so no send of it began.
+      const deliverySession =
+        wake === undefined
+          ? startingSession
+          : {
+              ...startingSession,
+              startTurn: (input: Parameters<typeof startingSession.startTurn>[0]) =>
+                startingSession.startTurn(input).pipe(
+                  Effect.tapError((error) =>
+                    refusedBeforePrompt(error)
+                      ? teamleadStore.uncarryWake(wake.scope, attempt.id).pipe(
+                          Effect.catchCause(() =>
+                            Effect.logWarning("Could not forget a refused TeamLead wake", {
+                              runId: run.id,
+                            }),
+                          ),
+                        )
+                      : Effect.void,
+                  ),
+                ),
+            };
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -4034,7 +4278,7 @@ export const layer: Layer.Layer<
           subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
         ),
         providerTurnOrdinal: nextProviderTurnOrdinal(projection, providerThread.id, attempt.id),
-        resume: manualResume && unsentResumeMessage === undefined,
+        resume: manualResume && !wakeSource && unsentResumeMessage === undefined,
         nativeLeadHistory: nativeLeadHistory(),
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||

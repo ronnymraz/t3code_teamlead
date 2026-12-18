@@ -2,13 +2,24 @@ import { OrchestratorMcpTerminalDelegatedTaskStatus } from "@t3tools/contracts";
 import type {
   TeamleadAttempt,
   TeamleadCommand,
+  TeamleadInputConflict,
   TeamleadLandingTarget,
   TeamleadStoredPlan,
   TeamleadQuestion,
   TeamleadResultRef,
   TeamleadSession,
   TeamleadTask,
+  TeamleadTaskId,
 } from "@t3tools/contracts";
+import {
+  type TeamleadLeadHold,
+  type TeamleadLeadThread,
+  teamleadLeadHold,
+  teamleadOutcome,
+  teamleadProgress,
+} from "@t3tools/shared/teamleadProgress";
+
+export type { TeamleadLeadThread };
 import * as Schema from "effect/Schema";
 
 const isTerminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
@@ -96,14 +107,26 @@ type Attention =
       question: TeamleadQuestion;
       ownershipAction: ReturnType<typeof ownershipAction>;
     }
-  | { kind: "failure" | "limit" | "setup" | "review-blocked"; attempt: TeamleadAttempt }
+  | {
+      kind: "failure" | "limit" | "setup" | "review-blocked" | "inputs-changed" | "stopped";
+      attempt: TeamleadAttempt;
+    }
+  | { kind: "conflict"; taskId: TeamleadTaskId; conflict: TeamleadInputConflict }
   | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
-  | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget };
+  | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget }
+  | { kind: "lead"; hold: TeamleadLeadHold };
 
 export type TeamleadAttention = Attention &
   Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };
 
-export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPlan) {
+export function selectTeamlead(
+  session: TeamleadSession,
+  plan?: TeamleadStoredPlan,
+  /** The lead's thread, where the team is shown beside it. */
+  lead?: TeamleadLeadThread,
+  /** Tasks whose decision the lead has not received yet (`TeamleadSnapshot.owed`). */
+  owed: ReadonlyArray<TeamleadTaskId> = [],
+) {
   const { scope, revision, planVersion } = session;
   const current = plan?.version === planVersion ? plan : undefined;
   const proposal =
@@ -114,10 +137,15 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
           stale: session.proposedPlanVersion <= planVersion,
         };
   const specs = new Map(current?.tasks.map((spec) => [spec.taskId, spec]));
+  const progress = current && teamleadProgress(session, current);
+  const hold = lead && teamleadLeadHold(progress, lead, owed);
   const tasks = session.tasks.map((task) => ({
     ...taskView(task),
     independence: task.reviewGate?.independence,
     spec: specs.get(task.taskId),
+    state: progress?.tasks.get(task.taskId),
+    /** The lead has not received this task's decision, and a person must release it. */
+    leadHeld: hold !== undefined && owed.includes(task.taskId),
   }));
   const items = new Map<string, TeamleadAttention>();
   function add(item: Attention, ...identity: unknown[]) {
@@ -130,23 +158,30 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
     ]);
     items.set(key, { ...item, key, scope, expectedRevision: revision });
   }
+  if (hold) add({ kind: "lead", hold }, hold);
   if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
   if (proposal && !proposal.stale)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
-  const limit = current?.limits?.correctionCycles;
-  for (const { task, attempt, settled, result, review, accepted, signoff, spec } of tasks) {
+  for (const { task, attempt, result, signoff, spec, state } of tasks) {
     if (spec?.cancelled) continue;
+    const conflict = task.inputConflict;
+    if (conflict)
+      add(
+        { kind: "conflict", taskId: task.taskId, conflict },
+        task.taskId,
+        conflict.inputs.map((input) => input.resultSha),
+      );
     if (attempt && attempt.taskId === task.taskId) {
       const id = [task.taskId, attempt.attemptId];
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
-      const failed = attempt.status === "failed" || attempt.status === "interrupted";
-      if (
-        limit !== undefined &&
-        (task.failureCount ?? 0) > limit &&
-        (failed || attempt.status === "cancelled")
-      )
-        add({ kind: "limit", attempt }, ...id);
-      else if (failed) add({ kind: "failure", attempt }, ...id);
+      const outcome = teamleadOutcome(task, spec, current?.limits);
+      // Until its prerequisites are accepted again, their own items stand for this task.
+      if (outcome && state?.kind !== "blocked") {
+        const { kind } = outcome;
+        if (kind === "review" || kind === "changes-requested" || kind === "accept") {
+          if (result) add({ kind, result }, ...id, result.resultSha);
+        } else add({ kind, attempt }, ...id, result?.resultSha);
+      }
       const approval = attempt.pendingApproval;
       if (approval)
         add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
@@ -170,24 +205,6 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
           );
         }
       }
-      const status = task.reviewGate?.status;
-      if (status === "blocked" || (status === "revoked" && settled)) {
-        add({ kind: "review-blocked", attempt }, ...id, result?.resultSha);
-      } else if (settled && result && !accepted && (!status || status === "settled")) {
-        const kind =
-          review?.verdict === "approved"
-            ? "accept"
-            : review?.verdict === "changes-requested"
-              ? "changes-requested"
-              : "review";
-        if (
-          kind === "changes-requested" &&
-          limit !== undefined &&
-          (task.rejectionCount ?? 0) > limit
-        )
-          add({ kind: "limit", attempt }, ...id, result.resultSha);
-        else add({ kind, result }, ...id, result.resultSha);
-      }
     }
     const target = task.landingCheck?.target ?? task.landingAuthorization;
     if (target && signoff && signoff !== "authorized") {
@@ -208,6 +225,8 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
   return {
     session,
     plan: current,
+    progress,
+    hold,
     proposal,
     limits: current?.limits,
     tasks,

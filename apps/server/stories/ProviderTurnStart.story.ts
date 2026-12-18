@@ -78,6 +78,33 @@ describe("Spec: Provider turn startup", () => {
     },
   );
 
+  // An ordinary thread's Resume replays a delegated completion its provider dropped; only a TeamLead
+  // lead leaves its TeamLead tasks to the wake rule.
+  it.effect("replays an ordinary delegated completion its provider dropped on Resume", () => {
+    const parent = Thread.ref("parent");
+    const worker = Thread.ref("child");
+    const start = (threadId: ThreadId, text: string | RegExp) => [
+      Story.call(Provider.startTurn, { threadId, text }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(threadId)),
+    ];
+    return story(
+      Story.when(Thread.create(parent)),
+      Story.when(Thread.send(parent, "Plan the change")),
+      start(parent, "Plan the change"),
+      Story.when(Thread.delegate(parent, "Implement it", { as: worker, completionWake: "always" })),
+      start(worker, /Implement it/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.assistantMessage(worker, "READY_FOR_REVIEW")),
+      Story.emit(Provider.turnCompleted(worker)),
+      start(parent, /READY_FOR_REVIEW/),
+      Story.emit(Provider.turnInterrupted(parent, { promptDropped: true })),
+      Story.when(Thread.continue(parent)),
+      start(parent, /READY_FOR_REVIEW/),
+      Story.emit(Provider.turnCompleted(parent)),
+    );
+  });
+
   it.effect("tells a resumed provider which prompts the lead history still contains", () => {
     const thread = Thread.ref("lead-commands");
     const send = (text: string, nativeLeadHistory: "empty" | "commands" | "prompt") => [

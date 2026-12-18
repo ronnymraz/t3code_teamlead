@@ -991,6 +991,16 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 <TeamleadPanel
                   leads={teamleadEnvironment}
                   scope={{ environmentId, leadThreadId: threadId }}
+                  lead={
+                    projection
+                      ? {
+                          interactionMode: projection.thread.interactionMode,
+                          runs: projection.runs,
+                          messages: projection.messages,
+                          turnItems: projection.turnItems,
+                        }
+                      : undefined
+                  }
                   openChild={openInMain}
                 />
               ) : null}

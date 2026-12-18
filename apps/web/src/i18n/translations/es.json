@@ -10450,6 +10450,26 @@
   "a520d2aeb4737f3f": "Lead de TeamLead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
   "7bde58ccb12946d1": "Lead de TeamLead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "El resultado aceptado de ",
+    ["inputTaskId"],
+    " entra en conflicto con los demás requisitos previos."
+  ],
+  "f06c825571ae597c": [
+    "El resultado aceptado de ",
+    ["inputTaskId"],
+    " no comparte historial con la base del plan."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " archivo más"],
+        "other": [["count"], " archivos más"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Fragmento de terminal, ", ["label"]],
   "f983c86e40757526": ["Línea ", ["lineStart"]],
   "5ab46cb99970414f": "Salida de terminal capturada",
@@ -10749,6 +10769,7 @@
   "153dca26049e2574": "Finalizado",
   "1d1eab2bbb405001": ["Corrección del intento ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Sustituido por el intento ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Requisitos previos",
   "8bcb2174415df170": "Resultado",
   "e2d822a16278d7de": "Abrir agente",
   "923f23c203c37117": "Tareas",
@@ -12448,6 +12469,11 @@
   "b0e67819483ba238": "No se pudo copiar la mención",
   "95acc5776c80a51d": "Abre un chat para este proyecto y vuelve a intentarlo.",
   "da538f16f19de0d3": "Cargando…",
+  "ece7a8759457ca66": "Detenido",
+  "f10c1cf6198c9055": "Trabajando",
+  "a069b8e067b76254": "Esperándote",
+  "a0bd7ab02b3ff689": "Completado",
+  "a5767a106d3016c8": "Ninguna tarea puede continuar",
   "f514e4bdbb7087ce": "Propuesta",
   "bf1eaad21319e24e": "Equipo",
   "297f415036fbc412": "Historial",
@@ -14592,6 +14618,9 @@
   "2d1a5f9429b12bf0": "Ocultar borradores",
   "76182af1ca82e194": "Aprobada",
   "b2278352631abb42": "Cambios solicitados",
+  "83dbb679081fe73d": "Esperando al líder",
+  "e192af6f29d5c85c": "La tarea empieza cuando cambian sus requisitos previos. Pide al líder que añada una tarea con revisor que combine los resultados en conflicto y que la añada a las dependencias de esta tarea.",
+  "5480e665c4158035": "Los resultados de sus requisitos previos cambiaron después de que empezara este intento. Reinténtalo para empezar desde los resultados actuales.",
   "a25e7c6111a27da9": ["Fallos ", ["count"], " de ", ["limit"]],
   "0f9576e6fe330b00": ["Rechazos ", ["count"], " de ", ["limit"]],
   "e2a544133f483dc2": "Aceptar sin revisión independiente",
@@ -14601,9 +14630,16 @@
   "fa9bd1a16bc85e25": "Responder en el hilo",
   "9984d70c2c98ed0e": "Notas para el siguiente intento",
   "b4fd1b3fbc6f34d0": "Solicitar corrección",
+  "fe348bc361b8f133": "Esperando requisitos previos",
+  "9cee7c0cadf0390f": "Esperando un hueco libre",
+  "9907ec46e4be9659": "Conflicto en requisitos previos",
+  "57c57f9313c52402": "Requisitos previos cambiados",
   "d427a8aee03faad8": "Aceptado sin revisión",
   "9db30902441e85e6": "En revisión",
   "57760afbb4e4c303": "Cancelar intento",
+  "378cf8d5f1db8f74": "Las decisiones del líder están retenidas tras una detención. Envía un mensaje al líder para liberarlas.",
+  "9b524ac443953907": "Las decisiones del líder están retenidas. Envía un mensaje al líder o elige Reanudar hilo para liberarlas.",
+  "1ae769f0b7e875ca": "Las decisiones del líder esperan mientras el líder está en modo de planificación. Sal del modo de planificación para enviarlas.",
   "13887104a504a19b": "Revisar propuesta",
   "c473aaf93dfb864c": "Revisar plan",
   "cd510d9826cff631": "Pregunta",
@@ -18298,6 +18334,8 @@
   "8b47a54db7cec7b7": ["Acceso al uso de ", ["provider"]],
   "35ec87449559ba42": "Configuración",
   "e08e4b7b6a81417a": "Se alcanzó el límite de correcciones",
+  "b9a61d06383cb30b": "Detenida",
+  "a739a60d5a3259d8": "Terminó sin commit",
   "a97a2bca7216d622": "Abrir solicitud de aprobación",
   "5534e6a895e3f8bf": "Devolver al líder",
   "6ee5645abf2ec4d0": "Reservar para mí",

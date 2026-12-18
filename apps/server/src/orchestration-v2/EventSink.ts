@@ -47,6 +47,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import { type Answer, stageAnswer } from "./TeamleadAnswers.ts";
+import { recordLeadHolds } from "./TeamleadProjectionStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -167,6 +168,8 @@ export interface EventSinkV2Shape {
     };
     /** A person's turn starting on this lead lifts the lead's Stops in the same commit. */
     readonly liftsStop?: ThreadId;
+    /** Return no events unless this holds at commit time. */
+    readonly onlyIf?: Effect.Effect<boolean>;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
     readonly cancelUnsettledEffects?: EffectCancellation;
@@ -607,6 +610,8 @@ const layerBase: Layer.Layer<
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
         yield* projectionStore.applyStoredEvents(storedEvents);
+        // A TeamLead lead's hold moves its delivery sequence in the commit that changed it.
+        yield* recordLeadHolds(sql, storedEvents);
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);
       });
@@ -912,6 +917,12 @@ const layerBase: Layer.Layer<
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
                 };
               }
+            }
+            if (input.onlyIf !== undefined && !(yield* input.onlyIf)) {
+              return {
+                committed: false as const,
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              };
             }
 
             const normalized = yield* normalizeEvents(
