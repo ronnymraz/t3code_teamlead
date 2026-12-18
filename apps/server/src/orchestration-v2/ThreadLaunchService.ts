@@ -1114,17 +1114,20 @@ const make = Effect.gen(function* () {
           : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
-      // A new or reused TeamLead checkout must hold its pinned commit before setup runs in it.
-      // Turn start checks it again right before the provider gets it.
+      // A new or reused TeamLead checkout must hold its pinned commit on its branch before setup
+      // runs in it. Turn start checks it again right before the provider gets it.
       if (input.expectedBaseSha !== undefined) {
         const fail = mapError(input, "provision-worktree", threadId);
         if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
+        if (branch === null) return yield* fail("The checkout has no branch recorded.");
         const expected = input.expectedBaseSha.toLowerCase();
         const mismatch = yield* checkoutMismatch(gitDriver, worktreePath, {
           sha: expected,
+          branch,
           untracked: "allowed",
         }).pipe(Effect.mapError(fail));
-        if (mismatch !== undefined) return yield* fail(startMismatchMessage(mismatch, expected));
+        if (mismatch !== undefined)
+          return yield* fail(startMismatchMessage(mismatch, expected, branch));
       }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.

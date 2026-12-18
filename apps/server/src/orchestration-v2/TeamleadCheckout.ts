@@ -31,12 +31,12 @@ export class TeamleadStartRefusedError extends Schema.TaggedError<TeamleadStartR
   }
 }
 
-/** What a checkout must show: a pinned start, or clean evidence of a result or a destination. */
+/** What a checkout must show: a pinned start on its branch, or clean evidence of a result. */
 export interface CheckoutExpectation {
   readonly sha: string;
-  /** The branch HEAD must name. A start pins only the commit. */
+  /** The branch HEAD must name. */
   readonly branch?: string;
-  /** Setup output in a start's checkout and the user's files in a destination's are allowed. */
+  /** Setup output in a start's checkout is allowed. */
   readonly untracked: "allowed" | "refused";
 }
 
@@ -115,11 +115,12 @@ export const checkoutMismatch = Effect.fn("TeamleadCheckout.checkoutMismatch")(
 );
 
 /** A mismatch in a pinned start's checkout, as its failed run shows it. */
-export const startMismatchMessage = (mismatch: CheckoutMismatch, sha: string) => {
+export const startMismatchMessage = (mismatch: CheckoutMismatch, sha: string, branch: string) => {
   switch (mismatch._tag) {
     case "head":
       return `The checkout's HEAD ${mismatch.head ?? "unknown"} is not its pinned commit ${sha}.`;
     case "branch":
+      return `The checkout is on ${mismatch.branch === undefined || mismatch.branch === "(detached)" ? "a detached HEAD" : `branch ${mismatch.branch}`}, not its branch ${branch}.`;
     case "tracked":
     case "untracked":
       return `A tracked file in the checkout differs from its pinned commit ${sha}.`;

@@ -1621,20 +1621,26 @@ export const layer: Layer.Layer<
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
       const opensFreshSession = brokenNativeThread && coldSession;
-      // A TeamLead checkout must hold its pinned commit before its provider reads it, as the
-      // session opens, and again right before the prompt is sent (the session below).
+      // A TeamLead checkout must hold its pinned commit on its branch before its provider reads
+      // it, as the session opens, and again right before the prompt is sent (the session below).
       const pinned = pinnedStart(run);
-      const { worktreePath } = projection.thread;
+      const { worktreePath, branch } = projection.thread;
       const pinnedMismatch = (expected: string) =>
         worktreePath === null
           ? Effect.succeed("The checkout is missing.")
-          : checkoutMismatch(gitDriver, worktreePath, { sha: expected, untracked: "allowed" }).pipe(
-              Effect.map((mismatch) =>
-                mismatch === undefined
-                  ? undefined
-                  : startMismatchMessage(mismatch, expected.toLowerCase()),
-              ),
-            );
+          : branch === null
+            ? Effect.succeed("The checkout has no branch recorded.")
+            : checkoutMismatch(gitDriver, worktreePath, {
+                sha: expected,
+                branch,
+                untracked: "allowed",
+              }).pipe(
+                Effect.map((mismatch) =>
+                  mismatch === undefined
+                    ? undefined
+                    : startMismatchMessage(mismatch, expected.toLowerCase(), branch),
+                ),
+              );
       if (pinned !== undefined) {
         const read = yield* Effect.result(pinnedMismatch(pinned));
         if (Result.isFailure(read) && input.willRetry === true) return yield* read.failure;

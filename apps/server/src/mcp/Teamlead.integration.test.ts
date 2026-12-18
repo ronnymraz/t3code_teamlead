@@ -5396,6 +5396,86 @@ it.live.each(["dependent", "reviewer"] as const)(
   },
 );
 
+// t70.5: right before the prompt is sent, a pinned start's checkout must hold its pinned commit on
+// its recorded branch, for both roles.
+it.live.each([
+  ["dependent", "another branch"],
+  ["dependent", "a detached HEAD"],
+  ["reviewer", "another branch"],
+  ["reviewer", "a detached HEAD"],
+] as const)(
+  "sends no prompt to a %s whose checkout switches to %s at its pinned commit while its start waits for the checkpoint",
+  ([worker, change]) => {
+    const started: ThreadId[] = [];
+    const armed: {
+      child?: ThreadId | undefined;
+      wait?: Effect.Effect<void> | undefined;
+    } = {};
+    const { layer } = teamleadLayer(true, false, {
+      startTurn: (threadId) => Effect.sync(() => void started.push(threadId)),
+      // The first read that finds the child's run running follows the running write and its
+      // checkpoint, and comes before the prompt is sent.
+      projections: (store) => ({
+        ...store,
+        getRun: (threadId, runId) =>
+          store.getRun(threadId, runId).pipe(
+            Effect.tap((run) =>
+              Effect.suspend(() => {
+                const wait =
+                  run?.status === "running" && threadId === armed.child ? armed.wait : undefined;
+                if (wait) armed.wait = undefined;
+                return wait ?? Effect.void;
+              }),
+            ),
+          ),
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const effects = yield* OrchestrationEffectWorkerV2;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      if (worker === "reviewer")
+        yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const task = yield* team.task("b");
+      const pinned = worker === "dependent" ? task.currentAttempt! : task.reviewGate!.reviewer!;
+      const child = pinned.child!.threadId;
+      const prepared = yield* team.preparedChild(child);
+      assert.equal(prepared.runs[0]?.status, "starting");
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      armed.child = child;
+      armed.wait = Deferred.succeed(reached, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const drained = yield* effects.drain().pipe(Effect.forkScoped);
+      yield* Deferred.await(reached);
+      // The checkout leaves its branch at the same commit while the start is running and unsent.
+      const cwd = prepared.thread.worktreePath!;
+      const before = yield* team.head(cwd);
+      yield* change === "another branch"
+        ? team.git(cwd, "switch", "-c", "elsewhere")
+        : team.git(cwd, "switch", "--detach");
+      assert.equal(yield* team.head(cwd), before);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(drained);
+      const projection = yield* orchestrator.getThreadProjection(child);
+      assert.notInclude(started, child, "the start on another branch reached the provider");
+      assert.equal(projection.runs[0]?.status, "failed");
+      assert.include(
+        JSON.stringify(projection.turnItems),
+        `The checkout is on ${change === "another branch" ? "branch elsewhere" : "a detached HEAD"}, not its branch ${projection.thread.branch}.`,
+      );
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
 // t60.3, t66.5: an automatic signoff reads the reviewer's run and checkout in its final observation.
 it.live.each(["commit", "tracked edit", "hidden edit"] as const)(
   "settles no automatic review whose reviewer checkout gets a %s during auto-accept validation",
