@@ -2726,6 +2726,7 @@ export function makeClaudeQueryOptions(input: {
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly homeWidgetsAvailable?: boolean;
+  readonly sandbox?: ClaudeAgentSdkQueryOptions["sandbox"];
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2946,6 +2947,19 @@ export function makeClaudeQueryOptions(input: {
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
+  if (input.sandbox) {
+    return {
+      ...options,
+      ...(input.cwd && { cwd: input.cwd }),
+      permissionMode: "dontAsk",
+      sandbox: input.sandbox,
+      // Keep Claude's connection settings and project instructions. Project hooks run outside Bash's sandbox.
+      settings: {
+        ...(typeof options.settings === "object" ? options.settings : {}),
+        disableAllHooks: true,
+      },
+    };
+  }
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
     ...(input.workspace?.extraRoots ?? []),
@@ -4090,7 +4104,15 @@ function permissionModeForClaudeRuntimePolicy(
   }
 }
 
+const isReviewSandbox = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("readOnly"),
+    reviewGitDir: Schema.NonEmptyString,
+  }),
+);
+
 export interface ClaudeRuntimeQueryPolicy {
+  readonly sandbox?: ClaudeAgentSdkQueryOptions["sandbox"];
   readonly permissionMode: PermissionMode;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
@@ -4114,6 +4136,26 @@ export function claudeRuntimeQueryPolicyForRuntimePolicy(
       ? "default"
       : "auto"
     : requestedMode;
+  // A linked worktree shares its refs with the result and target. Only Claude's native
+  // sandbox may approve Bash. Never put it in allowedTools or allow an unsandboxed retry.
+  if (runtimePolicy.cwd && isReviewSandbox(runtimePolicy.sandboxPolicy)) {
+    return {
+      permissionMode: "dontAsk",
+      installPermissionCallback: false,
+      tools: [...CLAUDE_READ_ONLY_ALLOWED_TOOLS, "Bash"],
+      sandbox: {
+        enabled: true,
+        failIfUnavailable: true,
+        autoAllowBashIfSandboxed: true,
+        allowUnsandboxedCommands: false,
+        excludedCommands: [],
+        filesystem: {
+          disabled: false,
+          denyWrite: [runtimePolicy.cwd, runtimePolicy.sandboxPolicy.reviewGitDir],
+        },
+      },
+    };
+  }
   const readOnlyTools =
     sandboxPolicyKindForClaudeRuntimePolicy(runtimePolicy) === "readOnly"
       ? CLAUDE_READ_ONLY_ALLOWED_TOOLS
@@ -4253,6 +4295,7 @@ function claudeRuntimeQueryPolicyKey(policy: ClaudeRuntimeQueryPolicy): string {
   return JSON.stringify({
     permissionMode: policy.permissionMode,
     tools: policy.tools,
+    sandbox: policy.sandbox,
     allowedTools: policy.allowedTools,
     allowDangerouslySkipPermissions: policy.allowDangerouslySkipPermissions,
     installPermissionCallback: policy.installPermissionCallback,
@@ -15412,6 +15455,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             mcpOverrides.sdkSettings,
           );
           const queryOptions = makeClaudeQueryOptions({
+            sandbox: queryPolicy.sandbox,
             teamleadRole: turnInput.appThread.teamleadRole,
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,

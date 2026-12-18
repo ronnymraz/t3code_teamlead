@@ -189,7 +189,7 @@ function ReviewerPolicy({ policy }: { policy: TeamleadReviewerPolicy }) {
   const gt = useGT();
   return (
     <Field label={gt`Reviewer`}>
-      {policy.providerInstanceId} · {policy.model} · {gt`Read only`} ·{" "}
+      {policy.providerInstanceId} · {policy.model} · {gt`Sandboxed checks`} ·{" "}
       {policy.autoAccept ? gt`Accept automatically after approval` : gt`Accept manually`}
     </Field>
   );

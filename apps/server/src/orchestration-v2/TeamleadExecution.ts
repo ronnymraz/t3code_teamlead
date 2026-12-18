@@ -147,6 +147,7 @@ export interface Workers {
     canLaunch: Operation<boolean>,
     cancelRequested?: boolean,
     review?: TeamleadReviewTarget & {
+      questions: TeamleadAttempt["questions"];
       requestedModel?: string | null;
       inputs?: readonly TeamleadResultRef[];
     },
@@ -1136,6 +1137,7 @@ const make = Effect.gen(function* () {
           stopping,
           {
             ...target,
+            questions: attempt.questions,
             requestedModel: attempt.model,
             ...(attempt.inputs && { inputs: attempt.inputs.results }),
           },
