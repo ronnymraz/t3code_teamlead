@@ -141,6 +141,18 @@ export interface ProviderChangeRequestSummary {
   readonly mergeQueue?: PullRequestMergeQueueEntry | undefined;
 }
 
+/**
+ * How the host acknowledged a supervised merge of the pinned head: `completed` merged it before
+ * replying, `accepted` merges it after replying.
+ */
+export interface ProviderSupervisedMergeReply {
+  readonly supervisedMerge: "accepted" | "completed";
+}
+
+export const isSupervisedMergeReply = (
+  reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+): reply is ProviderSupervisedMergeReply => reply !== undefined && "supervisedMerge" in reply;
+
 export interface ProviderChangeRequestStackLayer {
   readonly title?: string;
   readonly isDraft?: boolean;
@@ -593,7 +605,11 @@ export interface PullRequestProviderApi {
     },
   ) => Effect.Effect<ProviderFileRevisions, PullRequestProviderError>;
 
-  /** Returns the change request as the host's reply left it, or void when the reply lacks it. */
+  /**
+   * Returns the change request as the host's reply left it, or void when the reply lacks it. A
+   * supervised merge on a host that can finish a merge after replying returns how the host
+   * acknowledged the merge of the pinned head instead.
+   */
   readonly runAction: (
     input: ProviderRepositoryRef & {
       readonly number: number;
@@ -611,7 +627,10 @@ export interface PullRequestProviderApi {
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
     },
-  ) => Effect.Effect<ProviderChangeRequestSummary | void, PullRequestProviderError>;
+  ) => Effect.Effect<
+    ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+    PullRequestProviderError
+  >;
 
   /** Tails of the named checks' logs. A check the host holds no log for gets a `detail`. */
   readonly getCheckLogs?: (

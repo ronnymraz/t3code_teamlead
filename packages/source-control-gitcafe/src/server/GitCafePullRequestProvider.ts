@@ -799,6 +799,8 @@ export const make = Effect.gen(function* () {
     );
     if (outcome.state === "failed")
       return yield* failure("merge", outcome.reason ?? "GitCafe could not merge the pull request.");
+    // GitCafe can accept a merge and finish it later; a supervised merge says which happened.
+    if (input.supervised === true) return { supervisedMerge: outcome.state };
   });
 
   const provider: PullRequestProviderApi = {

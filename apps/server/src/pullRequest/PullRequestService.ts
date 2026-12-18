@@ -112,7 +112,9 @@ import {
   type ProviderChangeRequestStack,
   type ProviderChangeRequestSummary,
   type ProviderChangeRequestWatchFingerprint,
+  type ProviderSupervisedMergeReply,
   type PullRequestProviderApi,
+  isSupervisedMergeReply,
   PullRequestProviderError,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as PullRequestReadCache from "./PullRequestReadCache.ts";
@@ -2728,7 +2730,9 @@ const make = Effect.gen(function* () {
                     repository:
                       project.repositoryKey !== null ? input.repository.trim() : project.repository,
                     summary:
-                      value === undefined || input.stackNumber !== undefined
+                      value === undefined ||
+                      isSupervisedMergeReply(value) ||
+                      input.stackNumber !== undefined
                         ? undefined
                         : toSummary(project, value, observedAt, true),
                   })),
@@ -2840,8 +2844,14 @@ const make = Effect.gen(function* () {
     number: number,
     head: string | undefined,
     land: LandingWrite | undefined,
-    write: Effect.Effect<ProviderChangeRequestSummary | void, PullRequestError>,
-  ): Effect.Effect<ProviderChangeRequestSummary | void, PullRequestError> =>
+    write: Effect.Effect<
+      ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+      PullRequestError
+    >,
+  ): Effect.Effect<
+    ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+    PullRequestError
+  > =>
     land === undefined || head === undefined
       ? write
       : land(
@@ -2862,37 +2872,37 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
-  // What the host shows after it replied to a supervised merge: the reply itself when it shows the
-  // merged head, otherwise the pull request read again. A merge of another head is refused.
+  // What the host shows after a supervised merge: its own completed or accepted (submitted until a
+  // read shows it merged), else its reply or a fresh read. Merged with the reviewed head lands; a
+  // merge of another head is refused.
   const mergeShown = Effect.fn("PullRequestService.mergeShown")(function* (
     project: SupportedProject,
     number: number,
     head: string,
-    reply: ProviderChangeRequestSummary | void,
+    reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
   ) {
-    const classify = (shown: {
-      readonly state: ProviderChangeRequestSummary["state"];
+    if (isSupervisedMergeReply(reply) && reply.supervisedMerge === "completed")
+      return { state: "landed" } satisfies LandingConfirmation;
+    const accepted = isSupervisedMergeReply(reply);
+    const reviewed = (sha: string | null | undefined) => !!sha && isHeadSha(sha, head);
+    const merged = (shown: {
       readonly headSha?: string | null | undefined;
-      readonly autoMergeEnabled?: boolean | undefined;
-    }): Effect.Effect<LandingConfirmation, PullRequestOperationError> => {
-      if (shown.state === "merged")
-        return shown.headSha && isHeadSha(shown.headSha, head)
-          ? Effect.succeed({ state: "landed" })
-          : Effect.fail(
-              new PullRequestOperationError({
-                operation: "runAction",
-                detail: `Pull request #${number} was merged with head ${shown.headSha ?? "unknown"}, not the reviewed head ${head}.`,
-              }),
-            );
-      // A host that accepted the merge to finish it later shows it in progress.
-      return Effect.succeed(
-        shown.autoMergeEnabled === true
-          ? { state: "submitted" }
-          : { state: "unconfirmed", detail: `the pull request is still ${shown.state}.` },
-      );
-    };
-    if (reply !== undefined && reply.state === "merged" && reply.headSha !== undefined)
-      return yield* classify(reply);
+    }): Effect.Effect<LandingConfirmation, PullRequestOperationError> =>
+      reviewed(shown.headSha)
+        ? Effect.succeed({ state: "landed" })
+        : Effect.fail(
+            new PullRequestOperationError({
+              operation: "runAction",
+              detail: `Pull request #${number} was merged with head ${shown.headSha ?? "unknown"}, not the reviewed head ${head}.`,
+            }),
+          );
+    if (
+      !isSupervisedMergeReply(reply) &&
+      reply !== undefined &&
+      reply.state === "merged" &&
+      reply.headSha !== undefined
+    )
+      return yield* merged(reply);
     const read = yield* project.api
       .getChangeRequest({
         cwd: project.project.workspaceRoot,
@@ -2901,7 +2911,19 @@ const make = Effect.gen(function* () {
         number,
       })
       .pipe(Effect.exit);
-    if (Exit.isSuccess(read)) return yield* classify(read.value);
+    if (Exit.isSuccess(read) && read.value.state === "merged") return yield* merged(read.value);
+    // The host's own acknowledgement stands while its reads lag or fail.
+    if (accepted) return { state: "submitted" } satisfies LandingConfirmation;
+    if (Exit.isSuccess(read)) {
+      const shown = read.value;
+      // Without one, only the reviewed head in flight at the host counts as submitted.
+      return shown.autoMergeEnabled === true && reviewed(shown.headSha)
+        ? ({ state: "submitted" } satisfies LandingConfirmation)
+        : ({
+            state: "unconfirmed",
+            detail: `the pull request is still ${shown.state}.`,
+          } satisfies LandingConfirmation);
+    }
     const error = Cause.squash(read.cause);
     return {
       state: "unconfirmed",

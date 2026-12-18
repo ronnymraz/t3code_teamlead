@@ -23,6 +23,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
+import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
@@ -2154,9 +2155,16 @@ it.live.each([
           // GitLab identifies a merge request from the same project by its ids, without a name.
           let sourceIsRepository = false;
           // The host replies to a merge with the merged pull request, as GitHub does, or, set
-          // here, replies with nothing and shows this on the next read, as GitCafe does.
+          // here, replies with nothing or with GitCafe's acknowledgement and shows this on the next
+          // read, which can also fail.
           let afterMerge:
-            | { state: "open" | "merged"; headSha: string; autoMergeEnabled?: boolean }
+            | {
+                state: "open" | "merged";
+                headSha: string;
+                autoMergeEnabled?: boolean;
+                acknowledged?: "accepted" | "completed";
+                unreadable?: boolean;
+              }
             | undefined;
           let shown: typeof afterMerge;
           const writes: number[] = [];
@@ -2192,48 +2200,59 @@ it.live.each([
             providers: [
               fakePullRequestProvider("github", {
                 getChangeRequest: ({ number }) =>
-                  Effect.succeed({
-                    number,
-                    title: "Work",
-                    body: "",
-                    url: "https://github.com/acme/app/pull/" + number,
-                    author: null,
-                    headBranch,
-                    headSha: shown?.headSha ?? headSha,
-                    headRepositoryNameWithOwner,
-                    ...(sourceIsRepository ? { sourceIsRepository } : {}),
-                    ...(shown?.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
-                    baseBranch,
-                    state: shown?.state ?? "open",
-                    isDraft: false,
-                    mergeability: "mergeable",
-                    additions: 1,
-                    deletions: 0,
-                    createdAt: date,
-                    updatedAt: date,
-                    reviewRequestLogins: [],
-                    labels: [],
-                    changedFiles: 1,
-                    mergedAt: null,
-                    closedAt: null,
-                    reviewers: [],
-                    checks: [],
-                    mergeCapabilities: { merge: true, squash: true, rebase: true },
-                    viewerPermissions: {
-                      actions: ["merge"],
-                      comment: true,
-                      resolve: true,
-                      verdicts: [],
-                      requestReviewers: true,
-                    },
-                  }),
+                  shown?.unreadable
+                    ? Effect.fail(
+                        new PullRequestProviderError({
+                          provider: SourceControlProviderKind.make("github"),
+                          operation: "getChangeRequest",
+                          reason: "failed",
+                          detail: "The host did not answer.",
+                        }),
+                      )
+                    : Effect.succeed({
+                        number,
+                        title: "Work",
+                        body: "",
+                        url: "https://github.com/acme/app/pull/" + number,
+                        author: null,
+                        headBranch,
+                        headSha: shown?.headSha ?? headSha,
+                        headRepositoryNameWithOwner,
+                        ...(sourceIsRepository ? { sourceIsRepository } : {}),
+                        ...(shown?.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
+                        baseBranch,
+                        state: shown?.state ?? "open",
+                        isDraft: false,
+                        mergeability: "mergeable",
+                        additions: 1,
+                        deletions: 0,
+                        createdAt: date,
+                        updatedAt: date,
+                        reviewRequestLogins: [],
+                        labels: [],
+                        changedFiles: 1,
+                        mergedAt: null,
+                        closedAt: null,
+                        reviewers: [],
+                        checks: [],
+                        mergeCapabilities: { merge: true, squash: true, rebase: true },
+                        viewerPermissions: {
+                          actions: ["merge"],
+                          comment: true,
+                          resolve: true,
+                          verdicts: [],
+                          requestReviewers: true,
+                        },
+                      }),
                 runAction: ({ number, mergeMethod, expectedHeadSha }) =>
                   Effect.sync(() => {
                     writes.push(number);
                     merges.push({ mergeMethod, expectedHeadSha });
                     if (afterMerge !== undefined) {
                       shown = afterMerge;
-                      return;
+                      return afterMerge.acknowledged === undefined
+                        ? undefined
+                        : { supervisedMerge: afterMerge.acknowledged };
                     }
                     return {
                       number,
@@ -2468,6 +2487,40 @@ it.live.each([
             sha: result.resultSha,
             state: "landed",
           });
+          // t80.3: GitCafe's own acknowledgement of the pinned merge decides while its reads lag or
+          // fail: accepted is submitted, and a read that shows it merged lands it. A read alone
+          // counts as submitted only for the reviewed head in flight.
+          for (const [after, state] of [
+            [{ state: "open", headSha: result.resultSha, acknowledged: "accepted" }, "submitted"],
+            [
+              {
+                state: "open",
+                headSha: result.resultSha,
+                acknowledged: "accepted",
+                unreadable: true,
+              },
+              "submitted",
+            ],
+            [{ state: "merged", headSha: result.resultSha, acknowledged: "accepted" }, "landed"],
+            [
+              {
+                state: "open",
+                headSha: result.resultSha,
+                acknowledged: "completed",
+                unreadable: true,
+              },
+              "landed",
+            ],
+            [{ state: "open", headSha: otherHead, autoMergeEnabled: true }, undefined],
+          ] as const) {
+            const acknowledged = yield* hostShows(after);
+            assert.isTrue(Result.isSuccess(acknowledged.merged), JSON.stringify(after));
+            assert.deepEqual(
+              acknowledged.task.landingCheck?.landing,
+              state === undefined ? undefined : { sha: result.resultSha, state },
+              JSON.stringify(after),
+            );
+          }
           // t75.3: using an approved pull request merge does not need main at the authorized tip;
           // the host's own checks apply. Authorizing one still reads it (t53.2).
           yield* signMerge;
