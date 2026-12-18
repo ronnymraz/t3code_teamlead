@@ -3892,7 +3892,27 @@ const wakeStory = Effect.fn("Story.wake")(function* (
       return Deferred.succeed(gate, undefined);
     }).pipe(Effect.asVoid);
   });
-  const endTurn = held.endTurn(team.threadId).pipe(Effect.andThen(quiet));
+  // A run's end as the server stored it, after the given sequence.
+  const runEnd = (threadId: ThreadId, afterSequence: number, runId?: RunId) =>
+    events.stream({ threadId, afterSequence, eventType: "run.updated" }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "run.updated" &&
+          (runId === undefined || event.payload.id === runId) &&
+          ["completed", "interrupted", "failed", "cancelled"].includes(event.payload.status),
+      ),
+      Stream.runHead,
+    );
+  // Ends the lead's oldest running provider turn. Its provider reports the end from a fiber of its
+  // own, which a drain does not wait for, so a running run's stored end is awaited; a turn a Stop
+  // already ended has no run to wait for.
+  const endTurn = Effect.gen(function* () {
+    const [running] = (yield* lead).runs.filter((run) => run.status === "running");
+    const afterSequence = yield* events.latestSequence();
+    yield* held.endTurn(team.threadId);
+    if (running !== undefined) yield* runEnd(team.threadId, afterSequence, running.id);
+    yield* quiet;
+  });
   let step = 0;
   const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]) =>
     orchestrator.dispatch(command).pipe(Effect.andThen(quiet));
@@ -3976,16 +3996,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     // Its provider reports the end from a fiber of its own, which a drain does not wait for.
     const afterSequence = yield* events.latestSequence();
     yield* held.endTurn(child.thread.id);
-    yield* events
-      .stream({ threadId: child.thread.id, afterSequence, eventType: "run.updated" })
-      .pipe(
-        Stream.filter(
-          ({ event }) =>
-            event.type === "run.updated" &&
-            ["completed", "interrupted", "failed", "cancelled"].includes(event.payload.status),
-        ),
-        Stream.runHead,
-      );
+    yield* runEnd(child.thread.id, afterSequence);
     yield* quiet;
     return {
       planVersion: attempt.planVersion,
