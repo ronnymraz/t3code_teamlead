@@ -410,4 +410,62 @@ describe("Regressions: Restart Continuation", () => {
       );
     },
   );
+  // TeamLead threads order restart work against a person's message; ordinary threads keep this order.
+  it.effect.each(
+    (["crash", "graceful shutdown"] as const).flatMap((stop) =>
+      (["person", "MCP"] as const).map((sender) => [stop, sender] as const),
+    ),
+  )(
+    "continues an ordinary thread's cut turn after a %s with a %s message queued",
+    ([stop, sender]) => {
+      const t1 = Thread.ref(
+        `restart-ordinary-queued-${stop === "crash" ? "crash" : "graceful"}-${sender}`,
+      );
+      return autoContinueStory(
+        Story.runningTurn(t1, "first"),
+        Story.when(
+          Thread.queue(
+            t1,
+            "second",
+            sender === "MCP" ? { createdBy: "agent", creationSource: "mcp" } : {},
+          ),
+        ),
+        stop === "crash" ? [] : Story.shutdown(),
+        Story.reconcile("startup"),
+        Story.turnStarts(t1, /^Continue where you left off\./),
+        Story.emit(Provider.turnCompleted(t1)),
+        ...(sender === "MCP"
+          ? [
+              ...Story.turnStarts(t1, /second$/),
+              Story.emit(Provider.turnCompleted(t1)),
+              Story.runs(t1, ["cancelled", "completed", "completed"]),
+            ]
+          : [Story.runs(t1, ["cancelled", "queued:held", "completed"])]),
+      );
+    },
+  );
+
+  it.effect.each(["crash", "graceful shutdown"] as const)(
+    "returns an ordinary thread's unaccepted start to its held queue after a %s",
+    (stop) => {
+      const t1 = Thread.ref(
+        `restart-ordinary-unaccepted-${stop === "crash" ? "crash" : "graceful"}`,
+      );
+      return autoContinueStory(
+        Story.when(Thread.create(t1)),
+        Story.when(Thread.send(t1, "first")),
+        Story.call(Provider.startTurn, { threadId: t1, text: "first" }),
+        Story.when(Thread.queue(t1, "second")),
+        stop === "crash" ? [] : Story.shutdown(),
+        Story.reconcile("startup", { abortInFlightCalls: true }),
+        Story.runs(t1, ["queued:held", "queued:held"]),
+        Story.when(Thread.resumeQueue(t1)),
+        Story.turnStarts(t1, "first"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "second"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["completed", "completed"]),
+      );
+    },
+  );
 });

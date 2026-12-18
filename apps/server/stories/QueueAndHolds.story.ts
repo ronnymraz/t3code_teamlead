@@ -1,11 +1,48 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
+import {
+  CommandId,
+  ProviderInstanceId,
+  RunId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import { projectionOf, type CommandBuilder } from "../testkit/story/ThreadCommands.ts";
 
 const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
 const altModel = { instanceId: ProviderInstanceId.make("codex_alt"), model: "gpt-5.5" };
 const claudeModel = { instanceId: ProviderInstanceId.make("claude"), model: "claude-sonnet-4-6" };
+
+/** Send now for the queued message ending in `text`, under one command id so a resend replays it. */
+const sendNowOnce = (threadId: ThreadId, text: string): CommandBuilder => {
+  let runId: RunId | undefined;
+  return {
+    _tag: "CommandBuilder",
+    label: `send now ${text}`,
+    threadId,
+    build: Effect.fn("Story.sendNowOnce")(function* (ctx, tid) {
+      if (runId === undefined) {
+        const projection = yield* projectionOf(ctx.orchestrator, tid);
+        runId = projection.runs.find(
+          (run) =>
+            run.status === "queued" &&
+            projection.messages
+              .find((message) => message.id === run.userMessageId)
+              ?.text.endsWith(text) === true,
+        )?.id;
+      }
+      assert.isDefined(runId);
+      return {
+        type: "queued-run.start" as const,
+        commandId: CommandId.make(`send-now-${text}`),
+        threadId: tid,
+        runId: runId!,
+      };
+    }),
+  };
+};
 
 describe("Spec: Queue and Holds", () => {
   it.effect.each(["provider_error", "usage_limit"] as const)(
@@ -307,6 +344,47 @@ describe("Spec: Queue and Holds", () => {
       Story.emit(Provider.turnRunning(t1)),
       Story.emit(Provider.turnCompleted(t1)),
       Story.runs(t1, ["completed", "completed", "cancelled"]),
+    );
+  });
+  // TeamLead threads start a person's queued message first; ordinary threads keep queue order.
+  it.effect("keeps an ordinary thread's queue order for an agent's message queued first", () => {
+    const story = Story.make({ name: "queue-ordinary-order" });
+    const t1 = Thread.ref("queue-ordinary-order");
+    return story(
+      Story.runningTurn(t1, "active"),
+      Story.when(Thread.queue(t1, "agent-note", { createdBy: "agent", creationSource: "mcp" })),
+      Story.when(Thread.queue(t1, "person-note")),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /agent-note$/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "person-note"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["completed", "completed", "completed"]),
+    );
+  });
+
+  it.effect("starts an ordinary thread's picked message once when its Send now is replayed", () => {
+    const story = Story.make({ name: "queue-ordinary-pick" });
+    const t1 = Thread.ref("queue-ordinary-pick");
+    const pick = sendNowOnce(t1, "agent-note");
+    return story(
+      Story.runningTurn(t1, "active"),
+      Story.when(
+        Thread.queue(t1, "person-note"),
+        Thread.queue(t1, "agent-note", { createdBy: "agent", creationSource: "mcp" }),
+      ),
+      Story.emit(Provider.turnFailed(t1, { message: "transient 502" })),
+      Story.runs(t1, ["failed", "queued:held", "queued:held"]),
+      Story.when(pick),
+      Story.turnStarts(t1, /agent-note$/),
+      Story.runs(t1, ["failed", "queued", "running"]),
+      Story.when(pick),
+      Story.runs(t1, ["failed", "queued", "running"]),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "person-note"),
+      Story.when(pick),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["failed", "completed", "completed"]),
     );
   });
 });
