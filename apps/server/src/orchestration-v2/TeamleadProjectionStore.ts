@@ -73,10 +73,9 @@ const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
 
-const wakePrefix = "message:teamlead-wake:";
+export const wakePrefix = "message:teamlead-wake:";
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${wakePrefix}${leadThreadId}:${wakeId}`);
-export const isWakeMessage = (messageId: string) => messageId.startsWith(wakePrefix);
 
 /** Decisions the lead is owed, grouped by the wake message that carries them, if any yet. */
 export interface OpenWake {

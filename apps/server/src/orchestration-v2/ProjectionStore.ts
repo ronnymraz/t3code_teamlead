@@ -135,6 +135,7 @@ import {
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
 import { readableSearchText } from "./messageSearchIndex.ts";
+import { wakePrefix } from "./TeamleadProjectionStore.ts";
 import {
   isFoldableTurnItemCandidate,
   isFoldableWorkItem,
@@ -716,8 +717,6 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
-const teamleadWakePrefix = "message:teamlead-wake:";
-
 function teamleadControl(
   halted: boolean,
   controlled: ReadonlySet<NodeId>,
@@ -741,7 +740,7 @@ function teamleadControl(
       (source?.kind === "delegated_task" ? source.taskIds : []);
     if (tasks.some((id) => controlled.has(id))) return true;
     // A lead wake starts only while a decision it carries is still owed to the lead.
-    return messageId.startsWith(teamleadWakePrefix) && !owedWakes.has(messageId);
+    return messageId.startsWith(wakePrefix) && !owedWakes.has(messageId);
   };
   return { halted, controlled, heldWorker, holds };
 }
@@ -8821,7 +8820,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const owedWakes = (leadId: ThreadId) =>
       sql<{ message_id: string }>`
-        SELECT DISTINCT ${teamleadWakePrefix} || lead_id || ':' || wake_id AS message_id
+        SELECT DISTINCT ${wakePrefix} || lead_id || ':' || wake_id AS message_id
         FROM teamlead_wakes WHERE lead_id=${leadId} AND state='open' AND wake_id IS NOT NULL`.pipe(
         Effect.map((rows) => new Set(rows.map((row) => row.message_id))),
       );
