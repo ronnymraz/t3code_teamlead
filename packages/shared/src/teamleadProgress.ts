@@ -406,16 +406,19 @@ export interface TeamleadLeadThread {
 export type TeamleadLeadHold = "stopped" | "held" | "plan";
 
 /**
- * Why the lead's decisions wait for a person. Its wake is held after a Stop until a person's
- * message, or after a cut or failed turn or a paused queue until a message or Resume, or waits in
- * plan mode. The server retires a queued wake once nothing is owed, so one stands for a decision
- * the provider has not received.
+ * Why a decision the lead has not received waits for a person. Its wake is held after a Stop until
+ * a person's message, or after a cut or failed turn or a paused queue until a message or Resume, or
+ * waits in plan mode. A queued wake alone is no hold: it can stand for a decision the lead already
+ * received, or for one a person's own hold withholds.
  */
 export function teamleadLeadHold(
   progress: TeamleadProgress | undefined,
   lead: TeamleadLeadThread,
+  /** Tasks whose decision the lead has not received yet, as the server reports them. */
+  owed: ReadonlyArray<TeamleadTaskId>,
 ): TeamleadLeadHold | undefined {
-  if (!progress?.decisions.some((decision) => decision.kind !== "question")) return undefined;
+  if (!progress?.decisions.some((d) => d.kind !== "question" && owed.includes(d.taskId)))
+    return undefined;
   const wakes = lead.runs.filter(
     (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
   );

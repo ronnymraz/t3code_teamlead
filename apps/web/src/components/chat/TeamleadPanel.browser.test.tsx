@@ -102,7 +102,11 @@ it("gates a versioned start and exact landing target on live owner state", async
     ],
   });
   registry.mount(serverEnvironment.providersValueAtom(scope.environmentId));
-  const publish = (revision: number, tasks: TeamleadSession["tasks"]) =>
+  const publish = (
+    revision: number,
+    tasks: TeamleadSession["tasks"],
+    owed: ReadonlyArray<TeamleadTask["taskId"]> = [],
+  ) =>
     registry.set(readerAtom, {
       snapshot: () => Effect.never,
       plan: () => Effect.succeed(plan),
@@ -119,6 +123,7 @@ it("gates a versioned start and exact landing target on live owner state", async
               tasks,
               startApproval: tasks.length ? { planVersion: 3, confirmedBaseSha: baseSha } : null,
             },
+            owed,
           }),
           Stream.never,
         ),
@@ -206,7 +211,7 @@ it("gates a versioned start and exact landing target on live owner state", async
     expectedRevision: 3,
     action: { _tag: "releaseQuestion", question },
   });
-  publish(4, [finished]);
+  publish(4, [finished], [finished.taskId]);
   // Without a review gate the lead is asked to review the result.
   await expect
     .element(screen.getByText("Build UI · Finished · Waiting for the lead"))
@@ -217,29 +222,24 @@ it("gates a versioned start and exact landing target on live owner state", async
       <TeamleadPanel leads={atoms} scope={scope} lead={lead} openChild={openChild} />
     </RegistryContext>
   );
-  await screen.rerender(
-    panel({
-      interactionMode: "default",
-      runs: [
-        {
-          status: "queued",
-          queueHeld: true,
-          userMessageId: MessageId.make(wakeId),
-          requestedAt: DateTime.makeUnsafe(0),
-          startedAt: null,
-        },
-      ],
-      messages: [],
-      turnItems: [],
-    }),
-  );
-  await expect
-    .element(
-      screen.getByText(
-        "The lead's decisions are held. Send the lead a message or choose Resume thread to release them.",
-      ),
-    )
-    .toBeVisible();
+  const heldLead: TeamleadLeadThread = {
+    interactionMode: "default",
+    runs: [
+      {
+        status: "queued",
+        queueHeld: true,
+        userMessageId: MessageId.make(wakeId),
+        requestedAt: DateTime.makeUnsafe(0),
+        startedAt: null,
+      },
+    ],
+    messages: [],
+    turnItems: [],
+  };
+  const held =
+    "The lead's decisions are held. Send the lead a message or choose Resume thread to release them.";
+  await screen.rerender(panel(heldLead));
+  await expect.element(screen.getByText(held)).toBeVisible();
   await expect.element(screen.getByText("Build UI · Finished · Waiting for you")).toBeVisible();
   await screen.rerender(panel());
   await expect.element(button("Accept result")).not.toBeInTheDocument();
@@ -359,7 +359,15 @@ it("gates a versioned start and exact landing target on live owner state", async
     .toBeVisible();
   await expect.element(button("Revoke review")).not.toBeInTheDocument();
   await expect.element(waive).not.toBeInTheDocument();
-  publish(15, [decodeTask({ ...finished, reviewGate: { policy, status: "revoked" } })]);
+  // A held wake holds nothing the lead already received.
+  publish(15, [finished]);
+  await screen.rerender(panel(heldLead));
+  await expect
+    .element(screen.getByText("Build UI · Finished · Waiting for the lead"))
+    .toBeVisible();
+  await expect.element(screen.getByText(held)).not.toBeInTheDocument();
+  await screen.rerender(panel());
+  publish(16, [decodeTask({ ...finished, reviewGate: { policy, status: "revoked" } })]);
   await screen.getByText("Assign reviewer").click();
   await expect.element(assign).toBeEnabled();
   registry.set(readerAtom, null);

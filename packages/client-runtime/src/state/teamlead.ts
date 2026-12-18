@@ -362,7 +362,7 @@ export function createTeamleadAtoms<E>(boundary: TeamleadBoundary<E>) {
       const session = snapshot?.session;
       if (!session) return null;
       const plan = AsyncResult.getOrElse(get(planAtoms(key)(session.planVersion)), () => undefined);
-      return { ...selectTeamlead(session, plan), status, pending };
+      return { ...selectTeamlead(session, plan), owed: snapshot.owed ?? [], status, pending };
     }).pipe(Atom.setIdleTTL(0)),
   );
   return {

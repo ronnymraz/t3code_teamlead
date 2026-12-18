@@ -568,6 +568,7 @@ it.live.each([
           _tag: "snapshot",
           scope: owner,
           session: null,
+          owed: [],
         });
       }
       if (scenario === "review admission") {
@@ -5048,17 +5049,25 @@ describe("lead wakes, counted at the lead's provider", () => {
       }),
   );
 
-  // t59-5 and t59-6: what Needs you says holds the lead's decisions.
+  // t59-5, t59-6, t61-6: Needs you holds only a decision the lead has not received.
   const holdOf = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const store = yield* Store.TeamleadProjectionStore;
       const session = yield* story.team.session;
       const projection = yield* orchestrator.getThreadProjection(story.team.threadId);
-      return teamleadLeadHold(teamleadProgress(session, story.team.plan), {
-        ...projection,
-        interactionMode: projection.thread.interactionMode,
-      });
+      const { owed } = yield* store.owedDecisions(story.team.owner);
+      return teamleadLeadHold(
+        teamleadProgress(session, story.team.plan),
+        { ...projection, interactionMode: projection.thread.interactionMode },
+        owed.map((decision) => decision.taskId),
+      );
     });
+  // What the panel reads: the snapshot names the tasks whose decision the lead has not received.
+  const owedTasks = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    Effect.flatMap(Store.TeamleadProjectionStore, (store) =>
+      Effect.map(store.snapshot(story.team.owner), (snapshot) => snapshot.owed),
+    );
   wakeRow("names a message as the release of a lead's decisions held after a Stop", (story) =>
     Effect.gen(function* () {
       yield* story.endTurn;
@@ -5099,6 +5108,35 @@ describe("lead wakes, counted at the lead's provider", () => {
         }),
       { tasks: ["a", "b"] },
     );
+  for (const hold of ["plan mode", "a restart"] as const)
+    wakeRow(
+      `shows no hold for a received decision while a person holds another task: ${hold}`,
+      (story) =>
+        Effect.gen(function* () {
+          yield* story.endTurn;
+          const a = yield* story.finish("a");
+          // The lead leaves a's review unanswered; b finishes during that turn and is taken.
+          const b = yield* story.finish("b");
+          yield* story.command({ _tag: "takeControl", attempt: story.attempt(b) });
+          yield* story.endTurn;
+          if (hold === "plan mode") yield* story.setMode("plan");
+          else yield* story.restart;
+          // b's wake stays queued for b's release, which is the person's own hold.
+          assert.deepEqual(
+            (yield* story.wakeRuns).map((run) => run.status),
+            ["completed", "queued"],
+          );
+          assert.isUndefined(yield* holdOf(story));
+          assert.deepEqual(yield* owedTasks(story), []);
+          if (hold === "plan mode") yield* story.setMode("default");
+          else yield* story.releaseQueue;
+          assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+          yield* story.command({ _tag: "releaseControl", attempt: story.attempt(b) });
+          assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(b)]);
+        }),
+      { tasks: ["a", "b"] },
+    );
+
   // t55-5: the turn start of a wake reads earlier messages only after a Stop.
   const readsAtWakeStart: Tracer.AnySpan[] = [];
   const underWakeDecision = (span: Tracer.AnySpan | undefined): boolean =>

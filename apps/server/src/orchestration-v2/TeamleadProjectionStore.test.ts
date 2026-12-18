@@ -294,6 +294,7 @@ it.effect(
           _tag: "snapshot",
           scope,
           session: null,
+          owed: [],
         });
         return Queue.take(queue);
       });
@@ -1224,4 +1225,27 @@ it.effect.each(editCases)(
         );
       }
     }).pipe(Effect.provide(memory)),
+);
+
+it.effect("names in its snapshot the tasks whose decision the lead has not received", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, running);
+    yield* store.recordAttempt(scope, 4, done);
+    assert.deepEqual((yield* store.snapshot(scope)).owed, [TeamleadTaskId.make("first")]);
+    // The lead's own verdict needs no message, and the same verdict again records nothing.
+    const lead = { kind: "agent", id: scope.leadThreadId } as const;
+    const rejection = { _tag: "review", review: { result, verdict: "changes-requested" } } as const;
+    yield* store.commitCommand(command(5, rejection), lead);
+    assert.deepEqual((yield* store.snapshot(scope)).owed, []);
+    const again = { ...command(6, rejection), commandId: CommandId.make("again") };
+    assert.equal((yield* store.commitCommand(again, lead)).revision, 6);
+    assert.lengthOf((yield* store.history({ scope, limit: 50 })).entries, 6);
+    // A person's rejection of the same commit after an approval is a new decision.
+    const approval = { _tag: "review", review: { result, verdict: "approved" } } as const;
+    yield* store.commitCommand(command(6, approval), actor);
+    yield* store.commitCommand(command(7, rejection), actor);
+    assert.deepEqual((yield* store.snapshot(scope)).owed, [TeamleadTaskId.make("first")]);
+  }).pipe(Effect.provide(memory)),
 );

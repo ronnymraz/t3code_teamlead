@@ -124,6 +124,8 @@ export function selectTeamlead(
   plan?: TeamleadStoredPlan,
   /** The lead's thread, where the team is shown beside it. */
   lead?: TeamleadLeadThread,
+  /** Tasks whose decision the lead has not received yet (`TeamleadSnapshot.owed`). */
+  owed: ReadonlyArray<TeamleadTaskId> = [],
 ) {
   const { scope, revision, planVersion } = session;
   const current = plan?.version === planVersion ? plan : undefined;
@@ -136,11 +138,14 @@ export function selectTeamlead(
         };
   const specs = new Map(current?.tasks.map((spec) => [spec.taskId, spec]));
   const progress = current && teamleadProgress(session, current);
+  const hold = lead && teamleadLeadHold(progress, lead, owed);
   const tasks = session.tasks.map((task) => ({
     ...taskView(task),
     independence: task.reviewGate?.independence,
     spec: specs.get(task.taskId),
     state: progress?.tasks.get(task.taskId),
+    /** The lead has not received this task's decision, and a person must release it. */
+    leadHeld: hold !== undefined && owed.includes(task.taskId),
   }));
   const items = new Map<string, TeamleadAttention>();
   function add(item: Attention, ...identity: unknown[]) {
@@ -153,7 +158,6 @@ export function selectTeamlead(
     ]);
     items.set(key, { ...item, key, scope, expectedRevision: revision });
   }
-  const hold = lead && teamleadLeadHold(progress, lead);
   if (hold) add({ kind: "lead", hold }, hold);
   if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
   if (proposal && !proposal.stale)

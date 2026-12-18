@@ -20,10 +20,7 @@ export function handlers(owner: EnvironmentId, store: TeamleadProjectionStore["S
       ? query.pipe(Effect.tapError(Effect.logError), Effect.mapError(unavailable))
       : Effect.fail(denied());
   return {
-    [methods.teamleadSnapshot]: (scope: TeamleadScope) =>
-      read(scope, store.getSession(scope)).pipe(
-        Effect.map((session) => ({ _tag: "snapshot" as const, scope, session })),
-      ),
+    [methods.teamleadSnapshot]: (scope: TeamleadScope) => read(scope, store.snapshot(scope)),
     [methods.subscribeTeamlead]: (scope: TeamleadScope) =>
       scope.environmentId === owner
         ? store

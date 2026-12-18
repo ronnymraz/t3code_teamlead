@@ -896,16 +896,14 @@ function TeamTask({
   id,
   limit,
   halted,
-  leadHeld,
 }: {
   row: Task;
   id: string;
   limit: number | undefined;
   halted: boolean;
-  leadHeld: boolean;
 }) {
   const gt = useGT();
-  const { task, attempt, spec, review, accepted, state } = row;
+  const { task, attempt, spec, review, accepted, state, leadHeld } = row;
   const [expanded, setExpanded] = useState(false);
   const status = useAttemptStatus(attempt);
   const waiting =
@@ -1346,7 +1344,7 @@ function Session() {
   const [history, setHistory] = useState(false);
   const prefix = useId();
   if (!stored) return null;
-  const team = lead ? selectTeamlead(stored.session, stored.plan, lead) : stored;
+  const team = lead ? selectTeamlead(stored.session, stored.plan, lead, stored.owed) : stored;
   const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
@@ -1416,7 +1414,6 @@ function Session() {
                 row={row}
                 limit={team.limits?.correctionCycles}
                 halted={!!team.session.halted}
-                leadHeld={!!team.hold}
               />
             ))}
           </section>

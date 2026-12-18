@@ -19,6 +19,7 @@ import {
   type TeamleadReceipt,
   type TeamleadScope,
   TeamleadSession,
+  type TeamleadSnapshot,
   type TeamleadReviewGate,
   type TeamleadTaskId,
   type TeamleadUpdate,
@@ -123,6 +124,8 @@ export class TeamleadProjectionStore extends Context.Service<
      */
     readonly commits: Effect.Effect<Stream.Stream<TeamleadScope>, never, Scope.Scope>;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
+    /** The session with the tasks whose decision the lead has not received yet. */
+    readonly snapshot: (scope: TeamleadScope) => Read<TeamleadSnapshot>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
     readonly latestVersion: (scope: TeamleadScope) => Read<number>;
     readonly getAttempt: (
@@ -254,9 +257,9 @@ const make = Effect.gen(function* () {
         );
         // Both reads queue on the writer behind any enclosing transaction, including a
         // save before registration. A wake is only a hint and can precede rollback.
-        const session = yield* sql.withTransaction(load(scope));
-        let last = session?.revision ?? 0;
-        return Stream.succeed<TeamleadUpdate>({ _tag: "snapshot", scope, session }).pipe(
+        const first = yield* sql.withTransaction(readSnapshot(scope));
+        let last = first.session?.revision ?? 0;
+        return Stream.succeed<TeamleadUpdate>(first).pipe(
           Stream.concat(
             Stream.fromQueue(wake).pipe(
               Stream.mapEffect(
@@ -417,9 +420,12 @@ const make = Effect.gen(function* () {
   // completed without one that dropped it; a start time is no proof, as the server writes it
   // before calling the provider. While the attempt's run runs they are in flight: told, or owed
   // again if it ends without delivery. An empty attempt marks a decision learned another way.
-  const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (scope: TeamleadScope) {
+  const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (
+    scope: TeamleadScope,
+    loaded?: TeamleadSession | null,
+  ) {
     const none: LeadOwed = { owed: [], withheld: [], inFlight: false };
-    const session = yield* load(scope);
+    const session = loaded === undefined ? yield* load(scope) : loaded;
     const plan = session && (yield* getPlan(session));
     if (!session || !plan) return none;
     const lead = (progress: TeamleadProgress) =>
@@ -477,6 +483,23 @@ const make = Effect.gen(function* () {
       withheld: held.filter(open),
       inFlight: decisions.some((d) => running.has(d.key)),
     } satisfies LeadOwed;
+  });
+
+  // Needs you shows a lead's hold only for a decision the lead has not received.
+  const readSnapshot = Effect.fn("TeamleadProjectionStore.readSnapshot")(function* (
+    scope: TeamleadScope,
+  ) {
+    const session = yield* load(scope);
+    const { owed: decisions } = yield* owed(scope, session);
+    return {
+      _tag: "snapshot",
+      scope,
+      session,
+      owed: [...new Set(decisions.map((d) => d.taskId))],
+    } satisfies TeamleadSnapshot;
+  });
+  const snapshot = Effect.fn("TeamleadProjectionStore.snapshot")(function* (scope: TeamleadScope) {
+    return yield* sql.withTransaction(readSnapshot(scope)).pipe(NodeSqliteClient.readOnly);
   });
 
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
@@ -893,6 +916,7 @@ const make = Effect.gen(function* () {
     subscribe,
     commits,
     getSession,
+    snapshot,
     getPlan,
     latestVersion,
     getAttempt,

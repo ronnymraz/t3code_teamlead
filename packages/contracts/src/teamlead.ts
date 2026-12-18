@@ -580,6 +580,8 @@ export type TeamleadHistoryPage = typeof TeamleadHistoryPage.Type;
 export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   scope: TeamleadScope,
   session: Schema.NullOr(TeamleadSession),
+  /** Tasks whose decision the lead has not received yet. */
+  owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
 }).check(
   Schema.makeFilter(
     ({ scope, session }) =>

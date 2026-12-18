@@ -9,6 +9,7 @@ import {
   TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
+  TeamleadTaskId,
   ThreadId,
   type TeamleadCommand,
   type TeamleadHistoryInput,
@@ -677,17 +678,31 @@ describe("Teamlead attention", () => {
       requestedAt: at(3),
       startedAt: at(3),
     } as const;
+    const owed = [TeamleadTaskId.make("task")];
+    const select = (
+      changes: Parameters<typeof view>[0],
+      lead: Partial<TeamleadLeadThread>,
+      received = false,
+    ) =>
+      selectTeamlead(
+        view(changes).session,
+        plan,
+        { interactionMode: "default", runs: [wake], messages: [], turnItems: [], ...lead },
+        received ? [] : owed,
+      );
     const shown = (changes: Parameters<typeof view>[0], lead: Partial<TeamleadLeadThread>) => {
-      const team = selectTeamlead(view(changes).session, plan, {
-        interactionMode: "default",
-        runs: [wake],
-        messages: [],
-        turnItems: [],
-        ...lead,
-      });
+      const team = select(changes, lead);
       return [team.hold, team.needsYou.map(({ kind }) => kind)];
     };
     expect(shown({}, {})).toEqual(["held", ["lead", "review"]]);
+    expect(select({}, {}).tasks.map(({ leadHeld }) => leadHeld)).toEqual([true]);
+    // t61-6: a queued wake does not hold a decision the lead already received.
+    const received = select({}, {}, true);
+    expect([received.hold, received.needsYou.map(({ kind }) => kind)]).toEqual([
+      undefined,
+      ["review"],
+    ]);
+    expect(received.tasks.map(({ leadHeld }) => leadHeld)).toEqual([false]);
     // After a Stop only a person's message releases the lead, until one is sent.
     expect(shown({}, { turnItems: [stop] })).toEqual(["stopped", ["lead", "review"]]);
     const person = { id: message.userMessageId, createdBy: "user" } as const;
