@@ -18,19 +18,24 @@ export default Effect.gen(function* () {
     stop_epoch INTEGER NOT NULL DEFAULT 0,
     lifted_epoch INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID`;
-  // A lead's answer to a worker's question from its decision until a provider accepts it, waiting
-  // out a hold on the way. The Stop counters it was decided under refuse it after any later Stop.
-  yield* sql`CREATE TABLE teamlead_lead_answers (
+  // A TeamLead answer from its command until a provider accepts it or it is dropped. `state` moves
+  // only by compare-and-swap: staged, held (a hold keeps a lead's answer; `released` once a person
+  // lifts it), claimed (by the one delivery attempt `claim`). It keeps its decision's Stop counters.
+  yield* sql`CREATE TABLE teamlead_answers (
     thread_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
-    lead_id TEXT NOT NULL,
-    answers_json TEXT NOT NULL,
-    worker_stop_epoch INTEGER NOT NULL,
-    lead_stop_epoch INTEGER NOT NULL,
-    held INTEGER NOT NULL DEFAULT 0,
+    author TEXT NOT NULL,
+    lead_id TEXT,
+    command_id TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    worker_stop_epoch INTEGER NOT NULL DEFAULT 0,
+    lead_stop_epoch INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'staged',
+    released INTEGER NOT NULL DEFAULT 0,
+    claim TEXT,
     PRIMARY KEY (thread_id, request_id)
   ) WITHOUT ROWID`;
-  yield* sql`CREATE INDEX teamlead_lead_answers_by_lead ON teamlead_lead_answers(lead_id)`;
+  yield* sql`CREATE INDEX teamlead_answers_by_lead ON teamlead_answers(lead_id)`;
   // A person's or agent's message inside a TeamLead run that its provider confirmed. Rebuilt
   // history on a TeamLead thread keeps only these and each run's own accepted prompt.
   yield* sql`CREATE TABLE teamlead_accepted_inputs (

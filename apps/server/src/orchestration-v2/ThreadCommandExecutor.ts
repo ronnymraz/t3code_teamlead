@@ -1,11 +1,10 @@
-import { type RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { type CommandId, type RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -19,25 +18,21 @@ export class TeamleadDeliveryStopped extends Schema.TaggedError<TeamleadDelivery
   }
 }
 
-/** What became of a lead's answer: it reached the worker, waits out a hold, or was not sent. */
-export type LeadAnswerOutcome =
+/** What became of an answer: it reached the provider, waits out a hold, or was not sent. */
+export type AnswerOutcome =
   | { readonly _tag: "delivered" }
   | { readonly _tag: "held"; readonly reason: string }
   | { readonly _tag: "refused"; readonly reason: string };
 
-/** A lead's answer to one question of one worker. */
-export interface LeadAnswerKey {
+/** A lead's answer dropped with no call of the lead waiting on it, so the lead hears by a notice. */
+export interface DroppedLeadAnswer {
   readonly threadId: ThreadId;
   readonly requestId: RuntimeRequestId;
-}
-
-/** A held answer that was not sent after its lead's call returned, so the lead is told. */
-export interface DroppedLeadAnswer extends LeadAnswerKey {
   readonly leadId: ThreadId;
+  /** The command that staged it, so the notice for one answer is sent once. */
+  readonly commandId: CommandId;
   readonly reason: string;
 }
-
-const keyOf = (key: LeadAnswerKey) => `${key.threadId} ${key.requestId}`;
 
 export class ThreadCommandExecutor extends Context.Service<
   ThreadCommandExecutor,
@@ -57,35 +52,27 @@ export class ThreadCommandExecutor extends Context.Service<
     ) => Effect.Effect<A, E | TeamleadDeliveryStopped, R>;
     /** Ends the thread's steer or live answer in flight, as Stop does. */
     readonly stopDeliveries: (threadId: ThreadId) => Effect.Effect<void>;
-    /** The lead's call waiting on its answer, or undefined while another call waits on it. */
-    readonly awaitLeadAnswer: (
-      key: LeadAnswerKey,
-    ) => Effect.Effect<Deferred.Deferred<LeadAnswerOutcome> | undefined>;
+    /** The call of the command that staged an answer waits here for its outcome. */
+    readonly awaitAnswer: (
+      commandId: CommandId,
+    ) => Effect.Effect<Deferred.Deferred<AnswerOutcome> | undefined>;
     /** Removes this call's wait, however the call ends. */
-    readonly forgetLeadAnswer: (
-      key: LeadAnswerKey,
-      waiter: Deferred.Deferred<LeadAnswerOutcome>,
+    readonly forgetAnswer: (
+      commandId: CommandId,
+      waiter: Deferred.Deferred<AnswerOutcome>,
     ) => Effect.Effect<void>;
-    /** Tells the lead's waiting call; false when no call waits. */
-    readonly settleLeadAnswer: (
-      key: LeadAnswerKey,
-      outcome: LeadAnswerOutcome,
-    ) => Effect.Effect<boolean>;
+    /** Tells the waiting call of the command that staged the answer; false when none waits. */
+    readonly settleAnswer: (commandId: CommandId, outcome: AnswerOutcome) => Effect.Effect<boolean>;
     /** For a caller inside a dispatch lock: the orchestrator tells the lead once it is free. */
     readonly tellLeadLater: (dropped: DroppedLeadAnswer) => Effect.Effect<void>;
     readonly droppedLeadAnswers: Queue.Dequeue<DroppedLeadAnswer>;
-    /** Marks the answer as handed to its provider, which a person's answer then waits out. */
-    readonly markLeadAnswerSent: (key: LeadAnswerKey) => Effect.Effect<void>;
-    readonly clearLeadAnswerSent: (key: LeadAnswerKey) => Effect.Effect<void>;
-    readonly isLeadAnswerSent: (key: LeadAnswerKey) => Effect.Effect<boolean>;
   }
 >()("t3/orchestration-v2/ThreadCommandExecutor") {}
 
 export const make = Effect.gen(function* () {
   const deletion = yield* Semaphore.make(1);
   const stops = new Map<ThreadId, Set<Deferred.Deferred<void>>>();
-  const waiters = new Map<string, Deferred.Deferred<LeadAnswerOutcome>>();
-  const sent = yield* Ref.make<ReadonlySet<string>>(new Set());
+  const waiters = new Map<CommandId, Deferred.Deferred<AnswerOutcome>>();
   const dropped = yield* Queue.unbounded<DroppedLeadAnswer>();
 
   const deliver = Effect.fn("ThreadCommandExecutor.deliver")(function* <A, E, R>(
@@ -111,13 +98,13 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const settleLeadAnswer = Effect.fn("ThreadCommandExecutor.settleLeadAnswer")(function* (
-    key: LeadAnswerKey,
-    outcome: LeadAnswerOutcome,
+  const settleAnswer = Effect.fn("ThreadCommandExecutor.settleAnswer")(function* (
+    commandId: CommandId,
+    outcome: AnswerOutcome,
   ) {
-    const waiting = waiters.get(keyOf(key));
+    const waiting = waiters.get(commandId);
     if (waiting === undefined) return false;
-    waiters.delete(keyOf(key));
+    waiters.delete(commandId);
     return yield* Deferred.succeed(waiting, outcome);
   });
 
@@ -133,49 +120,28 @@ export const make = Effect.gen(function* () {
         { discard: true },
       );
     }),
-    awaitLeadAnswer: Effect.fn("ThreadCommandExecutor.awaitLeadAnswer")(function* (
-      key: LeadAnswerKey,
-    ) {
-      if (waiters.has(keyOf(key))) return undefined;
-      const waiter = yield* Deferred.make<LeadAnswerOutcome>();
-      waiters.set(keyOf(key), waiter);
+    awaitAnswer: Effect.fn("ThreadCommandExecutor.awaitAnswer")(function* (commandId: CommandId) {
+      if (waiters.has(commandId)) return undefined;
+      const waiter = yield* Deferred.make<AnswerOutcome>();
+      waiters.set(commandId, waiter);
       return waiter;
     }),
-    forgetLeadAnswer: Effect.fn("ThreadCommandExecutor.forgetLeadAnswer")(function* (
-      key: LeadAnswerKey,
-      waiter: Deferred.Deferred<LeadAnswerOutcome>,
+    forgetAnswer: Effect.fn("ThreadCommandExecutor.forgetAnswer")(function* (
+      commandId: CommandId,
+      waiter: Deferred.Deferred<AnswerOutcome>,
     ) {
-      if (waiters.get(keyOf(key)) !== waiter) return;
-      waiters.delete(keyOf(key));
+      if (waiters.get(commandId) !== waiter) return;
+      waiters.delete(commandId);
       // Nothing settled it, so the outcome Deferred is left for no one.
       yield* Deferred.interrupt(waiter);
     }),
-    settleLeadAnswer,
+    settleAnswer,
     tellLeadLater: Effect.fn("ThreadCommandExecutor.tellLeadLater")(function* (
       answer: DroppedLeadAnswer,
     ) {
       yield* Queue.offer(dropped, answer);
     }),
     droppedLeadAnswers: dropped,
-    markLeadAnswerSent: Effect.fn("ThreadCommandExecutor.markLeadAnswerSent")(function* (
-      key: LeadAnswerKey,
-    ) {
-      yield* Ref.update(sent, (current) => new Set(current).add(keyOf(key)));
-    }),
-    clearLeadAnswerSent: Effect.fn("ThreadCommandExecutor.clearLeadAnswerSent")(function* (
-      key: LeadAnswerKey,
-    ) {
-      yield* Ref.update(sent, (current) => {
-        const next = new Set(current);
-        next.delete(keyOf(key));
-        return next;
-      });
-    }),
-    isLeadAnswerSent: Effect.fn("ThreadCommandExecutor.isLeadAnswerSent")(function* (
-      key: LeadAnswerKey,
-    ) {
-      return (yield* Ref.get(sent)).has(keyOf(key));
-    }),
     withDeletionLock: Effect.fn("ThreadCommandExecutor.withDeletionLock")(function* <A, E, R>(
       effect: Effect.Effect<A, E, R>,
     ) {

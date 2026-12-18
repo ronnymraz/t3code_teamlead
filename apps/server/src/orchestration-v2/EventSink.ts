@@ -46,7 +46,7 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
-import { type LeadAnswer, stageLeadAnswer } from "./TeamleadLeadAnswers.ts";
+import { type Answer, stageAnswer } from "./TeamleadAnswers.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -235,8 +235,14 @@ export interface EventSinkV2Shape {
     };
     /** TeamLead threads a Stop reaches: their stop counters rise in this commit. */
     readonly deliveryStops?: ReadonlyArray<ThreadId>;
-    /** A lead's answer admitted by this command, kept until a provider accepts it. */
-    readonly stageLeadAnswer?: Omit<LeadAnswer, "held">;
+    /**
+     * A TeamLead answer this command sends, kept until a provider accepts it. A person's answer
+     * replaces the lead's answer it names in the same commit.
+     */
+    readonly stageAnswer?: {
+      readonly answer?: Omit<Answer, "state" | "released" | "claim">;
+      readonly replaces?: CommandId;
+    };
     /** A person's message to this lead lifts its Stops in the commit that sends it. */
     readonly liftsStop?: ThreadId;
     readonly commandId: CommandId;
@@ -1242,7 +1248,7 @@ const layerBase: Layer.Layer<
           // lead's live answer is staged without events until its provider accepts it.
           const sequence =
             storedEvents.at(-1)?.sequence ??
-            (input.effects.length === 0 && input.stageLeadAnswer === undefined
+            (input.effects.length === 0 && input.stageAnswer === undefined
               ? undefined
               : yield* eventStore.latestSequence({ threadId: input.threadId }));
           if (sequence === undefined) {
@@ -1256,8 +1262,7 @@ const layerBase: Layer.Layer<
             input.cancelUnsettledEffects,
           );
           yield* raiseEpochs(sql, input.deliveryStops ?? [], "stop");
-          if (input.stageLeadAnswer !== undefined)
-            yield* stageLeadAnswer(sql, input.stageLeadAnswer);
+          if (input.stageAnswer !== undefined) yield* stageAnswer(sql, input.stageAnswer);
           if (input.liftsStop !== undefined) yield* liftStop(sql, input.liftsStop);
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {

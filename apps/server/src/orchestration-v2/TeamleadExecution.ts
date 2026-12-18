@@ -8,12 +8,8 @@ import {
   type MessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
-  type OrchestrationV2ExecutionNode,
   type OrchestrationV2Run,
-  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadProjection,
-  type OrchestrationV2TurnItem,
-  type ProviderUserInputAnswers,
   RuntimeRequestId,
   type RunId,
   type ThreadId,
@@ -44,6 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Schema from "effect/Schema";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { holdAnswers } from "./TeamleadAnswers.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import {
   active,
@@ -160,12 +157,13 @@ export const isTeamleadRestartWork = (thread: TeamleadThread, run: Orchestration
 /**
  * Work that ran after a cut turn supersedes its continuation. A put-back send is superseded only
  * by work requested once it was put back: a person's message queued before it runs first without
- * replacing it.
+ * replacing it. An answer to a question is never superseded: it waits out a hold and goes on.
  */
 export function restartWorkSuperseded(
   runs: ReadonlyArray<OrchestrationV2Run>,
   work: OrchestrationV2Run,
 ): boolean {
+  if (answerRequestId({ id: work.userMessageId }) !== undefined) return false;
   if (work.restartContinuationOfRunId !== undefined) {
     const source = runs.find((run) => run.id === work.restartContinuationOfRunId);
     return source === undefined || supersedesRestartSource(runs, source);
@@ -279,16 +277,35 @@ export function teamleadDelivery(input: {
     : undefined;
 }
 
+/** The question an answer sent as `message` resolves on a TeamLead thread, when it is one. */
+export const answerRequestId = (message: Pick<OrchestrationV2ConversationMessage, "id">) =>
+  message.id.startsWith("async-answer:")
+    ? RuntimeRequestId.make(message.id.slice("async-answer:".length))
+    : undefined;
+
 /** The question a lead's answer sent as `message` resolves, when it is one. */
 export const leadAnswerRequestId = (
   threadId: ThreadId,
   message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy">,
 ) =>
-  isReservedChild(threadId) &&
-  message.createdBy === "agent" &&
-  message.id.startsWith("async-answer:")
-    ? RuntimeRequestId.make(message.id.slice("async-answer:".length))
+  isReservedChild(threadId) && message.createdBy === "agent" ? answerRequestId(message) : undefined;
+
+/** The worker's question a notice to its lead is about, when it is one. */
+export const questionNotice = (
+  leadId: ThreadId,
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "notification">,
+) => {
+  const prefix = `message:delegated-task-question:${leadId}:`;
+  const source = message.notification?.source;
+  return message.id.startsWith(prefix) &&
+    source?.kind === "delegated_task" &&
+    source.childThreadId !== undefined
+    ? {
+        threadId: source.childThreadId,
+        requestId: RuntimeRequestId.make(message.id.slice(prefix.length)),
+      }
     : undefined;
+};
 
 /** Why a lead's answer did not reach its worker, and when the lead may answer again. */
 export const leadAnswerRefusal = (
@@ -311,48 +328,22 @@ export const leadAnswerRefusal = (
           ? "The lead was stopped, so its answer was not sent. A person must message the lead first."
           : "A retry replaced this worker, so its question no longer takes the lead's answer.";
 
+/** Why a lead's answer is refused while another answer to the same question is in flight. */
+export const answerInFlightRefusal = (answer: {
+  readonly author: "lead" | "person";
+  readonly state: "staged" | "held" | "claimed";
+}) =>
+  answer.author === "person"
+    ? "A person answered this question, so your answer was not sent."
+    : answer.state === "held"
+      ? "Your earlier answer to this question is held, so this answer was not sent. Do not answer again."
+      : "Another answer to this question is on its way to the worker.";
+
 /** What the lead's call says when a hold keeps its answer from the worker until it is lifted. */
 export const leadAnswerHeld = (control: { readonly halted: boolean }) =>
   control.halted
     ? "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again."
     : "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.";
-
-/** The records of a question that a lead's answer resolves, once a provider accepted it. */
-export const leadAnswerResolution = (input: {
-  readonly request: OrchestrationV2RuntimeRequest;
-  readonly node: OrchestrationV2ExecutionNode | undefined;
-  readonly item: OrchestrationV2TurnItem | undefined;
-  readonly answers: ProviderUserInputAnswers;
-  readonly now: DateTime.Utc;
-}) => ({
-  request: {
-    ...input.request,
-    status: "resolved" as const,
-    resolvedAt: input.now,
-    answers: input.answers,
-  },
-  node:
-    input.node === undefined
-      ? undefined
-      : { ...input.node, status: "completed" as const, completedAt: input.now },
-  item:
-    input.item?.type === "user_input_request"
-      ? {
-          ...input.item,
-          questionAnswer: {
-            requestId: input.request.id,
-            answers: input.answers,
-            attachmentsByQuestionId: {},
-            questionTextById: Object.fromEntries(
-              input.item.questions.map((question) => [question.id, question.question]),
-            ),
-          },
-          status: "completed" as const,
-          completedAt: input.now,
-          updatedAt: input.now,
-        }
-      : undefined,
-});
 
 /** Why Send now or Steer refuses held work. */
 export const heldRefusal = (control: {
@@ -1183,10 +1174,12 @@ const make = Effect.gen(function* () {
             return yield* denied("The lead was stopped. Message the lead first.");
           const accepted = yield* store.commitCommand(input, actor);
           yield* raiseEpochs(sql, heldThreads, "hold");
+          // The lead's answers not yet handed to a held worker wait for Release or Resume.
+          const heldAnswers = yield* holdAnswers(sql, heldThreads);
           // Resume also lifts a Stop of the lead, as a person's message to it does.
           if (action._tag === "resume") yield* liftStop(sql, scope.leadThreadId);
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
-          return accepted;
+          return { accepted, heldAnswers };
         }),
       );
       // The orchestrator takes the parent before the child. Control changes use the
@@ -1206,7 +1199,15 @@ const make = Effect.gen(function* () {
         action._tag === "attachReviewer" ||
         action._tag === "retry" ||
         action._tag === "propose";
-      const receipt = yield* changesAssignment ? lock.withLock(scope.leadThreadId, commit) : commit;
+      const { accepted: receipt, heldAnswers } = yield* changesAssignment
+        ? lock.withLock(scope.leadThreadId, commit)
+        : commit;
+      // A lead's call still waiting on an answer the hold keeps returns now, saying so.
+      for (const answer of heldAnswers)
+        yield* dispatch.settleAnswer(answer.commandId, {
+          _tag: "held",
+          reason: leadAnswerHeld({ halted: action._tag === "halt" }),
+        });
       if (action._tag === "takeControl") {
         const attempt = session?.tasks.find(
           (t) => t.taskId === action.attempt.taskId,

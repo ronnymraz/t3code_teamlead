@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   EventId,
   MessageId,
   NodeId,
@@ -15,6 +16,8 @@ import {
   ThreadId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -412,7 +415,13 @@ it.effect("controls and replies read only their exact durable targets", () =>
         providerSessionId,
         messageId,
       });
-      yield* reply.respond({ threadId, providerSessionId, requestId, decision: "accept" });
+      yield* reply.respond({
+        commandId: CommandId.make("respond"),
+        threadId,
+        providerSessionId,
+        requestId,
+        decision: "accept",
+      });
       assert.deepEqual(calls, ["interrupt", "Use the smaller fix.", "reply"]);
       const wrongSession = ProviderSessionId.make("session:wrong");
       assert.equal(
@@ -429,6 +438,7 @@ it.effect("controls and replies read only their exact durable targets", () =>
       assert.equal(
         (yield* Effect.exit(
           reply.respond({
+            commandId: CommandId.make("respond-wrong-session"),
             threadId,
             providerSessionId: wrongSession,
             requestId,
@@ -487,6 +497,7 @@ it.effect("controls and replies read only their exact durable targets", () =>
               layerSessions,
               layerEvents,
               McpAppModelContext.layerEmpty,
+              IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
             ),
           ),
         ),
