@@ -716,11 +716,14 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+const teamleadWakePrefix = "message:teamlead-wake:";
+
 function teamleadControl(
   halted: boolean,
   controlled: ReadonlySet<NodeId>,
   reserved: ReadonlySet<MessageId>,
   workerId?: NodeId,
+  owedWakes: ReadonlySet<string> = new Set(),
 ) {
   const heldWorker = workerId !== undefined && controlled.has(workerId);
   const holds = (
@@ -736,7 +739,9 @@ function teamleadControl(
     const tasks =
       message.delegatedCompletion?.taskIds ??
       (source?.kind === "delegated_task" ? source.taskIds : []);
-    return tasks.some((id) => controlled.has(id));
+    if (tasks.some((id) => controlled.has(id))) return true;
+    // A lead wake starts only while a decision it carries is still owed to the lead.
+    return messageId.startsWith(teamleadWakePrefix) && !owedWakes.has(messageId);
   };
   return { halted, controlled, heldWorker, holds };
 }
@@ -8814,13 +8819,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const owedWakes = (leadId: ThreadId) =>
+      sql<{ message_id: string }>`
+        SELECT DISTINCT ${teamleadWakePrefix} || lead_id || ':' || wake_id AS message_id
+        FROM teamlead_wakes WHERE lead_id=${leadId} AND state='open' AND wake_id IS NOT NULL`.pipe(
+        Effect.map((rows) => new Set(rows.map((row) => row.message_id))),
+      );
     const getTeamleadControl: ProjectionStoreV2Shape["getTeamleadControl"] = (leadId, workerId) =>
-      sql<{
-        halted: number;
-        user_controlled: number;
-        delegation_id: NodeId;
-        reserved: string | null;
-      }>`
+      Effect.zip(
+        sql<{
+          halted: number;
+          user_controlled: number;
+          delegation_id: NodeId;
+          reserved: string | null;
+        }>`
         SELECT s.halted, a.user_controlled, a.delegation_id, json_extract(q.value,'$.requestId') AS reserved
         FROM teamlead_sessions s
         LEFT JOIN teamlead_attempts a ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
@@ -8835,8 +8847,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND a.is_current=1
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
         WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL
-          AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`.pipe(
-        Effect.map((rows) =>
+          AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`,
+        workerId === undefined ? owedWakes(leadId) : Effect.undefined,
+      ).pipe(
+        Effect.map(([rows, wakes]) =>
           teamleadControl(
             rows.some((row) => row.halted === 1),
             new Set(rows.flatMap((row) => (row.user_controlled ? [row.delegation_id] : []))),
@@ -8848,6 +8862,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ),
             ),
             workerId,
+            wakes,
           ),
         ),
         Effect.mapError(controlReadError(leadId)),

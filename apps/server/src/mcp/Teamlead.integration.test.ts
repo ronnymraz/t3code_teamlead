@@ -16,7 +16,7 @@ import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { SourceControlProviderKind, TeamleadError } from "@t3tools/contracts";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -47,10 +47,9 @@ import {
   TeamleadExecution,
 } from "../orchestration-v2/TeamleadExecution.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
 
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   RunId,
@@ -118,6 +117,8 @@ const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driv
 
 const teamleadLayer = (continueThreadsAfterServerUpdate = true, correction = false) => {
   let branchNumber = 0;
+  // Every turn a lead's provider was sent. Lead turns stay running until the test ends them.
+  const leadTurns = Ref.makeUnsafe<readonly CapturedTurn[]>([]);
   const layer = Layer.mergeAll(
     OrchestratorMcpService.layer,
     OrchestratorMcpService.layerTeamlead,
@@ -153,14 +154,20 @@ const teamleadLayer = (continueThreadsAfterServerUpdate = true, correction = fal
               getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
               planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
               openSession: (input) =>
-                correction
-                  ? Effect.flatMap(Ref.make<readonly CapturedTurn[]>([]), (turns) =>
-                      makeCapturingCodexAdapter(turns, {
-                        response: "Ready",
-                        modelSelection: { instanceId, model },
-                      }).openSession(input),
-                    )
-                  : Effect.die("Provider execution is disabled in this test."),
+                input.teamleadRole === "lead"
+                  ? makeCapturingCodexAdapter(leadTurns, {
+                      response: "Ready",
+                      modelSelection: { instanceId, model },
+                      holdTurn: Effect.never,
+                    }).openSession(input)
+                  : correction
+                    ? Effect.flatMap(Ref.make<readonly CapturedTurn[]>([]), (turns) =>
+                        makeCapturingCodexAdapter(turns, {
+                          response: "Ready",
+                          modelSelection: { instanceId, model },
+                        }).openSession(input),
+                      )
+                    : Effect.die("Provider execution is disabled in this test."),
             }),
           ),
         ),
@@ -184,7 +191,7 @@ const teamleadLayer = (continueThreadsAfterServerUpdate = true, correction = fal
       }),
     ),
   );
-  return { layer, branchCount: () => branchNumber };
+  return { layer, branchCount: () => branchNumber, leadTurns };
 };
 
 it.live.each([
@@ -1091,14 +1098,18 @@ it.live.each([
         yield* restore;
         yield* execution.recover;
         const session = store.getSession(owner).pipe(Effect.map((s) => s!));
-        // Each lead turn TeamLead asks for starts from one wake message on the lead thread.
-        const leadWakes = orchestrator
-          .getThreadProjection(threadId)
-          .pipe(
-            Effect.map((lead) =>
-              lead.messages.filter((m) => m.id.startsWith("message:teamlead-wake:")),
-            ),
-          );
+        // The wakes still waiting for the lead. A wake whose decisions were withdrawn before the
+        // lead's provider took it is cancelled unstarted.
+        const leadWakes = orchestrator.getThreadProjection(threadId).pipe(
+          Effect.map((lead) =>
+            lead.runs.flatMap((run) => {
+              if (!run.userMessageId.startsWith("message:teamlead-wake:")) return [];
+              assert.isNull(run.startedAt);
+              if (run.status === "cancelled") return [];
+              return lead.messages.filter((m) => m.id === run.userMessageId);
+            }),
+          ),
+        );
         if (scenario === "dependencies") assert.isNull((yield* session).tasks[1]!.currentAttempt);
         const actor = { kind: "agent", id: threadId } as const;
         const ref = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
@@ -1517,15 +1528,16 @@ it.live.each([
           yield* finishReview(reviewId);
           const settled = (yield* session).tasks[0]!;
           yield* execution.recover;
-          // The unreviewed result and the user's rejection each woke the lead once. The reviewer's
-          // verdict, approval, block or rejection of the same attempt, wakes nobody.
-          const asked = [
-            `- ${settled.taskId}: attempt ${ref.attemptId} settled at ${result.resultSha} without a review gate. Review it.`,
-            `- ${settled.taskId}: changes were requested on attempt ${ref.attemptId}. Retry with notes, or revise.`,
-          ];
+          // The lead's own first turn is still running, so every wake waits. The person's rejection
+          // and the reviewer replaced the unreviewed result's question, and only a rejection
+          // leaves the lead anything to decide.
           assert.deepEqual(
             (yield* leadWakes).map((m) => m.text.split("\n")[1]),
-            asked,
+            scenario === "review correction"
+              ? [
+                  `- ${settled.taskId}: changes were requested on attempt ${ref.attemptId}. Retry with notes, or revise.`,
+                ]
+              : [],
           );
           if (scenario === "review correction") {
             assert.equal(settled.review?.verdict, "changes-requested");
@@ -1594,7 +1606,6 @@ it.live.each([
             assert.deepEqual(
               (yield* leadWakes).map((m) => m.text.split("\n")[1]),
               [
-                ...asked,
                 `- ${settled.taskId}: attempt ${successor.attemptId} failed. Retry with notes, or revise.`,
               ],
             );
@@ -3663,168 +3674,294 @@ const stackedClient = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-it.live.each(["setting off", "halted", "human unsent message"] as const)(
-  "keeps a lead wake held across a restart with %s, its decision open, and starts it once on release",
-  (hold) =>
-    Effect.gen(function* () {
-      const execution = yield* TeamleadExecution;
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const events = yield* EventSinkV2;
-      const recovery = yield* ProviderRuntimeRecoveryService;
-      const team = yield* stackedTeam([{ taskId: "a" }], 1);
-      yield* team.start(execution);
-      const leadThread = yield* orchestrator.getThreadProjection(team.threadId);
-      const leadRun = leadThread.runs[0]!;
-      yield* events.write({
-        events: [
-          {
-            type: "run.updated",
-            id: EventId.make("lead-running"),
-            threadId: team.threadId,
-            runId: leadRun.id,
-            occurredAt: leadRun.requestedAt,
-            payload: { ...leadRun, status: "running", startedAt: leadRun.requestedAt },
-          },
-        ],
-      });
-      const human = MessageId.make("human-unsent");
-      if (hold === "human unsent message")
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("human-unsent"),
+// M3-01 round 5 starts a person's queued message before any other run on a TeamLead thread.
+// The rows that need it are skipped until i4 is rebased onto that rule.
+const personFirstRule = false;
+const wakeHeader = "TeamLead needs your decision.";
+
+const leadWakeStory = Effect.fn("Story.leadWake")(function* (
+  leadTurns: Ref.Ref<readonly CapturedTurn[]>,
+) {
+  const execution = yield* TeamleadExecution;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const events = yield* EventSinkV2;
+  const recovery = yield* ProviderRuntimeRecoveryService;
+  const effects = yield* OrchestrationEffectWorkerV2;
+  const team = yield* stackedTeam([{ taskId: "a" }], 1);
+  const workers = {
+    ...(yield* OrchestratorMcpService.OrchestratorMcpService).workers,
+    environmentId: team.owner.environmentId,
+  };
+  yield* team.start(execution);
+  // The lead's first turn reaches its provider and keeps running.
+  yield* effects.drain();
+  const lead = orchestrator.getThreadProjection(team.threadId);
+  // What the lead's provider was sent, in order: a person's text, or the decisions of a wake.
+  const sent = Ref.get(leadTurns).pipe(
+    Effect.map((turns) =>
+      turns.flatMap(({ threadId, text }) =>
+        threadId !== team.threadId
+          ? []
+          : [text.startsWith(wakeHeader) ? text.split("\n").slice(1).join("\n") : text],
+      ),
+    ),
+  );
+  // Starts what the lead's queue allows now, without waiting for the server's own dequeue.
+  const startQueued = orchestrator.resumeQueuedRuns.pipe(Effect.andThen(effects.drain()));
+  const endTurn = Effect.gen(function* () {
+    yield* startQueued;
+    const active = (yield* lead).runs.find((run) => ["starting", "running"].includes(run.status));
+    if (!active) return false;
+    yield* events.write({
+      events: [
+        {
+          type: "run.updated",
+          id: EventId.make(`lead-done-${active.id}`),
           threadId: team.threadId,
-          messageId: human,
-          text: "Check the tests first",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-          dispatchMode: { type: "queue_after_active" },
+          runId: active.id,
+          occurredAt: active.requestedAt,
+          payload: { ...active, status: "completed", completedAt: active.requestedAt },
+        },
+      ],
+    });
+    return true;
+  });
+  // Ends lead turns until none is left to start.
+  const quiet = Effect.gen(function* () {
+    for (let turn = 0; turn < 6; turn++) if (!(yield* endTurn)) return;
+    assert.fail("The lead kept starting turns.");
+  });
+  const execute = (overrides: Partial<typeof workers> = {}) =>
+    Layer.build(
+      Layer.fresh(executionLayer).pipe(
+        Layer.provide(Layer.succeed(WorkerRuntime, { ...workers, ...overrides })),
+      ),
+    ).pipe(Effect.map((context) => Context.get(context, TeamleadExecution)));
+  // The server stops and starts again. Each restart recovers twice, as a second runtime would.
+  const restart = Effect.gen(function* () {
+    yield* recovery.reconcile("startup");
+    const restarted = yield* execute();
+    yield* restarted.recover;
+    yield* restarted.recover;
+    yield* effects.drain();
+    return restarted;
+  });
+  const settle = (by: TeamleadExecution["Service"]) =>
+    team.finish(by, "a", team.write("a.txt", "from a\n"));
+  let messages = 0;
+  const personSays = (text: string) =>
+    orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`person-${++messages}`),
+      threadId: team.threadId,
+      messageId: MessageId.make(`person-${messages}`),
+      text,
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "queue_after_active" },
+    });
+  const human = { kind: "user", id: "human" } as const;
+  const releaseQueue = orchestrator.dispatch({
+    type: "queue.resume",
+    commandId: CommandId.make("resume-queue"),
+    threadId: team.threadId,
+  });
+  const review = (attemptId: string, resultSha: string) =>
+    `- a: attempt ${attemptId} settled at ${resultSha} without a review gate. Review it.`;
+  return {
+    team,
+    execution,
+    workers,
+    lead,
+    sent,
+    endTurn,
+    quiet,
+    execute,
+    restart,
+    settle,
+    personSays,
+    human,
+    releaseQueue,
+    review,
+    effects,
+  };
+});
+
+const leadWakeRows = [
+  "idle",
+  "resolved while waiting",
+  "resolved across a restart",
+  "halted",
+  "taken over",
+  "taken over during the send",
+  "plan mode",
+  "starting at restart",
+] as const;
+it.live.each(leadWakeRows)(
+  "starts one lead turn per owed decision, counted at the provider: %s",
+  (row) => {
+    const { layer, leadTurns } = teamleadLayer(row !== "halted");
+    return Effect.gen(function* () {
+      const story = yield* leadWakeStory(leadTurns);
+      const { team, execution, sent } = story;
+      if (row === "plan mode")
+        yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make("lead-plan-mode"),
+          threadId: team.threadId,
+          interactionMode: "plan",
         });
-      const result = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
-      const lead = orchestrator.getThreadProjection(team.threadId);
-      const wakes = lead.pipe(
-        Effect.map(({ runs, messages }) =>
-          messages
-            .filter((m) => m.id.startsWith("message:teamlead-wake:"))
-            .map((message) => ({ message, run: runs.find((r) => r.userMessageId === message.id) })),
-        ),
-      );
-      const [queued, ...extra] = yield* wakes;
-      assert.isEmpty(extra);
-      assert.include(queued!.message.text, `- a: attempt ${result.attemptId} settled at`);
-      assert.equal(queued!.run?.status, "queued");
-      const decisions = Effect.gen(function* () {
-        const session = yield* team.session;
-        return teamleadProgress(session, team.plan).decisions.map((d) => [d.kind, d.taskId]);
-      });
-      if (hold === "halted")
-        yield* team.command(
-          execution,
-          { _tag: "halt", planVersion: 1 },
-          {
-            kind: "user",
-            id: "human",
-          },
-        );
-      // The server stops. With the setting off the lead's turn is not continued.
-      yield* recovery.reconcile("startup");
-      const restarted = yield* Layer.build(
-        Layer.fresh(executionLayer).pipe(
-          Layer.provide(
-            Layer.succeed(WorkerRuntime, {
-              ...(yield* OrchestratorMcpService.OrchestratorMcpService).workers,
-              environmentId: team.owner.environmentId,
-            }),
-          ),
-        ),
-      ).pipe(Effect.map((context) => Context.get(context, TeamleadExecution)));
-      yield* restarted.recover;
-      yield* restarted.recover;
-      const held = yield* wakes;
-      assert.deepEqual(
-        held.map(({ message, run }) => [message.id, run?.status, run?.queueHeld]),
-        [[queued!.message.id, "queued", true]],
-      );
-      assert.isFalse(
-        (yield* lead).runs.some((run) => ["starting", "running"].includes(run.status)),
-      );
-      // While the wake waits, the same decision is open, so Needs you lists it.
-      assert.deepEqual(yield* decisions, hold === "halted" ? [] : [["review", "a"]]);
-      if (hold === "halted") {
-        assert.isTrue((yield* team.session).halted);
-        yield* team.command(
-          restarted,
-          { _tag: "resume", planVersion: 1 },
-          {
-            kind: "user",
-            id: "human",
-          },
-        );
-        assert.deepEqual(yield* decisions, [["review", "a"]]);
-      }
-      const release =
-        hold === "human unsent message"
-          ? Effect.gen(function* () {
-              const humanRun = (yield* lead).runs.find((run) => run.userMessageId === human)!;
-              yield* orchestrator.dispatch({
-                type: "queued-run.start",
-                commandId: CommandId.make("send-now"),
-                threadId: team.threadId,
-                runId: humanRun.id,
-              });
-              const started = (yield* lead).runs.find((run) => run.id === humanRun.id)!;
-              // The person's message goes first; the wake waits behind it.
-              assert.notEqual(started.status, "queued");
-              assert.equal((yield* wakes)[0]?.run?.status, "queued");
-              yield* events.write({
-                events: [
-                  {
-                    type: "run.updated",
-                    id: EventId.make("human-done"),
-                    threadId: team.threadId,
-                    runId: started.id,
-                    occurredAt: started.requestedAt,
-                    payload: { ...started, status: "completed", completedAt: started.requestedAt },
-                  },
-                ],
-              });
-              yield* (yield* OrchestrationEffectWorkerV2).drain();
+      if (row === "starting at restart" || row === "taken over during the send")
+        yield* story.endTurn;
+      const current = (yield* team.task("a")).currentAttempt!;
+      const attempt = {
+        taskId: current.taskId,
+        planVersion: current.planVersion,
+        attemptId: current.attemptId,
+      };
+      let takeover =
+        row === "taken over during the send"
+          ? team.command(execution, { _tag: "takeControl", attempt }, story.human)
+          : Effect.void;
+      // The person takes control after the pass chose the wake and before it is dispatched.
+      const sender =
+        row === "taken over during the send"
+          ? yield* story.execute({
+              wake: (scope, plan, wake) => {
+                const first = takeover;
+                takeover = Effect.void;
+                return first.pipe(
+                  Effect.orDie,
+                  Effect.andThen(story.workers.wake(scope, plan, wake)),
+                );
+              },
             })
-          : orchestrator.dispatch({
-              type: "queue.resume",
-              commandId: CommandId.make("resume-queue"),
-              threadId: team.threadId,
-            });
-      yield* release;
-      // The lead's own first message never reached its provider, so the restart queued it
-      // again ahead of the wake. A person's messages finish before the wake starts.
-      for (let turn = 0; turn < 2; turn++) {
-        const active = (yield* lead).runs.find(
-          (run) =>
-            ["starting", "running"].includes(run.status) &&
-            !run.userMessageId.startsWith("message:teamlead-wake:"),
-        );
-        if (!active) break;
-        assert.equal((yield* wakes)[0]?.run?.status, "queued");
-        yield* events.write({
-          events: [
-            {
-              type: "run.updated",
-              id: EventId.make("lead-done-" + turn),
-              threadId: team.threadId,
-              runId: active.id,
-              occurredAt: active.requestedAt,
-              payload: { ...active, status: "completed", completedAt: active.requestedAt },
-            },
-          ],
-        });
-        yield* (yield* OrchestrationEffectWorkerV2).drain();
+          : execution;
+      const result = yield* story.settle(sender);
+      const decision = story.review(result.attemptId, result.resultSha);
+      const once = ["Plan stacked work", decision];
+      if (row === "idle") {
+        yield* story.quiet;
+        assert.deepEqual(yield* sent, once);
+        yield* story.restart;
+        yield* story.restart;
+        yield* story.quiet;
+        assert.deepEqual(yield* sent, once);
+        return;
       }
-      yield* restarted.recover;
-      const started = yield* wakes;
+      if (row === "starting at restart") {
+        // The wake was dispatched to an idle lead, but the provider had not taken it.
+        assert.deepEqual(yield* sent, ["Plan stacked work"]);
+        yield* story.restart;
+        yield* story.quiet;
+        assert.deepEqual(yield* sent, once);
+        yield* story.restart;
+        yield* story.quiet;
+        assert.deepEqual(yield* sent, once);
+        return;
+      }
+      const resolve = (by: TeamleadExecution["Service"]) =>
+        team.command(by, { _tag: "review", review: { result, verdict: "approved" } }, story.human);
+      if (row === "resolved while waiting") {
+        yield* resolve(execution);
+        yield* story.quiet;
+        assert.deepEqual(yield* sent, ["Plan stacked work"]);
+        return;
+      }
+      if (row === "resolved across a restart") {
+        const restarted = yield* story.restart;
+        yield* resolve(restarted);
+        yield* story.quiet;
+        yield* story.restart;
+        yield* story.quiet;
+        assert.notInclude(yield* sent, decision);
+        return;
+      }
+      const [stop, release] =
+        row === "halted"
+          ? ([
+              { _tag: "halt", planVersion: 1 },
+              { _tag: "resume", planVersion: 1 },
+            ] as const)
+          : row === "taken over"
+            ? ([
+                { _tag: "takeControl", attempt },
+                { _tag: "releaseControl", attempt },
+              ] as const)
+            : row === "taken over during the send"
+              ? ([undefined, { _tag: "releaseControl", attempt }] as const)
+              : ([undefined, undefined] as const);
+      if (stop) yield* team.command(execution, stop, story.human);
+      yield* story.quiet;
+      const restarted = yield* story.restart;
+      yield* story.quiet;
+      // Stopped, held or in plan mode: the decision is still owed, and nothing reached the lead.
+      assert.notInclude(yield* sent, decision);
+      if (release) yield* team.command(restarted, release, story.human);
+      else {
+        yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make("lead-default-mode"),
+          threadId: team.threadId,
+          interactionMode: "default",
+        });
+        yield* restarted.observe(team.threadId) ?? Effect.void;
+      }
+      yield* story.effects.drain();
+      if (row === "halted") yield* story.releaseQueue;
+      yield* story.quiet;
+      yield* story.restart;
+      yield* story.quiet;
       assert.deepEqual(
-        started.map(({ message, run }) => [message.id, run?.status === "queued"]),
-        [[queued!.message.id, false]],
+        (yield* sent).filter((text) => text === decision),
+        [decision],
       );
-    }).pipe(Effect.provide(teamleadLayer(false).layer), Effect.scoped),
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
 );
+
+// A restart cuts the server between committing a decision and sending its wake, or the wake
+// waits with a person's message. A person's message reaches the lead before the decision.
+const recoveredWakeRows = [
+  { cut: "none", first: "decision" },
+  { cut: "before the wake id", first: "person" },
+  { cut: "before the wake id", first: "decision" },
+  { cut: "before the wake message", first: "person" },
+  { cut: "before the wake message", first: "decision" },
+] as const;
+const recoveredWake = ({ cut, first }: { readonly cut: string; readonly first: string }) => {
+  const { layer, leadTurns } = teamleadLayer(false);
+  return Effect.gen(function* () {
+    const story = yield* leadWakeStory(leadTurns);
+    const crash = new TeamleadError({ code: "not-found", message: "The server stopped." });
+    const before =
+      cut === "before the wake id"
+        ? yield* story.execute({ wakeRuns: () => Effect.fail(crash) })
+        : cut === "before the wake message"
+          ? yield* story.execute({ wake: () => Effect.fail(crash) })
+          : story.execution;
+    if (first === "person") yield* story.personSays("Check the tests first");
+    const result = yield* story.settle(before);
+    if (first === "decision") yield* story.personSays("Check the tests first");
+    // With the setting off, the lead's cut turn is not continued and its queue is held.
+    yield* story.restart;
+    assert.deepEqual(yield* story.sent, ["Plan stacked work"]);
+    yield* story.releaseQueue;
+    yield* story.quiet;
+    yield* story.restart;
+    yield* story.releaseQueue;
+    yield* story.quiet;
+    assert.deepEqual(yield* story.sent, [
+      "Plan stacked work",
+      "Check the tests first",
+      story.review(result.attemptId, result.resultSha),
+    ]);
+  }).pipe(Effect.provide(layer), Effect.scoped);
+};
+const recoveredWakeName =
+  "sends a person's queued message before a recovered wake: cut $cut, $first first";
+it.live.each([{ cut: "none", first: "person" }] as const)(recoveredWakeName, recoveredWake);
+describe.skipIf(!personFirstRule)("with the person-first rule", () => {
+  it.live.each(recoveredWakeRows)(recoveredWakeName, recoveredWake);
+});

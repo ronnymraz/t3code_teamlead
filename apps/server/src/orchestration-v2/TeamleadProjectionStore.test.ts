@@ -139,6 +139,10 @@ it.effect(
         (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json, completion_delivery_state)
         VALUES ('legacy','lead','parent','codex','child','app_owned','completed','2026-12-16T00:00:00Z','{}','delivered')`;
         yield* runMigrations({ toMigrationInclusive: 151 });
+        // This store keeps owed lead decisions in a table that a later migration adds.
+        yield* sql`CREATE TABLE teamlead_wakes (environment_id TEXT NOT NULL, lead_id TEXT NOT NULL,
+          decision_key TEXT NOT NULL, wake_id TEXT, state TEXT NOT NULL,
+          PRIMARY KEY (environment_id, lead_id, decision_key))`;
         const store = yield* Store.TeamleadProjectionStore;
         assert.isNull(yield* store.getSession(scope));
         assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);

@@ -59,8 +59,39 @@ const pinnedInputs = {
 // Tests that do not count lead wakes accept each one.
 const quietLead = {
   wake: () => Effect.succeed(true),
+  wakeRuns: (_, ids) => Effect.succeed(new Map(ids.map((id) => [id, "delivered"]))),
   cancelWake: () => Effect.void,
-} satisfies Pick<Execution.Workers, "wake" | "cancelWake">;
+} satisfies Pick<Execution.Workers, "wake" | "wakeRuns" | "cancelWake">;
+// Queues each wake once per id, as the orchestrator's command receipts do, until the test
+// lets the lead's provider take it.
+const recordingLead = () => {
+  const wakes: { id: string; text: string }[] = [];
+  const runs = new Map<string, Execution.WakeRun>();
+  const lead = {
+    wake: (_, __, wake) =>
+      Effect.sync(() => {
+        if (!runs.has(wake.id)) wakes.push(wake);
+        if (!runs.has(wake.id)) runs.set(wake.id, "waiting");
+        return true;
+      }),
+    wakeRuns: (_, ids) =>
+      Effect.sync(
+        () =>
+          new Map([
+            ...[...runs].filter(([, run]) => run === "waiting"),
+            ...ids.map((id) => [id, runs.get(id) ?? "unsent"] as const),
+          ]),
+      ),
+    cancelWake: (_, id) =>
+      Effect.sync(() => {
+        if (runs.get(id) === "waiting") runs.set(id, "removed");
+      }),
+  } satisfies Pick<Execution.Workers, "wake" | "wakeRuns" | "cancelWake">;
+  const deliver = () => {
+    for (const [id, run] of runs) if (run === "waiting") runs.set(id, "delivered");
+  };
+  return { wakes, runs, lead, deliver };
+};
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const plan = decodePlan({
   version: 1,
@@ -1765,7 +1796,7 @@ it.effect.each(wakeScenarios)(
       ["dependent", "d".repeat(40)],
     ]);
     const launches: string[] = [];
-    const wakes: { id: string; text: string }[] = [];
+    const { wakes, lead: leadThread } = recordingLead();
     let checks = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
@@ -1786,8 +1817,7 @@ it.effect.each(wakeScenarios)(
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
-      wake: (_, __, wake) => Effect.sync(() => wakes.push(wake) > 0),
-      cancelWake: () => Effect.void,
+      ...leadThread,
       reconcile: (_, __, task, attempt, canLaunch, cancel, target) =>
         Effect.gen(function* () {
           checks++;
@@ -2029,7 +2059,7 @@ it.effect.each(wakeScenarios)(
 it.effect.each(["unannounced", "delivered"] as const)(
   "asks the lead about an upgraded session's %s unreviewed result in one startup reconciliation",
   (completion) => {
-    const wakes: string[] = [];
+    const { wakes, lead: leadThread } = recordingLead();
     let checks = 0;
     const runtime = settle(() => "completed");
     const workers: Execution.Workers = {
@@ -2038,7 +2068,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
         checks++;
         return runtime.reconcile(...args);
       },
-      wake: (_, __, wake) => Effect.sync(() => wakes.push(wake.text) > 0),
+      ...leadThread,
     };
     const restart = Execution.TeamleadExecution.pipe(
       Effect.flatMap((restarted) => restarted.recover),
@@ -2080,7 +2110,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       const before = checks;
       yield* restart;
       assert.deepEqual(
-        wakes,
+        wakes.map((wake) => wake.text),
         completion === "delivered"
           ? []
           : [

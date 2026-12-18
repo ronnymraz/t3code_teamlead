@@ -1,5 +1,6 @@
 import * as Landing from "./TeamleadLanding.ts";
 import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 import * as NodeUtil from "node:util";
 import {
@@ -28,11 +29,7 @@ import {
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import {
-  failed,
-  teamleadProgress,
-  type TeamleadLeadDecision,
-} from "@t3tools/shared/teamleadProgress";
+import { teamleadProgress, type TeamleadLeadDecision } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -98,14 +95,22 @@ export interface Workers {
   readonly verifyResult: (scope: TeamleadScope, attempt: TeamleadAttempt) => Operation<void>;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   /**
-   * Queues one message asking the lead for its decisions. False when the lead cannot be woken:
-   * its thread is unavailable or a person stopped it.
+   * Queues one message asking the lead for its decisions, once per id. False when the lead
+   * cannot be woken now: its thread is unavailable, in plan mode, or a person stopped it.
    */
   readonly wake: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     wake: { readonly id: string; readonly text: string },
   ) => Operation<boolean>;
+  /**
+   * Where each named wake's message stands, plus every other wake message that has not started.
+   * `delivered` means the lead's provider took it; `interrupted` means a restart cut it first.
+   */
+  readonly wakeRuns: (
+    scope: TeamleadScope,
+    ids: readonly string[],
+  ) => Operation<ReadonlyMap<string, WakeRun>>;
   /** Cancels a wake that has not started. */
   readonly cancelWake: (scope: TeamleadScope, id: string) => Operation<void>;
   readonly validate: (
@@ -140,6 +145,8 @@ export interface Workers {
     predecessors?: readonly TeamleadAttempt[],
   ) => Operation<TeamleadAttempt>;
 }
+
+export type WakeRun = "unsent" | "waiting" | "delivered" | "interrupted" | "removed";
 
 export class WorkerRuntime extends Context.Service<WorkerRuntime, Workers>()(
   "t3/orchestration-v2/TeamleadExecution/WorkerRuntime",
@@ -230,6 +237,10 @@ const make = Effect.gen(function* () {
   const workers = yield* WorkerRuntime;
   const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const lock = yield* KeyedLock.make<ThreadId>();
+  // Wake passes for one lead run one at a time, apart from the reconciliation lock.
+  const wakeLock = yield* KeyedLock.make<ThreadId>();
+  // Leads owed a decision. Their own thread events drive the next wake pass.
+  const waking = new Set<ThreadId>();
   const owners = new Map<ThreadId, TeamleadScope>();
   const serverScope = yield* Effect.scope;
   const retrying = new Set<ThreadId>();
@@ -911,68 +922,54 @@ const make = Effect.gen(function* () {
       }
     }
   });
-  // Wakes the lead once per decision it has not been asked for. Questions wake it on their own.
-  // `seen` names a task whose decisions the lead created itself in the command just committed.
-  const notifyLead = Effect.fn("TeamleadExecution.notifyLead")(function* (
-    scope: TeamleadScope,
-    seen?: TeamleadTaskId,
-  ) {
-    const session = yield* store.getSession(scope);
-    // A halted team holds its wakes until the user resumes it.
-    if (session?.halted) return;
-    const plan = session?.startApproval ? yield* store.getPlan(session) : null;
-    const decisions =
-      session && plan
-        ? teamleadProgress(session, plan).decisions.filter((d) => d.kind !== "question")
-        : [];
-    const current = new Map(decisions.map((decision) => [decision.key, decision]));
-    const known = yield* store.knownWakes(scope, [...current.keys()]);
-    const fresh = decisions.filter((decision) => !known.has(decision.key));
-    if (session && fresh.length) {
-      // Before TeamLead woke the lead itself, a worker's completion did. Do not ask twice.
-      const completions = fresh.flatMap((d) =>
-        d.kind === "review" || ((d.kind === "retry" || d.kind === "limit") && failed(d.attempt))
-          ? [d.attempt.delegationId]
-          : [],
-      );
-      const told = new Set(
-        completions.length
-          ? (yield* sql<{ subagent_id: string }>`SELECT subagent_id
-              FROM orchestration_v2_projection_subagents
-              WHERE thread_id=${scope.leadThreadId} AND subagent_id IN ${sql.in(completions)}
-                AND completion_delivery_state IN ('claimed','delivered','acknowledged')`).map(
-              (row) => row.subagent_id,
-            )
-          : [],
-      );
-      const delivered = fresh.filter(
-        (d) => d.taskId === seen || ("attempt" in d && told.has(d.attempt.delegationId)),
-      );
-      if (delivered.length)
-        yield* store.recordWake(
-          scope,
-          "told",
-          delivered.map((d) => d.key),
-          "done",
+  // Sends the lead each decision it is owed, once. The session save keeps the owed decisions;
+  // this pass matches them to wake messages and their runs. Questions wake the lead on their own.
+  const newWakeId = () => SecureRandom.uuidV4Unsafe();
+  const notifyLead = (scope: TeamleadScope) =>
+    wakeLock.withLock(
+      scope.leadThreadId,
+      Effect.gen(function* () {
+        yield* store.syncWakes(scope);
+        const owed = yield* store.openWakes(scope);
+        const named = owed.flatMap((wake) => (wake.wakeId === null ? [] : [wake.wakeId]));
+        const runs = yield* workers.wakeRuns(scope, named);
+        for (const [wakeId, run] of runs) {
+          if (named.includes(wakeId)) continue;
+          // Nothing it carries is owed any more. The orchestrator holds it until it is cancelled.
+          if (run === "waiting") yield* workers.cancelWake(scope, wakeId);
+        }
+        for (const wakeId of named) {
+          const run = runs.get(wakeId);
+          if (run === "delivered" || run === "removed") yield* store.settleWake(scope, wakeId);
+          // A restart cut it before the provider took it. Its decisions go out in a new message.
+          else if (run === "interrupted")
+            yield* store.renameWake(scope, wakeId, yield* Effect.sync(newWakeId));
+        }
+        const session = yield* store.getSession(scope);
+        const plan = session && (yield* store.getPlan(session));
+        const decisions = new Map(
+          plan ? teamleadProgress(session, plan).decisions.map((d) => [d.key, d]) : [],
         );
-      const asked = fresh.filter((d) => !delivered.includes(d)).map((d) => d.key);
-      if (asked.length) yield* store.recordWake(scope, String(session.revision), asked, "pending");
-    }
-    // Another pass may have recorded the same decisions first. Only rows in the table wake.
-    for (const wake of yield* store.openWakes(scope)) {
-      const live = wake.keys.flatMap((key) => current.get(key) ?? []);
-      if (wake.state === "pending") {
-        const sent =
-          !!plan &&
-          live.length > 0 &&
-          (yield* workers.wake(scope, plan, { id: wake.wakeId, text: wakeText(live) }));
-        yield* store.settleWake(scope, wake.wakeId, sent ? "dispatched" : "done");
-      } else if (!live.length) {
-        yield* workers.cancelWake(scope, wake.wakeId);
-        yield* store.settleWake(scope, wake.wakeId, "done");
-      }
-    }
-  });
+        for (const wake of yield* store.openWakes(scope)) {
+          if (!session || !plan) break;
+          let wakeId = wake.wakeId;
+          const run = wakeId === null ? undefined : runs.get(wakeId);
+          if (run !== undefined && run !== "unsent") continue;
+          const live = wake.keys.flatMap((key) => decisions.get(key) ?? []);
+          if (!live.length) continue;
+          if (wakeId === null) {
+            // Stored before the message exists, so a crash between them sends the same message.
+            const id = yield* Effect.sync(newWakeId);
+            if (!(yield* store.assignWake(scope, id, wake.keys))) continue;
+            wakeId = id;
+          }
+          // A lead that cannot be woken now keeps the decision owed until its next run or mode change.
+          yield* workers.wake(scope, plan, { id: wakeId, text: wakeText(live) });
+        }
+        if ((yield* store.openWakes(scope)).length) waking.add(scope.leadThreadId);
+        else waking.delete(scope.leadThreadId);
+      }).pipe(boundary),
+    );
 
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
     lock.withLock(
@@ -1016,9 +1013,12 @@ const make = Effect.gen(function* () {
 
   const reconcile = (scope: TeamleadScope, changedChild?: ThreadId) =>
     runPass(scope, changedChild).pipe(Effect.tapError((error) => defer(scope, error)));
-  const observe = (childThreadId: ThreadId) => {
-    const scope = owners.get(childThreadId);
-    return scope && reconcile(scope, childThreadId);
+  const observe = (threadId: ThreadId) => {
+    const scope = owners.get(threadId);
+    if (scope) return reconcile(scope, threadId);
+    // The lead's own run, mode or Stop changed: a wake may now start, land or be owed again.
+    if (waking.has(threadId))
+      return notifyLead({ environmentId: workers.environmentId, leadThreadId: threadId });
   };
 
   const command = Effect.fn("TeamleadExecution.command")(
@@ -1226,13 +1226,9 @@ const make = Effect.gen(function* () {
       }
       if (schedules || action._tag === "resume" || action._tag === "releaseControl")
         yield* reconcile(scope).pipe(Effect.ignore);
-      // Outside the lead lock, so a person's command never waits for a pass in flight.
+      // Outside the lead lock, so a person's command never waits for a reconciliation pass.
       else
-        yield* notifyLead(
-          scope,
-          lead && action._tag === "review" ? action.review.result.taskId : undefined,
-        ).pipe(
-          boundary,
+        yield* notifyLead(scope).pipe(
           Effect.tapError((error) => defer(scope, error)),
           Effect.ignore,
         );

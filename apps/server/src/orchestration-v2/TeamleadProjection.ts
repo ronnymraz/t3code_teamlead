@@ -34,7 +34,6 @@ import {
   occupied,
   rejected,
   reviewing,
-  teamleadProgress,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
@@ -718,15 +717,6 @@ export function projectHold(
     { ...session, revision: session.revision + 1 },
     { ...task, inputConflict: conflict },
   );
-}
-
-/**
- * Startup recovery reconciles a session when the server has a step to take or follow, or the
- * lead has a decision, because no active attempt row surfaces either. Stored as `launchable`.
- */
-export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
-  const progress = teamleadProgress(session, plan);
-  return progress.serverStep || progress.decisions.some((d) => d.kind !== "question");
 }
 
 // A dependent starts from the commit prepared from exactly its accepted dependencies. A correction

@@ -2851,8 +2851,6 @@ const make = Effect.gen(function* () {
 
   const workerFailure = (error: OrchestratorMcpFailure) =>
     new TeamleadError({ code: "invalid-transition", message: error.message });
-  const leadWakeMessage = (scope: TeamleadScope, id: string) =>
-    MessageId.make(`message:teamlead-wake:${scope.leadThreadId}:${id}`);
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -3664,7 +3662,7 @@ const make = Effect.gen(function* () {
             type: "message.dispatch",
             commandId: CommandId.make(`server:teamlead-wake:${scope.leadThreadId}:${wake.id}`),
             threadId: scope.leadThreadId,
-            messageId: leadWakeMessage(scope, wake.id),
+            messageId: TeamleadProjectionStore.wakeMessageId(scope.leadThreadId, wake.id),
             text: wake.text,
             notification: {
               source: { kind: "system" },
@@ -3680,9 +3678,41 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
         return true;
       }),
+      wakeRuns: Effect.fn("OrchestratorMcpService.leadWakeRuns")(function* (scope, ids) {
+        const lead = scope.leadThreadId;
+        const prefix = TeamleadProjectionStore.wakeMessageId(lead, "");
+        const states = new Map<string, TeamleadExecution.WakeRun>();
+        const { runs: unstarted } = yield* loadThreadRecords(lead, ["runs"], {
+          runStatuses: ["queued", "starting"],
+        });
+        for (const run of unstarted)
+          if (run.userMessageId.startsWith(prefix) && run.startedAt === null)
+            states.set(run.userMessageId.slice(prefix.length), "waiting");
+        for (const id of ids) {
+          if (states.has(id)) continue;
+          const [run] = (yield* loadThreadRecords(lead, ["runs"], {
+            runForMessageId: TeamleadProjectionStore.wakeMessageId(lead, id),
+          })).runs;
+          states.set(
+            id,
+            !run
+              ? "unsent"
+              : run.startedAt !== null
+                ? "delivered"
+                : run.status === "interrupted"
+                  ? "interrupted"
+                  : run.status === "queued" ||
+                      run.status === "starting" ||
+                      run.status === "preparing"
+                    ? "waiting"
+                    : "removed",
+          );
+        }
+        return states;
+      }, Effect.mapError(workerFailure)),
       cancelWake: Effect.fn("OrchestratorMcpService.cancelLeadWake")(function* (scope, id) {
         const { runs } = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
-          runForMessageId: leadWakeMessage(scope, id),
+          runForMessageId: TeamleadProjectionStore.wakeMessageId(scope.leadThreadId, id),
         });
         const queued = runs.find((run) => run.status === "queued");
         if (!queued) return;
