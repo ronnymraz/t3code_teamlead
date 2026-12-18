@@ -2,6 +2,10 @@ import * as IssueTrackerRegistry from "../issue/IssueTrackerRegistry.ts";
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as IssueService from "../issue/IssueService.ts";
+import {
+  claudeRuntimeQueryPolicyForRuntimePolicy,
+  makeClaudeQueryOptions,
+} from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
 import * as TeamleadDependencyInputs from "../orchestration-v2/TeamleadDependencyInputs.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -3110,7 +3114,10 @@ interface TeamleadHooks {
   /** Runs after each worktree is created, before its launch continues. */
   readonly afterCreateWorktree?: (path: string) => Effect.Effect<void>;
   /** Runs as a provider gets each turn. With it, every provider turn runs and completes at once. */
-  readonly startTurn?: (threadId: ThreadId) => Effect.Effect<void>;
+  readonly startTurn?: (
+    threadId: ThreadId,
+    policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
+  ) => Effect.Effect<void>;
   /** Wraps the projection reads of the orchestration runtime. */
   readonly projections?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
@@ -3427,7 +3434,7 @@ const teamleadLayer = (
                                           turn: Parameters<typeof session.startTurn>[0],
                                         ) =>
                                           Effect.andThen(
-                                            started(turn.threadId),
+                                            started(turn.threadId, turn.runtimePolicy),
                                             session.startTurn(turn),
                                           ),
                                       };
@@ -3482,6 +3489,8 @@ it.live.each([
   "review large diff",
   "review admission",
   "review correction",
+  "review verification",
+  "review codex verification",
   "review same-provider",
   "review same-model",
   "review execution drift",
@@ -3499,7 +3508,9 @@ it.live.each([
     const selected =
       scenario === "review same-model"
         ? { instanceId, driver, model }
-        : scenario === "review same-provider" || scenario === "review execution drift"
+        : scenario === "review same-provider" ||
+            scenario === "review codex verification" ||
+            scenario === "review execution drift"
           ? same
           : reviewer;
     const minimum =
@@ -3513,6 +3524,11 @@ it.live.each([
       autoAccept: true,
       reviewIndependence: minimum,
     } as const;
+    const policies = new Map<ThreadId, ProviderAdapter.ProviderAdapterRuntimePolicy>();
+    const verify =
+      scenario === "review verification" ||
+      scenario === "review codex verification" ||
+      scenario === "ordinary review";
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
     const {
       layer,
@@ -3527,7 +3543,7 @@ it.live.each([
     } = teamleadLayer(
       restart?.continueAfterRestart !== false,
       scenario === "review correction",
-      {},
+      verify ? { startTurn: (id, policy) => Effect.sync(() => void policies.set(id, policy)) } : {},
       undefined,
       restart,
     );
@@ -3643,6 +3659,11 @@ it.live.each([
         assert.notProperty(worker, "branchProvenance");
         const child = yield* preparedChild(worker.childThreadId);
         assert.isUndefined(worker.setup);
+        yield* (yield* OrchestrationEffectWorkerV2).drain();
+        const policy = policies.get(worker.childThreadId)!;
+        assert.equal(policy.runtimeMode, "full-access");
+        assert.isUndefined(policy.sandboxPolicy);
+        assert.isUndefined(policy.approvalPolicy);
         assert.equal(child.runs[0]?.status, "starting");
         assert.deepEqual(child.runs[0]?.workspacePreparation, {
           type: "worktree",
@@ -6195,6 +6216,39 @@ it.live.each([
           assert.equal(yield* head(reviewChild.thread.worktreePath!), result.resultSha);
           assert.notEqual(reviewChild.thread.worktreePath, cwd);
           assert.isDefined(reviewRun.outputSchema);
+          if (verify) {
+            yield* (yield* OrchestrationEffectWorkerV2).drain();
+            const policy = policies.get(reviewId)!;
+            assert.equal(policy.cwd, reviewChild.thread.worktreePath);
+            assert.equal(policy.approvalPolicy, "never");
+            assert.equal(
+              (yield* run("-C", policy.cwd!, "log", "-1", "--format=%H")).stdout.trim(),
+              result.resultSha,
+            );
+            if (selected === reviewer) {
+              const query = claudeRuntimeQueryPolicyForRuntimePolicy(policy);
+              const options = makeClaudeQueryOptions({
+                ...query,
+                cwd: policy.cwd,
+                resume: false,
+                nativeThreadId: reviewId,
+                modelSelection: reviewRun.modelSelection,
+              });
+              assert.deepEqual(options.tools, ["Read", "Glob", "Grep", "Bash"]);
+              assert.equal(options.permissionMode, "dontAsk");
+              assert.isUndefined(options.allowedTools);
+              assert.isUndefined(options.additionalDirectories);
+              assert.deepEqual(options.sandbox, {
+                enabled: true,
+                failIfUnavailable: true,
+                autoAllowBashIfSandboxed: true,
+                allowUnsandboxedCommands: false,
+                excludedCommands: [],
+                filesystem: { disabled: false, denyWrite: [policy.cwd!, workspaceRoot + "/.git"] },
+              });
+            } else assert.deepEqual(policy.sandboxPolicy, { type: "readOnly" });
+            return;
+          }
           if (scenario === "review same-provider") {
             const next = decodePlan({ ...plan, version: 2, limits: { ...limits, maxTasks: 5 } });
             yield* execution.command(

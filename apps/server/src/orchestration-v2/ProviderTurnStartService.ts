@@ -2031,11 +2031,35 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      let reviewGitDir: string | undefined;
+      if (reviewer && providerThread.driver === "claudeAgent") {
+        const cwd = projection.thread.worktreePath;
+        const metadata =
+          cwd && cwd === resolvedPolicy.success.cwd
+            ? yield* gitDriver
+                .execute({
+                  operation: "TeamleadReview.gitCommonDir",
+                  cwd,
+                  args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                })
+                .pipe(Effect.result)
+            : undefined;
+        if (metadata && Result.isSuccess(metadata) && !metadata.success.stdoutTruncated)
+          reviewGitDir = metadata.success.stdout.replace(/\n$/, "");
+        if (!reviewGitDir || !path.isAbsolute(reviewGitDir)) {
+          yield* settleStartFailure({
+            signal: "reviewer-checkout",
+            title: "Cannot start reviewer",
+            error: new Error("Cannot protect the review checkout's shared Git directory."),
+          });
+          return;
+        }
+      }
       const resolvedRuntimePolicy = reviewer
         ? {
             ...resolvedPolicy.success,
             approvalPolicy: "never",
-            sandboxPolicy: { type: "readOnly" },
+            sandboxPolicy: { type: "readOnly", ...(reviewGitDir && { reviewGitDir }) },
           }
         : resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
