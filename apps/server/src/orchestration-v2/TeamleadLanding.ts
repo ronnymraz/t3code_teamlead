@@ -957,6 +957,11 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
+    // The destination already holds the result, so there is nothing to write or claim.
+    if (landed === tip)
+      return yield* blocked(
+        `${target.destinationRef} is already at ${landed}, so this result is already landed. TeamLead wrote nothing.`,
+      );
     const land = Effect.gen(function* () {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
       const claim: TeamleadLandingCheck = {

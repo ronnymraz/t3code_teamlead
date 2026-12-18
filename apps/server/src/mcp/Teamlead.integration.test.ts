@@ -5959,15 +5959,17 @@ it.live.each(["approval", "landing"] as const)(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-// t60.5, t70.1-2: TeamLead lands a local merge or cherry-pick itself, from the authorized tip to the
-// exact result, onto a branch no worktree holds. It refuses a branch a worktree has checked out or
-// is rebasing, and changes nothing then.
+// t60.5, t70.1-2, t80.4: TeamLead lands a local merge or cherry-pick itself, from the authorized tip
+// to the exact result, onto a branch no worktree holds. It refuses a branch a worktree has checked
+// out or is rebasing, and changes nothing then. A main already at the result is reported as already
+// landed, without a claim or a write.
 it.live.each([
   ["cherry-pick", "moves main"],
   ["merge", "moves main"],
   ["cherry-pick", "refuses a main that moved"],
   ["merge", "refuses a main a worktree has checked out"],
   ["merge", "refuses a main a worktree is rebasing"],
+  ["merge", "reports a main already at the result"],
 ] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -5977,10 +5979,15 @@ it.live.each([
     yield* team.start(execution);
     const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
     yield* team.accept(execution, a);
-    // The lead's checkout has main checked out. For a merge, main has moved on since the base.
+    // The lead's checkout has main checked out. For a merge, main has moved on since the base, or
+    // another writer has already moved it to a's result.
     const root = team.workspaceRoot;
-    if (operation === "merge") yield* team.write("main.txt", "main\n")(root);
-    const tip = yield* team.head(root);
+    const current = situation === "reports a main already at the result";
+    if (current) {
+      yield* team.git(root, "switch", "-c", "work");
+      yield* team.git(root, "update-ref", "refs/heads/main", a.resultSha);
+    } else if (operation === "merge") yield* team.write("main.txt", "main\n")(root);
+    const tip = (yield* team.git(root, "rev-parse", "refs/heads/main")).stdout.trim();
     const target = { ...landingTarget(team, a), operation, destinationTipSha: tip } as const;
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
@@ -5988,7 +5995,7 @@ it.live.each([
     if (situation === "refuses a main a worktree is rebasing")
       yield* team.git(root, "rebase", "--exec", "false", "HEAD~1");
     // The user works on another branch there, so no worktree has main checked out.
-    else if (situation !== "refuses a main a worktree has checked out")
+    else if (situation !== "refuses a main a worktree has checked out" && !current)
       yield* team.git(root, "switch", "-c", "work");
     if (situation === "refuses a main that moved") {
       yield* team.write("later.txt", "later\n")(root);
@@ -5999,12 +6006,26 @@ it.live.each([
         .git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         .pipe(Effect.map((r) => r.stdout));
     const before = yield* branches();
+    const reflog = () =>
+      team.git(root, "reflog", "show", "refs/heads/main").pipe(Effect.map((r) => r.stdout));
+    const logged = yield* reflog();
     const landed = yield* landByLead(team, target);
     const text = JSON.stringify(landed);
     if (situation !== "moves main") {
       assert.isTrue(landed.isError, text);
       // main and every other branch stay where they were.
       assert.equal(yield* branches(), before);
+      if (current) {
+        assert.include(
+          text,
+          `refs/heads/main is already at ${a.resultSha}, so this result is already landed. TeamLead wrote nothing.`,
+        );
+        assert.notInclude(text, "landedSha");
+        assert.equal(yield* reflog(), logged);
+        assert.isUndefined((yield* team.task("a")).landingCheck?.landing);
+        assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+        return;
+      }
       if (situation === "refuses a main that moved") {
         assert.include(text, "Destination tip changed");
         assert.isNull((yield* team.task("a")).landingAuthorization);
