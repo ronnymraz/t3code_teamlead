@@ -53,18 +53,16 @@ const acceptedEvidence = Layer.effect(
     const workers = yield* Execution.WorkerRuntime;
     return Landing.TeamleadLanding.of({
       ...landing,
-      prerequisites: Effect.fn(function* (owner, plan, taskId) {
+      observe: Effect.fn(function* (owner, plan, taskId) {
         const session = yield* store.getSession(owner).pipe(Effect.orDie);
-        const results: Landing.ShownResult[] = [];
         for (const id of requiredBy(plan, taskId)) {
           const task = session?.tasks.find((t) => t.taskId === id);
           const spec = plan.tasks.find((t) => t.taskId === id);
           if (!spec || !task?.currentAttempt || !task.acceptedResult || !accepted(task))
             return { _tag: "unavailable", taskId: id, reason: `${id} is not accepted.` } as const;
           yield* workers.reconcile(owner, plan, spec, task.currentAttempt, Effect.succeed(false));
-          results.push({ taskId: id, result: task.acceptedResult, runId: "run", branch: id });
         }
-        return { _tag: "shown", results } as const;
+        return { _tag: "shown" } as const;
       }),
     });
   }),

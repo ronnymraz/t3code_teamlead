@@ -1,6 +1,5 @@
 import { resolveSshRemoteUrl } from "../project/RepositoryIdentityResolver.ts";
 import { ProcessRunner } from "../processRunner.ts";
-import * as NodeUtil from "node:util";
 import * as Path from "effect/Path";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -33,26 +32,15 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { GitVcsDriver, ObjectsAsStored } from "../vcs/GitVcsDriver.ts";
 import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
-import { accepted, requiredBy } from "./TeamleadProjection.ts";
+import { accepted as isAccepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import type { MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
-/** An accepted result its worker showed as the clean tip of its branch after the recorded run. */
-export interface ShownResult {
-  readonly taskId: TeamleadTaskId;
-  readonly result: TeamleadResultRef;
-  readonly runId: string;
-  readonly branch: string;
-}
-export type Prerequisites =
-  | { readonly _tag: "shown"; readonly results: readonly ShownResult[] }
+type Ready = { readonly pushUrl: string | undefined; readonly sourceBranch: string };
+export type Observation =
+  | { readonly _tag: "shown" }
   | { readonly _tag: "unavailable"; readonly taskId: TeamleadTaskId; readonly reason: string };
-/** A decision stands only while a second read shows exactly what the first one showed. */
-export const unchanged = (before: Prerequisites, after: Prerequisites) =>
-  before._tag === "shown" &&
-  after._tag === "shown" &&
-  NodeUtil.isDeepStrictEqual(before.results, after.results);
 type AttemptRow = {
   lead: ThreadId;
   child: ThreadId;
@@ -72,14 +60,29 @@ export class TeamleadLanding extends Context.Service<
       target: Target,
       authorizeAtRevision?: number,
     ) => Effect.Effect<void, TeamleadError>;
+    /**
+     * Reads the slow part of a check: the target's checkout, its repository and a remote
+     * destination. `confirm` is the final observation; run it after taking any locks, right before
+     * the decision is recorded.
+     */
+    readonly inspect: (
+      scope: TeamleadScope,
+      target: Target,
+      authorizeAtRevision?: number,
+    ) => Effect.Effect<{ readonly confirm: Effect.Effect<void, TeamleadError> }, TeamleadError>;
     readonly push: (caller?: ThreadId) => PushGuard;
     readonly merge: (caller?: ThreadId) => MergeGuard;
-    /** Reads every result the task requires, and theirs in turn, from its worker. */
-    readonly prerequisites: (
+    /**
+     * The final observation behind a decision: every result the task requires, and theirs in turn,
+     * accepted and shown clean at HEAD on its branch after its recorded run, and `result`'s own
+     * worker settled at its commit. Record the decision right after it, with no wait between.
+     */
+    readonly observe: (
       scope: TeamleadScope,
       plan: TeamleadStoredPlan,
       taskId: TeamleadTaskId,
-    ) => Effect.Effect<Prerequisites, TeamleadError>;
+      result?: TeamleadResultRef,
+    ) => Effect.Effect<Observation, TeamleadError>;
   }
 >()("t3/orchestration-v2/TeamleadLanding") {}
 
@@ -143,7 +146,7 @@ const make = Effect.gen(function* () {
     if (
       !session ||
       !task ||
-      !accepted(task) ||
+      !isAccepted(task) ||
       !Equal.equals(task.acceptedResult, target.result) ||
       !task.currentAttempt?.child
     )
@@ -200,29 +203,32 @@ const make = Effect.gen(function* () {
     if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
     return null;
   });
-  // Every result a task requires now, and theirs in turn, must still be accepted, and its worker
-  // must show it as TeamLead recorded it: the same commit, clean, on the same branch after the same
-  // completed run, with nothing running or waiting there.
-  const prerequisites = Effect.fn("TeamleadLanding.prerequisites")(
-    function* (scope: TeamleadScope, plan: TeamleadStoredPlan, taskId: TeamleadTaskId) {
+  const observe = Effect.fn("TeamleadLanding.observe")(
+    function* (
+      scope: TeamleadScope,
+      plan: TeamleadStoredPlan,
+      taskId: TeamleadTaskId,
+      result?: TeamleadResultRef,
+    ) {
       const session = yield* store.getSession(scope);
-      const results: ShownResult[] = [];
-      let repository: string | undefined;
+      const reads: Effect.Effect<Observation | null>[] = [];
+      const unavailable = (id: TeamleadTaskId, reason: string): Observation => ({
+        _tag: "unavailable",
+        taskId: id,
+        reason,
+      });
       for (const id of requiredBy(plan, taskId)) {
-        const unavailable = (reason: string): Prerequisites => ({
-          _tag: "unavailable",
-          taskId: id,
-          reason,
-        });
         const task = session?.tasks.find((t) => t.taskId === id);
-        const result = task?.acceptedResult;
+        const accepted = task?.acceptedResult;
         const identity = task?.currentAttempt?.resultIdentity;
-        if (!task || !result || !accepted(task))
+        if (!task || !accepted || !isAccepted(task))
           return unavailable(
+            id,
             `Prerequisite ${id} is no longer accepted with the result this task was built on.`,
           );
         if (!identity)
           return unavailable(
+            id,
             `The worker of prerequisite ${id} has not shown its accepted result without uncommitted changes.`,
           );
         const [row] = yield* sql<{ cwd: string | null; branch: string | null }>`
@@ -232,60 +238,54 @@ const make = Effect.gen(function* () {
           JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
           ${lastRun}
           WHERE a.environment_id=${environmentId} AND a.child_environment_id=${environmentId}
-            AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${result.attemptId}
+            AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${accepted.attemptId}
             AND last.run_id=${identity.runId} AND ${settled}`;
-        const issue =
-          row?.cwd && row.branch === identity.branch
-            ? yield* workerStatus(row.cwd, identity.branch, result.resultSha).pipe(
-                Effect.orElseSucceed(() => "unreadable"),
-              )
-            : "missing";
-        if (issue || !row?.cwd)
-          return unavailable(
-            `The worker of prerequisite ${id} is missing or no longer at its accepted commit.`,
-          );
-        repository ??= row.cwd;
-        results.push({ taskId: id, result, runId: identity.runId, branch: identity.branch });
-      }
-      // Workers share the repository's branches. Reading them all at once catches a worker that
-      // committed while the ones after it were read.
-      if (repository) {
-        const tips = yield* run(
-          repository,
-          "for-each-ref",
-          "--format=%(objectname) %(refname)",
-          ...results.map((r) => `refs/heads/${r.branch}`),
-        ).pipe(
-          Effect.map((out) => out.split("\n")),
-          Effect.orElseSucceed((): string[] => []),
+        const moved = unavailable(
+          id,
+          `The worker of prerequisite ${id} is missing or no longer at its accepted commit.`,
         );
-        const moved = results.find(
-          (r) => !tips.includes(`${r.result.resultSha} refs/heads/${r.branch}`),
+        if (!row?.cwd || row.branch !== identity.branch) return moved;
+        reads.push(
+          workerStatus(row.cwd, identity.branch, accepted.resultSha).pipe(
+            Effect.map((issue) => (issue ? moved : null)),
+            Effect.orElseSucceed(() => moved),
+          ),
         );
-        if (moved)
-          return {
-            _tag: "unavailable",
-            taskId: moved.taskId,
-            reason: `The worker of prerequisite ${moved.taskId} is missing or no longer at its accepted commit.`,
-          } satisfies Prerequisites;
       }
-      return { _tag: "shown", results } satisfies Prerequisites;
+      if (result) {
+        const [row] = yield* sql<{ cwd: string | null }>`
+          SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd
+          FROM teamlead_attempts a
+          JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
+          ${lastRun}
+          WHERE a.environment_id=${environmentId} AND a.child_environment_id=${environmentId}
+            AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${result.attemptId} AND ${settled}`;
+        const moved = unavailable(
+          result.taskId,
+          `The worker of ${result.taskId} is missing, working again or no longer at this result.`,
+        );
+        if (!row?.cwd) return moved;
+        reads.push(
+          run(row.cwd, "rev-parse", "--verify", "HEAD").pipe(
+            Effect.map((head) => (head.toLowerCase() === result.resultSha ? null : moved)),
+            Effect.orElseSucceed(() => moved),
+          ),
+        );
+      }
+      const issues = yield* Effect.all(reads, { concurrency: 8 });
+      return issues.find((issue) => issue !== null) ?? ({ _tag: "shown" } satisfies Observation);
     },
     (effect) => boundary(effect.pipe(Effect.tapError(Effect.logWarning))),
   );
-  // What the prerequisites showed before the destination was read must still hold after it.
-  const prerequisiteIssue = (before: Prerequisites, after: Prerequisites) =>
-    after._tag === "unavailable"
-      ? after.reason
-      : before._tag === "unavailable"
-        ? before.reason
-        : unchanged(before, after)
-          ? null
-          : "A prerequisite result changed during verification. Check again.";
-  const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
+  // The slow part of a check: the target's checkout and repository, and a remote destination. It
+  // returns the final observation, which reads the target's worker, a local destination tip, the
+  // checkout and every prerequisite again, at once, right before the decision.
+  const inspectTarget = Effect.fn("TeamleadLanding.inspectTarget")(function* (
     scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
     target: Target,
   ) {
+    const issue = (reason: string) => Effect.succeed<string | Ready>(reason);
     // Child activity and checkout changes can commit before the next TeamLead reconciliation.
     const checkout = sql<{
       cwd: string | null;
@@ -308,8 +308,10 @@ const make = Effect.gen(function* () {
         AND a.lead_id=${scope.leadThreadId} AND a.attempt_id=${target.result.attemptId}
         AND ${settled} AND lead.deleted_at IS NULL AND p.deleted_at IS NULL`;
     const [row] = yield* checkout;
-    if (!row?.cwd || !row.branch) return "Worker checkout is missing or work has not completed.";
+    if (!row?.cwd || !row.branch)
+      return issue("Worker checkout is missing or work has not completed.");
     const cwd = row.cwd;
+    const branch = row.branch;
     const [root, dir, ...extraPaths] = (yield* run(
       cwd,
       "rev-parse",
@@ -336,32 +338,24 @@ const make = Effect.gen(function* () {
         blocked("Cannot read the lead checkout. Check its Git repository and retry."),
       ),
     );
-    if (common !== parentDir) return "Worker repository changed.";
-    const status = workerStatus(cwd, row.branch, target.result.resultSha);
-    let tip: string | null;
+    if (common !== parentDir) return issue("Worker repository changed.");
+    const status = workerStatus(cwd, branch, target.result.resultSha);
+    const tipIssue = (tip: string | null) =>
+      tip === target.destinationTipSha
+        ? null
+        : target.destinationTipSha === null
+          ? "Destination already exists. Request approval for its current tip."
+          : "Destination tip changed or disappeared.";
+    const local = target.operation !== "push" && target.repositoryId.startsWith("local:");
     let pushUrl: string | undefined;
-    if (target.operation !== "push" && target.repositoryId.startsWith("local:")) {
-      if (target.repositoryId !== "local:" + common) return "Local repository changed.";
-      tip = yield* run(
-        cwd,
-        "for-each-ref",
-        "--format=%(objectname) %(refname)",
-        target.destinationRef,
-      ).pipe(
-        Effect.map(
-          (s) =>
-            s
-              .split("\n")
-              .find((line) => line.endsWith(" " + target.destinationRef))
-              ?.split(" ")[0] ?? "",
-        ),
-      );
+    if (local) {
+      if (target.repositoryId !== "local:" + common) return issue("Local repository changed.");
     } else {
       const localIssue = yield* status;
-      if (localIssue) return localIssue;
+      if (localIssue) return issue(localIssue);
       const { id, url, readUrl } = yield* origin(cwd, target.operation === "push");
       if (id !== target.repositoryId)
-        return "Destination repository changed. TeamLead requires the worker origin.";
+        return issue("Destination repository changed. TeamLead requires the worker origin.");
       const advertised = yield* git.execute({
         operation: "TeamleadLanding.destination",
         cwd,
@@ -371,12 +365,12 @@ const make = Effect.gen(function* () {
       if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
         return yield* blocked("Cannot read the destination. Check access to origin and retry.");
       if ((yield* readUrl) !== url)
-        return "Destination repository changed. TeamLead requires the worker origin.";
+        return issue("Destination repository changed. TeamLead requires the worker origin.");
       if (target.operation === "merge" && (yield* origin(cwd, true)).id !== id)
-        return "TeamLead cannot merge with different fetch and push repositories.";
+        return issue("TeamLead cannot merge with different fetch and push repositories.");
       if (target.operation === "push") pushUrl = url;
-      if (advertised.exitCode === 2 && advertised.stdout === "") tip = null;
-      else {
+      let tip: string | null = null;
+      if (advertised.exitCode !== 2 || advertised.stdout !== "") {
         const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
         if (
           advertised.exitCode !== 0 ||
@@ -387,41 +381,66 @@ const make = Effect.gen(function* () {
           return yield* blocked("Cannot verify the advertised destination ref. Retry the check.");
         tip = sha;
       }
+      const remoteIssue = tipIssue(tip);
+      if (remoteIssue) return issue(remoteIssue);
+      if (target.operation === "push" && tip !== null) {
+        const ancestry = yield* git
+          .execute({
+            operation: "TeamleadLanding.ancestry",
+            cwd,
+            allowNonZeroExit: true,
+            args: [
+              "--no-replace-objects",
+              "merge-base",
+              "--is-ancestor",
+              tip,
+              target.result.resultSha,
+            ],
+          })
+          .pipe(
+            Effect.mapError(() =>
+              blocked("Cannot verify push ancestry. Fetch the destination and retry."),
+            ),
+          );
+        if (ancestry.exitCode === 1)
+          return issue(
+            "Push is not a fast-forward. Integrate the destination and review the new result.",
+          );
+        if (ancestry.exitCode !== 0)
+          return yield* blocked("Cannot verify push ancestry. Fetch the destination and retry.");
+      }
     }
-    if (tip !== target.destinationTipSha)
-      return target.destinationTipSha === null
-        ? "Destination already exists. Request approval for its current tip."
-        : "Destination tip changed or disappeared.";
-    if (target.operation === "push" && tip !== null) {
-      const ancestry = yield* git
-        .execute({
-          operation: "TeamleadLanding.ancestry",
-          cwd,
-          allowNonZeroExit: true,
-          args: [
-            "--no-replace-objects",
-            "merge-base",
-            "--is-ancestor",
-            tip,
-            target.result.resultSha,
-          ],
-        })
-        .pipe(
-          Effect.mapError(() =>
-            blocked("Cannot verify push ancestry. Fetch the destination and retry."),
-          ),
-        );
-      if (ancestry.exitCode === 1)
-        return "Push is not a fast-forward. Integrate the destination and review the new result.";
-      if (ancestry.exitCode !== 0)
-        return yield* blocked("Cannot verify push ancestry. Fetch the destination and retry.");
-    }
-    // The worker can move while the remote is responding.
-    const changed = yield* status;
-    if (changed) return changed;
-    const [latest] = yield* checkout;
-    if (!Equal.equals(row, latest)) return "Worker changed during verification. Check again.";
-    return { pushUrl, sourceBranch: row.published ?? row.branch };
+    const localTip = run(
+      cwd,
+      "for-each-ref",
+      "--format=%(objectname) %(refname)",
+      target.destinationRef,
+    ).pipe(
+      Effect.map(
+        (s) =>
+          s
+            .split("\n")
+            .find((line) => line.endsWith(" " + target.destinationRef))
+            ?.split(" ")[0] ?? "",
+      ),
+    );
+    return Effect.gen(function* () {
+      const [prerequisites, changed, tip, [latest]] = yield* Effect.all(
+        [
+          observe(scope, plan, target.result.taskId),
+          status,
+          local ? localTip : Effect.succeed(target.destinationTipSha),
+          checkout,
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (prerequisites._tag === "unavailable") return prerequisites.reason;
+      if (changed) return changed;
+      const moved = tipIssue(tip);
+      if (moved) return moved;
+      if (!Equal.equals(row, latest)) return "Worker changed during verification. Check again.";
+      return { pushUrl, sourceBranch: row.published ?? branch } satisfies Ready;
+    });
   });
 
   const record = Effect.fn("TeamleadLanding.record")(function* (
@@ -467,26 +486,25 @@ const make = Effect.gen(function* () {
     yield* markStale(session, target, reason);
     return yield* blocked(reason);
   });
+  const plan = (scope: TeamleadScope, session: TeamleadSession) =>
+    store.getPlan({ scope, planVersion: session.planVersion }).pipe(
+      Effect.filterOrFail(
+        (plan) => plan !== null,
+        () => blocked(),
+      ),
+    );
   const request = Effect.fn("TeamleadLanding.request")(function* (
     input: TeamleadCommand,
     actor: TeamleadActor,
     target: Target,
   ) {
-    const { session, task } = yield* current(input.scope, target);
-    const plan = yield* store.getPlan({ scope: input.scope, planVersion: session.planVersion });
-    if (!plan) return yield* blocked();
-    const before = yield* prerequisites(input.scope, plan, task.taskId);
-    const inspection =
-      before._tag === "unavailable" ? before.reason : yield* inspect(input.scope, target);
-    // A prerequisite can move while the destination is read.
-    const issue =
-      typeof inspection === "string"
-        ? inspection
-        : prerequisiteIssue(before, yield* prerequisites(input.scope, plan, task.taskId));
-    return yield* record(input, actor, target, issue);
+    const { session } = yield* current(input.scope, target);
+    const final = yield* inspectTarget(input.scope, yield* plan(input.scope, session), target);
+    const outcome = yield* final;
+    return yield* record(input, actor, target, typeof outcome === "string" ? outcome : null);
   }, boundary);
 
-  const verify = Effect.fn("TeamleadLanding.verifyTarget")(function* (
+  const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
     scope: TeamleadScope,
     target: Target,
     authorizeAtRevision?: number,
@@ -502,19 +520,18 @@ const make = Effect.gen(function* () {
       return yield* blocked(
         "A matching ready check and separate human authorization are required.",
       );
-    const plan = yield* store.getPlan({ scope, planVersion: session.planVersion });
-    if (!plan) return yield* blocked();
-    const before = yield* prerequisites(scope, plan, task.taskId);
-    if (before._tag === "unavailable") return yield* invalidate(session, target, before.reason);
-    const inspection = yield* inspect(scope, target);
-    if (typeof inspection === "string") return yield* invalidate(session, target, inspection);
-    // A prerequisite can move while the destination is read.
-    const moved = prerequisiteIssue(before, yield* prerequisites(scope, plan, task.taskId));
-    if (moved) return yield* invalidate(session, target, moved);
-    if ((yield* current(scope, target)).session.revision !== session.revision)
-      return yield* blocked("TeamLead changed during verification. Check again.");
-    return inspection;
+    const final = yield* inspectTarget(scope, yield* plan(scope, session), target);
+    const confirm = Effect.gen(function* () {
+      const outcome = yield* final;
+      if (typeof outcome === "string") return yield* invalidate(session, target, outcome);
+      if ((yield* current(scope, target)).session.revision !== session.revision)
+        return yield* blocked("TeamLead changed during verification. Check again.");
+      return outcome;
+    }).pipe(boundary);
+    return { confirm };
   }, boundary);
+  const verify = (scope: TeamleadScope, target: Target, authorizeAtRevision?: number) =>
+    inspect(scope, target, authorizeAtRevision).pipe(Effect.flatMap(({ confirm }) => confirm));
   const authorized = Effect.fn("TeamleadLanding.authorized")(function* (row: AttemptRow) {
     const scope = { environmentId, leadThreadId: row.lead };
     const session = yield* store.getSession(scope);
@@ -698,9 +715,12 @@ const make = Effect.gen(function* () {
   return TeamleadLanding.of({
     request,
     verify: Effect.fn("TeamleadLanding.verify")((...args) => verify(...args).pipe(Effect.asVoid)),
+    inspect: Effect.fn("TeamleadLanding.inspectForDecision")((...args) =>
+      inspect(...args).pipe(Effect.map(({ confirm }) => ({ confirm: Effect.asVoid(confirm) }))),
+    ),
     push,
     merge,
-    prerequisites,
+    observe,
   });
 });
 export const layer = Layer.effect(TeamleadLanding, make).pipe(Layer.provide(Store.layer));

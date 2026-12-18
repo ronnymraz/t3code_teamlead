@@ -3073,11 +3073,15 @@ const make = Effect.gen(function* () {
   const clearWorkerQueue = Effect.fn("OrchestratorMcpService.clearWorkerQueue")(function* (
     childThreadId: ThreadId,
     stopId: CommandId,
-    delegationId?: TeamleadAttempt["delegationId"],
+    owned?: { readonly delegationId: TeamleadAttempt["delegationId"]; readonly firstRunId: RunId },
   ) {
     const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]);
     for (const queued of stopped.runs) {
-      if (queued.status !== "queued" || (delegationId && queued.delegatedTaskId !== delegationId))
+      // A hold can queue the worker's first run at release; a stop leaves queued runs in place.
+      if (
+        queued.status !== "queued" ||
+        (owned && queued.id !== owned.firstRunId && queued.delegatedTaskId !== owned.delegationId)
+      )
         continue;
       yield* threadManagement
         .dispatch({
@@ -3470,7 +3474,10 @@ const make = Effect.gen(function* () {
             }),
         })
         .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      yield* clearWorkerQueue(childThreadId, stopId, attempt.delegationId);
+      yield* clearWorkerQueue(childThreadId, stopId, {
+        delegationId: attempt.delegationId,
+        firstRunId: run.id,
+      });
       delegated = (yield* lookup) ?? delegated;
     } else if (run.status === "preparing" && (yield* canLaunch))
       yield* threadLaunch.prepareRun({

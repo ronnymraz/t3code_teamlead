@@ -136,7 +136,7 @@ export class WorkerRuntime extends Context.Service<WorkerRuntime, Workers>()(
 export class TeamleadExecution extends Context.Service<
   TeamleadExecution,
   {
-    readonly landing: Omit<Landing.TeamleadLanding["Service"], "prerequisites">;
+    readonly landing: Omit<Landing.TeamleadLanding["Service"], "observe" | "inspect">;
     readonly command: (
       command: TeamleadCommand,
       actor: TeamleadActor,
@@ -152,11 +152,16 @@ export const denied = (message: string) => new TeamleadError({ code: "forbidden"
 const isTeamleadError = Schema.is(TeamleadError);
 const invalid = (message: string) => new TeamleadError({ code: "invalid-transition", message });
 
-const unshown = (evidence: Extract<Landing.Prerequisites, { _tag: "unavailable" }>) =>
+const unshown = (observation: Extract<Landing.Observation, { _tag: "unavailable" }>) =>
   new TeamleadError({
     code: "invalid-transition",
-    message: `${evidence.reason} Check its worker and retry.`,
+    message: `${observation.reason} Check its worker and retry.`,
     reviewReason: "verification",
+  });
+const staleInputs = () =>
+  new TeamleadError({
+    code: "stale-result",
+    message: "Its prerequisite results changed after this attempt started. Retry the task.",
   });
 
 export const workerCommandId = (attemptId: TeamleadAttemptId) =>
@@ -200,31 +205,6 @@ const make = Effect.gen(function* () {
   const serverScope = yield* Effect.scope;
   const retrying = new Set<ThreadId>();
 
-  // Authority over a result needs every result its task requires shown by its worker before the
-  // work behind the decision, and shown the same again just before the decision is recorded.
-  const evidence = (scope: TeamleadScope, plan: TeamleadStoredPlan, taskId: TeamleadTaskId) =>
-    landing.prerequisites(scope, plan, taskId);
-  const stillShown = (
-    scope: TeamleadScope,
-    plan: TeamleadStoredPlan,
-    taskId: TeamleadTaskId,
-    before: Landing.Prerequisites,
-  ) => Effect.map(evidence(scope, plan, taskId), (after) => Landing.unchanged(before, after));
-  const confirm = Effect.fn("TeamleadExecution.confirm")(function* (
-    scope: TeamleadScope,
-    plan: TeamleadStoredPlan,
-    taskId: TeamleadTaskId,
-    before: Landing.Prerequisites,
-  ) {
-    const after = yield* evidence(scope, plan, taskId);
-    if (after._tag === "unavailable") return yield* unshown(after);
-    if (!Landing.unchanged(before, after))
-      return yield* new TeamleadError({
-        code: "stale-result",
-        message: "A prerequisite result changed during verification. Refresh and try again.",
-      });
-  });
-
   const reserve = Effect.fn("TeamleadExecution.reserve")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -250,8 +230,10 @@ const make = Effect.gen(function* () {
       if (task.dependsOn.length) {
         const results = dependencyInputs(session, task);
         inputs = prepared?.get(task.taskId);
-        // Only a dependent whose prerequisites were shown and that was prepared for these inputs
-        // takes a slot; a held one waits without it.
+        // A dependent not considered for this pass keeps its place in plan order. Only one prepared
+        // for these inputs takes a slot; a held one, or one that could not be prepared, waits
+        // without it.
+        if (inputs === undefined) break;
         if (!results || !inputs || !NodeUtil.isDeepStrictEqual(inputs.inputs.results, results))
           continue;
       }
@@ -342,24 +324,35 @@ const make = Effect.gen(function* () {
         if (slots <= 0) break;
         const results = dependencyInputs(session, spec);
         if (!eligible(spec) || !results) continue;
-        if (requiredBy(plan, spec.taskId).some((id) => unreadable.has(id))) continue;
+        // Other ready work proceeds without a dependent that cannot start now; it is retried with
+        // the deferred pass.
+        const skip = (error?: TeamleadError) => {
+          if (error) failure ??= error;
+          if (results.length) prepared.set(spec.taskId, null);
+        };
+        if (requiredBy(plan, spec.taskId).some((id) => unreadable.has(id))) {
+          skip();
+          continue;
+        }
         if (results.length) {
-          const shown = yield* boundary(evidence(scope, plan, spec.taskId)).pipe(Effect.result);
+          // A dependent is admitted only while its prerequisites are shown by their workers.
+          const shown = yield* boundary(landing.observe(scope, plan, spec.taskId)).pipe(
+            Effect.result,
+          );
           if (shown._tag === "Failure") {
-            failure ??= shown.failure;
+            skip(shown.failure);
             continue;
           }
           if (shown.success._tag === "unavailable") {
-            failure ??= unshown(shown.success);
+            skip(unshown(shown.success));
             continue;
           }
           const task = session.tasks.find((t) => t.taskId === spec.taskId);
           const ready = yield* boundary(
             readyInputs(scope, plan, spec, results, task?.correction),
           ).pipe(Effect.result);
-          // Other ready work proceeds; this task is retried with the deferred pass.
           if (ready._tag === "Failure") {
-            failure ??= ready.failure;
+            skip(ready.failure);
             continue;
           }
           if (ready.success._tag === "conflict") {
@@ -442,6 +435,20 @@ const make = Effect.gen(function* () {
     return (yield* store.getSession(scope))?.tasks.find((t) => t.taskId === taskId);
   });
 
+  // The final observation behind a decision about a result. A refusal records what moved, which
+  // withdraws whatever was built on it.
+  const observed = Effect.fn("TeamleadExecution.observed")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    taskId: TeamleadTaskId,
+    result?: TeamleadResultRef,
+  ) {
+    const shown = yield* landing.observe(scope, plan, taskId, result);
+    if (shown._tag === "shown") return;
+    const task = yield* refreshPrerequisites(scope, plan, taskId);
+    return yield* task?.inputsChanged ? staleInputs() : unshown(shown);
+  });
+
   // Landing re-observes the prerequisites first; it reports whether that changed TeamLead.
   const landingPrerequisites = Effect.fn("TeamleadExecution.landingPrerequisites")(
     function* (scope: TeamleadScope, taskId: TeamleadTaskId) {
@@ -463,6 +470,13 @@ const make = Effect.gen(function* () {
         ),
       ),
   );
+
+  // A first run a hold queued at release has not started its provider.
+  const queuedRun = (threadId: ThreadId) =>
+    sql`SELECT 1 FROM orchestration_v2_projection_runs
+      WHERE thread_id=${threadId} AND ordinal=1 AND status='queued'`.pipe(
+      Effect.map((rows) => rows.length > 0),
+    );
 
   const reconcileReviews = Effect.fn("TeamleadExecution.reconcileReviews")(function* (
     scope: TeamleadScope,
@@ -562,15 +576,26 @@ const make = Effect.gen(function* () {
           });
         continue;
       }
+      // A reviewer that has not started never starts on a result whose prerequisites changed. One
+      // that started finishes; its verdict stays as history and approves nothing.
+      if (
+        !stopping &&
+        latest.inputsChanged &&
+        gate.reviewer?.child &&
+        gate.reviewer.actualBaseSha &&
+        (yield* queuedRun(gate.reviewer.child.threadId))
+      ) {
+        yield* save({ ...reviewAssignment(gate), status: "blocked", reasonCode: "prerequisites" });
+        continue;
+      }
       if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
-      // Review starts only for a result built on the current accepted prerequisites, shown by their
-      // workers. A reviewer whose checkout is not confirmed has not started, even with a child.
-      let shown: Landing.Prerequisites | undefined;
+      // A reviewer is admitted only for a result built on the current accepted prerequisites,
+      // shown by their workers. One whose checkout is not confirmed is admitted again on recovery.
       if (!gate.reviewer?.actualBaseSha && !stopping) {
         const refreshed = yield* boundary(
           Effect.zipWith(
             refreshPrerequisites(scope, plan, row.taskId),
-            evidence(scope, plan, row.taskId),
+            landing.observe(scope, plan, row.taskId),
             (task, prerequisites) => ({ task, prerequisites }),
           ),
         ).pipe(Effect.result);
@@ -591,7 +616,6 @@ const make = Effect.gen(function* () {
           continue;
         }
         if (refreshed._tag === "Failure") continue;
-        shown = refreshed.success.prerequisites;
         if (refreshed.success.task?.inputsChanged) {
           yield* save({
             ...reviewAssignment(gate),
@@ -638,26 +662,24 @@ const make = Effect.gen(function* () {
       if (!gate.reviewer && !(yield* save(running))) continue;
       const child = IdAllocator.derive.delegatedTaskThread({ commandId });
       owners.set(child, scope);
-      const shownStill = shown
-        ? boundary(stillShown(scope, plan, row.taskId, shown))
-        : Effect.succeed(true);
-      const canLaunch = boundary(
-        store.getSession(scope).pipe(
-          Effect.map((session) => {
-            const task = session?.tasks.find((t) => t.taskId === row.taskId);
-            return (
-              !session?.halted &&
-              task?.reviewGate?.status === "running" &&
-              !userControlled(task) &&
-              !task.inputsChanged &&
-              task.reviewGate.reviewer?.attemptId === id &&
-              !!task.currentAttempt &&
-              NodeUtil.isDeepStrictEqual(reviewTarget(task.currentAttempt), target)
-            );
-          }),
-          Effect.flatMap((allowed) => (allowed ? shownStill : Effect.succeed(false))),
-        ),
-      );
+      // Starting depends only on TeamLead's records. A hold queues a released run by itself.
+      const assigned = (launching: boolean) =>
+        boundary(
+          store.getSession(scope).pipe(
+            Effect.map((session) => {
+              const task = session?.tasks.find((t) => t.taskId === row.taskId);
+              return (
+                !!task &&
+                (!launching || (!session?.halted && !userControlled(task))) &&
+                task.reviewGate?.status === "running" &&
+                !task.inputsChanged &&
+                task.reviewGate.reviewer?.attemptId === id &&
+                !!task.currentAttempt &&
+                NodeUtil.isDeepStrictEqual(reviewTarget(task.currentAttempt), target)
+              );
+            }),
+          ),
+        );
       const reviewSpec: TeamleadTaskSpec = {
         taskId: row.taskId,
         title: `Review ${row.taskId}`,
@@ -676,7 +698,7 @@ const make = Effect.gen(function* () {
           plan,
           reviewSpec,
           reviewer,
-          canLaunch,
+          assigned(true),
           stopping,
           {
             ...target,
@@ -684,7 +706,7 @@ const make = Effect.gen(function* () {
             ...(attempt.inputs && { inputs: attempt.inputs.results }),
           },
           undefined,
-          shown && shownStill,
+          assigned(false),
         )
         .pipe(Effect.result);
       if (observed._tag === "Failure") {
@@ -748,45 +770,39 @@ const make = Effect.gen(function* () {
               ? ({ status: "blocked", reasonCode: "prerequisites" } as const)
               : reviewAssessment(plan, attempt, target, next);
         if (assessment.status === "settled" && next.verdict?.verdict === "approved") {
-          // An approval, and with auto-accept an acceptance, needs the prerequisites shown before
-          // and after validation.
-          const before = yield* boundary(evidence(scope, plan, row.taskId)).pipe(Effect.result);
+          if (gate.policy.autoAccept) {
+            const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
+            if (valid._tag === "Failure") {
+              if (!retry(valid.failure))
+                yield* save({
+                  ...running,
+                  reviewer: next,
+                  status: "blocked",
+                  reasonCode: "lead-unavailable",
+                });
+              continue;
+            }
+          }
+          // The final observation: the result and every result it was built on, read right before
+          // the approval, and with auto-accept the acceptance, is recorded.
+          const shown = yield* boundary(landing.observe(scope, plan, row.taskId, target)).pipe(
+            Effect.result,
+          );
           const missing =
-            before._tag === "Failure"
-              ? before.failure
-              : before.success._tag === "unavailable"
-                ? unshown(before.success)
+            shown._tag === "Failure"
+              ? shown.failure
+              : shown.success._tag === "unavailable"
+                ? unshown(shown.success)
                 : undefined;
           if (missing) {
-            if (retry(missing)) continue;
-            assessment = { status: "blocked", reasonCode: "verification" } as const;
-          } else if (before._tag === "Success") {
-            if (gate.policy.autoAccept) {
-              const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
-              if (valid._tag === "Failure") {
-                if (!retry(valid.failure))
-                  yield* save({
-                    ...running,
-                    reviewer: next,
-                    status: "blocked",
-                    reasonCode: "lead-unavailable",
-                  });
-                continue;
-              }
-            }
-            const confirmed = yield* boundary(
-              confirm(scope, plan, row.taskId, before.success),
-            ).pipe(Effect.result);
-            if (confirmed._tag === "Failure") {
-              // Record a move first; it withdraws whatever was built on the moved result.
-              const latest = yield* boundary(refreshPrerequisites(scope, plan, row.taskId)).pipe(
-                Effect.result,
-              );
-              if (latest._tag === "Success" && latest.success?.inputsChanged)
-                assessment = { status: "blocked", reasonCode: "prerequisites" } as const;
-              else if (retry(confirmed.failure)) continue;
-              else assessment = { status: "blocked", reasonCode: "verification" } as const;
-            }
+            // Record a move first; it withdraws whatever was built on the moved result.
+            const latest = yield* boundary(refreshPrerequisites(scope, plan, row.taskId)).pipe(
+              Effect.result,
+            );
+            if (latest._tag === "Success" && latest.success?.inputsChanged)
+              assessment = { status: "blocked", reasonCode: "prerequisites" } as const;
+            else if (retry(missing)) continue;
+            else assessment = { status: "blocked", reasonCode: "verification" } as const;
           }
         }
         yield* save({ ...running, reviewer: next, ...assessment });
@@ -937,23 +953,20 @@ const make = Effect.gen(function* () {
             AND child_thread_id=${childId} AND origin='app_owned'`;
         if (!child.length) continue;
       }
-      // A dependent starts only while its prerequisites show what they showed before its
-      // starting commit was checked, its worktree created and its setup run.
-      let shown: Landing.Prerequisites | undefined;
-      if (
-        !cancelled &&
-        !state.held &&
-        !attempt.actualBaseSha &&
-        (task.dependsOn.length || attempt.inputs)
-      ) {
+      const pinned = !!task.dependsOn.length || !!attempt.inputs;
+      if (!cancelled && !state.held && pinned && !attempt.actualBaseSha) {
+        // A dependent is admitted to launch only while its prerequisites are shown by their
+        // workers, until its checkout is confirmed.
         if (requiredBy(plan, task.taskId).some((id) => unreadable.has(id))) continue;
-        const before = yield* boundary(evidence(scope, plan, task.taskId)).pipe(Effect.result);
-        if (before._tag === "Failure") {
-          failure ??= before.failure;
+        const shown = yield* boundary(landing.observe(scope, plan, task.taskId)).pipe(
+          Effect.result,
+        );
+        if (shown._tag === "Failure") {
+          failure ??= shown.failure;
           continue;
         }
         // Record what the workers show, which withdraws a result that moved.
-        if (before.success._tag === "unavailable") {
+        if (shown.success._tag === "unavailable") {
           const refreshed = yield* boundary(refreshPrerequisites(scope, plan, task.taskId)).pipe(
             Effect.result,
           );
@@ -967,21 +980,28 @@ const make = Effect.gen(function* () {
         // A crash can leave a dispatched, preparing child behind a reservation with no child id.
         // A reservation pinned to anything but the required inputs must not start.
         cancelled = !inputsCurrent(latest, task, attempt);
-        if (!cancelled && before.success._tag === "unavailable") {
-          failure ??= unshown(before.success);
+        if (!cancelled && shown.success._tag === "unavailable") {
+          failure ??= unshown(shown.success);
           continue;
         }
-        if (!cancelled) shown = before.success;
+      } else if (!cancelled && !state.held && pinned && attempt.child) {
+        // Once TeamLead has recorded that its prerequisites changed, a run a hold queued at release
+        // never starts.
+        cancelled = !inputsCurrent(current, task, attempt) && (yield* queuedRun(childId));
       }
-      const shownStill = shown
-        ? boundary(stillShown(scope, plan, task.taskId, shown))
-        : Effect.succeed(true);
+      // Starting depends only on TeamLead's records. A hold queues a released run by itself.
       const canLaunch = boundary(
         permission.pipe(
           Effect.flatMap((row) =>
             !!row && !row.cancel_requested && !row.held ? pinnedCurrent : Effect.succeed(false),
           ),
-          Effect.flatMap((allowed) => (allowed ? shownStill : Effect.succeed(false))),
+        ),
+      );
+      const canRelease = boundary(
+        permission.pipe(
+          Effect.flatMap((row) =>
+            !!row && !row.cancel_requested ? pinnedCurrent : Effect.succeed(false),
+          ),
         ),
       );
       const history =
@@ -996,7 +1016,7 @@ const make = Effect.gen(function* () {
           cancelled,
           undefined,
           history,
-          shown && shownStill,
+          pinned ? canRelease : undefined,
         )
         .pipe(Effect.result);
       if (result._tag === "Failure") {
@@ -1129,6 +1149,9 @@ const make = Effect.gen(function* () {
         yield* landingPrerequisites(scope, action.target.result.taskId);
         return yield* landing.request(input, actor, action.target);
       }
+      // The final observation behind a decision. It runs after the decision's locks are taken and
+      // its slow work is done, and the decision is recorded right after it.
+      let final: Effect.Effect<void, TeamleadError> | undefined;
       if (action._tag === "authorizeLanding") {
         if (yield* landingPrerequisites(scope, action.target.result.taskId))
           return yield* new TeamleadError({
@@ -1136,7 +1159,7 @@ const make = Effect.gen(function* () {
             message: "Its prerequisite results changed. Refresh the TeamLead plan.",
             currentRevision: (yield* store.getSession(scope))?.revision ?? 0,
           });
-        yield* landing.verify(scope, action.target, input.expectedRevision);
+        final = (yield* landing.inspect(scope, action.target, input.expectedRevision)).confirm;
       }
       const target =
         action._tag === "propose"
@@ -1179,7 +1202,6 @@ const make = Effect.gen(function* () {
         session?.tasks.find((t) => t.taskId === action.result.taskId)?.reviewGate
       )
         return yield* denied("Reviewer policy requires explicit human acceptance.");
-      let signedOff: { taskId: TeamleadTaskId; shown: Landing.Prerequisites } | undefined;
       if (
         action._tag === "review" ||
         action._tag === "accept" ||
@@ -1199,17 +1221,7 @@ const make = Effect.gen(function* () {
             ]),
           );
           // A success receipt is never committed for a result built on superseded prerequisites.
-          if (signoff && task?.inputsChanged)
-            return yield* new TeamleadError({
-              code: "stale-result",
-              message:
-                "Its prerequisite results changed after this attempt started. Retry the task.",
-            });
-          if (signoff) {
-            const shown = yield* evidence(scope, plan, spec.taskId);
-            if (shown._tag === "unavailable") return yield* unshown(shown);
-            signedOff = { taskId: spec.taskId, shown };
-          }
+          if (signoff && task?.inputsChanged) return yield* staleInputs();
           const latest = (yield* store.getSession(scope))?.tasks.find(
             (t) => t.taskId === ref.taskId,
           )?.currentAttempt;
@@ -1224,14 +1236,14 @@ const make = Effect.gen(function* () {
               message: "Refresh the worker result and review the current commit.",
             });
           // Approving or accepting a dependent's result requires it to contain its prerequisites.
-          if (latest.inputs && (action._tag !== "review" || action.review.verdict === "approved"))
-            yield* workers.verifyResult(scope, latest);
+          if (latest.inputs && signoff) yield* workers.verifyResult(scope, latest);
           if (action._tag === "attachReviewer")
             yield* workers.validate(scope, plan, {
               task: spec,
               policy: action.policy,
               attempt: verified,
             });
+          if (signoff) final = boundary(observed(scope, plan, spec.taskId, ref));
         }
       }
       if (
@@ -1266,7 +1278,6 @@ const make = Effect.gen(function* () {
             ? "accept"
             : undefined,
         );
-      if (signedOff) yield* confirm(scope, plan, signedOff.taskId, signedOff.shown);
       let commit = sql.withTransaction(
         Effect.gen(function* () {
           if (action._tag === "reserveQuestion" || action._tag === "releaseQuestion") {
@@ -1282,6 +1293,7 @@ const make = Effect.gen(function* () {
           return accepted;
         }),
       );
+      if (final) commit = Effect.andThen(final, commit);
       // The orchestrator takes the parent before the child. Control changes use the
       // same locks so a wake or a prepared run cannot pass a check and then race a hold.
       if (
@@ -1309,7 +1321,10 @@ const make = Effect.gen(function* () {
         action._tag === "retry" ||
         action._tag === "revise" ||
         action._tag === "propose";
-      const receipt = yield* changesAssignment ? lock.withLock(scope.leadThreadId, commit) : commit;
+      // A decision waits for every lock before its final observation, never after it.
+      const receipt = yield* changesAssignment || final
+        ? lock.withLock(scope.leadThreadId, commit)
+        : commit;
       if (action._tag === "takeControl" || action._tag === "retry") {
         const attempt = session?.tasks.find(
           (t) => t.taskId === action.attempt.taskId,
