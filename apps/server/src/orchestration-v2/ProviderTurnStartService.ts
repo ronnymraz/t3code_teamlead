@@ -1205,16 +1205,20 @@ export const layer: Layer.Layer<
           ["turnItems"],
           { turnItemTypes: ["run_interrupt_request"] },
         );
-        const stoppedAt = stops.flatMap((item) =>
-          item.type === "run_interrupt_request" && item.status !== "cancelled"
-            ? [item.startedAt ?? item.updatedAt]
-            : [],
-        );
-        const since = others.filter(
-          (candidate) =>
-            !cancelledBeforeStart(candidate) &&
-            stoppedAt.every((at) => !DateTime.isLessThan(candidate.requestedAt, at)),
-        );
+        const lastStop = stops.reduce<DateTime.Utc | undefined>((latest, item) => {
+          if (item.type !== "run_interrupt_request" || item.status === "cancelled") return latest;
+          const at = item.startedAt ?? item.updatedAt;
+          return latest === undefined ? at : DateTime.max(latest, at);
+        }, undefined);
+        // Only the messages of the runs requested since the last Stop can release it.
+        const since =
+          lastStop === undefined
+            ? []
+            : others.filter(
+                (candidate) =>
+                  !cancelledBeforeStart(candidate) &&
+                  !DateTime.isLessThan(candidate.requestedAt, lastStop),
+              );
         const messagedSince =
           since.length > 0 &&
           [
@@ -1236,7 +1240,7 @@ export const layer: Layer.Layer<
             owed,
             withheld,
             planMode: thread?.interactionMode === "plan",
-            stopped: stoppedAt.length > 0 && !messagedSince,
+            stopped: lastStop !== undefined && !messagedSince,
             released: run.queueHeld === false,
             previous:
               previous === null
