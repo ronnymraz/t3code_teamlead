@@ -374,6 +374,7 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("forgejo"),
     capabilities: CAPABILITIES,
+    pinnedMergeMethods: ["merge", "squash", "rebase", "fast-forward"],
     unavailableRequirement: UNAVAILABLE_REQUIREMENT,
     readsPublicHostWithoutCheckout: true,
     getViewer,

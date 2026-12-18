@@ -53,6 +53,7 @@ import {
   type PullRequestReferenceCandidate,
   type PullRequestLabel,
   type PullRequestListStatsResult,
+  type PullRequestMergeMethod,
   type PullRequestProviderSummary,
   type PullRequestReactionInput,
   type PullRequestRef,
@@ -649,6 +650,7 @@ function withRateLimitBackoff(
   const wrapped = {
     kind: api.kind,
     capabilities: api.capabilities,
+    ...(api.pinnedMergeMethods === undefined ? {} : { pinnedMergeMethods: api.pinnedMergeMethods }),
     ...(api.mergeMessageRewrite === undefined
       ? {}
       : { mergeMessageRewrite: api.mergeMessageRewrite }),
@@ -791,6 +793,20 @@ function withRateLimitBackoff(
   return wrapped satisfies PullRequestProviderApi &
     Record<Exclude<keyof PullRequestProviderApi, keyof typeof wrapped>, never>;
 }
+
+const MERGE_METHOD_NAMES: Record<PullRequestMergeMethod, string> = {
+  merge: "merge commit",
+  squash: "squash merge",
+  rebase: "rebase merge",
+  "fast-forward": "fast-forward merge",
+};
+const unpinnedMerge = (
+  method: PullRequestMergeMethod,
+  pinned: ReadonlyArray<PullRequestMergeMethod>,
+) =>
+  pinned.length === 0
+    ? "This host cannot tie a merge to the reviewed commit, so TeamLead does not run it. Land the result with an authorized push instead."
+    : `This host cannot tie a ${MERGE_METHOD_NAMES[method]} to the reviewed commit, so TeamLead does not run it. Use a ${new Intl.ListFormat("en", { type: "disjunction" }).format(pinned.map((m) => MERGE_METHOD_NAMES[m]))} instead, or land the result with an authorized push.`;
 
 const FILTER_OPTIONS_LIMIT = 100;
 let filterOptionKeyComparator: ((left: string, right: string) => number) | undefined;
@@ -2783,6 +2799,13 @@ const make = Effect.gen(function* () {
       ),
     );
     if (!pin) return yield* pinnedHead(project, input, "runAction", observed);
+    // TeamLead lands only the reviewed commit, so the merge request itself must carry it.
+    const pinned = project.api.pinnedMergeMethods ?? [];
+    if (!pinned.includes(input.mergeMethod ?? "merge"))
+      return yield* new PullRequestOperationError({
+        operation: "runAction",
+        detail: unpinnedMerge(input.mergeMethod ?? "merge", pinned),
+      });
     if (input.expectedHeadSha !== undefined && !isHeadSha(pin, input.expectedHeadSha))
       return yield* new PullRequestOperationError({
         operation: "runAction",

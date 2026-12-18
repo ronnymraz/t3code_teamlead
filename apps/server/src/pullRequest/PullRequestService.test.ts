@@ -11,11 +11,13 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import type {
   OrchestrationProjectShell,
+  PullRequestMergeMethod,
   PullRequestReviewCapabilities,
   PullRequestReviewerCapabilities,
 } from "@t3tools/contracts";
@@ -1012,6 +1014,7 @@ it.effect("refuses a merge or review whose head moved past expectedHeadSha and p
       projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          pinnedMergeMethods: ["merge", "squash", "rebase"],
           getChangeRequest: () => Effect.succeed({ ...hostedChangeRequest("Body"), headSha: head }),
           getChangeRequestSummary: () => Effect.succeed(changeRequest(1, "2026-09-03T00:00:00Z")),
           runAction: (input) => Effect.sync(() => void pinned.push(input.expectedHeadSha)),
@@ -1054,6 +1057,71 @@ it.effect("refuses a merge or review whose head moved past expectedHeadSha and p
       );
     assert.deepStrictEqual(pinned, [head, head, head]);
   }),
+);
+
+it.effect(
+  "merges a TeamLead-supervised pull request only by a method whose request carries the reviewed head",
+  () =>
+    Effect.gen(function* () {
+      const head = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+      const merged: Array<{
+        readonly mergeMethod: string | undefined;
+        readonly expectedHeadSha: string | undefined;
+      }> = [];
+      const host = (kind: string, pinnedMergeMethods: ReadonlyArray<PullRequestMergeMethod>) => {
+        const provider = fakePullRequestProvider(SourceControlProviderKind.make(kind), {
+          pinnedMergeMethods,
+          getChangeRequest: () => Effect.succeed({ ...hostedChangeRequest("Body"), headSha: head }),
+          getChangeRequestSummary: () => Effect.succeed(changeRequest(1, "2026-09-03T00:00:00Z")),
+          runAction: ({ mergeMethod, expectedHeadSha }) =>
+            Effect.sync(() => void merged.push({ mergeMethod, expectedHeadSha })),
+        });
+        const mergeMethods = ["merge", "squash", "rebase"] as const;
+        return { ...provider, capabilities: { ...provider.capabilities, mergeMethods } };
+      };
+      const service = yield* makeService({
+        projects: [
+          project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" }),
+          project({
+            id: "p2",
+            title: "api",
+            workspaceRoot: "/b",
+            repository: "acme/api",
+            provider: "bitbucket",
+            host: "bitbucket.org",
+          }),
+        ],
+        providers: [host("github", ["merge", "squash"]), host("bitbucket", [])],
+      });
+      // TeamLead's guard matched the pull request to a reviewed result.
+      const supervised = Effect.provideService(beforeMerge, () => Effect.succeed(head));
+      const web = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 } as const;
+      yield* service.runAction({ ...web, action: "merge", mergeMethod: "squash" }).pipe(supervised);
+      const rebase = yield* service
+        .runAction({ ...web, action: "merge", mergeMethod: "rebase" })
+        .pipe(supervised, Effect.result);
+      const api = { projectId: "p2" as ProjectId, repository: "acme/api", number: 1 } as const;
+      const unpinned = yield* service
+        .runAction({ ...api, action: "merge" })
+        .pipe(supervised, Effect.result);
+      assert.lengthOf(merged, 1, "a supervised merge by an unpinned method reached the host");
+      assert.include(
+        Result.isFailure(rebase) ? rebase.failure.message : "",
+        "This host cannot tie a rebase merge to the reviewed commit, so TeamLead does not run it. Use a merge commit or squash merge instead, or land the result with an authorized push.",
+      );
+      assert.include(
+        Result.isFailure(unpinned) ? unpinned.failure.message : "",
+        "Land the result with an authorized push instead.",
+      );
+      // A merge no TeamLead attempt supervises is unchanged.
+      yield* service.runAction({ ...web, action: "merge", mergeMethod: "rebase" });
+      yield* service.runAction({ ...api, action: "merge" });
+      assert.deepStrictEqual(merged, [
+        { mergeMethod: "squash", expectedHeadSha: head },
+        { mergeMethod: "rebase", expectedHeadSha: undefined },
+        { mergeMethod: undefined, expectedHeadSha: undefined },
+      ]);
+    }),
 );
 
 it.effect("publishes a merge for immediate settlement only after host confirmation", () =>

@@ -62,6 +62,7 @@ import {
   RunId,
   TurnItemId,
   RuntimeRequestId,
+  type PullRequestMergeMethod,
   type TeamleadActor,
   type TeamleadCommand,
   type TeamleadResultRef,
@@ -2121,6 +2122,12 @@ it.live.each([
           let baseBranch = "main";
           let headRepositoryNameWithOwner: string | null = "acme/app";
           const writes: number[] = [];
+          const merges: Array<{
+            readonly mergeMethod: string | undefined;
+            readonly expectedHeadSha: string | undefined;
+          }> = [];
+          // GitHub pins every method; a host that cannot pin rebase is set below.
+          const pinnedMergeMethods: PullRequestMergeMethod[] = ["merge", "squash", "rebase"];
           const date = "2026-07-01T00:00:00Z";
           const { service: prs } = yield* makePullRequestServiceHarness({
             projects: [
@@ -2180,12 +2187,20 @@ it.live.each([
                       requestReviewers: true,
                     },
                   }),
-                runAction: ({ number }) =>
+                runAction: ({ number, mergeMethod, expectedHeadSha }) =>
                   Effect.sync(() => {
                     writes.push(number);
+                    merges.push({ mergeMethod, expectedHeadSha });
                   }),
+                pinnedMergeMethods,
               }),
-            ],
+            ].map((provider) => ({
+              ...provider,
+              capabilities: {
+                ...provider.capabilities,
+                mergeMethods: ["merge", "squash", "rebase"],
+              },
+            })),
           });
           yield* run("remote", "set-url", "--push", "origin", "https://github.com/acme/app.git");
           const prServer = yield* McpServer.McpServer.pipe(
@@ -2217,12 +2232,13 @@ it.live.each([
                 }),
                 Effect.provideService(McpSchema.McpServerClient, mcpClient),
               );
-          const wsMerge = (number: number) =>
+          const wsMerge = (number: number, mergeMethod?: PullRequestMergeMethod) =>
             TeamleadRpc.pullRequestsRunAction(fake, prs, {
               projectId,
               number,
               repository: "acme/app",
               action: "merge",
+              ...(mergeMethod && { mergeMethod }),
             });
           const workflow = yield* WorkflowForge.WorkflowForge.pipe(
             Effect.provide(
@@ -2439,8 +2455,29 @@ it.live.each([
           headBranch = child.thread.branch!;
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* signMerge;
-          yield* wsMerge(42);
+          // A supervised merge runs only by a method whose request carries the reviewed head.
+          pinnedMergeMethods.splice(0, Infinity, "merge", "squash");
+          const rebase = yield* wsMerge(42, "rebase").pipe(Effect.result);
+          assert.deepEqual(
+            writes,
+            [43, 43, 44, 44, 44],
+            "a supervised rebase merge reached the forge",
+          );
+          assert.include(
+            Result.isFailure(rebase) ? rebase.failure.message : "",
+            "cannot tie a rebase merge to the reviewed commit",
+          );
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          yield* wsMerge(42, "squash");
           assert.deepEqual(writes, [43, 43, 44, 44, 44, 42]);
+          assert.deepEqual(merges.at(-1), { mergeMethod: "squash", expectedHeadSha: headSha });
+          // An unsupervised pull request still merges by rebase.
+          headBranch = "ordinary";
+          headSha = expectedBaseSha;
+          yield* wsMerge(44, "rebase");
+          assert.deepEqual(merges.at(-1), { mergeMethod: "rebase", expectedHeadSha: undefined });
+          headBranch = child.thread.branch!;
+          headSha = result.resultSha;
           // Git drops the destination remote's prefix when publishing this local branch.
           const local = "origin/feature";
           yield* run("-C", cwd, "switch", "-c", local);

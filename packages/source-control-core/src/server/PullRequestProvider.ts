@@ -377,6 +377,12 @@ export interface PullRequestProviderApi {
   readonly kind: SourceControlProviderKind;
   readonly capabilities: PullRequestCapabilities;
   /**
+   * The merge methods whose merge request carries `expectedHeadSha`, so the host refuses the merge
+   * once the head moved. A merge with no method counts as `merge`. TeamLead merges a supervised
+   * pull request only by one of these. Absent means none.
+   */
+  readonly pinnedMergeMethods?: ReadonlyArray<PullRequestMergeMethod>;
+  /**
    * What a reader is told when this host cannot be read on the server: `missing` for no tool or
    * credential, `unauthenticated` for one the host refused (absent: the provider error's own
    * detail). No `unavailableRequirement` at all means a generic sentence.
