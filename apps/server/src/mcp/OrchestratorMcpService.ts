@@ -3008,19 +3008,21 @@ const make = Effect.gen(function* () {
       return;
     }
     const drivers = new Map(providers.map(({ instanceId, driver }) => [instanceId, driver]));
-    const independent = (worker: TeamleadModelChoice, reviewer: TeamleadModelChoice) => {
+    const admitsPair = (
+      worker: TeamleadModelChoice,
+      reviewer: TeamleadModelChoice,
+      carried: boolean,
+    ) => {
       const workerDriver = drivers.get(worker.providerInstanceId);
       const reviewerDriver = drivers.get(reviewer.providerInstanceId);
-      return (
-        workerDriver !== undefined &&
-        reviewerDriver !== undefined &&
-        independenceAllows(
-          minimum,
-          teamleadIndependence(
-            { driver: workerDriver, model: worker.model },
-            { driver: reviewerDriver, model: reviewer.model },
-          ),
-        )
+      // New choices must resolve first. A removed instance can remain in the approved history.
+      if (workerDriver === undefined || reviewerDriver === undefined) return carried;
+      return independenceAllows(
+        minimum,
+        teamleadIndependence(
+          { driver: workerDriver, model: worker.model },
+          { driver: reviewerDriver, model: reviewer.model },
+        ),
       );
     };
     const workers: TeamleadModelChoice[] = [];
@@ -3045,10 +3047,11 @@ const make = Effect.gen(function* () {
       for (const pair of limits.reviewers)
         if (!teamleadModelAllowed(oldReviewers, pair)) yield* resolve(pair, true);
       for (const pair of limits.workers) {
-        if (!teamleadModelAllowed(oldWorkers, pair)) yield* resolve(pair, false);
+        const carried = teamleadModelAllowed(oldWorkers, pair);
+        if (!carried) yield* resolve(pair, false);
         if (
           limits.requireReview &&
-          !limits.reviewers.some((reviewer) => independent(pair, reviewer))
+          !limits.reviewers.some((reviewer) => admitsPair(pair, reviewer, carried))
         )
           return yield* unsuitable();
       }
@@ -3065,7 +3068,7 @@ const make = Effect.gen(function* () {
       if (!historical) yield* resolve(worker, false);
       if (review !== "admit" || !reviewer) continue;
       if (!historical) yield* resolve(reviewer, true);
-      if (!independent(worker, reviewer)) return yield* unsuitable();
+      if (!admitsPair(worker, reviewer, !!historical)) return yield* unsuitable();
     }
   });
 

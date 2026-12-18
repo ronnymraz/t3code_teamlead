@@ -3586,6 +3586,19 @@ it.live.each([
           tasks: [...gone.tasks, { ...candidate.tasks[0], taskId: "unrelated" }],
         });
         yield* service.workers.validate(owner, expanded, "admit", prior);
+        for (const requireReview of [false, true]) {
+          const gated = decodePlan({
+            ...gone,
+            limits: { ...gone.limits, requireReview },
+            tasks: [{ ...gone.tasks[0], reviewer: allowed.tasks[0]!.reviewer }],
+          });
+          const revised = decodePlan({
+            ...expanded,
+            limits: { ...expanded.limits, requireReview },
+            tasks: [...gated.tasks, { ...allowed.tasks[0], taskId: "unrelated" }],
+          });
+          yield* service.workers.validate(owner, revised, "admit", { ...prior, plan: gated });
+        }
         for (const task of [
           { ...gone.tasks[0], title: "edited" },
           { ...gone.tasks[0], taskId: "added" },
