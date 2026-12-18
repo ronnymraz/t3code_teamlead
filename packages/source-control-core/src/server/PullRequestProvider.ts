@@ -267,6 +267,12 @@ export interface ProviderChangeRequestStat {
 }
 
 export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
+  /**
+   * The host identifies the change request's source as the repository it was read from, by its
+   * own project identity, without naming it. Server only; TeamLead merges a pull request only
+   * from a source the host identifies.
+   */
+  readonly sourceIsRepository?: boolean;
   readonly maintainerCanModify?: boolean;
   readonly headSha?: string | null;
   readonly body: string;

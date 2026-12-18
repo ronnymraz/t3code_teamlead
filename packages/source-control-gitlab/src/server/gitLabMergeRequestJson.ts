@@ -258,6 +258,8 @@ export interface GitLabMergeRequestDetail extends GitLabMergeRequestListItem {
   /** Whether target maintainers may push to the source branch. Only set on merge requests from forks. */
   readonly maintainerCanModify?: boolean;
   readonly viewerCanEditMaintainerEdits?: boolean;
+  /** The source project is the target project, by GitLab's project ids. */
+  readonly sourceIsRepository?: boolean;
 }
 
 function toActor(raw: typeof RawUserSchema.Type | null | undefined) {
@@ -609,6 +611,9 @@ function toDetail(raw: typeof RawMergeRequestSchema.Type): GitLabMergeRequestDet
     raw.target_project_id != null &&
     raw.source_project_id !== raw.target_project_id
       ? { maintainerCanModify: raw.allow_collaboration === true }
+      : {}),
+    ...(raw.source_project_id != null && raw.source_project_id === raw.target_project_id
+      ? { sourceIsRepository: true }
       : {}),
   };
 }

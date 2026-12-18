@@ -324,7 +324,6 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: KIND,
     capabilities: CAPABILITIES,
-    pinnedMergeMethods: ["merge", "squash"],
     unavailableRequirement: {
       missing:
         "Install the src CLI and run `src auth login --web`, save a TanStack Source token in Settings, or set SRC_TOKEN on the server.",

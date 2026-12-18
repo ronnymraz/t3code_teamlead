@@ -2129,6 +2129,8 @@ it.live.each([
           let headSha = proposed;
           let baseBranch = "main";
           let headRepositoryNameWithOwner: string | null = "acme/app";
+          // GitLab identifies a merge request from the same project by its ids, without a name.
+          let sourceIsRepository = false;
           const writes: number[] = [];
           const merges: Array<{
             readonly mergeMethod: string | undefined;
@@ -2171,6 +2173,7 @@ it.live.each([
                     headBranch,
                     headSha,
                     headRepositoryNameWithOwner,
+                    ...(sourceIsRepository ? { sourceIsRepository } : {}),
                     baseBranch,
                     state: "open",
                     isDraft: false,
@@ -2478,7 +2481,30 @@ it.live.each([
             "cannot tie a rebase merge to the reviewed commit",
           );
           assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          // t66.9: a host that pins no merge refuses with that reason, also when it names no
+          // source repository, and one that identifies the source as this repository merges it.
+          headRepositoryNameWithOwner = null;
+          pinnedMergeMethods.splice(0, Infinity);
+          const unpinned = yield* wsMerge(42, "squash").pipe(Effect.result);
+          assert.include(
+            Result.isFailure(unpinned) ? unpinned.failure.message : "",
+            "This host cannot tie a merge to the reviewed commit, so TeamLead does not run it. Land the result with an authorized push instead.",
+          );
+          pinnedMergeMethods.splice(0, Infinity, "merge", "squash");
+          const unnamed = yield* wsMerge(42, "squash").pipe(Effect.result);
+          assert.include(
+            Result.isFailure(unnamed) ? unnamed.failure.message : "",
+            "did not identify the pull request source",
+          );
+          assert.deepEqual(
+            writes,
+            [43, 43, 44, 44, 44],
+            "an unidentified source reached the forge",
+          );
+          sourceIsRepository = true;
           yield* wsMerge(42, "squash");
+          sourceIsRepository = false;
+          headRepositoryNameWithOwner = "acme/app";
           assert.deepEqual(writes, [43, 43, 44, 44, 44, 42]);
           assert.deepEqual(merges.at(-1), { mergeMethod: "squash", expectedHeadSha: headSha });
           // An unsupervised pull request still merges by rebase.

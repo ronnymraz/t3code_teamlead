@@ -1094,8 +1094,13 @@ it.effect(
         ],
         providers: [host("github", ["merge", "squash"]), host("bitbucket", [])],
       });
-      // TeamLead's guard matched the pull request to a reviewed result.
-      const supervised = Effect.provideService(beforeMerge, () => Effect.succeed(head));
+      // TeamLead's guard matched the pull request to a reviewed result. It refuses a merge the
+      // host cannot tie to that head with the reason it is given.
+      const supervised = Effect.provideService(beforeMerge, ({ unpinned }) =>
+        unpinned === undefined
+          ? Effect.succeed(head)
+          : Effect.fail(new TeamleadError({ code: "landing-blocked", message: unpinned })),
+      );
       const web = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 } as const;
       yield* service.runAction({ ...web, action: "merge", mergeMethod: "squash" }).pipe(supervised);
       const rebase = yield* service

@@ -1117,14 +1117,16 @@ const make = Effect.gen(function* () {
       let match: AttemptRow | undefined;
       for (const row of candidates) {
         const bound = row.child === caller || row.created === input.number;
-        if (pr.layers?.some((layer) => layer.number === row.created))
-          return yield* blocked("A supervised PR cannot land in a stack.");
         // A lead can link several tasks' PRs. Identify each current source independently of its changing head.
         const carriesResult = (sha: string | null | undefined) =>
           row.result !== null && row.result === sha?.toLowerCase();
         const supervisedBranch = (branch: string) =>
           branch === row.branch || branch === row.published;
         const candidate = bound || supervisedBranch(pr.headBranch) || carriesResult(pr.headSha);
+        // A host that cannot tie this merge to the reviewed head never merges a TeamLead result.
+        if (candidate && input.unpinned) return yield* blocked(input.unpinned);
+        if (pr.layers?.some((layer) => layer.number === row.created))
+          return yield* blocked("A supervised PR cannot land in a stack.");
         const layers =
           pr.layers?.filter(
             (layer) =>

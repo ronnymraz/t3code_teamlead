@@ -38,7 +38,6 @@ import {
   OriginCommitListSchema,
   OriginFileListSchema,
   originFilesPatch,
-  originMergeBody,
   OriginPullRequestListSchema,
   OriginPullRequestSchema,
   OriginRepositorySchema,
@@ -583,7 +582,6 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("cursor-origin"),
     capabilities: CAPABILITIES,
-    pinnedMergeMethods: ["merge", "squash"],
 
     getViewer: Effect.fn("OriginPullRequestProvider.getViewer")(
       function* (input) {
@@ -925,7 +923,9 @@ export const make = Effect.gen(function* () {
           case "merge":
             return refuseStackedMerge(input).pipe(
               Effect.andThen(
-                write(input, "runAction", "POST", `${path}/merge`, originMergeBody(input)),
+                write(input, "runAction", "POST", `${path}/merge`, {
+                  mergeMethod: input.mergeMethod === "squash" ? "squash" : "merge",
+                }),
               ),
             );
           case "close":

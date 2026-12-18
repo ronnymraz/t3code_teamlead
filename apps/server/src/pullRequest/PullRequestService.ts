@@ -2777,26 +2777,29 @@ const make = Effect.gen(function* () {
         ),
       );
     const observed = yield* Effect.cached(Effect.suspend(() => read(input.number)));
+    // A host can identify the source as this repository without naming it.
+    const source = (pr: ProviderChangeRequestDetail) =>
+      pr.headRepositoryNameWithOwner ?? (pr.sourceIsRepository ? project.repository : undefined);
+    // TeamLead lands only the reviewed commit, so the merge request itself must carry it.
+    const pinned = project.api.pinnedMergeMethods ?? [];
+    const method = input.mergeMethod ?? "merge";
     const pin = yield* guard({
       projectId: project.project.id,
       host: project.host,
       repository: project.repository,
       number: input.number,
       unattended: input.action === "enable-auto-merge" || stack,
+      ...(pinned.includes(method) ? {} : { unpinned: unpinnedMerge(method, pinned) }),
       read: Effect.gen(function* () {
         const pr = yield* observed;
         const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
         return {
           headSha: pr.headSha,
           headBranch: pr.headBranch,
-          headRepositoryNameWithOwner: pr.headRepositoryNameWithOwner,
+          headRepositoryNameWithOwner: source(pr),
           baseBranch: pr.baseBranch,
           layers,
-          layerSource: (number: number) =>
-            read(number).pipe(
-              Effect.map((layer) => layer.headRepositoryNameWithOwner),
-              verifiedRead,
-            ),
+          layerSource: (number: number) => read(number).pipe(Effect.map(source), verifiedRead),
         };
       }).pipe(verifiedRead),
     }).pipe(
@@ -2805,13 +2808,6 @@ const make = Effect.gen(function* () {
       ),
     );
     if (!pin) return ordinary(yield* pinnedHead(project, input, "runAction", observed));
-    // TeamLead lands only the reviewed commit, so the merge request itself must carry it.
-    const pinned = project.api.pinnedMergeMethods ?? [];
-    if (!pinned.includes(input.mergeMethod ?? "merge"))
-      return yield* new PullRequestOperationError({
-        operation: "runAction",
-        detail: unpinnedMerge(input.mergeMethod ?? "merge", pinned),
-      });
     if (input.expectedHeadSha !== undefined && !isHeadSha(pin, input.expectedHeadSha))
       return yield* new PullRequestOperationError({
         operation: "runAction",

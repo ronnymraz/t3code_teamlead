@@ -23,6 +23,8 @@ export type MergeGuard = (input: {
   repository: string;
   number: number;
   unattended: boolean;
+  /** Why this host cannot tie the requested merge to the reviewed head, if it cannot. */
+  unpinned?: string | undefined;
   read: Effect.Effect<
     {
       headSha?: string | null | undefined;
