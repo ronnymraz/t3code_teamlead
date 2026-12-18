@@ -13,6 +13,7 @@ import type {
   PullRequestCheckStatus,
   PullRequestChecksState,
   PullRequestMergeability,
+  PullRequestMergeMethod,
   PullRequestState,
 } from "@t3tools/contracts";
 import { SourceControlProviderKind } from "@t3tools/contracts";
@@ -399,6 +400,17 @@ function originPullNumber(reference: string): number | null {
   const match = /^#?(\d+)$/u.exec(reference.trim());
   const number = Number(match?.[1]);
   return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+/** Origin refuses a merge with `expectedHeadSha` (409) once the head moved past that commit. */
+export function originMergeBody(input: {
+  readonly mergeMethod?: PullRequestMergeMethod | undefined;
+  readonly expectedHeadSha?: string | undefined;
+}) {
+  return {
+    mergeMethod: input.mergeMethod === "squash" ? "squash" : "merge",
+    ...(input.expectedHeadSha === undefined ? {} : { expectedHeadSha: input.expectedHeadSha }),
+  };
 }
 
 /** A cursor.com pull request URL names its own repository, which need not be the checkout's. */

@@ -38,6 +38,7 @@ import {
   OriginCommitListSchema,
   OriginFileListSchema,
   originFilesPatch,
+  originMergeBody,
   OriginPullRequestListSchema,
   OriginPullRequestSchema,
   OriginRepositorySchema,
@@ -923,9 +924,7 @@ export const make = Effect.gen(function* () {
           case "merge":
             return refuseStackedMerge(input).pipe(
               Effect.andThen(
-                write(input, "runAction", "POST", `${path}/merge`, {
-                  mergeMethod: input.mergeMethod === "squash" ? "squash" : "merge",
-                }),
+                write(input, "runAction", "POST", `${path}/merge`, originMergeBody(input)),
               ),
             );
           case "close":

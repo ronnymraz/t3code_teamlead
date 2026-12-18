@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { checksState, originCheck, pullReference } from "./originPullRequests.ts";
+import { checksState, originCheck, originMergeBody, pullReference } from "./originPullRequests.ts";
 
 const run = (status: string, conclusion?: string) =>
   originCheck({ name: `${status}-${conclusion ?? ""}`, status, conclusion });
@@ -34,5 +34,16 @@ describe("pullReference", () => {
     });
     for (const branch of ["123/fix", "feature/pull/42", "https://github.com/acme/web/pull/7"])
       assert.deepStrictEqual(pullReference(branch), { repository: null, number: null });
+  });
+});
+
+describe("originMergeBody", () => {
+  it("asks Origin to merge only while the head is the expected commit", () => {
+    const head = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+    assert.deepStrictEqual(originMergeBody({ mergeMethod: "squash", expectedHeadSha: head }), {
+      mergeMethod: "squash",
+      expectedHeadSha: head,
+    });
+    assert.deepStrictEqual(originMergeBody({}), { mergeMethod: "merge" });
   });
 });
