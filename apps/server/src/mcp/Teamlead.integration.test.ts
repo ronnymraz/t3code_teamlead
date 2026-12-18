@@ -15,7 +15,11 @@ import {
 import * as Ref from "effect/Ref";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Quiescence from "@t3tools/shared/Quiescence";
-import { teamleadOutcome, teamleadProgress } from "@t3tools/shared/teamleadProgress";
+import {
+  teamleadLeadHold,
+  teamleadOutcome,
+  teamleadProgress,
+} from "@t3tools/shared/teamleadProgress";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as QuietServer from "../../testkit/QuietServer.ts";
 import * as Queue from "effect/Queue";
@@ -4702,49 +4706,202 @@ describe("lead wakes, counted at the lead's provider", () => {
       }),
     );
 
-  // t55-4: the lead acts twice on one decision sent twice.
-  wakeRow("records the lead's repeated actions once after its wake was sent again", (story) =>
+  // t59-1, t59-3: a resent wake makes the lead repeat what it did for the first delivery.
+  const lead = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    ({ kind: "agent", id: story.team.threadId }) as const;
+  const commandAs = (
+    story: Effect.Success<ReturnType<typeof wakeStory>>,
+    commandId: string,
+    expectedRevision: number,
+    action: TeamleadCommand["action"],
+  ) =>
+    story
+      .server()
+      .execution.command(
+        { scope: story.team.owner, commandId: CommandId.make(commandId), expectedRevision, action },
+        lead(story),
+      );
+  // The lead's provider takes a's wake, and the server stops before it records that.
+  const resentReview = Effect.fn("Story.resentReview")(function* (
+    story: Effect.Success<ReturnType<typeof wakeStory>>,
+    first: (a: TeamleadResultRef) => Effect.Effect<void>,
+  ) {
+    yield* story.endTurn;
+    story.held.hooks.lose = (event) =>
+      event.type === "provider_turn.updated" && event.providerTurn.status === "running";
+    const a = yield* story.finish("a");
+    story.held.hooks.lose = () => false;
+    yield* first(a);
+    yield* story.restart;
+    yield* story.releaseQueue;
+    assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+    return a;
+  });
+  wakeRow("records an edit the lead repeats for a resent wake once", (story) =>
     Effect.gen(function* () {
-      const store = yield* Store.TeamleadProjectionStore;
-      yield* story.endTurn;
+      const revise = {
+        _tag: "revise",
+        edits: [{ _tag: "update", taskId: TeamleadTaskId.make("a"), brief: "Fix the array test." }],
+      } as const;
+      // A person rejects a while the lead is busy; its correction prompt is taken but not recorded.
+      const a = yield* story.finish("a");
+      yield* story.command({ _tag: "review", review: { result: a, verdict: "changes-requested" } });
       story.held.hooks.lose = (event) =>
         event.type === "provider_turn.updated" && event.providerTurn.status === "running";
-      const a = yield* story.finish("a");
+      yield* story.endTurn;
       story.held.hooks.lose = () => false;
+      const correction = `- a: changes were requested on attempt ${a.attemptId}. Retry with notes, or revise.`;
+      yield* story.command(revise, lead(story));
       yield* story.restart;
       yield* story.releaseQueue;
-      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
-      const lead = { kind: "agent", id: story.team.threadId } as const;
+      assert.deepEqual(yield* story.sent, [plan, correction, correction]);
+      yield* story.command(revise, lead(story));
+      assert.equal((yield* story.team.session).planVersion, 2);
+      // A different edit for the same delivery is the lead's own change.
+      yield* story.command(
+        { ...revise, edits: [{ ...revise.edits[0], brief: "Fix both tests." }] },
+        lead(story),
+      );
+      assert.equal((yield* story.team.session).planVersion, 3);
+    }),
+  );
+  wakeRow("keeps the receipt of a decision the lead repeats for a resent wake", (story) =>
+    Effect.gen(function* () {
       const decide = {
         _tag: "decide",
         decision: {
-          taskId: a.taskId,
-          summary: "Repair the failing tests",
-          rationale: "Required before approval.",
+          taskId: TeamleadTaskId.make("a"),
+          summary: "Repair the tests",
+          rationale: "Required.",
         },
       } as const;
-      const changes = {
-        _tag: "review",
-        review: { result: a, verdict: "changes-requested", summary: "Tests fail." },
-      } as const;
-      yield* story.command(decide, lead);
-      yield* story.command(decide, lead);
-      yield* story.command(changes, lead);
+      const a = yield* resentReview(story, () => story.command(decide, lead(story)));
+      const revision = (yield* story.team.session).revision;
+      const repeat = yield* commandAs(story, "dup", revision, decide);
+      assert.equal(repeat.revision, revision);
       yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
-      yield* story.command(changes, lead);
-      const task = yield* story.team.task("a");
-      assert.equal(task.review?.verdict, "approved");
-      assert.equal(task.rejectionCount, 1);
-      const actions = (yield* store.history({ scope: story.team.owner, limit: 50 })).entries
-        .flatMap(({ change }) => (change._tag === "command" ? [change.action._tag] : []))
-        .filter((tag) => tag === "decide" || tag === "review");
-      assert.deepEqual(actions.toSorted(), ["decide", "review", "review"]);
-      yield* story.endTurn;
-      yield* story.restart;
-      yield* story.releaseQueue;
-      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+      assert.deepEqual(yield* commandAs(story, "dup", revision, decide), repeat);
+      const reused = yield* Effect.flip(
+        commandAs(story, "dup", revision, {
+          _tag: "review",
+          review: { result: a, verdict: "changes-requested" },
+        }),
+      );
+      assert.isTrue(isTeamleadError(reused) && reused.code === "command-conflict");
+      const store = yield* Store.TeamleadProjectionStore;
+      const decisions = (yield* store.history({
+        scope: story.team.owner,
+        limit: 50,
+      })).entries.filter(
+        ({ change }) => change._tag === "command" && change.action._tag === "decide",
+      );
+      assert.lengthOf(decisions, 1);
     }),
   );
+
+  // t59-2: a fresh verdict from the lead with new findings is its own.
+  for (const verdict of ["changes-requested", "pending"] as const)
+    wakeRow(`keeps the lead's updated ${verdict} findings`, (story) =>
+      Effect.gen(function* () {
+        yield* story.endTurn;
+        const a = yield* story.finish("a");
+        const review = (summary: string) =>
+          ({ _tag: "review", review: { result: a, verdict, summary } }) as const;
+        yield* story.command(review("Fix the first test."), lead(story));
+        yield* story.endTurn;
+        yield* story.personSays("Add the new failure to the review, too.");
+        yield* story.command(review("Fix the first AND second tests."), lead(story));
+        const task = yield* story.team.task("a");
+        assert.equal(task.review?.summary, "Fix the first AND second tests.");
+        if (verdict === "pending") return;
+        yield* story.command(
+          { _tag: "retry", attempt: story.attempt(a), notes: "Fix both." },
+          lead(story),
+        );
+        assert.equal(
+          (yield* story.team.task("a")).currentAttempt?.correction?.findings,
+          "Fix the first AND second tests.",
+        );
+      }),
+    );
+
+  // t59-4: a wake nothing needs is retired, also in plan mode and across a restart.
+  wakeRow(
+    "starts a decision made after a restart once a resolved wake waited in plan mode",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        yield* story.setMode("plan");
+        yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+        yield* story.endTurn;
+        yield* story.setMode("default");
+        assert.deepEqual(
+          (yield* story.wakeRuns).map((run) => run.status),
+          ["cancelled"],
+        );
+        yield* story.restart;
+        yield* story.command({
+          _tag: "review",
+          review: { result: a, verdict: "changes-requested" },
+        });
+        assert.deepEqual(yield* story.sent, [
+          plan,
+          `- a: changes were requested on attempt ${a.attemptId}. Retry with notes, or revise.`,
+        ]);
+      }),
+  );
+
+  // t59-5 and t59-6: what Needs you says holds the lead's decisions.
+  const holdOf = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const session = yield* story.team.session;
+      const projection = yield* orchestrator.getThreadProjection(story.team.threadId);
+      return teamleadLeadHold(teamleadProgress(session, story.team.plan), {
+        ...projection,
+        interactionMode: projection.thread.interactionMode,
+      });
+    });
+  wakeRow("names a message as the release of a lead's decisions held after a Stop", (story) =>
+    Effect.gen(function* () {
+      yield* story.endTurn;
+      yield* story.stop;
+      const { attemptId } = (yield* story.team.task("a")).currentAttempt!;
+      const retry = `- a: attempt ${attemptId} interrupted. Retry with notes, or revise.`;
+      assert.equal(yield* holdOf(story), "stopped");
+      // Resume only lets the queue go: the Stop still holds the wake.
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan]);
+      assert.equal(yield* holdOf(story), "stopped");
+      yield* story.personSays("Check the tests first");
+      yield* story.endTurn;
+      const sent = yield* story.sent;
+      assert.lengthOf(sent, 3);
+      assert.equal(sent[2], retry);
+    }),
+  );
+  for (const hold of ["plan mode", "a restart"] as const)
+    wakeRow(
+      `shows no hold for a decision the provider already received: ${hold}`,
+      (story) =>
+        Effect.gen(function* () {
+          yield* story.endTurn;
+          const a = yield* story.finish("a");
+          const b = yield* story.finish("b");
+          if (hold === "plan mode") yield* story.setMode("plan");
+          else yield* story.restart;
+          yield* story.command({ _tag: "review", review: { result: b, verdict: "approved" } });
+          assert.isUndefined(yield* holdOf(story));
+          assert.deepEqual(
+            (yield* story.wakeRuns).map((run) => run.status),
+            [hold === "plan mode" ? "running" : "interrupted", "cancelled"],
+          );
+          if (hold === "plan mode") yield* story.setMode("default");
+          else yield* story.releaseQueue;
+          assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+        }),
+      { tasks: ["a", "b"] },
+    );
 
   // t55-5: the turn start of a wake reads earlier messages only after a Stop.
   const readsAtWakeStart: Tracer.AnySpan[] = [];
