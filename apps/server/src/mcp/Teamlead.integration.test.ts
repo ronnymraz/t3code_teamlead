@@ -5684,6 +5684,7 @@ it.live.each([
   "a stopped team",
   "an authorization revoked while it prepares",
   "a prerequisite withdrawn while it prepares",
+  "a prerequisite that moves unrecorded while it prepares",
   "a checkout that switches branches while it prepares",
   "a commit in the checkout just before the write",
   "a filter that fails while the checkout is updated",
@@ -5742,6 +5743,9 @@ it.live.each([
         "after",
       );
     }
+    // a's worker commits and no pass records it: the final observation reads it.
+    if (situation === "a prerequisite that moves unrecorded while it prepares")
+      at(prepared, team.write("later.txt", "later\n")(yield* team.worktree("a")), "after");
     if (situation === "a checkout that switches branches while it prepares")
       at(prepared, team.git(root, "switch", "-c", "unrelated"), "after");
     // A file in b.txt's way and a commit of the user's own, after every check and the claim, just
@@ -5779,6 +5783,7 @@ it.live.each([
         return;
       case "an authorization revoked while it prepares":
       case "a prerequisite withdrawn while it prepares":
+      case "a prerequisite that moves unrecorded while it prepares":
         assert.equal(main, tip);
         assert.isFalse(yield* fs.exists(`${root}/b.txt`));
         assert.isNull(task.landingAuthorization);
