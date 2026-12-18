@@ -6037,6 +6037,10 @@ it.live.each([
   ["merge", "refuses a main a worktree is rebasing"],
   ["merge", "reports a main already at the result"],
   ["merge", "refuses a main that moved away from the result"],
+  ["merge", "refuses a main checked out as Main"],
+  ["merge", "refuses a main that is a symbolic ref"],
+  ["cherry-pick", "refuses a main that reverted the result"],
+  ["cherry-pick", "reports a main already at a result that adds and removes a file"],
 ] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -6044,14 +6048,35 @@ it.live.each([
     const team = yield* stackedTeam([{ taskId: "a" }], 1);
     const human = { kind: "user", id: "human" } as const;
     yield* team.start(execution);
-    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    // t84.5: a result whose second commit removes the file its first one added.
+    const addsAndRemoves =
+      situation === "reports a main already at a result that adds and removes a file";
+    const a = yield* team.finish(execution, "a", (cwd) =>
+      team
+        .write(
+          "a.txt",
+          "from a\n",
+        )(cwd)
+        .pipe(
+          Effect.andThen(
+            addsAndRemoves
+              ? team
+                  .git(cwd, "rm", "-q", "a.txt")
+                  .pipe(Effect.andThen(team.git(cwd, "commit", "-q", "-m", "remove a.txt")))
+              : Effect.void,
+          ),
+          Effect.asVoid,
+        ),
+    );
     yield* team.accept(execution, a);
     // The lead's checkout has main checked out. For a merge, main has moved on since the base, or
     // another writer has already moved it to a's result.
     const root = team.workspaceRoot;
     const current =
       situation === "reports a main already at the result" ||
-      situation === "refuses a main that moved away from the result";
+      situation === "refuses a main that moved away from the result" ||
+      situation === "refuses a main that reverted the result" ||
+      addsAndRemoves;
     if (current) {
       yield* team.git(root, "switch", "-c", "work");
       yield* team.git(root, "update-ref", "refs/heads/main", a.resultSha);
@@ -6073,6 +6098,26 @@ it.live.each([
     // t81.1: main loses the result after the authorization, before the lead lands it.
     if (situation === "refuses a main that moved away from the result")
       yield* team.git(root, "update-ref", "refs/heads/main", team.plan.baseSha);
+    // t84.2: the root holds main under another spelling, which a case-insensitive filesystem
+    // resolves to the same branch.
+    if (situation === "refuses a main checked out as Main")
+      yield* team.git(root, "symbolic-ref", "HEAD", "refs/heads/Main");
+    // t84.3: main becomes an alias of the branch the root has checked out.
+    if (situation === "refuses a main that is a symbolic ref")
+      yield* team.git(root, "symbolic-ref", "refs/heads/main", "refs/heads/work");
+    // t84.4: another writer reverts the result on main after the authorization.
+    if (situation === "refuses a main that reverted the result") {
+      const reverted = (yield* team.git(
+        root,
+        "commit-tree",
+        `${team.plan.baseSha}^{tree}`,
+        "-p",
+        a.resultSha,
+        "-m",
+        "revert",
+      )).stdout.trim();
+      yield* team.git(root, "update-ref", "refs/heads/main", reverted);
+    }
     const branches = () =>
       team
         .git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
@@ -6087,7 +6132,7 @@ it.live.each([
       assert.isTrue(landed.isError, text);
       // main and every other branch stay where they were.
       assert.equal(yield* branches(), before);
-      if (situation === "reports a main already at the result") {
+      if (situation === "reports a main already at the result" || addsAndRemoves) {
         assert.include(
           text,
           `refs/heads/main is already at ${a.resultSha}, so this result is already landed. TeamLead wrote nothing.`,
@@ -6098,9 +6143,19 @@ it.live.each([
         assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
         return;
       }
+      if (situation === "refuses a main that is a symbolic ref") {
+        assert.include(text, "main is a symbolic ref to refs/heads/work");
+        assert.equal(
+          (yield* team.git(root, "symbolic-ref", "refs/heads/main")).stdout.trim(),
+          "refs/heads/work",
+        );
+        assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+        return;
+      }
       if (
         situation === "refuses a main that moved" ||
-        situation === "refuses a main that moved away from the result"
+        situation === "refuses a main that moved away from the result" ||
+        situation === "refuses a main that reverted the result"
       ) {
         assert.include(text, "Destination tip changed");
         assert.notInclude(text, "already landed");
@@ -6109,7 +6164,8 @@ it.live.each([
       }
       assert.include(
         text,
-        situation === "refuses a main a worktree has checked out"
+        situation === "refuses a main a worktree has checked out" ||
+          situation === "refuses a main checked out as Main"
           ? `main is checked out in the worktree at ${root}. Check out another branch there and land again`
           : `main is being rebased in the worktree at ${root}. Finish or abort the rebase there and land again`,
       );

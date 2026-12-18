@@ -685,7 +685,9 @@ const make = Effect.gen(function* () {
       const cwd = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
       if (!cwd) continue;
       const missing = lines.some((line) => line.split(" ")[0] === "prunable");
-      if (lines.includes("branch " + ref))
+      // A loose ref resolves under another spelling on a case-insensitive filesystem.
+      const named = (name: string) => name.toLowerCase() === ref.toLowerCase();
+      if (lines.some((line) => line.startsWith("branch ") && named(line.slice("branch ".length))))
         return { cwd, holds: missing ? "missing" : "checked-out" } as const;
       if (missing || !lines.includes("detached")) continue;
       // A rebase detaches HEAD until it moves the branch it rebases.
@@ -700,16 +702,30 @@ const make = Effect.gen(function* () {
       );
       for (const file of names.split("\n")) {
         const name = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
-        if (name.trim() === ref) return { cwd, holds: "rebasing" } as const;
+        if (named(name.trim())) return { cwd, holds: "rebasing" } as const;
       }
     }
     return undefined;
   });
   const unheld = Effect.fn("TeamleadLanding.unheld")(function* (repository: string, ref: string) {
-    const holder = yield* destinationHolder(repository, ref);
-    if (!holder) return;
     const branch = ref.slice("refs/heads/".length);
     const otherwise = "or land the result by push or pull request.";
+    const alias = yield* git.execute({
+      operation: "TeamleadLanding.destination",
+      cwd: repository,
+      args: ["symbolic-ref", "-q", ref],
+      allowNonZeroExit: true,
+    });
+    if (alias.exitCode === 0)
+      return yield* blocked(
+        `TeamLead did not land this result because ${branch} is a symbolic ref to ${alias.stdout.trim()}, so the write would move that branch. Land onto that branch itself, ${otherwise}`,
+      );
+    if (alias.exitCode !== 1)
+      return yield* blocked(
+        `TeamLead cannot tell whether ${branch} is a symbolic ref, so nothing was landed.`,
+      );
+    const holder = yield* destinationHolder(repository, ref);
+    if (!holder) return;
     return yield* blocked(
       holder.holds === "missing"
         ? `TeamLead did not land this result because ${branch} is checked out in a worktree at ${holder.cwd} that no longer exists. Run git worktree prune and land again, ${otherwise}`
@@ -962,24 +978,51 @@ const make = Effect.gen(function* () {
     // The slow part comes first: the target's checkout and the new tip.
     const final = yield* inspectTarget(scope, yield* plan(scope, session), target);
     const attempt = yield* store.getAttempt(scope, target.result);
-    const landed = yield* dependencyInputs
-      .landing({
-        cwd: repository,
-        taskId: target.result.taskId,
-        operation: target.operation,
-        tipSha: tip,
-        resultSha: target.result.resultSha,
-        baseSha: attempt?.baseSha ?? (yield* plan(scope, session)).baseSha,
-      })
-      .pipe(
-        Effect.mapError((error) =>
-          blocked(
-            error._tag === "TeamleadDependencyInputRejected" && error.files?.length
-              ? `${error.message} Conflicting files: ${error.files.join(", ")}.`
-              : error.message,
-          ),
-        ),
+    // A destination that already contains the result needs no write; one whose replay of the
+    // result is empty, or whose ancestry Git cannot confirm, is refused. Both are decided in the
+    // locked step, from its current read of the destination.
+    const ancestry = yield* git.execute({
+      operation: "TeamleadLanding.ancestry",
+      cwd: repository,
+      args: ["merge-base", "--is-ancestor", target.result.resultSha, tip],
+      allowNonZeroExit: true,
+    });
+    if (ancestry.exitCode !== 0 && ancestry.exitCode !== 1)
+      return yield* blocked(
+        `TeamLead cannot tell whether ${target.destinationRef} already contains the result, so nothing was landed. Check the target again.`,
       );
+    let empty = false;
+    const landed: TeamleadSha =
+      ancestry.exitCode === 0
+        ? tip
+        : yield* dependencyInputs
+            .landing({
+              cwd: repository,
+              taskId: target.result.taskId,
+              operation: target.operation,
+              tipSha: tip,
+              resultSha: target.result.resultSha,
+              baseSha: attempt?.baseSha ?? (yield* plan(scope, session)).baseSha,
+            })
+            .pipe(
+              Effect.catchIf(
+                (error) =>
+                  error._tag === "TeamleadDependencyInputRejected" &&
+                  error.reason === "landing-empty",
+                () =>
+                  Effect.sync(() => {
+                    empty = true;
+                    return tip;
+                  }),
+              ),
+              Effect.mapError((error) =>
+                blocked(
+                  error._tag === "TeamleadDependencyInputRejected" && error.files?.length
+                    ? `${error.message} Conflicting files: ${error.files.join(", ")}.`
+                    : error.message,
+                ),
+              ),
+            );
     const land = Effect.gen(function* () {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
       const claim: TeamleadLandingCheck = {
@@ -995,8 +1038,12 @@ const make = Effect.gen(function* () {
       const observed = yield* final;
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
       yield* unheld(repository, target.destinationRef);
-      // The final observation read the destination at the authorized tip: if that is the result,
-      // it is already landed, and nothing is written or claimed.
+      // The final observation read the destination at the authorized tip. An empty replay onto it
+      // is refused; a tip that already contains the result is already landed. Neither is claimed.
+      if (empty)
+        return yield* blocked(
+          `Replaying the result onto ${tip} changes nothing, so TeamLead did not land it. Check what ${target.destinationRef} already has, or land the result another way.`,
+        );
       if (landed === tip)
         return yield* blocked(
           `${target.destinationRef} is already at ${landed}, so this result is already landed. TeamLead wrote nothing.`,
