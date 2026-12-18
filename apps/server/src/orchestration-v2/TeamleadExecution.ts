@@ -236,6 +236,8 @@ export function teamleadDelivery(input: {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly messages: OrchestrationV2ThreadProjection["messages"];
   readonly message: QueueMessage & { readonly id: MessageId };
+  /** Other content this delivery sends with `message`; each must pass the hold too. */
+  readonly also?: ReadonlyArray<QueueMessage & { readonly id: MessageId }>;
   /** The run being started or taken from the queue. */
   readonly run?: OrchestrationV2Run;
   /** The cut run a send without a run yet continues. */
@@ -247,8 +249,9 @@ export function teamleadDelivery(input: {
     readonly chosenAt?: DateTime.Utc;
   };
 }): "hold" | "retire" | "wait" | undefined {
-  const { run } = input;
-  if (input.control.holds(input.message.id, input.message)) return "hold";
+  const { run, control } = input;
+  if ([input.message, ...(input.also ?? [])].some((part) => control.holds(part.id, part)))
+    return "hold";
   const others = run ? input.runs.filter((candidate) => candidate.id !== run.id) : input.runs;
   if (
     run &&

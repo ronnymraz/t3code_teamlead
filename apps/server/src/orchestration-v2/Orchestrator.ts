@@ -32,6 +32,7 @@ import {
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isListedThreadLineage, sameThreadGroup, threadIssueKeysEqual } from "@t3tools/contracts";
+import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
@@ -2982,7 +2983,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const held = (run: OrchestrationV2Run) => {
         if (!hold) return false;
         const message = projection.messages.find((m) => m.id === run.userMessageId);
-        return !message || hold.holds(message.id, message);
+        if (!message || hold.holds(message.id, message)) return true;
+        // A Resume sends its cut run's unsent message, so that message's hold applies too.
+        const source = unsentManualContinuationSource(run, projection);
+        const replayed = projection.messages.find((m) => m.id === source?.userMessageId);
+        return replayed !== undefined && hold.holds(replayed.id, replayed);
       };
       // Released restart work runs before anything queued with it, unless newer work or the
       // thread's current restart eligibility retired it. A picked run is the user's own start.

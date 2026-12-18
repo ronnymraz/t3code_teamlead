@@ -195,7 +195,9 @@ type RestartStep =
   /** The worker's running assignment asks a live question. */
   | "worker question"
   /** The lead answers the worker's question. */
-  | "lead answer";
+  | "lead answer"
+  /** The user resumes the lead's interrupted run of the worker's instruction, as the client's Resume does. */
+  | "resume apply";
 
 interface RestartRow {
   readonly name: string;
@@ -1196,6 +1198,37 @@ const restartRows = [
     task: "running",
     provider: ["worker: assignment", "worker: check"],
   },
+  // A Resume replays the cut run's unsent message, so the gate judges that message (t47, t52).
+  {
+    name: "halt resumed unsent send",
+    continueAfterRestart: false,
+    steps: ["turns", "complete lead", "worker message", "crash", "halt", "resume apply", "deliver"],
+    lead: ["lead 1 completed", "apply 2 interrupted", "resume 3 queued"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
+  },
+  {
+    name: "halt resumed unsent send release",
+    continueAfterRestart: false,
+    steps: [
+      "turns",
+      "complete lead",
+      "worker message",
+      "crash",
+      "halt",
+      "resume apply",
+      "deliver",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "apply 2 interrupted", "resume 3 running"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["lead: apply"],
+  },
   // The lead's answer to a worker's question meets the same gate when it is sent.
   {
     name: "takeover held answer",
@@ -1977,6 +2010,7 @@ it.live.each([
           ["wake", "wake"],
           ["check", "check"],
           ["lead-wait", "wait"],
+          ["resume-apply", "resume"],
         ]);
         const workerScope: McpInvocationScope = {
           ...scope,
@@ -2661,6 +2695,29 @@ it.live.each([
               });
               // TeamLead records the question as the lead's to answer.
               yield* execution.recover;
+              break;
+            }
+            case "resume apply": {
+              const apply = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (candidate) => labels.get(candidate.userMessageId) === "apply",
+              )!;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("resume-apply"),
+                threadId,
+                messageId: MessageId.make("resume-apply"),
+                text: "",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+                manualContinuationOfRunId: apply.id,
+              });
+              yield* orchestrator.dispatch({
+                type: "queue.resume",
+                commandId: CommandId.make("resume-apply-queue"),
+                threadId,
+              });
               break;
             }
             case "lead answer":

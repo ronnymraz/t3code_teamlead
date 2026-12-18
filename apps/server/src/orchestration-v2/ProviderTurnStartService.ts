@@ -1134,9 +1134,20 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      const manualResume =
+        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+      const resumeSource = manualResume
+        ? unsentManualContinuationSource(run, projection)
+        : undefined;
+      const unsentResumeMessage =
+        resumeSource !== undefined
+          ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
+          : undefined;
+      const providerMessage = unsentResumeMessage ?? message;
       // A hold can land after the outbox committed a start or while its session opens.
       // The TeamLead delivery gate decides again under the dispatch lock, before the session
       // opens and at the running write, and puts the same unstarted run back if it may not start.
+      // It judges what is sent, which for a Resume is the unsent source message it replays.
       const target = teamleadControlTarget(projection.thread);
       const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
         !target
@@ -1204,6 +1215,7 @@ export const layer: Layer.Layer<
                   runs,
                   messages,
                   message,
+                  also: providerMessage === message ? [] : [providerMessage],
                   run,
                   ...(input.choice === undefined || chosenAt === undefined
                     ? {}
@@ -1289,16 +1301,6 @@ export const layer: Layer.Layer<
         });
         if (!retired.committed) return;
       }
-      const manualResume =
-        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
-      const resumeSource = manualResume
-        ? unsentManualContinuationSource(run, projection)
-        : undefined;
-      const unsentResumeMessage =
-        resumeSource !== undefined
-          ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
-          : undefined;
-      const providerMessage = unsentResumeMessage ?? message;
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
