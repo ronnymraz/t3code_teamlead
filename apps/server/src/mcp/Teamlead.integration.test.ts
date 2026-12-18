@@ -782,7 +782,7 @@ const restartRows = [
       "finish turns",
       "deliver",
     ],
-    lead: ["lead 1 completed", "wake 2 running", "note 3 completed"],
+    lead: ["lead 1 completed", "note 3 completed", "wake 4 running"],
     worker: ["assignment 1 completed"],
     starts: [0, 0],
     task: "completed",
@@ -801,7 +801,7 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 completed"],
-    worker: ["assignment 1 running", "later 2 completed"],
+    worker: ["later 2 completed", "assignment 3 running"],
     starts: [0, 0],
     task: "running",
     provider: ["worker: later", "worker: assignment"],
@@ -2280,10 +2280,11 @@ it.live.each([
         );
         const after = yield* orchestrator.getThreadProjection(childThreadId);
         assert.equal(after.thread.worktreePath, cwd);
-        // The assignment keeps its run and attempt; every continuation keeps its source's thread.
-        assert.deepEqual(
-          [after.runs[0]?.id, after.runs[0]?.ordinal, after.runs[0]?.activeAttemptId],
-          [first.id, 1, first.activeAttemptId],
+        // The assignment keeps its run and attempt, and moves after work that ran before it.
+        // Every continuation keeps its source's thread.
+        assert.equal(
+          after.runs.find((run) => run.id === first.id)?.activeAttemptId,
+          first.activeAttemptId,
         );
         for (const run of after.runs.filter((candidate) =>
           candidate.userMessageId.startsWith(continuationMessage),

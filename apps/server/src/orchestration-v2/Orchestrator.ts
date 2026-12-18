@@ -3161,12 +3161,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return wakes.length > 0;
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
-      // Started runs have prompts; cancelled queued messages do not. Restart work keeps its place.
-      const newerRunIds = isTeamleadRestartWork(projection.thread, queuedRun)
-        ? []
-        : projection.runs
-            .filter((run) => run.status !== "queued" && run.ordinal > queuedRun.ordinal)
-            .map((run) => run.id);
+      // Started runs have prompts; cancelled queued messages do not.
+      const newerRunIds = projection.runs
+        .filter((run) => run.status !== "queued" && run.ordinal > queuedRun.ordinal)
+        .map((run) => run.id);
       const startedAhead =
         newerRunIds.length > 0 &&
         (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {

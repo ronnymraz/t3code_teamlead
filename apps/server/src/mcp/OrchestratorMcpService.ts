@@ -1196,7 +1196,9 @@ function threadDetailPullRequests(
 
 function workerBranchProvenance(runs: ReadonlyArray<OrchestrationV2Run>) {
   // Only Teamlead pins the initial worktree. Its generated name can change before the worker starts.
-  const preparation = runs[0]?.ordinal === 1 ? runs[0].workspacePreparation : undefined;
+  const preparation = runs.find(
+    (run) => run.id === IdAllocator.derive.run({ threadId: run.threadId, ordinal: 1 }),
+  )?.workspacePreparation;
   return preparation?.type === "worktree" &&
     preparation.verifyBaseCommit &&
     preparation.branch === undefined
@@ -3159,12 +3161,14 @@ const make = Effect.gen(function* () {
         });
       }
     }
+    // The assignment is the worker's first run, pinned by the id it got when it was created. Its
+    // ordinal moves after work that ran before it, as any queued run's does.
+    const assignmentRunId = IdAllocator.derive.run({ threadId: childThreadId, ordinal: 1 });
     const child = yield* loadThreadRecords(childThreadId, ["runs"], {
-      latestRunLimit: 1,
-      includeFirstRun: true,
+      runIds: [assignmentRunId],
     }).pipe(Effect.mapError(workerFailure));
-    const run = child.runs[0];
-    if (!run || run.ordinal !== 1)
+    const run = child.runs.find((candidate) => candidate.id === assignmentRunId);
+    if (!run)
       return yield* new TeamleadError({ code: "not-found", message: "Missing worker run." });
     const cwd = child.thread.worktreePath;
     const preparation = run.workspacePreparation;
