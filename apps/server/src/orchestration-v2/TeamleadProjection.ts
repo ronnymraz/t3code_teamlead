@@ -316,7 +316,16 @@ function resetTask(task: TeamleadTask): TeamleadTask {
     ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
     ...(task.failureCount && { failureCount: task.failureCount }),
     ...(task.counted && { counted: task.counted }),
+    ...(pendingLanding(task) && { landingCheck: task.landingCheck }),
   };
+}
+
+/**
+ * A landing TeamLead claimed and has not recorded the outcome of. Only that outcome replaces it, so
+ * TeamLead can always tell from the destination whether the claimed transition happened.
+ */
+export function pendingLanding(task: TeamleadTask | undefined) {
+  return task?.landingCheck?.landing?.state === "claimed" ? task.landingCheck : undefined;
 }
 
 export function controlError(
@@ -668,6 +677,11 @@ export function projectCommand(
     case "revokeLanding": {
       const task = resultTask(session, action.target.result);
       if (isTeamleadError(task)) return task;
+      if (pendingLanding(task))
+        return new TeamleadError({
+          code: "landing-blocked",
+          message: "TeamLead has not recorded the outcome of its landing of this result yet.",
+        });
       if (action._tag === "checkLanding")
         return Equal.equals(task.landingAuthorization, action.target)
           ? session
@@ -705,6 +719,57 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
           ? task.landingAuthorization
           : null,
     },
+  );
+}
+
+/**
+ * Claims an authorized local landing right before Git is written: the team runs, the lead controls
+ * the task, its result is accepted on current prerequisites and the human authorization matches
+ * the ready check. The claim uses the authorization and records the exact new tip.
+ */
+export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLandingCheck) {
+  const { target } = claim;
+  if (session.halted)
+    return new TeamleadError({ code: "forbidden", message: "Resume the team first." });
+  const task = resultTask(session, target.result);
+  if (isTeamleadError(task)) return task;
+  if (userControlled(task))
+    return new TeamleadError({ code: "forbidden", message: "Release worker control first." });
+  if (!accepted(task) || task.inputsChanged || !Equal.equals(task.acceptedResult, target.result))
+    return new TeamleadError({
+      code: "landing-blocked",
+      message: "Review and accept the current completed attempt first.",
+    });
+  if (
+    task.landingCheck?.status !== "ready" ||
+    !Equal.equals(task.landingCheck.target, target) ||
+    !Equal.equals(task.landingAuthorization, target)
+  )
+    return new TeamleadError({
+      code: "landing-blocked",
+      message: "A matching ready check and separate human authorization are required.",
+    });
+  return replace(
+    { ...session, revision: session.revision + 1 },
+    { ...task, landingCheck: claim, landingAuthorization: null },
+  );
+}
+
+/** Replaces a landing claim with what Git did. */
+export function projectLandingOutcome(
+  session: TeamleadSession,
+  claim: TeamleadLandingCheck,
+  outcome: TeamleadLandingCheck,
+) {
+  const task = session.tasks.find((t) => t.taskId === claim.target.result.taskId);
+  if (!task || !Equal.equals(pendingLanding(task), claim))
+    return new TeamleadError({
+      code: "invalid-transition",
+      message: "The landing claim is no longer recorded.",
+    });
+  return replace(
+    { ...session, revision: session.revision + 1 },
+    { ...task, landingCheck: outcome },
   );
 }
 
@@ -804,13 +869,16 @@ export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan)
       // Clearing an acceptance can make another task's inputs stale, so repeat until stable.
       if (
         stale &&
-        (approved || task.acceptedResult || task.landingCheck || task.landingAuthorization)
+        (approved ||
+          task.acceptedResult ||
+          (task.landingCheck && !pendingLanding(task)) ||
+          task.landingAuthorization)
       ) {
         changed = true;
         next = {
           ...next,
           acceptedResult: null,
-          landingCheck: null,
+          landingCheck: pendingLanding(task) ?? null,
           landingAuthorization: null,
           ...(task.review?.verdict === "approved" && { review: null }),
           ...(gate &&

@@ -136,7 +136,20 @@ export class WorkerRuntime extends Context.Service<WorkerRuntime, Workers>()(
 export class TeamleadExecution extends Context.Service<
   TeamleadExecution,
   {
-    readonly landing: Omit<Landing.TeamleadLanding["Service"], "observe" | "inspect">;
+    readonly landing: Omit<
+      Landing.TeamleadLanding["Service"],
+      "observe" | "inspect" | "prepareLanding" | "resolveLandings"
+    > & {
+      /**
+       * Lands an authorized local merge or cherry-pick and returns the destination's new tip. Its
+       * final observation, claim and Git write hold the locks a halt, a control change, a
+       * revocation and a withdrawal commit under, so each of them comes before or after it whole.
+       */
+      readonly land: (
+        scope: TeamleadScope,
+        target: Parameters<Landing.TeamleadLanding["Service"]["prepareLanding"]>[1],
+      ) => Operation<TeamleadSha>;
+    };
     readonly command: (
       command: TeamleadCommand,
       actor: TeamleadActor,
@@ -470,6 +483,14 @@ const make = Effect.gen(function* () {
         ),
       ),
   );
+
+  // The locks every TeamLead state change for the lead commits under: the lead's own and its
+  // thread's dispatch lock, which halts, control changes and revocations take.
+  const exclusive = <A, E>(scope: TeamleadScope, effect: Effect.Effect<A, E>) =>
+    lock.withLock(scope.leadThreadId, dispatch.withLock(scope.leadThreadId, effect));
+  // A landing claimed without a recorded outcome is read from Git, never while one is running.
+  const resolveLandings = (scope: TeamleadScope) =>
+    exclusive(scope, landing.resolveLandings(scope));
 
   // A worker's provider has not started while its first run is missing, preparing, or queued by a
   // hold at release. TeamLead's record of the checkout can lag behind that run.
@@ -1168,6 +1189,7 @@ const make = Effect.gen(function* () {
       if (blocked) return yield* blocked;
       if (action._tag === "checkLanding") {
         yield* landingPrerequisites(scope, action.target.result.taskId);
+        yield* resolveLandings(scope);
         return yield* landing.request(input, actor, action.target);
       }
       // The final observation behind a decision. It runs after the decision's locks are taken and
@@ -1387,6 +1409,17 @@ const make = Effect.gen(function* () {
 
   const recover = Effect.gen(function* () {
     yield* store.settle(workers.environmentId);
+    const claimed = new Map(
+      (yield* store.listPendingLandings(workers.environmentId)).map(({ scope }) => [
+        scope.leadThreadId,
+        scope,
+      ]),
+    );
+    yield* Effect.forEach(
+      claimed.values(),
+      (scope) => resolveLandings(scope).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
+      { discard: true },
+    );
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
     const controlled = yield* sql<{
@@ -1414,7 +1447,15 @@ const make = Effect.gen(function* () {
         ),
       land: (scope, target) =>
         landingPrerequisites(scope, target.result.taskId).pipe(
-          Effect.andThen(landing.land(scope, target)),
+          Effect.andThen(landing.prepareLanding(scope, target)),
+          Effect.flatMap(({ land }) =>
+            exclusive(
+              scope,
+              landing
+                .resolveLandings(scope)
+                .pipe(Effect.tapError(Effect.logWarning), Effect.ignore, Effect.andThen(land)),
+            ),
+          ),
         ),
     },
     status,

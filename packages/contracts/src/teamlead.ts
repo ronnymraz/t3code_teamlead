@@ -425,6 +425,16 @@ export const TeamleadLandingCheck = Schema.Struct({
   status: Schema.Literals(["ready", "blocked", "stale"]),
   reason: Schema.optionalKey(Text),
   checkedAt: IsoDateTime,
+  /**
+   * TeamLead's own local landing of the target: claimed with the destination's new tip before Git
+   * is written, then landed, or incomplete when Git changed something the landing did not finish.
+   */
+  landing: Schema.optionalKey(
+    Schema.Struct({
+      sha: TeamleadSha,
+      state: Schema.Literals(["claimed", "landed", "incomplete"]),
+    }),
+  ),
 });
 export type TeamleadLandingCheck = typeof TeamleadLandingCheck.Type;
 

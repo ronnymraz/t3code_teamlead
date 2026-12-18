@@ -42,6 +42,9 @@ import {
   projectGate,
   projectCommand,
   projectHold,
+  projectLandingClaim,
+  projectLandingOutcome,
+  pendingLanding,
   settleInputs,
 } from "./TeamleadProjection.ts";
 
@@ -122,6 +125,22 @@ export class TeamleadProjectionStore extends Context.Service<
       requestRevision: number,
       check: TeamleadLandingCheck,
     ) => Write<number>;
+    /** Claims a local landing at the revision its final observation read, before Git is written. */
+    readonly claimLanding: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      claim: TeamleadLandingCheck,
+    ) => Write<number>;
+    /** Records what Git did for a landing claim. */
+    readonly recordLandingOutcome: (
+      scope: TeamleadScope,
+      claim: TeamleadLandingCheck,
+      outcome: TeamleadLandingCheck,
+    ) => Write<number>;
+    /** The landings this environment's teams claimed without recording what Git did. */
+    readonly listPendingLandings: (
+      environmentId: EnvironmentId,
+    ) => Read<ReadonlyArray<{ scope: TeamleadScope; claim: TeamleadLandingCheck }>>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
@@ -669,6 +688,56 @@ const make = Effect.gen(function* () {
     return yield* save(session, yield* requirePlan(previous), { _tag: "landingCheck", check });
   }, sql.withTransaction);
 
+  const claimLanding = Effect.fn("TeamleadProjectionStore.claimLanding")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    claim: TeamleadLandingCheck,
+  ) {
+    const previous = yield* current(scope, expectedRevision);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const session = projectLandingClaim(previous, claim);
+    if (isTeamleadError(session)) return yield* session;
+    return yield* save(session, yield* requirePlan(previous), {
+      _tag: "landingCheck",
+      check: claim,
+    });
+  }, sql.withTransaction);
+
+  const recordLandingOutcome = Effect.fn("TeamleadProjectionStore.recordLandingOutcome")(function* (
+    scope: TeamleadScope,
+    claim: TeamleadLandingCheck,
+    outcome: TeamleadLandingCheck,
+  ) {
+    const previous = yield* load(scope);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const session = projectLandingOutcome(previous, claim, outcome);
+    if (isTeamleadError(session)) return yield* session;
+    return yield* save(session, yield* requirePlan(previous), {
+      _tag: "landingCheck",
+      check: outcome,
+    });
+  }, sql.withTransaction);
+
+  const listPendingLandings = Effect.fn("TeamleadProjectionStore.listPendingLandings")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
+      SELECT DISTINCT s.lead_id FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+      WHERE s.environment_id = ${environmentId}
+        AND json_extract(t.value, '$.landingCheck.landing.state') = 'claimed'`;
+    const pending: Array<{ scope: TeamleadScope; claim: TeamleadLandingCheck }> = [];
+    for (const { lead_id: leadThreadId } of rows) {
+      const scope = { environmentId, leadThreadId };
+      for (const task of (yield* getSession(scope))?.tasks ?? []) {
+        const claim = pendingLanding(task);
+        if (claim) pending.push({ scope, claim });
+      }
+    }
+    return pending;
+  });
+
   return TeamleadProjectionStore.of({
     subscribe,
     getSession,
@@ -687,6 +756,9 @@ const make = Effect.gen(function* () {
     supersede,
     holdTask,
     recordLandingCheck,
+    claimLanding,
+    recordLandingOutcome,
+    listPendingLandings,
   });
 });
 
