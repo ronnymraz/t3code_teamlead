@@ -611,6 +611,100 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
   },
 );
 
+it.effect("starts a sibling dependent while another cannot be prepared", () => {
+  const spec = TeamleadPlan.make({
+    ...plan,
+    tasks: plan.tasks.map((task) =>
+      task.taskId === "other" ? { ...task, dependsOn: plan.tasks[1]!.dependsOn } : task,
+    ),
+  });
+  let failed = 0;
+  const workers = Execution.WorkerRuntime.of({
+    environmentId: scope.environmentId,
+    ...pinnedInputs,
+    prepare: (...args) =>
+      args[2].taskId === "dependent"
+        ? Effect.suspend(() => {
+            failed++;
+            return Effect.fail(
+              new TeamleadError({ code: "invalid-transition", message: "Git output too large" }),
+            );
+          })
+        : pinnedInputs.prepare(...args),
+    retire: () => Effect.void,
+    resumeQueue: () => Effect.void,
+    validate: () => Effect.void,
+    reconcile: (_, __, task, attempt) =>
+      Effect.succeed({
+        ...attempt,
+        child: {
+          environmentId: scope.environmentId,
+          threadId: IdAllocator.derive.delegatedTaskThread({
+            commandId: Execution.workerCommandId(attempt.attemptId),
+          }),
+        },
+        childRunId: RunId.make(task.taskId),
+        actualBaseSha: baseSha,
+        ...(task.taskId === "first"
+          ? {
+              status: "completed" as const,
+              workState: "result_available" as const,
+              resultSha: baseSha,
+            }
+          : { status: "running" as const }),
+      }),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* Execution.TeamleadExecution;
+    const store = yield* Store.TeamleadProjectionStore;
+    const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+    yield* execution.command(
+      {
+        scope,
+        commandId: CommandId.make("propose"),
+        expectedRevision: 0,
+        action: { _tag: "propose", plan: spec },
+      },
+      lead,
+    );
+    yield* execution.command(start, human);
+    const first = (yield* read).tasks[0]!.currentAttempt!;
+    const ref = {
+      planVersion: first.planVersion,
+      taskId: first.taskId,
+      attemptId: first.attemptId,
+      resultSha: baseSha,
+    };
+    for (const action of [
+      { _tag: "review", review: { result: ref, verdict: "approved" } },
+      { _tag: "accept", result: ref },
+    ] as const)
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make(action._tag),
+          expectedRevision: (yield* read).revision,
+          action,
+        },
+        human,
+      );
+    const [, dependent, other] = (yield* read).tasks;
+    assert.isAbove(failed, 0);
+    assert.isNull(dependent!.currentAttempt);
+    assert.equal(other!.currentAttempt?.status, "running");
+  }).pipe(
+    Effect.provide(
+      Execution.layer.pipe(
+        Layer.provideMerge([
+          Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          landingSupport,
+          Layer.succeed(Execution.WorkerRuntime, workers),
+        ]),
+      ),
+    ),
+  );
+});
+
 it.effect.each([
   "restart",
   "revoke accepted",
