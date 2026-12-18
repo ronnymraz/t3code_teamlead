@@ -2277,7 +2277,7 @@ it.effect.each(wakeScenarios)(
         }),
     });
     const services = Layer.provideMerge(
-      Execution.layer,
+      executionLayer,
       Layer.mergeAll(
         Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
         landingSupport,
@@ -2312,7 +2312,7 @@ it.effect.each(wakeScenarios)(
       const restart = Execution.TeamleadExecution.pipe(
         Effect.flatMap((restarted) => restarted.recover),
         Effect.provide(
-          Layer.fresh(Execution.layer).pipe(
+          Layer.fresh(executionLayer).pipe(
             Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
           ),
         ),
