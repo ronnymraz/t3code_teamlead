@@ -30,4 +30,8 @@ TeamLead cannot authorize an operation if it cannot verify a self-hosted SSH ori
 
 Choose **Stop** in the lead thread to stop that team. Other teams keep running.
 
+**Halt** holds the whole team, and **Take control** holds one worker so a person can work in its thread directly. While a hold is in force, the lead's messages and answers, scheduled prompts and other agent work wait in the queue, and a person's own messages and answers still go through. **Resume** and **Release control** let the held work continue in the order it was queued. Held work that newer work replaced does not start.
+
+A hold or Stop takes effect when it is recorded, and nothing new is handed to an agent's provider after that. A message, answer or turn start that the provider was already receiving at that moment can still arrive, and then it is recorded as delivered. After a Stop of the lead, its answers and new instructions to its workers are refused until a person sends the lead a message.
+
 If the lead crashes, workers running separately keep going and notify the lead when they finish. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. For a task in an approved plan, expand the failed task under **Team** and choose **Retry**. A new worker starts in a separate thread and worktree from the approved starting commit. Use **History** to inspect the previous attempt. For older delegations without an approved plan, the lead can resume work in the original worker thread.
