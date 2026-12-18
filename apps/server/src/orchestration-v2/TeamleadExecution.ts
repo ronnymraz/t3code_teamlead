@@ -29,7 +29,7 @@ import {
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { teamleadProgress, type TeamleadLeadDecision } from "@t3tools/shared/teamleadProgress";
+import type { TeamleadLeadDecision } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -103,14 +103,6 @@ export interface Workers {
     plan: TeamleadStoredPlan,
     wake: { readonly id: string; readonly text: string },
   ) => Operation<boolean>;
-  /**
-   * Where each named wake's message stands, plus every other wake message that has not started.
-   * `delivered` means the lead's provider took it; `interrupted` means a restart cut it first.
-   */
-  readonly wakeRuns: (
-    scope: TeamleadScope,
-    ids: readonly string[],
-  ) => Operation<ReadonlyMap<string, WakeRun>>;
   /** Cancels a wake that has not started. */
   readonly cancelWake: (scope: TeamleadScope, id: string) => Operation<void>;
   readonly validate: (
@@ -145,8 +137,6 @@ export interface Workers {
     predecessors?: readonly TeamleadAttempt[],
   ) => Operation<TeamleadAttempt>;
 }
-
-export type WakeRun = "unsent" | "waiting" | "delivered" | "interrupted" | "removed";
 
 export class WorkerRuntime extends Context.Service<WorkerRuntime, Workers>()(
   "t3/orchestration-v2/TeamleadExecution/WorkerRuntime",
@@ -923,50 +913,61 @@ const make = Effect.gen(function* () {
     }
   });
   // Sends the lead each decision it is owed, once. The session save keeps the owed decisions;
-  // this pass matches them to wake messages and their runs. Questions wake the lead on their own.
+  // this pass claims them into wake messages and follows each message's run until it ends.
+  // Questions wake the lead on their own.
   const newWakeId = () => SecureRandom.uuidV4Unsafe();
   const notifyLead = (scope: TeamleadScope) =>
     wakeLock.withLock(
       scope.leadThreadId,
       Effect.gen(function* () {
         yield* store.syncWakes(scope);
-        const owed = yield* store.openWakes(scope);
-        const named = owed.flatMap((wake) => (wake.wakeId === null ? [] : [wake.wakeId]));
-        const runs = yield* workers.wakeRuns(scope, named);
-        for (const [wakeId, run] of runs) {
-          if (named.includes(wakeId)) continue;
-          // Nothing it carries is owed any more. The orchestrator holds it until it is cancelled.
-          if (run === "waiting") yield* workers.cancelWake(scope, wakeId);
-        }
-        for (const wakeId of named) {
-          const run = runs.get(wakeId);
-          if (run === "delivered" || run === "removed") yield* store.settleWake(scope, wakeId);
-          // A restart cut it before the provider took it. Its decisions go out in a new message.
-          else if (run === "interrupted")
-            yield* store.renameWake(scope, wakeId, yield* Effect.sync(newWakeId));
-        }
-        const session = yield* store.getSession(scope);
-        const plan = session && (yield* store.getPlan(session));
-        const decisions = new Map(
-          plan ? teamleadProgress(session, plan).decisions.map((d) => [d.key, d]) : [],
-        );
-        for (const wake of yield* store.openWakes(scope)) {
-          if (!session || !plan) break;
-          let wakeId = wake.wakeId;
-          const run = wakeId === null ? undefined : runs.get(wakeId);
-          if (run !== undefined && run !== "unsent") continue;
-          const live = wake.keys.flatMap((key) => decisions.get(key) ?? []);
-          if (!live.length) continue;
-          if (wakeId === null) {
-            // Stored before the message exists, so a crash between them sends the same message.
-            const id = yield* Effect.sync(newWakeId);
-            if (!(yield* store.assignWake(scope, id, wake.keys))) continue;
-            wakeId = id;
+        const { wakes, parked, idle } = yield* store.leadWakes(scope);
+        const retire: string[] = [];
+        const unsent: { readonly id: string; readonly text: string }[] = [];
+        let ready = false;
+        for (const wake of wakes) {
+          const stale = wake.retired || wake.withdrawn > 0 || wake.open === 0;
+          switch (wake.run) {
+            case "accepted":
+              yield* store.endWake(scope, wake.id, "accepted");
+              break;
+            case "cancelled":
+              yield* store.endWake(scope, wake.id, wake.retired ? "owed" : "removed");
+              break;
+            case "ended":
+              // Cut by a restart or refused by the provider: owed again once the lead is not parked.
+              yield* store.endWake(scope, wake.id, "owed");
+              break;
+            case "unsent":
+              if (stale) yield* store.endWake(scope, wake.id, "owed");
+              else unsent.push(wake);
+              break;
+            case "queued":
+              if (wake.open === 0 || wake.retired) {
+                yield* store.retireWake(scope, wake.id);
+                yield* workers.cancelWake(scope, wake.id);
+              } else if (stale) retire.push(wake.id);
+              else ready = true;
+              break;
+            case "inflight":
+              break;
           }
-          // A lead that cannot be woken now keeps the decision owed until its next run or mode change.
-          yield* workers.wake(scope, plan, { id: wakeId, text: wakeText(live) });
         }
-        if ((yield* store.openWakes(scope)).length) waking.add(scope.leadThreadId);
+        // A parked lead's queue is held: nothing new or rebuilt may start ahead of its release.
+        if (!parked) {
+          const session = yield* store.getSession(scope);
+          const plan = session && (yield* store.getPlan(session));
+          const id = yield* Effect.sync(newWakeId);
+          const claim = yield* store.claimWake(scope, id, retire, wakeText);
+          if (plan)
+            for (const wake of claim ? [...unsent, claim] : unsent)
+              yield* workers.wake(scope, plan, wake);
+          // The new wake takes the retired ones' place before they leave the queue.
+          for (const id of retire) yield* workers.cancelWake(scope, id);
+          if (ready && idle) yield* workers.resumeQueue(scope.leadThreadId);
+        }
+        const left = yield* store.leadWakes(scope);
+        if (left.wakes.length || left.owed) waking.add(scope.leadThreadId);
         else waking.delete(scope.leadThreadId);
       }).pipe(boundary),
     );

@@ -2875,7 +2875,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const held = (run: OrchestrationV2Run) => {
         if (!hold) return false;
         const message = projection.messages.find((m) => m.id === run.userMessageId);
-        return !message || hold.holds(message.id, message);
+        return !message || hold.holds(message.id, message) || hold.waits(message.id);
       };
       let storedQueuedRun =
         options?.queuedRunId === undefined

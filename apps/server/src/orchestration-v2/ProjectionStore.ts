@@ -722,7 +722,7 @@ function teamleadControl(
   controlled: ReadonlySet<NodeId>,
   reserved: ReadonlySet<MessageId>,
   workerId?: NodeId,
-  owedWakes: ReadonlySet<string> = new Set(),
+  readyWakes: ReadonlySet<string> = new Set(),
 ) {
   const heldWorker = workerId !== undefined && controlled.has(workerId);
   const holds = (
@@ -738,11 +738,13 @@ function teamleadControl(
     const tasks =
       message.delegatedCompletion?.taskIds ??
       (source?.kind === "delegated_task" ? source.taskIds : []);
-    if (tasks.some((id) => controlled.has(id))) return true;
-    // A lead wake starts only while a decision it carries is still owed to the lead.
-    return messageId.startsWith(wakePrefix) && !owedWakes.has(messageId);
+    return tasks.some((id) => controlled.has(id));
   };
-  return { halted, controlled, heldWorker, holds };
+  // A lead wake waits in the queue until everything it names is still owed and the lead is out
+  // of plan mode. Unlike `holds`, this is never a reason to refuse or retire the message.
+  const waits = (messageId: MessageId) =>
+    messageId.startsWith(wakePrefix) && !readyWakes.has(messageId);
+  return { halted, controlled, heldWorker, holds, waits };
 }
 
 export interface ProjectionStoreV2Shape {
@@ -8818,10 +8820,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
-    const owedWakes = (leadId: ThreadId) =>
+    const readyWakes = (leadId: ThreadId) =>
       sql<{ message_id: string }>`
-        SELECT DISTINCT ${wakePrefix} || lead_id || ':' || wake_id AS message_id
-        FROM teamlead_wakes WHERE lead_id=${leadId} AND state='open' AND wake_id IS NOT NULL`.pipe(
+        SELECT ${wakePrefix} || m.lead_id || ':' || m.wake_id AS message_id
+        FROM teamlead_wake_messages m WHERE m.lead_id=${leadId} AND m.retired=0
+          AND NOT EXISTS (SELECT 1 FROM teamlead_wakes w WHERE w.environment_id=m.environment_id
+            AND w.lead_id=m.lead_id AND w.wake_id=m.wake_id AND w.state='withdrawn')
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t
+            WHERE t.thread_id=m.lead_id AND t.interaction_mode='plan')`.pipe(
         Effect.map((rows) => new Set(rows.map((row) => row.message_id))),
       );
     const getTeamleadControl: ProjectionStoreV2Shape["getTeamleadControl"] = (leadId, workerId) =>
@@ -8847,7 +8853,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
         WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL
           AND (a.user_controlled=1 OR json_extract(t.value, '$.reviewGate.reviewer.control')='user')`,
-        workerId === undefined ? owedWakes(leadId) : Effect.undefined,
+        workerId === undefined ? readyWakes(leadId) : Effect.undefined,
       ).pipe(
         Effect.map(([rows, wakes]) =>
           teamleadControl(

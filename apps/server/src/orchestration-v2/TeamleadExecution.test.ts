@@ -27,7 +27,6 @@ import {
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -60,38 +59,21 @@ const pinnedInputs = {
 // Tests that do not count lead wakes accept each one.
 const quietLead = {
   wake: () => Effect.succeed(true),
-  wakeRuns: (_, ids) => Effect.succeed(new Map(ids.map((id) => [id, "delivered"]))),
   cancelWake: () => Effect.void,
-} satisfies Pick<Execution.Workers, "wake" | "wakeRuns" | "cancelWake">;
-// Queues each wake once per id, as the orchestrator's command receipts do, until the test
-// lets the lead's provider take it.
+} satisfies Pick<Execution.Workers, "wake" | "cancelWake">;
+// Records each wake once per id, as the orchestrator's command receipts do. These tests have no
+// lead runs, so every wake stays unsent.
 const recordingLead = () => {
   const wakes: { id: string; text: string }[] = [];
-  const runs = new Map<string, Execution.WakeRun>();
   const lead = {
     wake: (_, __, wake) =>
       Effect.sync(() => {
-        if (!runs.has(wake.id)) wakes.push(wake);
-        if (!runs.has(wake.id)) runs.set(wake.id, "waiting");
+        if (!wakes.some((sent) => sent.id === wake.id)) wakes.push(wake);
         return true;
       }),
-    wakeRuns: (_, ids) =>
-      Effect.sync(
-        () =>
-          new Map([
-            ...[...runs].filter(([, run]) => run === "waiting"),
-            ...ids.map((id) => [id, runs.get(id) ?? "unsent"] as const),
-          ]),
-      ),
-    cancelWake: (_, id) =>
-      Effect.sync(() => {
-        if (runs.get(id) === "waiting") runs.set(id, "removed");
-      }),
-  } satisfies Pick<Execution.Workers, "wake" | "wakeRuns" | "cancelWake">;
-  const deliver = () => {
-    for (const [id, run] of runs) if (run === "waiting") runs.set(id, "delivered");
-  };
-  return { wakes, runs, lead, deliver };
+    cancelWake: () => Effect.void,
+  } satisfies Pick<Execution.Workers, "wake" | "cancelWake">;
+  return { wakes, lead };
 };
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const plan = decodePlan({
@@ -2097,6 +2079,7 @@ it.effect.each(["unannounced", "delivered"] as const)(
       assert.equal(attempt.status, "completed");
       // Before this upgrade nothing recorded a wake, and a settled session was not launchable.
       yield* sql`DROP TABLE teamlead_wakes`;
+      yield* sql`DROP TABLE teamlead_wake_messages`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
       if (completion === "delivered")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (
@@ -2138,111 +2121,9 @@ it.effect.each(["unannounced", "delivered"] as const)(
 );
 
 it.effect(
-  "runs one wake pass per lead at a time, so an older pass never cancels a newer wake",
-  () => {
-    const { wakes, runs, lead: leadThread } = recordingLead();
-    const cancelled: string[] = [];
-    let pause: { entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | undefined;
-    const workers: Execution.Workers = {
-      ...settle(() => "completed"),
-      ...leadThread,
-      // The paused pass reads the lead's queue only after the newer decision is committed.
-      wakeRuns: (scope, ids) => {
-        const paused = pause;
-        pause = undefined;
-        return (
-          paused
-            ? Deferred.succeed(paused.entered, undefined).pipe(
-                Effect.andThen(Deferred.await(paused.release)),
-              )
-            : Effect.void
-        ).pipe(Effect.andThen(leadThread.wakeRuns(scope, ids)));
-      },
-      cancelWake: (scope, id) =>
-        Effect.sync(() => cancelled.push(id)).pipe(
-          Effect.andThen(leadThread.cancelWake(scope, id)),
-        ),
-    };
-    return withExecution(
-      workers,
-      Effect.gen(function* () {
-        const execution = yield* Execution.TeamleadExecution;
-        const store = yield* Store.TeamleadProjectionStore;
-        const send = (commandId: string, action: TeamleadCommand["action"], actor: TeamleadActor) =>
-          Effect.flatMap(store.getSession(scope), (session) =>
-            execution.command(
-              {
-                scope,
-                commandId: CommandId.make(commandId),
-                expectedRevision: session!.revision,
-                action,
-              },
-              actor,
-            ),
-          );
-        yield* execution.command(
-          {
-            ...start,
-            expectedRevision: 0,
-            commandId: CommandId.make("propose"),
-            action: { _tag: "propose", plan: { ...plan, tasks: [plan.tasks[0]!] } },
-          },
-          lead,
-        );
-        yield* execution.command(start, human);
-        const attempt = (yield* store.getSession(scope))!.tasks[0]!.currentAttempt!;
-        const result = resultOf(attempt);
-        assert.lengthOf(wakes, 1);
-        const entered = yield* Deferred.make<void>();
-        const release = yield* Deferred.make<void>();
-        pause = { entered, release };
-        // A person's approval leaves the lead nothing to do; its pass pauses.
-        const approval = yield* send(
-          "approve",
-          { _tag: "review", review: { result, verdict: "approved" } },
-          human,
-        ).pipe(Effect.forkChild);
-        yield* Deferred.await(entered);
-        const approved = (yield* store.getSession(scope))!.revision;
-        const committed = yield* store.subscribe(scope).pipe(
-          Stream.filter(
-            (update) =>
-              (update._tag === "changed" ? update.revision : (update.session?.revision ?? 0)) >
-              approved,
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkChild,
-        );
-        // A rejection of the same result commits while the older pass waits.
-        const rejection = yield* send(
-          "reject",
-          { _tag: "review", review: { result, verdict: "changes-requested" } },
-          human,
-        ).pipe(Effect.forkChild);
-        yield* Fiber.join(committed);
-        yield* Deferred.succeed(release, undefined);
-        yield* Fiber.join(approval);
-        yield* Fiber.join(rejection);
-        assert.deepEqual(
-          wakes.map((wake) => wake.text.split("\n")[1]),
-          [
-            `- first: attempt ${attempt.attemptId} settled at ${attempt.resultSha} without a review gate. Review it.`,
-            `- first: changes were requested on attempt ${attempt.attemptId}. Retry with notes, or revise.`,
-          ],
-        );
-        // Only the review wake the approval withdrew was cancelled.
-        assert.deepEqual(cancelled, [wakes[0]!.id]);
-        assert.equal(runs.get(wakes[1]!.id), "waiting");
-      }),
-    );
-  },
-);
-
-it.effect(
   "never wakes the lead for its own review, even when the server stops before the pass",
   () => {
-    const { wakes, deliver, lead: leadThread } = recordingLead();
+    const { wakes, lead: leadThread } = recordingLead();
     const workers: Execution.Workers = { ...settle(() => "completed"), ...leadThread };
     const stopping = Execution.TeamleadExecution.pipe(
       Effect.provide(
@@ -2250,7 +2131,7 @@ it.effect(
           Layer.provide(
             Layer.succeed(Execution.WorkerRuntime, {
               ...workers,
-              wakeRuns: () => Effect.fail(Execution.denied("The server stopped.")),
+              wake: () => Effect.fail(Execution.denied("The server stopped.")),
             }),
           ),
         ),
@@ -2278,7 +2159,6 @@ it.effect(
       );
       yield* execution.command(start, human);
       assert.lengthOf(wakes, 1);
-      deliver();
       const session = (yield* store.getSession(scope))!;
       const result = resultOf(session.tasks[0]!.currentAttempt!);
       yield* (yield* stopping)
@@ -2317,7 +2197,7 @@ it.effect(
 it.effect(
   "resends only the live decisions of an unstarted wake when a person takes one over",
   () => {
-    const { wakes, runs, lead: leadThread } = recordingLead();
+    const { wakes, lead: leadThread } = recordingLead();
     const workers: Execution.Workers = { ...settle(() => "completed"), ...leadThread };
     return withExecution(
       workers,
@@ -2356,8 +2236,8 @@ it.effect(
           [[review(first!), review(other!)], [review(other!)]],
         );
         assert.deepEqual(
-          wakes.map((wake) => runs.get(wake.id)),
-          ["removed", "waiting"],
+          (yield* store.leadWakes(scope)).wakes.map((wake) => wake.id),
+          [wakes[1]!.id],
         );
       }),
     );

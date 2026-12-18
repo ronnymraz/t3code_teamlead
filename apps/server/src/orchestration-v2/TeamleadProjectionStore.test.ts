@@ -143,6 +143,9 @@ it.effect(
         yield* sql`CREATE TABLE teamlead_wakes (environment_id TEXT NOT NULL, lead_id TEXT NOT NULL,
           decision_key TEXT NOT NULL, wake_id TEXT, state TEXT NOT NULL,
           PRIMARY KEY (environment_id, lead_id, decision_key))`;
+        yield* sql`CREATE TABLE teamlead_wake_messages (environment_id TEXT NOT NULL,
+          lead_id TEXT NOT NULL, wake_id TEXT NOT NULL, text TEXT NOT NULL,
+          retired INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (environment_id, lead_id, wake_id))`;
         const store = yield* Store.TeamleadProjectionStore;
         assert.isNull(yield* store.getSession(scope));
         assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);

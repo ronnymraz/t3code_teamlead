@@ -77,10 +77,27 @@ export const wakePrefix = "message:teamlead-wake:";
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${wakePrefix}${leadThreadId}:${wakeId}`);
 
-/** Decisions the lead is owed, grouped by the wake message that carries them, if any yet. */
-export interface OpenWake {
-  readonly wakeId: string | null;
-  readonly keys: readonly string[];
+/**
+ * A wake message and where its run stands. `accepted` means a provider turn of one of its
+ * attempts exists: the only proof the lead's provider took the prompt.
+ */
+export interface LeadWake {
+  readonly id: string;
+  readonly text: string;
+  readonly retired: boolean;
+  readonly open: number;
+  readonly withdrawn: number;
+  readonly run: "unsent" | "queued" | "inflight" | "accepted" | "cancelled" | "ended";
+}
+
+export interface LeadWakes {
+  readonly wakes: readonly LeadWake[];
+  /** The lead's queue is held, or its last run was cut or failed and nothing was released since. */
+  readonly parked: boolean;
+  /** Nothing else will start a queued wake that is ready now. */
+  readonly idle: boolean;
+  /** Some decision is still owed to the lead. */
+  readonly owed: boolean;
 }
 
 /**
@@ -149,17 +166,28 @@ export class TeamleadProjectionStore extends Context.Service<
      * Every save keeps them in step in its own transaction.
      */
     readonly syncWakes: (scope: TeamleadScope) => Write<void>;
-    readonly openWakes: (scope: TeamleadScope) => Read<readonly OpenWake[]>;
-    /** Names the wake for these owed decisions, unless another pass named one first. */
-    readonly assignWake: (
+    readonly leadWakes: (scope: TeamleadScope) => Read<LeadWakes>;
+    /**
+     * Retires the given wakes and claims, as wake `id`, every owed decision that no live wake
+     * claims, with the text built from exactly those decisions as one revision has them.
+     */
+    readonly claimWake: (
       scope: TeamleadScope,
-      wakeId: string,
-      keys: readonly string[],
-    ) => Read<boolean>;
-    /** Moves the decisions of a wake that never reached the lead's provider to a new one. */
-    readonly renameWake: (scope: TeamleadScope, wakeId: string, next: string) => Read<void>;
-    /** The wake reached the lead, or a person removed it: never send its decisions again. */
-    readonly settleWake: (scope: TeamleadScope, wakeId: string) => Read<void>;
+      id: string,
+      retire: readonly string[],
+      text: (decisions: readonly TeamleadLeadDecision[]) => string,
+    ) => Write<{ readonly id: string; readonly text: string } | undefined>;
+    /** Stops a wake from starting. Its run is cancelled next. */
+    readonly retireWake: (scope: TeamleadScope, id: string) => Read<void>;
+    /**
+     * The wake's run is over. `accepted`: everything it named reached the lead. `removed`: a person
+     * removed it, which counts as told. `owed`: its decisions go out again in a later wake.
+     */
+    readonly endWake: (
+      scope: TeamleadScope,
+      id: string,
+      outcome: "accepted" | "removed" | "owed",
+    ) => Write<void>;
     readonly listWaking: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
@@ -386,8 +414,8 @@ const make = Effect.gen(function* () {
   ) {
     const decisions = progress.decisions.filter((d) => d.kind !== "question");
     const keys = decisions.map((d) => d.key);
-    const rows = yield* sql<{ decision_key: string; state: "open" | "done" }>`
-      SELECT decision_key,state FROM teamlead_wakes WHERE ${owned(scope)}
+    const rows = yield* sql<{ decision_key: string; wake_id: string | null; state: string }>`
+      SELECT decision_key,wake_id,state FROM teamlead_wakes WHERE ${owned(scope)}
         AND (state='open'${keys.length ? sql` OR decision_key IN ${sql.in(keys)}` : sql``})`;
     const known = new Set(rows.map((row) => row.decision_key));
     const fresh = decisions.filter((d) => !known.has(d.key));
@@ -414,26 +442,22 @@ const make = Effect.gen(function* () {
         yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,wake_id,state)
           VALUES (${scope.environmentId},${scope.leadThreadId},${d.key},NULL,${alreadyTold(d) ? "done" : "open"})`;
     }
+    // A decision that comes back while the wake that claimed it is still unresolved is owed to it again.
+    if (rows.some((row) => row.state === "withdrawn"))
+      yield* sql`UPDATE teamlead_wakes SET state='open'
+        WHERE ${owned(scope)} AND state='withdrawn' AND decision_key IN ${sql.in(keys)}`;
     const current = new Set(keys);
-    const withdrawn = rows.flatMap((row) =>
-      row.state === "open" && !current.has(row.decision_key) ? [row.decision_key] : [],
-    );
-    if (!withdrawn.length) return;
-    // A wake its provider already took counts as told. Any other owed decision is withdrawn:
-    // the lead has nothing to do for it now, and is asked again if it comes back.
-    yield* sql`UPDATE teamlead_wakes SET state='done'
-      WHERE ${owned(scope)} AND state='open' AND decision_key IN ${sql.in(withdrawn)}
-        AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
-          JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id
-          WHERE m.message_id = ${wakePrefix} || teamlead_wakes.lead_id || ':' || teamlead_wakes.wake_id
-            AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL)`;
-    // An unstarted wake that carries a withdrawn decision is not sent. What else it carries
-    // goes out in a new wake.
-    yield* sql`UPDATE teamlead_wakes SET wake_id=NULL
-      WHERE ${owned(scope)} AND state='open' AND wake_id IN (SELECT wake_id FROM teamlead_wakes
-        WHERE ${owned(scope)} AND state='open' AND decision_key IN ${sql.in(withdrawn)})`;
-    yield* sql`DELETE FROM teamlead_wakes
-      WHERE ${owned(scope)} AND state='open' AND decision_key IN ${sql.in(withdrawn)}`;
+    const gone = rows.filter((row) => row.state === "open" && !current.has(row.decision_key));
+    // The lead has nothing to do for it now, and is asked again if it comes back. A claimed one
+    // stays until its wake resolves, and stops that wake from starting.
+    const unclaimed = gone.flatMap((row) => (row.wake_id === null ? [row.decision_key] : []));
+    const claimed = gone.flatMap((row) => (row.wake_id === null ? [] : [row.decision_key]));
+    if (unclaimed.length)
+      yield* sql`DELETE FROM teamlead_wakes
+        WHERE ${owned(scope)} AND decision_key IN ${sql.in(unclaimed)}`;
+    if (claimed.length)
+      yield* sql`UPDATE teamlead_wakes SET state='withdrawn'
+        WHERE ${owned(scope)} AND decision_key IN ${sql.in(claimed)}`;
   });
 
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
@@ -730,45 +754,140 @@ const make = Effect.gen(function* () {
     return yield* save(session, yield* requirePlan(previous), { _tag: "landingCheck", check });
   }, sql.withTransaction);
 
-  const openWakes = Effect.fn("TeamleadProjectionStore.openWakes")(function* (
+  const leadWakes = Effect.fn("TeamleadProjectionStore.leadWakes")(function* (
     scope: TeamleadScope,
   ) {
-    const rows = yield* sql<{ wake_id: string | null; decision_key: string }>`
-      SELECT wake_id,decision_key FROM teamlead_wakes
-      WHERE ${owned(scope)} AND state = 'open' ORDER BY wake_id,decision_key`;
-    const open = new Map<string | null, string[]>();
-    for (const row of rows)
-      open.set(row.wake_id, [...(open.get(row.wake_id) ?? []), row.decision_key]);
-    return [...open].map(([wakeId, keys]) => ({ wakeId, keys }));
+    const lead = scope.leadThreadId;
+    // A queued wake with no message row is retired: nothing may start it, and it is cancelled.
+    const prefix = wakeMessageId(lead, "");
+    const rows = yield* sql<{
+      wake_id: string;
+      text: string;
+      retired: number;
+      open: number;
+      withdrawn: number;
+      status: string | null;
+      accepted: number;
+    }>`
+      SELECT m.wake_id, m.text, m.retired,
+        COUNT(CASE WHEN w.state='open' THEN 1 END) AS open,
+        COUNT(CASE WHEN w.state='withdrawn' THEN 1 END) AS withdrawn,
+        r.status,
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
+          JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id = a.attempt_id
+          WHERE a.run_id = r.run_id) AS accepted
+      FROM teamlead_wake_messages m
+      LEFT JOIN teamlead_wakes w ON w.environment_id=m.environment_id AND w.lead_id=m.lead_id
+        AND w.wake_id=m.wake_id
+      LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id=m.lead_id
+        AND json_extract(r.payload_json,'$.userMessageId') = ${wakePrefix} || m.lead_id || ':' || m.wake_id
+      WHERE m.environment_id=${scope.environmentId} AND m.lead_id=${lead}
+      GROUP BY m.wake_id
+      UNION ALL
+      SELECT substr(json_extract(r.payload_json,'$.userMessageId'), ${prefix.length + 1}), '', 1, 0, 0,
+        r.status, 0
+      FROM orchestration_v2_projection_runs r
+      WHERE r.thread_id=${lead} AND r.status='queued'
+        AND json_extract(r.payload_json,'$.userMessageId') LIKE ${prefix} || '%'
+        AND NOT EXISTS (SELECT 1 FROM teamlead_wake_messages m
+          WHERE m.environment_id=${scope.environmentId} AND m.lead_id=${lead}
+            AND ${prefix} || m.wake_id = json_extract(r.payload_json,'$.userMessageId'))`;
+    const [queue] = yield* sql<{
+      held: number;
+      released: number;
+      latest: string | null;
+      owed: number;
+    }>`
+      SELECT
+        EXISTS (SELECT 1 FROM teamlead_wakes WHERE ${owned(scope)} AND state != 'done') AS owed,
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=${lead}
+          AND status='queued' AND json_extract(payload_json,'$.queueHeld')=1) AS held,
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=${lead}
+          AND status='queued' AND COALESCE(json_extract(payload_json,'$.queueHeld'),0)=0) AS released,
+        (SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=${lead}
+          AND status NOT IN ('queued','cancelled') ORDER BY ordinal DESC LIMIT 1) AS latest`;
+    const cut = queue?.latest === "interrupted" || queue?.latest === "failed";
+    return {
+      wakes: rows.map((row) => ({
+        id: row.wake_id,
+        text: row.text,
+        retired: row.retired === 1,
+        open: row.open,
+        withdrawn: row.withdrawn,
+        run:
+          row.status === null
+            ? "unsent"
+            : row.accepted
+              ? "accepted"
+              : row.status === "queued"
+                ? "queued"
+                : row.status === "cancelled"
+                  ? "cancelled"
+                  : row.status === "interrupted" ||
+                      row.status === "failed" ||
+                      row.status === "completed"
+                    ? "ended"
+                    : "inflight",
+      })),
+      parked: queue?.held === 1 || (cut && queue?.released !== 1),
+      idle: queue?.held !== 1 && !cut,
+      owed: queue?.owed === 1,
+    } satisfies LeadWakes;
   });
 
-  const assignWake = Effect.fn("TeamleadProjectionStore.assignWake")(function* (
+  const claimWake = Effect.fn("TeamleadProjectionStore.claimWake")(function* (
     scope: TeamleadScope,
-    wakeId: string,
-    keys: readonly string[],
+    id: string,
+    retire: readonly string[],
+    text: (decisions: readonly TeamleadLeadDecision[]) => string,
   ) {
-    const rows = yield* sql`UPDATE teamlead_wakes SET wake_id=${wakeId}
-      WHERE ${owned(scope)} AND state='open' AND wake_id IS NULL AND decision_key IN ${sql.in([...keys])}
-      RETURNING decision_key`;
-    return rows.length > 0;
+    const session = yield* load(scope);
+    const plan = session && (yield* getPlan(session));
+    if (!session || !plan) return undefined;
+    if (retire.length) {
+      yield* sql`UPDATE teamlead_wake_messages SET retired=1
+        WHERE ${owned(scope)} AND wake_id IN ${sql.in([...retire])}`;
+      yield* sql`DELETE FROM teamlead_wakes
+        WHERE ${owned(scope)} AND state='withdrawn' AND wake_id IN ${sql.in([...retire])}`;
+    }
+    const open = new Set(
+      (yield* sql<{ decision_key: string }>`SELECT decision_key FROM teamlead_wakes
+        WHERE ${owned(scope)} AND state='open'
+          AND (wake_id IS NULL${retire.length ? sql` OR wake_id IN ${sql.in([...retire])}` : sql``})`).map(
+        (row) => row.decision_key,
+      ),
+    );
+    const claimed = teamleadProgress(session, plan).decisions.filter(
+      (d) => d.kind !== "question" && open.has(d.key),
+    );
+    if (!claimed.length) return undefined;
+    const wake = { id, text: text(claimed) };
+    yield* sql`INSERT INTO teamlead_wake_messages(environment_id,lead_id,wake_id,text)
+      VALUES (${scope.environmentId},${scope.leadThreadId},${wake.id},${wake.text})`;
+    yield* sql`UPDATE teamlead_wakes SET wake_id=${wake.id}
+      WHERE ${owned(scope)} AND state='open' AND decision_key IN ${sql.in(claimed.map((d) => d.key))}`;
+    return wake;
+  }, sql.withTransaction);
+
+  const retireWake = Effect.fn("TeamleadProjectionStore.retireWake")(function* (
+    scope: TeamleadScope,
+    id: string,
+  ) {
+    yield* sql`UPDATE teamlead_wake_messages SET retired=1 WHERE ${owned(scope)} AND wake_id=${id}`;
   });
 
-  const renameWake = Effect.fn("TeamleadProjectionStore.renameWake")(function* (
+  const endWake = Effect.fn("TeamleadProjectionStore.endWake")(function* (
     scope: TeamleadScope,
-    wakeId: string,
-    next: string,
+    id: string,
+    outcome: "accepted" | "removed" | "owed",
   ) {
-    yield* sql`UPDATE teamlead_wakes SET wake_id=${next}
-      WHERE ${owned(scope)} AND state='open' AND wake_id=${wakeId}`;
-  });
-
-  const settleWake = Effect.fn("TeamleadProjectionStore.settleWake")(function* (
-    scope: TeamleadScope,
-    wakeId: string,
-  ) {
-    yield* sql`UPDATE teamlead_wakes SET state='done'
-      WHERE ${owned(scope)} AND state='open' AND wake_id=${wakeId}`;
-  });
+    if (outcome !== "owed")
+      yield* sql`UPDATE teamlead_wakes SET state='done' WHERE ${owned(scope)} AND wake_id=${id}
+        AND (state='open'${outcome === "accepted" ? sql` OR state='withdrawn'` : sql``})`;
+    yield* sql`DELETE FROM teamlead_wakes WHERE ${owned(scope)} AND wake_id=${id} AND state='withdrawn'`;
+    yield* sql`UPDATE teamlead_wakes SET wake_id=NULL WHERE ${owned(scope)} AND wake_id=${id} AND state='open'`;
+    yield* sql`DELETE FROM teamlead_wake_messages WHERE ${owned(scope)} AND wake_id=${id}`;
+  }, sql.withTransaction);
 
   const syncWakes = Effect.fn("TeamleadProjectionStore.syncWakes")(function* (
     scope: TeamleadScope,
@@ -782,16 +901,17 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
   ) {
     const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
-      SELECT DISTINCT lead_id FROM teamlead_wakes WHERE environment_id=${environmentId} AND state = 'open'`;
+      SELECT lead_id FROM teamlead_wakes WHERE environment_id=${environmentId} AND state != 'done'
+      UNION SELECT lead_id FROM teamlead_wake_messages WHERE environment_id=${environmentId}`;
     return rows.map(({ lead_id: leadThreadId }) => ({ environmentId, leadThreadId }));
   });
 
   return TeamleadProjectionStore.of({
     syncWakes,
-    openWakes,
-    assignWake,
-    renameWake,
-    settleWake,
+    leadWakes,
+    claimWake,
+    retireWake,
+    endWake,
     listWaking,
     subscribe,
     getSession,

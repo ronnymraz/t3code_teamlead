@@ -1133,7 +1133,8 @@ export const layer: Layer.Layer<
                   target.leadId,
                   target.workerId,
                 );
-                if (!control.holds(message.id, message)) return yield* effect;
+                if (!control.holds(message.id, message) && !control.waits(message.id))
+                  return yield* effect;
                 yield* eventSink.writeIfRunCurrent({
                   threadId,
                   runId,

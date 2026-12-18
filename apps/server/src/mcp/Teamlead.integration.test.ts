@@ -3867,12 +3867,19 @@ it.live.each(leadWakeRows)(
       if (row === "starting at restart") {
         // The wake was dispatched to an idle lead, but the provider had not taken it.
         assert.deepEqual(yield* sent, ["Plan stacked work"]);
+        const restarted = yield* story.restart;
+        yield* story.quiet;
+        // The restart cut it, so the decision waits for the lead's next turn like its queue does.
+        assert.deepEqual(yield* sent, ["Plan stacked work"]);
+        yield* story.personSays("Check the tests first");
+        yield* story.effects.drain();
+        yield* restarted.observe(team.threadId) ?? Effect.void;
+        yield* story.quiet;
+        const after = ["Plan stacked work", "Check the tests first", decision];
+        assert.deepEqual(yield* sent, after);
         yield* story.restart;
         yield* story.quiet;
-        assert.deepEqual(yield* sent, once);
-        yield* story.restart;
-        yield* story.quiet;
-        assert.deepEqual(yield* sent, once);
+        assert.deepEqual(yield* sent, after);
         return;
       }
       const resolve = (by: TeamleadExecution["Service"]) =>
@@ -3949,13 +3956,15 @@ const recoveredWake = ({ cut, first }: { readonly cut: string; readonly first: s
     const story = yield* leadWakeStory(leadTurns);
     const crash = new TeamleadError({ code: "not-found", message: "The server stopped." });
     const before =
-      cut === "before the wake id"
-        ? yield* story.execute({ wakeRuns: () => Effect.fail(crash) })
-        : cut === "before the wake message"
-          ? yield* story.execute({ wake: () => Effect.fail(crash) })
-          : story.execution;
+      cut === "none" ? story.execution : yield* story.execute({ wake: () => Effect.fail(crash) });
     if (first === "person") yield* story.personSays("Check the tests first");
     const result = yield* story.settle(before);
+    // The claim commits in one transaction, so a crash before it leaves the decision unclaimed.
+    if (cut === "before the wake id") {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM teamlead_wake_messages`;
+      yield* sql`UPDATE teamlead_wakes SET wake_id = NULL`;
+    }
     if (first === "decision") yield* story.personSays("Check the tests first");
     // With the setting off, the lead's cut turn is not continued and its queue is held.
     yield* story.restart;
