@@ -1,6 +1,7 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   isLeadWake,
+  isReservedTask,
   personFirstPutBack,
   sentByPerson,
   teamleadControlTarget,
@@ -1372,11 +1373,33 @@ export const layer: Layer.Layer<
         unsentSource !== undefined
           ? projection.messages.find((source) => source.id === unsentSource.userMessageId)
           : undefined;
+      // A completion a server before TeamLead wakes sent the lead names TeamLead tasks, which the
+      // wake rule now presents, so a Resume replays only the ordinary tasks it also names.
+      const legacyTasks =
+        target !== undefined && target.workerId === undefined
+          ? unsentSourceMessage?.delegatedCompletion?.taskIds
+          : undefined;
+      const ordinaryTasks = legacyTasks?.filter((taskId) => !isReservedTask(taskId));
       // A wake's decisions are bound when a wake starts, so a Resume of an unsent wake never
       // replays it: the Resume is a prompted turn, and the released wake names what is owed then.
-      const wakeSource = unsentSourceMessage !== undefined && isLeadWake(unsentSourceMessage);
+      const wakeSource =
+        unsentSourceMessage !== undefined &&
+        (isLeadWake(unsentSourceMessage) || ordinaryTasks?.length === 0);
       const resumeSource = wakeSource ? undefined : unsentSource;
-      const unsentResumeMessage = wakeSource ? undefined : unsentSourceMessage;
+      const unsentResumeMessage =
+        wakeSource || unsentSourceMessage === undefined
+          ? undefined
+          : ordinaryTasks === undefined || ordinaryTasks.length === legacyTasks?.length
+            ? unsentSourceMessage
+            : {
+                ...unsentSourceMessage,
+                text: ordinaryTasks
+                  .map(
+                    (taskId) =>
+                      `Delegated task ${taskId} reached a terminal state. Use task_status with taskId ${taskId} to read the result.`,
+                  )
+                  .join("\n\n"),
+              };
       // A lead's wake says what the gate above found owed.
       const { wake } = pinned;
       const startMessage =

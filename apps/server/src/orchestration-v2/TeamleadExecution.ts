@@ -175,6 +175,11 @@ const reservedChildPrefix = IdAllocator.derive.delegatedTaskThread({
   commandId: CommandId.make("teamlead:"),
 });
 export const isReservedChild = (threadId: ThreadId) => threadId.startsWith(reservedChildPrefix);
+const reservedTaskPrefix = IdAllocator.derive.delegatedTaskNode({
+  commandId: CommandId.make("teamlead:"),
+});
+/** A TeamLead worker's or reviewer's delegated task, as a completion message names it. */
+export const isReservedTask = (taskId: string) => taskId.startsWith(reservedTaskPrefix);
 
 export function teamleadControlTarget(thread: OrchestrationV2AppThread) {
   if (isReservedChild(thread.id) && thread.lineage.parentThreadId)

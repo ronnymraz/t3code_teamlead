@@ -5354,6 +5354,52 @@ describe("lead wakes, counted at the lead's provider", () => {
     { stopsBeforeWake: true },
   );
 
+  // t82-1: a completion a server before TeamLead wakes sent that the lead's provider never kept is
+  // not replayed by the composer's Resume: the Resume is a prompted turn, and only a wake presents
+  // what is still owed.
+  for (const cut of ["starting", "running", "dropped"] as const)
+    for (const result of ["accepted", "open"] as const)
+      wakeRow(
+        `resumes a lead whose pre-upgrade completion was cut ${cut} without replaying it: ${result}`,
+        (story) =>
+          Effect.gen(function* () {
+            yield* story.endTurn;
+            const a = yield* story.finish("a");
+            if (cut === "starting") yield* sendLegacyCompletion(story);
+            else if (cut === "running")
+              yield* story.cutAtProvider(
+                sendLegacyCompletion(story).pipe(Effect.andThen(story.quiet)),
+              );
+            else {
+              yield* sendLegacyCompletion(story);
+              yield* story.quiet;
+              yield* story.held.endTurn(story.team.threadId, "dropped");
+              yield* story.quiet;
+            }
+            yield* upgradedFromBeforeWakes(story, cut === "dropped" ? "sent" : "queued");
+            if (result === "accepted") {
+              yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+              yield* story.command({ _tag: "accept", result: a });
+              assert.deepEqual(yield* owedTasks(story), []);
+            }
+            const before = (yield* story.rawSent).length;
+            yield* story.resume;
+            yield* story.endTurn;
+            if (result === "open") yield* story.endTurn;
+            // What each new turn asks, after any context the turn start puts before it.
+            const active = (yield* story.rawSent)
+              .slice(before)
+              .map((text) => text.split("User message:\n").at(-1)!);
+            assert.isFalse(active.some((text) => text.includes("Delegated task")));
+            assert.lengthOf(
+              active.filter((text) => text.includes(story.review(a))),
+              result === "open" ? 1 : 0,
+            );
+            assert.lengthOf(active, result === "open" ? 2 : 1);
+          }),
+        { stopsBeforeWake: true },
+      );
+
   // t61-1: an edit the lead makes on a decision's first delivery is its own.
   wakeRow("applies an edit the lead makes on a decision's first delivery", (story) =>
     Effect.gen(function* () {
