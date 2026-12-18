@@ -630,6 +630,11 @@ describe("Teamlead attention", () => {
       expect(team.needsYou.map(({ kind }) => kind)).toEqual(["stopped"]);
       expect(team.progress?.status).toBe("user");
     }
+    // A pending verdict, the lead's or a person's, leaves the review to a person.
+    const pending = stopped({ review: { result, verdict: "pending", summary: "Check it." } });
+    expect(pending.needsYou.map(({ kind }) => kind)).toEqual(["review"]);
+    expect(pending.progress?.status).toBe("user");
+    expect(pending.progress?.decisions).toEqual([]);
     // A reached limit is the person's alone; changed prerequisites do not add a second item.
     for (const changes of [
       { currentAttempt: failed, failureCount: 2, inputsChanged: true },

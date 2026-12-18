@@ -110,6 +110,16 @@ export function rejected(task: TeamleadTask, attempt: TeamleadAttempt) {
   );
 }
 
+/** A pending verdict on this exact result leaves its approval to a person. */
+function pendingVerdict(task: TeamleadTask, attempt: TeamleadAttempt) {
+  const review = task.review;
+  return (
+    review?.verdict === "pending" &&
+    matchesAttempt(attempt, review.result) &&
+    review.result.resultSha === attempt.resultSha
+  );
+}
+
 export function correctionLimitReached(task: TeamleadTask, cycles: number) {
   const attempt = task.currentAttempt;
   if (!attempt) return false;
@@ -161,7 +171,8 @@ export function teamleadOutcome(
     matchesAttempt(attempt, review.result) &&
     review.result.resultSha === attempt.resultSha
   )
-    return review.verdict === "approved" ? outcome("accept") : undefined;
+    // A pending verdict leaves the review to a person (`pendingVerdict`).
+    return outcome(review.verdict === "approved" ? "accept" : "review");
   if (gate) return undefined;
   // An implementation that left its starting commit unchanged has nothing to review.
   const base = attempt.actualBaseSha ?? attempt.baseSha;
@@ -316,7 +327,7 @@ export function teamleadProgress(
         case "changes-requested":
           return limits ? lead("correct") : { kind: "user" };
         case "review":
-          return lead("review");
+          return pendingVerdict(task, attempt) ? { kind: "user" } : lead("review");
         case undefined:
           break;
         default:
