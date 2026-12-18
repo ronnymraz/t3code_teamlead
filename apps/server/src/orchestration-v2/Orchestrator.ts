@@ -518,6 +518,10 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeTeamleadQueue: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
+  /** Withdraws every lead answer a TeamLead hold keeps from the worker before it was sent. */
+  readonly withdrawTeamleadAnswers: (
+    threadId: ThreadId,
+  ) => Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeTeamleadQueues: Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
@@ -2875,7 +2879,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
-  const teamleadHold = (thread: OrchestrationV2AppThread) => {
+  const teamleadHold = (thread: Parameters<typeof teamleadControlTarget>[0]) => {
     const target = teamleadControlTarget(thread);
     if (!target) return Effect.undefined;
     return projectionStore
@@ -4426,6 +4430,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
         ),
       );
+    }
+  });
+
+  const withdrawTeamleadAnswers = Effect.fn("Orchestrator.withdrawTeamleadAnswers")(function* (
+    threadId: ThreadId,
+  ) {
+    const commandId = CommandId.make(`command:system:withdraw-teamlead-answers:${threadId}`);
+    const thread = yield* projectionStore
+      .getThreadShell(threadId)
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    if (thread === null || !isReservedChild(threadId)) return;
+    const hold = yield* teamleadHold(thread);
+    // Only a hold on this worker keeps the lead's answers from it.
+    if (hold === undefined || !(hold.halted || hold.heldWorker || hold.retired)) return;
+    const live = yield* effectOutbox.listUnsettledLeadAnswers(threadId).pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorDispatchError({
+            commandId,
+            commandType: "runtime-request.delivery.withhold",
+            cause,
+          }),
+      ),
+    );
+    const { runs, messages } = yield* projectionStore
+      .getThreadRecords(threadId, ["runs", "messages"], { messageRoles: ["user"] })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const answers: Array<RuntimeRequestId> = [...live];
+    for (const message of messages) {
+      if (!message.id.startsWith("async-answer:") || message.createdBy !== "agent") continue;
+      const run = runs.find((candidate) => candidate.userMessageId === message.id);
+      const steering = yield* effectOutbox.listUnsettledSteerEffectIds(threadId, message.id).pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestratorDispatchError({
+              commandId,
+              commandType: "runtime-request.delivery.withhold",
+              cause,
+            }),
+        ),
+      );
+      if (run?.status === "queued" || run?.status === "starting" || steering.length > 0)
+        answers.push(RuntimeRequestId.make(message.id.slice("async-answer:".length)));
+    }
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    for (const requestId of new Set(answers)) {
+      yield* dispatchWithReceiptEffect({
+        type: "runtime-request.delivery.withhold",
+        commandId: CommandId.make(`command:teamlead-withdraw:${requestId}:${now}`),
+        threadId,
+        requestId,
+      });
     }
   });
 
@@ -13955,7 +14011,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const { request, node, item } = yield* projectionStore
       .getRuntimeResponseContext(command.threadId, command.requestId)
       .pipe(mapDispatchError(command));
-    if (request?.status !== "resolved" || request.responseCapability.type !== "live") return;
+    if (request?.status !== "resolved" || request.responseCapability.type === "not_resumable")
+      return;
     const control = yield* teamleadHold(thread);
     const answer = (yield* projectionStore
       .getMessagesById(command.threadId, [MessageId.make(`async-answer:${command.requestId}`)])
@@ -13994,6 +14051,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: { ...card, status: "waiting", completedAt: null, updatedAt: now },
       });
+    }
+    // An answer sent as a message that has not started leaves the queue with it.
+    const records = yield* projectionStore
+      .getThreadRecords(command.threadId, ["runs", "nodes", "attempts"])
+      .pipe(mapDispatchError(command));
+    const answerRun = records.runs.find(
+      (run) =>
+        run.userMessageId === `async-answer:${command.requestId}` &&
+        (run.status === "queued" || run.status === "starting"),
+    );
+    if (answerRun !== undefined) {
+      for (const event of queuedRunCancellationEvents(records, answerRun, now))
+        yield* emitEvent(event);
     }
     const reason = control?.halted
       ? "The team was halted before the lead's answer reached this worker"
@@ -20603,6 +20673,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
   return OrchestratorV2.of({
+    withdrawTeamleadAnswers,
     resumeTeamleadQueue,
     resumeTeamleadQueues,
     resumeQueuedRuns,

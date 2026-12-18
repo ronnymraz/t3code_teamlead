@@ -8,6 +8,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  RuntimeRequestId,
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
@@ -448,6 +449,14 @@ export const layer: Layer.Layer<
               : dispatch.withDeliveryLock(
                   input.threadId,
                   Effect.gen(function* () {
+                    // A lead's answer sent as a message that TeamLead withdrew is not sent.
+                    if (message.id.startsWith("async-answer:")) {
+                      const request = yield* projections.getRuntimeRequest(
+                        input.threadId,
+                        RuntimeRequestId.make(message.id.slice("async-answer:".length)),
+                      );
+                      if (request?.status !== "resolved") return;
+                    }
                     const control = yield* projections.getTeamleadControl(
                       target.leadId,
                       target.workerId,

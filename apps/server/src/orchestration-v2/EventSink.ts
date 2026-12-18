@@ -1,3 +1,4 @@
+import { isReservedChild } from "./TeamleadExecution.ts";
 import {
   CommandId,
   type OrchestrationV2Run,
@@ -469,7 +470,13 @@ const layerBase: Layer.Layer<
     const keepRecordedAnswer = Effect.fnUntraced(function* (
       event: OrchestrationV2DomainEvent,
     ): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
+      // A TeamLead withdrawal reopens a worker's question, so its old answer stays withdrawn.
+      const reopened =
+        isReservedChild(event.threadId) &&
+        ((event.type === "runtime-request.updated" && event.payload.status === "pending") ||
+          (event.type === "turn-item.updated" && event.payload.status === "waiting"));
       if (
+        !reopened &&
         event.type === "runtime-request.updated" &&
         event.payload.kind === "user_input" &&
         event.payload.answers === undefined
@@ -486,6 +493,7 @@ const layerBase: Layer.Layer<
         }
       }
       if (
+        !reopened &&
         event.type === "turn-item.updated" &&
         event.payload.type === "user_input_request" &&
         event.payload.questionAnswer === undefined

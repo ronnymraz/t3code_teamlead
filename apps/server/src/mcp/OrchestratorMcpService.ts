@@ -3429,6 +3429,10 @@ const make = Effect.gen(function* () {
             runs[0] === undefined ? Effect.succeed(false) : leadStopped(scope, runs[0]),
           ),
         ),
+      withdrawAnswers: (threadId) =>
+        threadManagement
+          .withdrawTeamleadAnswers(threadId)
+          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
       resumeQueue: (threadId) =>
         threadManagement
           .resumeTeamleadQueue(threadId)

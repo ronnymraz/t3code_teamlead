@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import {
   MessageId,
   ProviderApprovalDecision,
@@ -94,6 +95,8 @@ export const layer: Layer.Layer<
             });
           }
           // Dispatch persists resolution before this effect runs; pending requests are not executable.
+          // A lead's answer that TeamLead withdrew reopened its request; nothing is sent.
+          if (request.status !== "resolved" && input.fromLead === true) return "withheld" as const;
           if (request.status !== "resolved") {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "request-not-ready",
@@ -136,8 +139,14 @@ export const layer: Layer.Layer<
           if (thread === null || target === undefined) return yield* respond;
           return yield* dispatch.withDeliveryLock(
             input.threadId,
-            projections.getTeamleadControl(target.leadId, target.workerId).pipe(
-              Effect.flatMap((control) =>
+            Effect.all([
+              projections.getTeamleadControl(target.leadId, target.workerId),
+              projections.getRuntimeRequest(input.threadId, input.requestId),
+            ]).pipe(
+              Effect.flatMap(([control, current]) =>
+                // Only the answer the request still holds is sent; a withdrawal reopened it.
+                current?.status === "resolved" &&
+                NodeUtil.isDeepStrictEqual(current.answers, input.answers) &&
                 teamleadDelivery({
                   control,
                   thread,

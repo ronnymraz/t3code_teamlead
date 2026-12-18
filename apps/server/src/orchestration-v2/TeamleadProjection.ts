@@ -546,9 +546,8 @@ export function projectAttempt(
     const prior = old?.questions.find((p) => p.requestId === q.requestId);
     if (
       prior &&
-      (!sameQuestion(prior, q) ||
-        q.ownership !== prior.ownership ||
-        (prior.status === "resolved" && q.status !== "resolved"))
+      // A resolved question may reopen: TeamLead withdraws a lead's answer that control held.
+      (!sameQuestion(prior, q) || q.ownership !== prior.ownership)
     ) {
       return invalid("Question ownership or resolution changed outside its transition.");
     }

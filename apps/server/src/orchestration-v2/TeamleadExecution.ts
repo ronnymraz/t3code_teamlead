@@ -75,6 +75,8 @@ export interface Workers {
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   /** Moves every TeamLead queue its control state allows, as a Release would. */
   readonly resumeQueues: Operation<void>;
+  /** Withdraws the lead's answers a hold keeps from this held worker before they were sent. */
+  readonly withdrawAnswers: (threadId: ThreadId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadPlan,
@@ -1114,6 +1116,10 @@ const make = Effect.gen(function* () {
                 ),
           ),
         ];
+        // The lead's answers the hold keeps from its workers are withdrawn before any delivery
+        // resumes, so a short hold still reopens their questions.
+        const withdraw = Effect.forEach(held.slice(1), workers.withdrawAnswers, { discard: true });
+        commit = commit.pipe(Effect.tap(() => withdraw));
         for (const id of held.toReversed()) commit = dispatch.withDeliveryLock(id, commit);
       }
       const changesAssignment =
@@ -1161,6 +1167,19 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {
       discard: true,
     });
+    // A restart between a hold's commit and its withdrawal of the lead's answers finishes it.
+    for (const scope of scopes.values()) {
+      const session = yield* store.getSession(scope).pipe(Effect.orElseSucceed(() => null));
+      for (const task of session?.tasks ?? []) {
+        if (!session?.halted && !userControlled(task)) continue;
+        for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer]) {
+          if (attempt?.child)
+            yield* workers
+              .withdrawAnswers(attempt.child.threadId)
+              .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+        }
+      }
+    }
     // Completes a Resume or Release whose commit a restart cut off from its queue promotion.
     yield* workers.resumeQueues.pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
   });
