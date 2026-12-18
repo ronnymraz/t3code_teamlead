@@ -8,6 +8,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
@@ -61,6 +62,7 @@ import {
   MessageId,
   NodeId,
   type OrchestrationV2ProviderSession,
+  type OrchestrationV2Run,
   OrchestratorMcpDelegateTaskInput,
   ProjectId,
   ProviderDriverKind,
@@ -88,6 +90,10 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
 import { makeProviderSession } from "../../testkit/PersistenceFixtures.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 
@@ -107,6 +113,13 @@ type RestartStep =
   | "message lead"
   /** The worker sends the idle lead an instruction over MCP, which starts at once. */
   | "worker message"
+  /** TeamLead sends the lead a decision as a system notification queued after its active run. */
+  | "wake lead"
+  /** The user resumes the lead's or the worker's held queue, as the client's Resume does. */
+  | "resume queue"
+  | "resume worker queue"
+  /** The effect worker runs every pending effect; provider starts reach the capturing adapter. */
+  | "deliver"
   /** The user queues a follow-up for the worker. */
   | "later"
   /** The user picks the worker's queued follow-up with Send now. */
@@ -155,6 +168,8 @@ interface RestartRow {
   readonly retry?: "admitted" | "refused";
   /** Assign reviewer starts a reviewer for the worker's completed result. */
   readonly review?: true;
+  /** Each turn the provider received, as `thread: label`, through the capturing adapter. */
+  readonly provider?: ReadonlyArray<string>;
 }
 
 // t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
@@ -577,6 +592,78 @@ const restartRows = [
     starts: [1, 0],
     task: "cancelled",
   },
+  // t42 finding 1: TeamLead work waits behind a person's held message, in either order.
+  {
+    name: "held note wake",
+    steps: ["lead turn", "message lead", "crash", "wake lead", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted", "note 2 queued held", "wake 3 queued held"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
+  },
+  {
+    name: "held note wake resume",
+    steps: ["lead turn", "message lead", "crash", "wake lead", "resume queue", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted", "note 2 running", "wake 3 queued"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["lead: note"],
+  },
+  {
+    name: "wake held note resume",
+    steps: ["lead turn", "wake lead", "message lead", "crash", "resume queue", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted", "wake 2 queued", "note 3 running"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["lead: note"],
+  },
+  {
+    name: "follow-up held note resume",
+    steps: ["lead turn", "follow-up", "message lead", "crash", "resume queue", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted", "step two 2 queued", "note 3 running"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["lead: note"],
+  },
+  // The cut worker's completion bookkeeping releases the lead's follow-up, which still waits.
+  {
+    name: "unsent message disabled cut worker",
+    steps: ["turns", "complete lead", "message lead", "follow-up", "crash", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 completed", "note 2 queued held", "step two 3 queued"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
+  },
+  // Released restart work does not jump the user's message that queue.resume releases.
+  {
+    name: "takeover unsent redirect resume",
+    steps: [
+      "lead turn",
+      "take control",
+      "crash",
+      "redirect",
+      "crash",
+      "continue",
+      "release",
+      "resume worker queue",
+      "deliver",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 running"],
+    worker: ["assignment 1 queued", "redirect 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: continue lead", "worker: redirect"],
+  },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
 it.live.each([
@@ -615,6 +702,7 @@ it.live.each([
     };
     const same = { ...reviewer, instanceId: ProviderInstanceId.make("codex-2"), driver };
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
+    const capturedTurns = Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]);
     let branchNumber = 0;
     const layer = Layer.mergeAll(
       OrchestratorMcpService.layer,
@@ -640,13 +728,20 @@ it.live.each([
           },
           adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
             [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
-              ({ instanceId, driver }) => ({
-                instanceId,
-                driver,
-                getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
-                planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-                openSession: () => Effect.die("Provider execution is disabled in this test."),
-              }),
+              ({ instanceId: id, driver }) =>
+                restart?.provider !== undefined && id === instanceId
+                  ? makeCapturingCodexAdapter(capturedTurns, {
+                      response: "ok",
+                      modelSelection: { instanceId, model },
+                      holdTurn: Effect.never,
+                    })
+                  : {
+                      instanceId: id,
+                      driver,
+                      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+                      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+                      openSession: () => Effect.die("Provider execution is disabled in this test."),
+                    },
             ),
           ),
           providerRegistry: ProviderRegistryMock.layer(
@@ -1272,6 +1367,7 @@ it.live.each([
           ["later", "later"],
           ["redirect", "redirect"],
           ["lead-note", "note"],
+          ["wake", "wake"],
         ]);
         const workerScope: McpInvocationScope = {
           ...scope,
@@ -1445,6 +1541,36 @@ it.live.each([
               labels.set(sent.messageId, "apply");
               break;
             }
+            case "wake lead":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("wake-lead"),
+                threadId,
+                messageId: MessageId.make("wake"),
+                text: "Decide on the failed attempt",
+                notification: {
+                  source: { kind: "system" },
+                  outcome: "updated",
+                  summary: "TeamLead needs a decision",
+                  detail: "Decide on the failed attempt",
+                },
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                createdBy: "agent",
+                creationSource: "server",
+              });
+              break;
+            case "resume queue":
+            case "resume worker queue":
+              yield* orchestrator.dispatch({
+                type: "queue.resume",
+                commandId: CommandId.make(step.replaceAll(" ", "-")),
+                threadId: step === "resume queue" ? threadId : childThreadId,
+              });
+              break;
+            case "deliver":
+              yield* (yield* OrchestrationEffectWorkerV2).drain();
+              break;
             case "send now later":
               assert.isTrue(Result.isSuccess(yield* sendNow(childThreadId, "later")));
               break;
@@ -1628,21 +1754,37 @@ it.live.each([
           }
         }
         yield* execution.recover;
+        const label = (
+          runs: ReadonlyArray<OrchestrationV2Run>,
+          run: OrchestrationV2Run,
+        ): string => {
+          const sourceRunId = run.userMessageId.startsWith(continuationMessage)
+            ? run.userMessageId.slice(continuationMessage.length)
+            : undefined;
+          const source = runs.find((candidate) => candidate.id === sourceRunId);
+          if (source !== undefined) return "continue " + label(runs, source);
+          return labels.get(run.userMessageId) ?? run.userMessageId;
+        };
+        if (restart.provider !== undefined) {
+          const received = yield* Effect.forEach(yield* Ref.get(capturedTurns), (turn) =>
+            orchestrator.getThreadProjection(turn.threadId).pipe(
+              Effect.map(({ runs, messages }) => {
+                const sent = messages.find((message) => message.text === turn.text);
+                const run = runs.find((candidate) => candidate.userMessageId === sent?.id);
+                const thread = turn.threadId === threadId ? "lead" : "worker";
+                return `${thread}: ${run === undefined ? turn.text : label(runs, run)}`;
+              }),
+            ),
+          );
+          assert.deepEqual(received, [...restart.provider]);
+        }
         const describe = Effect.fn("Story.describeRuns")(function* (id: ThreadId) {
           const { runs } = yield* orchestrator.getThreadProjection(id);
-          const label = (run: (typeof runs)[number]): string => {
-            const sourceRunId = run.userMessageId.startsWith(continuationMessage)
-              ? run.userMessageId.slice(continuationMessage.length)
-              : undefined;
-            const source = runs.find((candidate) => candidate.id === sourceRunId);
-            if (source !== undefined) return "continue " + label(source);
-            return labels.get(run.userMessageId) ?? run.userMessageId;
-          };
           return runs
             .toSorted((left, right) => left.ordinal - right.ordinal)
             .map(
               (run) =>
-                `${label(run)} ${run.ordinal} ${run.status}` +
+                `${label(runs, run)} ${run.ordinal} ${run.status}` +
                 (run.status === "queued" && run.queueHeld === true ? " held" : ""),
             );
         });
