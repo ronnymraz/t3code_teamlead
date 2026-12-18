@@ -5970,6 +5970,7 @@ it.live.each([
   ["merge", "refuses a main a worktree has checked out"],
   ["merge", "refuses a main a worktree is rebasing"],
   ["merge", "reports a main already at the result"],
+  ["merge", "refuses a main that moved away from the result"],
 ] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -5982,7 +5983,9 @@ it.live.each([
     // The lead's checkout has main checked out. For a merge, main has moved on since the base, or
     // another writer has already moved it to a's result.
     const root = team.workspaceRoot;
-    const current = situation === "reports a main already at the result";
+    const current =
+      situation === "reports a main already at the result" ||
+      situation === "refuses a main that moved away from the result";
     if (current) {
       yield* team.git(root, "switch", "-c", "work");
       yield* team.git(root, "update-ref", "refs/heads/main", a.resultSha);
@@ -6001,6 +6004,9 @@ it.live.each([
       yield* team.write("later.txt", "later\n")(root);
       yield* team.git(root, "branch", "-f", "main", "HEAD");
     }
+    // t81.1: main loses the result after the authorization, before the lead lands it.
+    if (situation === "refuses a main that moved away from the result")
+      yield* team.git(root, "update-ref", "refs/heads/main", team.plan.baseSha);
     const branches = () =>
       team
         .git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
@@ -6015,7 +6021,7 @@ it.live.each([
       assert.isTrue(landed.isError, text);
       // main and every other branch stay where they were.
       assert.equal(yield* branches(), before);
-      if (current) {
+      if (situation === "reports a main already at the result") {
         assert.include(
           text,
           `refs/heads/main is already at ${a.resultSha}, so this result is already landed. TeamLead wrote nothing.`,
@@ -6026,8 +6032,12 @@ it.live.each([
         assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
         return;
       }
-      if (situation === "refuses a main that moved") {
+      if (
+        situation === "refuses a main that moved" ||
+        situation === "refuses a main that moved away from the result"
+      ) {
         assert.include(text, "Destination tip changed");
+        assert.notInclude(text, "already landed");
         assert.isNull((yield* team.task("a")).landingAuthorization);
         return;
       }

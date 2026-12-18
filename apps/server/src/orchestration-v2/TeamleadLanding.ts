@@ -957,11 +957,6 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-    // The destination already holds the result, so there is nothing to write or claim.
-    if (landed === tip)
-      return yield* blocked(
-        `${target.destinationRef} is already at ${landed}, so this result is already landed. TeamLead wrote nothing.`,
-      );
     const land = Effect.gen(function* () {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
       const claim: TeamleadLandingCheck = {
@@ -977,6 +972,12 @@ const make = Effect.gen(function* () {
       const observed = yield* final;
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
       yield* unheld(repository, target.destinationRef);
+      // The final observation read the destination at the authorized tip: if that is the result,
+      // it is already landed, and nothing is written or claimed.
+      if (landed === tip)
+        return yield* blocked(
+          `${target.destinationRef} is already at ${landed}, so this result is already landed. TeamLead wrote nothing.`,
+        );
       yield* claimAt(scope, latest.revision, claim);
       // From here on Git may change, so a failure is never reported as a refusal.
       const unread = blocked(
