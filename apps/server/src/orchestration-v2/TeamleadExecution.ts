@@ -1119,7 +1119,7 @@ const make = Effect.gen(function* () {
   const observe = (threadId: ThreadId) => {
     const scope = owners.get(threadId);
     if (scope) return reconcile(scope, threadId);
-    // The lead's queue, turn or mode changed, or a wake's delivery settled.
+    // The lead's queue, turn or mode changed, it left the archive, or a wake's delivery settled.
     if (waking.has(threadId))
       return keepWakeLive({ environmentId: workers.environmentId, leadThreadId: threadId });
   };

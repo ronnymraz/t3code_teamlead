@@ -34,6 +34,7 @@ export const layer = Layer.effectDiscard(
                 event.type === "run.updated" ||
                 event.type === "thread.metadata-updated" ||
                 event.type === "thread.interaction-mode-updated" ||
+                event.type === "thread.unarchived" ||
                 event.type === "runtime-request.updated" ||
                 event.type === "provider-thread.updated"
               ? event.threadId

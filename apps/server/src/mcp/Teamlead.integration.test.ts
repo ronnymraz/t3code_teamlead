@@ -5404,6 +5404,82 @@ describe("lead wakes, counted at the lead's provider", () => {
       { tasks: ["a", "b"] },
     );
 
+  // t74-2: a lead restored from the archive is judged again, as after any event of its thread. A
+  // failed, cut, stopped or plan-mode lead gets its hold and release back, a free lead is sent the
+  // decision once and one it received stays received. Nothing starts while it is archived.
+  const restored = [
+    { state: "refused", hold: "held" },
+    { state: "cut", hold: "held" },
+    { state: "stopped", hold: "stopped" },
+    { state: "plan mode", hold: "plan" },
+    { state: "free", hold: undefined },
+    { state: "received", hold: undefined },
+  ] as const;
+  // What the panel shows: the hold from the lead's thread and the snapshot's owed tasks.
+  const panelHold = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { session, owed } = yield* (yield* Store.TeamleadProjectionStore).snapshot(
+        story.team.owner,
+      );
+      const projection = yield* orchestrator.getThreadProjection(story.team.threadId);
+      return teamleadLeadHold(
+        teamleadProgress(session!, story.team.plan),
+        { ...projection, interactionMode: projection.thread.interactionMode },
+        owed ?? [],
+      );
+    });
+  // The client's archive and restore commands (`archiveThread`, `unarchiveThread`).
+  const archiveCommand = (
+    story: Effect.Success<ReturnType<typeof wakeStory>>,
+    type: "thread.archive" | "thread.unarchive",
+  ) =>
+    Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
+      orchestrator.dispatch({
+        type,
+        commandId: CommandId.make(`lead-${type}`),
+        threadId: story.team.threadId,
+      }),
+    ).pipe(Effect.andThen(story.quiet));
+  for (const { state, hold } of restored)
+    wakeRow(
+      `restores the hold and release of a lead restored from the archive: ${state}`,
+      (story) =>
+        Effect.gen(function* () {
+          if (state === "refused") story.held.hooks.beforeStart = refuseOnce(story);
+          if (state === "received") yield* story.endTurn;
+          const a = yield* story.finish("a");
+          if (state === "cut") yield* story.restart;
+          else if (state === "stopped") {
+            yield* story.stop;
+            // The provider's turn the Stop interrupted ends too.
+            yield* story.endTurn;
+          } else {
+            if (state === "plan mode") yield* story.setMode("plan");
+            if (state !== "received") yield* story.endTurn;
+          }
+          const sent = yield* story.sent;
+          assert.deepEqual(sent, state === "received" ? [plan, story.review(a)] : [plan]);
+          if (state === "received") yield* story.endTurn;
+          yield* archiveCommand(story, "thread.archive");
+          // A server that starts while the lead is archived starts nothing for it.
+          if (state === "free") yield* story.restart;
+          assert.deepEqual(yield* story.sent, sent);
+          yield* archiveCommand(story, "thread.unarchive");
+          assert.equal(yield* panelHold(story), hold);
+          if (state === "refused" || state === "cut") yield* story.releaseQueue;
+          else if (state === "stopped") {
+            yield* story.personSays("Check the tests first");
+            yield* story.endTurn;
+          } else if (state === "plan mode") yield* story.setMode("default");
+          assert.deepEqual(
+            (yield* story.sent).filter((text) => text === story.review(a)),
+            [story.review(a)],
+          );
+        }),
+      { stopsBeforeWake: state === "free" },
+    );
+
   // t55-5: the turn start of a wake reads earlier messages only after a Stop.
   const readsAtWakeStart: Tracer.AnySpan[] = [];
   const underWakeDecision = (span: Tracer.AnySpan | undefined): boolean =>
