@@ -5326,12 +5326,12 @@ it.live.each(["commit", "tracked edit"] as const)(
 // t60.5: TeamLead lands a local merge or cherry-pick itself, from the authorized tip to the exact
 // result, and changes nothing when the destination or its checkout does not allow it.
 it.live.each([
-  ["cherry-pick", "lands"],
-  ["merge", "lands"],
-  ["cherry-pick", "destination moved"],
-  ["merge", "untracked file in the way"],
-  ["cherry-pick", "tracked change in the checkout"],
-] as const)("lands a local %s itself when it %s", ([operation, situation]) =>
+  ["cherry-pick", "moves main and its checkout"],
+  ["merge", "moves main and its checkout"],
+  ["cherry-pick", "refuses a main that moved"],
+  ["merge", "refuses to overwrite a file"],
+  ["cherry-pick", "refuses uncommitted tracked changes"],
+] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
     const server = yield* McpServer.McpServer;
@@ -5348,10 +5348,10 @@ it.live.each([
     const target = { ...landingTarget(team, a), operation, destinationTipSha: tip } as const;
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-    if (situation === "destination moved") yield* team.write("later.txt", "later\n")(root);
-    if (situation === "untracked file in the way")
+    if (situation === "refuses a main that moved") yield* team.write("later.txt", "later\n")(root);
+    if (situation === "refuses to overwrite a file")
       yield* fs.writeFileString(`${root}/a.txt`, "my own work\n");
-    if (situation === "tracked change in the checkout")
+    if (situation === "refuses uncommitted tracked changes")
       yield* fs.writeFileString(`${root}/shared.txt`, "my own work\n");
     const before = yield* team.head(root);
     const landed = yield* server
@@ -5372,23 +5372,23 @@ it.live.each([
         }),
         Effect.provideService(McpSchema.McpServerClient, stackedClient),
       );
-    if (situation !== "lands") {
+    if (situation !== "moves main and its checkout") {
       assert.isTrue(landed.isError, JSON.stringify(landed));
       assert.include(
         JSON.stringify(landed),
-        situation === "destination moved"
+        situation === "refuses a main that moved"
           ? "Destination tip changed"
-          : situation === "untracked file in the way"
+          : situation === "refuses to overwrite a file"
             ? "would overwrite"
             : "uncommitted changes to tracked files",
       );
       // Nothing changed: main, the checkout's files and the user's work stay as they were.
       assert.equal(yield* team.head(root), before);
-      if (situation === "destination moved") {
+      if (situation === "refuses a main that moved") {
         assert.isNull((yield* team.task("a")).landingAuthorization);
         return;
       }
-      const mine = situation === "untracked file in the way" ? "a.txt" : "shared.txt";
+      const mine = situation === "refuses to overwrite a file" ? "a.txt" : "shared.txt";
       assert.equal(yield* team.read(root, mine), "my own work\n");
       assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
       return;
