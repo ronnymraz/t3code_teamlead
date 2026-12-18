@@ -15,6 +15,7 @@ import {
 import * as Ref from "effect/Ref";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Quiescence from "@t3tools/shared/Quiescence";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as QuietServer from "../../testkit/QuietServer.ts";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
@@ -131,27 +132,29 @@ const TurnThread = Context.Reference<ThreadId | undefined>("test/TeamleadTurnThr
 // Providers in the wake rows: each turn runs until the test ends it through its provider, and a
 // test can act just before a lead session opens or a lead turn starts.
 const heldProvider = () => {
-  const running = new Map<ThreadId, Deferred.Deferred<void>[]>();
+  const running = new Map<ThreadId, Deferred.Deferred<void | "dropped">[]>();
   const hooks = {
     beforeOpen: Effect.void as Effect.Effect<void>,
     beforeStart: Effect.void as Effect.Effect<void, ProviderAdapter.ProviderAdapterError>,
+    /** An event the provider emitted that the server never reads, as when it stops first. */
+    lose: (_event: ProviderAdapter.ProviderAdapterEvent) => false,
   };
   return {
     hooks,
     holdTurn: Effect.gen(function* () {
       const threadId = yield* TurnThread;
       if (threadId === undefined) return yield* Effect.die("A held turn has no thread.");
-      const end = yield* Deferred.make<void>();
+      const end = yield* Deferred.make<void | "dropped">();
       running.set(threadId, [...(running.get(threadId) ?? []), end]);
-      yield* Deferred.await(end);
+      return yield* Deferred.await(end);
     }),
-    /** Ends the thread's oldest running turn, as its provider would. */
-    endTurn: (threadId: ThreadId) =>
+    /** Ends the thread's oldest running turn, as its provider would, or as one that dropped it. */
+    endTurn: (threadId: ThreadId, outcome?: "dropped") =>
       Effect.suspend(() => {
         const [end, ...rest] = running.get(threadId) ?? [];
         if (end === undefined) return Effect.die(`No turn is running on ${threadId}.`);
         running.set(threadId, rest);
-        return Deferred.succeed(end, undefined).pipe(Effect.asVoid);
+        return Deferred.succeed(end, outcome).pipe(Effect.asVoid);
       }),
     /** The server stopped, and its provider processes with it. */
     stop: Effect.sync(() => running.clear()),
@@ -214,6 +217,9 @@ const teamleadLayer = (
                       }).openSession(input);
                       return {
                         ...session,
+                        events: session.events.pipe(
+                          Stream.filter((event) => !held.hooks.lose(event)),
+                        ),
                         startTurn: (turn: ProviderAdapter.ProviderAdapterTurnInput) =>
                           (lead && turn.threadId === input.threadId
                             ? held.hooks.beforeStart
@@ -3818,14 +3824,21 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   yield* team.start(server.execution);
   yield* quiet;
   const lead = orchestrator.getThreadProjection(team.threadId);
-  // What the lead's provider was sent, in order: a person's text, or the decisions of a wake.
+  // What the lead's provider was sent, in order: a person's text, or the decisions of a wake,
+  // without any context the turn start put before them.
   const sent = Ref.get(setup.leadTurns).pipe(
     Effect.map((turns) =>
-      turns.flatMap(({ threadId, text }) =>
-        threadId !== team.threadId
-          ? []
-          : [text.startsWith(wakeHeader) ? text.split("\n").slice(1).join("\n") : text],
-      ),
+      turns.flatMap(({ threadId, text }) => {
+        if (threadId !== team.threadId) return [];
+        const wake = text.indexOf(wakeHeader);
+        return [wake < 0 ? text : text.slice(wake).split("\n").slice(1).join("\n")];
+      }),
+    ),
+  );
+  // Exactly what the lead's provider was sent, wake headers included.
+  const rawSent = Ref.get(setup.leadTurns).pipe(
+    Effect.map((turns) =>
+      turns.flatMap(({ threadId, text }) => (threadId === team.threadId ? [text] : [])),
     ),
   );
   const wakeRuns = lead.pipe(
@@ -3863,13 +3876,36 @@ const wakeStory = Effect.fn("Story.wake")(function* (
       creationSource: "web",
       dispatchMode: { type: "queue_after_active" },
     });
-  const releaseQueue = Effect.suspend(() =>
-    dispatch({
+  const releaseQueueNow = Effect.suspend(() =>
+    orchestrator.dispatch({
       type: "queue.resume",
       commandId: CommandId.make(`resume-queue-${++step}`),
       threadId: team.threadId,
     }),
-  );
+  ).pipe(Effect.orDie, Effect.asVoid);
+  const releaseQueue = releaseQueueNow.pipe(Effect.andThen(quiet));
+  // The composer's Resume of a cut lead: a turn that continues the cut run, then queue Resume
+  // when the queue holds a run (useComposerResume, resumeThread).
+  const resume = Effect.gen(function* () {
+    const projection = yield* lead;
+    const cut = latestExecutedRun(projection.runs);
+    if (cut === null) return yield* Effect.die("The lead has no run to resume.");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`composer-resume-${++step}`),
+      threadId: team.threadId,
+      messageId: MessageId.make(`composer-resume-${step}`),
+      manualContinuationOfRunId: cut.id,
+      text: "",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    if (projection.runs.some((run) => run.status === "queued" && run.queueHeld === true))
+      yield* releaseQueueNow;
+    yield* quiet;
+  });
   const setModeNow = (interactionMode: "plan" | "default") =>
     Effect.suspend(() =>
       orchestrator.dispatch({
@@ -3921,7 +3957,10 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   return {
     team,
     sent,
+    rawSent,
     wakeRuns,
+    releaseQueueNow,
+    resume,
     quiet,
     restart,
     endTurn,
@@ -3943,6 +3982,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
 });
 
 const plan = "Plan stacked work";
+const isTeamleadError = Schema.is(TeamleadError);
 type WakeServices = Layer.Success<ReturnType<typeof teamleadLayer>["layer"]>;
 const wakeRow = <E>(
   name: string,
@@ -4285,6 +4325,243 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.endTurn;
       yield* story.restart;
       assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+    }),
+  );
+
+  // t52-1: the composer's Resume of a lead whose wake a restart cut.
+  const placeholder = "TeamLead needs your decision. Check teamlead_status, then act.";
+  const cutWake = Effect.fn("Story.cutWake")(function* (
+    story: Effect.Success<ReturnType<typeof wakeStory>>,
+    at: "provider" | "running write",
+  ) {
+    if (at === "provider") {
+      yield* story.endTurn;
+      const reached = yield* Deferred.make<void>();
+      story.held.hooks.beforeStart = Deferred.succeed(reached, undefined).pipe(
+        Effect.andThen(Effect.never),
+      );
+      const finishing = yield* Effect.forkChild(story.finish("a"));
+      yield* Deferred.await(reached);
+      yield* Fiber.interrupt(finishing);
+      story.held.hooks.beforeStart = Effect.void;
+    } else {
+      // The released wake is starting, its turn start not yet run, when the server stops.
+      yield* story.finish("a");
+      yield* story.restart;
+      yield* story.releaseQueueNow;
+    }
+    yield* story.restart;
+    const { attemptId, planVersion, resultSha } = (yield* story.team.task("a")).currentAttempt!;
+    return { taskId: TeamleadTaskId.make("a"), attemptId, planVersion, resultSha: resultSha! };
+  });
+  for (const at of ["provider", "running write"] as const)
+    wakeRow(
+      `resumes a lead whose wake a restart cut before the ${at} without replaying it`,
+      (story) =>
+        Effect.gen(function* () {
+          const a = yield* cutWake(story, at);
+          assert.deepEqual(yield* story.sent, [plan]);
+          yield* story.resume;
+          yield* story.endTurn;
+          const raw = yield* story.rawSent;
+          assert.isFalse(raw.some((text) => text.includes(placeholder)));
+          assert.lengthOf(
+            raw.filter((text) => text.includes(story.review(a))),
+            1,
+          );
+          assert.isTrue(raw.at(-1)!.startsWith(wakeHeader));
+        }),
+    );
+
+  wakeRow("resumes a lead whose cut wake's decision was taken without sending it", (story) =>
+    Effect.gen(function* () {
+      const a = yield* cutWake(story, "provider");
+      yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+      yield* story.resume;
+      yield* story.endTurn;
+      yield* story.restart;
+      const raw = yield* story.rawSent;
+      assert.isFalse(raw.some((text) => text.includes(story.review(a))));
+      assert.isFalse(raw.some((text) => text.includes(placeholder)));
+    }),
+  );
+
+  // t52-2: a refusal without a restart.
+  const refuseOnce = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+    Effect.suspend(() => {
+      story.held.hooks.beforeStart = Effect.void;
+      return Effect.fail(
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver,
+          threadId: story.team.threadId,
+          providerThreadId: ProviderThreadId.make("refused"),
+          runId: RunId.make("refused"),
+          refusedBeforePrompt: true,
+        }),
+      );
+    });
+  for (const release of ["a person's message", "queue Resume"] as const)
+    wakeRow(`sends a wake the lead's provider refused once after ${release}`, (story) =>
+      Effect.gen(function* () {
+        yield* story.endTurn;
+        story.held.hooks.beforeStart = refuseOnce(story);
+        const a = yield* story.finish("a");
+        // No retry loop: the next wake waits for a release.
+        assert.deepEqual(yield* story.sent, [plan]);
+        assert.deepEqual(
+          (yield* story.wakeRuns).map((run) => [run.status, run.queueHeld === true]),
+          [
+            ["failed", false],
+            ["queued", true],
+          ],
+        );
+        if (release === "queue Resume") {
+          yield* story.releaseQueue;
+        } else {
+          yield* story.personSays("Check the tests first");
+          yield* story.endTurn;
+        }
+        assert.deepEqual(
+          (yield* story.sent).filter((text) => text === story.review(a)),
+          [story.review(a)],
+        );
+      }),
+    );
+
+  // t52-4: a queue Resume while a person holds the task survives until the task is released.
+  const releasedDuringTakeover = [
+    "taken before Resume",
+    "taken after Resume before its start",
+    "taken while the wake's session opens",
+    "taken after Resume in plan mode",
+  ] as const;
+  for (const variant of releasedDuringTakeover)
+    wakeRow(`sends a wake released while a person held its task: ${variant}`, (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        yield* story.restart;
+        const take = { _tag: "takeControl", attempt: story.attempt(a) } as const;
+        if (variant === "taken before Resume") {
+          yield* story.command(take);
+          yield* story.releaseQueue;
+        } else if (variant === "taken after Resume before its start") {
+          yield* story.releaseQueueNow;
+          yield* story.commandNow(take);
+          yield* story.quiet;
+        } else if (variant === "taken while the wake's session opens") {
+          story.held.hooks.beforeOpen = Effect.suspend(() => {
+            story.held.hooks.beforeOpen = Effect.void;
+            return story.commandNow(take);
+          });
+          yield* story.releaseQueue;
+        } else {
+          yield* story.setMode("plan");
+          yield* story.releaseQueue;
+          yield* story.command(take);
+          yield* story.setMode("default");
+        }
+        assert.deepEqual(yield* story.sent, [plan]);
+        yield* story.command({ _tag: "releaseControl", attempt: story.attempt(a) });
+        assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      }),
+    );
+
+  wakeRow(
+    "sends the open half of a batch released while a person held the other task",
+    (story) =>
+      Effect.gen(function* () {
+        const a = yield* story.finish("a");
+        const b = yield* story.finish("b");
+        yield* story.restart;
+        yield* story.command({ _tag: "takeControl", attempt: story.attempt(a) });
+        yield* story.releaseQueue;
+        assert.deepEqual(yield* story.sent, [plan, story.review(b)]);
+        yield* story.command({ _tag: "releaseControl", attempt: story.attempt(a) });
+        yield* story.endTurn;
+        assert.deepEqual(yield* story.sent, [plan, story.review(b), story.review(a)]);
+      }),
+    { tasks: ["a", "b"] },
+  );
+
+  wakeRow("retires a released wake whose decision a person took while holding the task", (story) =>
+    Effect.gen(function* () {
+      const a = yield* story.finish("a");
+      yield* story.restart;
+      yield* story.command({ _tag: "takeControl", attempt: story.attempt(a) });
+      yield* story.releaseQueue;
+      yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+      yield* story.command({ _tag: "releaseControl", attempt: story.attempt(a) });
+      assert.deepEqual(yield* story.sent, [plan]);
+      assert.deepEqual(
+        (yield* story.wakeRuns).map((run) => run.status),
+        ["cancelled"],
+      );
+    }),
+  );
+
+  // t52-5: the contract counts a dropped prompt as undelivered.
+  wakeRow("sends a decision again after the lead's provider dropped its wake", (story) =>
+    Effect.gen(function* () {
+      yield* story.endTurn;
+      const a = yield* story.finish("a");
+      assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      yield* story.held.endTurn(story.team.threadId, "dropped");
+      yield* story.quiet;
+      yield* story.restart;
+      yield* story.restart;
+      // The next wake waits for a release, so a provider that keeps dropping it cannot loop.
+      assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      yield* story.personSays("Check the tests first");
+      yield* story.endTurn;
+      assert.deepEqual(
+        (yield* story.sent).filter((text) => text === story.review(a)),
+        [story.review(a), story.review(a)],
+      );
+    }),
+  );
+
+  // t52-6: a restart between the provider taking a wake and the server recording its turn.
+  wakeRow("resends a wake at most once when a restart cut it after its provider took it", (story) =>
+    Effect.gen(function* () {
+      yield* story.endTurn;
+      story.held.hooks.lose = (event) =>
+        event.type === "provider_turn.updated" && event.providerTurn.status === "running";
+      const a = yield* story.finish("a");
+      story.held.hooks.lose = () => false;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      yield* story.restart;
+      // The server cannot tell this from a wake the provider never took: one resend per cut.
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+      yield* story.endTurn;
+      yield* story.restart;
+      yield* story.restart;
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+      // The lead acts on both copies: the second request changes nothing and wakes no one.
+      const lead = { kind: "agent", id: story.team.threadId } as const;
+      const requestChanges = {
+        _tag: "review",
+        review: { result: a, verdict: "changes-requested" },
+      } as const;
+      yield* story.command(requestChanges, lead);
+      const once = yield* story.team.task("a");
+      yield* story.command(requestChanges, lead);
+      const twice = yield* story.team.task("a");
+      assert.equal(twice.rejectionCount, 1);
+      assert.deepEqual(twice.review, once.review);
+      // A person's second acceptance of the same commit is refused.
+      yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+      yield* story.command({ _tag: "accept", result: a });
+      const second = yield* Effect.flip(
+        story.team.command(story.server().execution, { _tag: "accept", result: a }, story.human),
+      );
+      assert.isTrue(isTeamleadError(second) && second.code === "invalid-transition");
+      yield* story.restart;
+      assert.lengthOf(
+        (yield* story.sent).filter((text) => text === story.review(a)),
+        2,
+      );
     }),
   );
 });
