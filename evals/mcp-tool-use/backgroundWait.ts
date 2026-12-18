@@ -121,6 +121,7 @@ export const makeBackgroundWait = Effect.fn("evaluateMcpToolUse.makeBackgroundWa
             verifyResult: () => Effect.die("Unexpected result verification"),
             resumeQueue: () => Effect.die("Unexpected worker queue resume"),
             wake: () => Effect.die("Unexpected lead wake"),
+            moveQueue: () => Effect.die("Unexpected lead queue move"),
           },
         }),
       ),
