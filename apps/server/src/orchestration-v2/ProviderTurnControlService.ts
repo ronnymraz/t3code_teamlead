@@ -24,7 +24,8 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { fenceOf, handOff } from "./TeamleadDeliveryFence.ts";
+import { handoffRefusal, ProviderHandoff } from "./ProviderHandoff.ts";
+import { deliveryGate, fenceOf, fenceRefusal } from "./TeamleadDeliveryFence.ts";
 import { sentByPerson, teamleadControlTarget, teamleadDelivery } from "./TeamleadExecution.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
@@ -474,6 +475,21 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              // A TeamLead fence refused it before the adapter call: the steer goes back to the queue.
+              Effect.catchIf(
+                (cause) => handoffRefusal(cause) !== undefined,
+                (cause) =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      steerDeclined: true,
+                      cause:
+                        fenceRefusal(handoffRefusal(cause))?.message ?? "The steer was not sent.",
+                    }),
+                  ),
+              ),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(
@@ -526,6 +542,7 @@ export const layer: Layer.Layer<
                   fenceThreads,
                   yield* projections.getDeliveryEpochs(fenceThreads),
                   sentByPerson(message),
+                  target.leadId,
                 );
                 const control = yield* projections.getTeamleadControl(
                   target.leadId,
@@ -544,19 +561,19 @@ export const layer: Layer.Layer<
                   });
                 if (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
                   return yield* declined("Stop reached this run before the steer was sent.");
-                yield* handOff({
-                  dispatch,
-                  read: projections.getDeliveryEpochs,
-                  fence,
-                  submit,
-                });
+                // The session manager checks the fence right before the adapter call.
+                yield* submit.pipe(
+                  Effect.provideService(
+                    ProviderHandoff,
+                    deliveryGate({ dispatch, read: projections.getDeliveryEpochs, fence }),
+                  ),
+                );
               }),
             )
             .pipe(
               Effect.catchTags({
                 TeamleadDeliveryStopped: () =>
                   Effect.fail(declined("Stop ended this steer before the provider confirmed it.")),
-                TeamleadDeliveryFenced: (fenced) => Effect.fail(declined(fenced.message)),
               }),
             );
           // The provider confirmed it, so rebuilt history may show it.

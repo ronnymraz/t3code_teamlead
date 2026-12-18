@@ -14,6 +14,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  ProviderTurnId,
+  RuntimeRequestId,
   ThreadId,
   ServerSettingsError,
   type ThreadToolOverrides,
@@ -69,6 +71,12 @@ import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import {
+  handoffRefusal,
+  ProviderHandoff,
+  type ProviderHandoffGate,
+  ProviderHandoffRefused,
+} from "./ProviderHandoff.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -451,6 +459,8 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly runtimeIdleTimeoutMs?: number;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly steerTurn?: Effect.Effect<void>;
+    readonly respondToRuntimeRequest?: Effect.Effect<void>;
     readonly prepareCompaction?: ProviderAdapter.ProviderAdapterSessionRuntime["prepareCompaction"];
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
@@ -613,7 +623,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
                 applyPreparedCompaction: () => Effect.succeed(null),
                 discardPreparedCompaction: () => Effect.void,
               }),
-          steerTurn: () => Effect.void,
+          steerTurn: () => options.steerTurn ?? Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
               ...current,
@@ -649,7 +659,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             ),
           isThreadArchived: (providerThread) =>
             archivedNativeThreadIds.has(providerThread.nativeThreadRef?.nativeId),
-          respondToRuntimeRequest: () => Effect.void,
+          respondToRuntimeRequest: () => options.respondToRuntimeRequest ?? Effect.void,
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
           rollbackThread: () => unimplemented("rollbackThread unused in test"),
           // Like Codex, forking an archived source unarchives it.
@@ -699,6 +709,8 @@ function layerTest(input: {
   readonly runtimeIdleTimeoutMs?: number;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly steerTurn?: Effect.Effect<void>;
+  readonly respondToRuntimeRequest?: Effect.Effect<void>;
   readonly prepareCompaction?: ProviderAdapter.ProviderAdapterSessionRuntime["prepareCompaction"];
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
@@ -769,6 +781,10 @@ function layerTest(input: {
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.steerTurn === undefined ? {} : { steerTurn: input.steerTurn }),
+      ...(input.respondToRuntimeRequest === undefined
+        ? {}
+        : { respondToRuntimeRequest: input.respondToRuntimeRequest }),
       ...(input.prepareCompaction === undefined
         ? {}
         : { prepareCompaction: input.prepareCompaction }),
@@ -1602,6 +1618,149 @@ it.effect(
         assert.equal((yield* startOnReleasedRuntime)._tag, "ProviderAdapterTurnStartError");
         assert.isTrue(yield* release(sibling));
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60 * 60_000 })));
+    }),
+);
+
+// A caller's handoff gate (TeamLead's delivery fence) is the last step before each adapter call:
+// the session's own preparation, such as the per-turn feedback setting, comes first.
+it.effect(
+  "ProviderSessionManagerV2 runs the handoff gate right before each delivery's adapter call",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const log = yield* Ref.make<ReadonlyArray<string>>([]);
+      const record = (entry: string) => Ref.update(log, (entries) => [...entries, entry]);
+      const recordingSettings = Layer.effect(
+        ServerSettings.ServerSettingsService,
+        Effect.map(ServerSettings.ServerSettingsService, (settings) => ({
+          ...settings,
+          getSettings: record("settings").pipe(Effect.andThen(settings.getSettings)),
+        })),
+      ).pipe(Layer.provide(ServerSettings.layerTest()));
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-handoff-gate");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-handoff-gate",
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const message = {
+          createdBy: "agent" as const,
+          creationSource: "mcp" as const,
+          messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+          text: "turn",
+          attachments: [],
+        };
+        const start = runtime.startTurn({
+          appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          message,
+          modelSelection,
+          runtimePolicy,
+        });
+        const steer = runtime.steerTurn({
+          threadId,
+          runId,
+          providerThread,
+          providerTurnId: ProviderTurnId.make("provider-turn-handoff-gate"),
+          message,
+        });
+        const respond = runtime.respondToRuntimeRequest({
+          requestId: RuntimeRequestId.make("request-handoff-gate"),
+          answers: { choice: "yes" },
+        });
+        const gate =
+          (refuse: boolean): ProviderHandoffGate =>
+          (call) =>
+            refuse
+              ? record("gate").pipe(
+                  Effect.andThen(Effect.fail(new ProviderHandoffRefused({ cause: "held" }))),
+                )
+              : record("gate").pipe(Effect.andThen(call));
+        const run = Effect.fn("ProviderSessionManagerTest.deliver")(function* <A>(
+          call: Effect.Effect<A, ProviderAdapter.ProviderAdapterError>,
+          refuse?: boolean,
+        ) {
+          yield* Ref.set(log, []);
+          const exit = yield* Effect.exit(
+            refuse === undefined
+              ? call
+              : call.pipe(Effect.provideService(ProviderHandoff, gate(refuse))),
+          );
+          return { exit, entries: yield* Ref.get(log) };
+        });
+
+        // Without a gate nothing changes; with one it sits between the preparation and the call.
+        assert.deepEqual((yield* run(start)).entries.slice(-2), ["settings", "adapter start"]);
+        assert.deepEqual((yield* run(start, false)).entries.slice(-3), [
+          "settings",
+          "gate",
+          "adapter start",
+        ]);
+        assert.deepEqual((yield* run(steer, false)).entries, ["gate", "adapter steer"]);
+        assert.deepEqual((yield* run(respond, false)).entries, ["gate", "adapter respond"]);
+
+        // A refusal makes no adapter call, and its error says nothing reached the provider.
+        for (const [call, tag] of [
+          [start, "ProviderAdapterTurnStartError"],
+          [steer, "ProviderAdapterSteerRunError"],
+          [respond, "ProviderAdapterRuntimeRequestResponseError"],
+        ] as const) {
+          const { exit, entries } = yield* run(call, true);
+          assert.isFalse(entries.some((entry) => entry.startsWith("adapter")));
+          assert.isTrue(Exit.isFailure(exit));
+          const error = Exit.isFailure(exit)
+            ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+            : undefined;
+          assert.equal(error?._tag, tag);
+          assert.isDefined(handoffRefusal(error));
+        }
+        const refusedStart = yield* run(start, true);
+        const startError = Exit.isFailure(refusedStart.exit)
+          ? Option.getOrUndefined(Cause.findErrorOption(refusedStart.exit.cause))
+          : undefined;
+        assert.isTrue(
+          startError?._tag === "ProviderAdapterTurnStartError" &&
+            startError.refusedBeforePrompt === true,
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60 * 60_000,
+            serverSettingsLayer: recordingSettings,
+            startTurn: record("adapter start"),
+            steerTurn: record("adapter steer"),
+            respondToRuntimeRequest: record("adapter respond"),
+          }),
+        ),
+      );
     }),
 );
 

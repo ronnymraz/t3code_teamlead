@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
 import * as TeamleadDeliveryFence from "./TeamleadDeliveryFence.ts";
+import * as TeamleadLeadAnswers from "./TeamleadLeadAnswers.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -1138,8 +1139,9 @@ export interface ProjectionStoreV2Shape {
     ProjectionStoreV2Error
   >;
   /**
-   * A worker's control also holds its agent work while a Stop reached its lead's latest run, as
-   * the lead's Stop reaches the team: until a person's message starts the lead again.
+   * The lead's and each worker's control also hold agent work while a Stop of the lead waits to be
+   * lifted, as the lead's Stop reaches the team: until a person's message starts the lead again
+   * or a person resumes the team.
    */
   readonly getTeamleadControl: (
     leadId: ThreadId,
@@ -1159,6 +1161,39 @@ export interface ProjectionStoreV2Shape {
   readonly getAcceptedInputs: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlySet<string>, ProjectionStoreV2Error>;
+  /** Staged lead answers of a worker (one question when `requestId` is set) or of a lead. */
+  readonly getLeadAnswers: (
+    where:
+      | { readonly threadId: ThreadId; readonly requestId?: RuntimeRequestId }
+      | { readonly leadId: ThreadId },
+  ) => Effect.Effect<ReadonlyArray<TeamleadLeadAnswers.LeadAnswer>, ProjectionStoreV2Error>;
+  /**
+   * The lead may still answer the question: it is pending, lead-answerable and its worker's
+   * attempt is current and live. Holds are the delivery fence's to judge.
+   */
+  readonly leadMayAnswer: (input: {
+    readonly threadId: ThreadId;
+    readonly requestId: RuntimeRequestId;
+    readonly leadId: ThreadId;
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** Marks a staged lead answer as held; false when it is gone. */
+  readonly holdLeadAnswer: (
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** Removes a staged lead answer and returns it, so only one caller tells the lead. */
+  readonly dropLeadAnswer: (
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+  ) => Effect.Effect<TeamleadLeadAnswers.LeadAnswer | undefined, ProjectionStoreV2Error>;
+  /**
+   * For the write that records an accepted lead answer, inside its transaction: true while the
+   * question is pending. It takes the staged answer either way, since the provider accepted it.
+   */
+  readonly acceptLeadAnswer: (
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+  ) => Effect.Effect<boolean>;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -8845,7 +8880,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
         WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL`.pipe(
         Effect.flatMap((rows) =>
-          (workerId === undefined ? Effect.succeed(false) : leadStoppedNow(leadId)).pipe(
+          TeamleadDeliveryFence.readEpochs(sql, [leadId]).pipe(
+            Effect.map(([lead]) => TeamleadDeliveryFence.stopped(lead)),
             Effect.map((leadStopped) =>
               teamleadControl(
                 rows.some((row) => row.halted === 1),
@@ -8876,21 +8912,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(leadId)),
       );
 
-    // Stop reached the lead's latest executed run (latestExecutedRun) and no later run started.
-    const leadStoppedNow = (leadId: ThreadId) =>
-      sql<{ readonly stopped: number }>`
-        SELECT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items
-            INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
-          WHERE thread_id = ${leadId} AND type = 'run_interrupt_request' AND status <> 'cancelled'
-            AND run_id = (
-              SELECT run_id FROM orchestration_v2_projection_runs
-              WHERE thread_id = ${leadId} AND status <> 'queued'
-                AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
-              ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC
-              LIMIT 1)
-        ) AS stopped`.pipe(Effect.map((rows) => rows[0]?.stopped === 1));
-
     const getDeliveryEpochs: ProjectionStoreV2Shape["getDeliveryEpochs"] = (threadIds) =>
       TeamleadDeliveryFence.readEpochs(sql, threadIds).pipe(
         Effect.mapError(controlReadError(threadIds[0] ?? ThreadId.make("unknown"))),
@@ -8903,6 +8924,43 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.asVoid,
         Effect.mapError(controlReadError(input.threadId)),
       );
+
+    const getLeadAnswers: ProjectionStoreV2Shape["getLeadAnswers"] = (where) =>
+      TeamleadLeadAnswers.readLeadAnswers(sql, where).pipe(
+        Effect.mapError(controlReadError("leadId" in where ? where.leadId : where.threadId)),
+      );
+
+    const leadMayAnswer: ProjectionStoreV2Shape["leadMayAnswer"] = (input) =>
+      sql`
+        SELECT 1 FROM teamlead_attempts a
+        JOIN orchestration_v2_projection_runtime_requests r ON r.thread_id=a.child_thread_id
+        JOIN orchestration_v2_projection_nodes n ON n.node_id=r.node_id AND n.thread_id=r.thread_id
+        JOIN orchestration_v2_projection_runs run ON run.thread_id=n.thread_id AND run.run_id=n.run_id
+        JOIN json_each(a.attempt_json,'$.questions') q
+        WHERE a.lead_id=${input.leadId} AND a.child_thread_id=${input.threadId} AND a.is_current=1
+          AND run.status NOT IN ('failed','cancelled','interrupted','rolled_back')
+          AND json_extract(a.attempt_json,'$.status') NOT IN ('failed','cancelled','interrupted')
+          AND a.cancel_requested=0 AND a.active=1
+          AND r.runtime_request_id=${input.requestId} AND r.kind='user_input' AND r.status='pending'
+          AND json_extract(q.value,'$.requestId')=r.runtime_request_id
+          AND json_extract(q.value,'$.runId')=n.run_id AND json_extract(q.value,'$.status')='pending'
+          AND json_extract(q.value,'$.ownership')='lead-answerable' LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(controlReadError(input.threadId)),
+      );
+
+    const holdLeadAnswer: ProjectionStoreV2Shape["holdLeadAnswer"] = (threadId, requestId) =>
+      TeamleadLeadAnswers.holdLeadAnswer(sql, threadId, requestId).pipe(
+        Effect.mapError(controlReadError(threadId)),
+      );
+
+    const dropLeadAnswer: ProjectionStoreV2Shape["dropLeadAnswer"] = (threadId, requestId) =>
+      TeamleadLeadAnswers.dropLeadAnswer(sql, threadId, requestId).pipe(
+        Effect.mapError(controlReadError(threadId)),
+      );
+
+    const acceptLeadAnswer: ProjectionStoreV2Shape["acceptLeadAnswer"] = (threadId, requestId) =>
+      TeamleadLeadAnswers.acceptLeadAnswer(sql, threadId, requestId).pipe(Effect.orDie);
 
     const getAcceptedInputs: ProjectionStoreV2Shape["getAcceptedInputs"] = (threadId) =>
       sql<{ readonly message_id: string; readonly run_id: string }>`
@@ -13379,6 +13437,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getDeliveryEpochs: readOnReader(getDeliveryEpochs),
       recordAcceptedInput,
       getAcceptedInputs: readOnReader(getAcceptedInputs),
+      getLeadAnswers: readOnReader(getLeadAnswers),
+      leadMayAnswer: readOnReader(leadMayAnswer),
+      holdLeadAnswer,
+      dropLeadAnswer,
+      acceptLeadAnswer,
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeRequests: readOnReader(getPendingNativeRequests),

@@ -1,6 +1,5 @@
 import {
   CommandId,
-  type MessageId,
   type OrchestrationV2Run,
   type TeamleadScope,
   OrchestrationV2DomainEvent,
@@ -46,7 +45,8 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
-import { raiseEpochs } from "./TeamleadDeliveryFence.ts";
+import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
+import { type LeadAnswer, stageLeadAnswer } from "./TeamleadLeadAnswers.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -165,16 +165,8 @@ export interface EventSinkV2Shape {
       readonly requestId: OrchestrationV2TurnItem["id"];
       readonly resultId: OrchestrationV2TurnItem["id"];
     };
-    /**
-     * Records a lead's answer by message: refuse unless its question is still the lead's to answer
-     * and the answer message is still the lead's, in this run, as the turn start read it.
-     */
-    readonly leadAnswer?: {
-      readonly leadThreadId: ThreadId;
-      readonly requestId: RuntimeRequestId;
-      readonly messageId: MessageId;
-      readonly messageUpdatedAt: DateTime.Utc;
-    };
+    /** A person's turn starting on this lead lifts the lead's Stops in the same commit. */
+    readonly liftsStop?: ThreadId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
     readonly cancelUnsettledEffects?: EffectCancellation;
@@ -243,6 +235,10 @@ export interface EventSinkV2Shape {
     };
     /** TeamLead threads a Stop reaches: their stop counters rise in this commit. */
     readonly deliveryStops?: ReadonlyArray<ThreadId>;
+    /** A lead's answer admitted by this command, kept until a provider accepts it. */
+    readonly stageLeadAnswer?: Omit<LeadAnswer, "held">;
+    /** A person's message to this lead lifts its Stops in the commit that sends it. */
+    readonly liftsStop?: ThreadId;
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
@@ -893,26 +889,6 @@ const layerBase: Layer.Layer<
                 storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
               };
             }
-            const { leadAnswer } = input;
-            if (
-              leadAnswer !== undefined &&
-              (!(yield* leadMayAnswer({
-                threadId: input.threadId,
-                leadThreadId: leadAnswer.leadThreadId,
-                requestId: leadAnswer.requestId,
-              })) ||
-                (yield* sql`
-                  SELECT 1 FROM orchestration_v2_projection_messages
-                  WHERE message_id = ${leadAnswer.messageId} AND thread_id = ${input.threadId}
-                    AND run_id = ${input.runId}
-                    AND updated_at = ${DateTime.formatIso(leadAnswer.messageUpdatedAt)}
-                    AND json_extract(payload_json, '$.createdBy') = 'agent'`).length === 0)
-            ) {
-              return {
-                committed: false as const,
-                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              };
-            }
             if (input.unlessInterruptRequested !== undefined) {
               const { requestId, resultId } = input.unlessInterruptRequested;
               const pending = yield* sql<{ readonly pending: number }>`
@@ -948,6 +924,7 @@ const layerBase: Layer.Layer<
               input.threadId,
               input.cancelUnsettledEffects,
             );
+            if (input.liftsStop !== undefined) yield* liftStop(sql, input.liftsStop);
             yield* effectOutbox.enqueue(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
           }),
@@ -1261,10 +1238,11 @@ const layerBase: Layer.Layer<
             commandId: input.commandId,
             events: normalized,
           });
-          // A Stop that changes nothing can still queue the stop of its delegated tasks.
+          // A Stop that changes nothing can still queue the stop of its delegated tasks, and a
+          // lead's live answer is staged without events until its provider accepts it.
           const sequence =
             storedEvents.at(-1)?.sequence ??
-            (input.effects.length === 0
+            (input.effects.length === 0 && input.stageLeadAnswer === undefined
               ? undefined
               : yield* eventStore.latestSequence({ threadId: input.threadId }));
           if (sequence === undefined) {
@@ -1278,6 +1256,9 @@ const layerBase: Layer.Layer<
             input.cancelUnsettledEffects,
           );
           yield* raiseEpochs(sql, input.deliveryStops ?? [], "stop");
+          if (input.stageLeadAnswer !== undefined)
+            yield* stageLeadAnswer(sql, input.stageLeadAnswer);
+          if (input.liftsStop !== undefined) yield* liftStop(sql, input.liftsStop);
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,

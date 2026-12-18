@@ -188,6 +188,7 @@ export const makeMcpTestBaseLayer = (options?: {
   readonly adapterRegistry?: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2>;
   readonly providerRegistry?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
   readonly wrapProjectionStore?: ProviderReplayHarness.ProviderReplayLayerOptions["wrapProjectionStore"];
+  readonly wrapServerSettings?: ProviderReplayHarness.ProviderReplayLayerOptions["wrapServerSettings"];
 }) => {
   const descriptor = options?.environmentDescriptor ?? defaultEnvironmentDescriptor;
   const layerConfig = ServerConfig.layerTest(options?.baseDir ?? process.cwd(), {
@@ -212,6 +213,9 @@ export const makeMcpTestBaseLayer = (options?: {
       ...(options?.settings !== undefined ? { settings: options.settings } : {}),
       ...(options?.wrapProjectionStore !== undefined
         ? { wrapProjectionStore: options.wrapProjectionStore }
+        : {}),
+      ...(options?.wrapServerSettings !== undefined
+        ? { wrapServerSettings: options.wrapServerSettings }
         : {}),
       continuationRequests: Layer.succeed(
         ProviderContinuationRequests.ProviderContinuationRequests,

@@ -44,7 +44,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Schema from "effect/Schema";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { raiseEpochs } from "./TeamleadDeliveryFence.ts";
+import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import {
   active,
   accepted,
@@ -311,7 +311,13 @@ export const leadAnswerRefusal = (
           ? "The lead was stopped, so its answer was not sent. A person must message the lead first."
           : "A retry replaced this worker, so its question no longer takes the lead's answer.";
 
-/** The records of a question that a lead's answer resolves, as the answer reaches the worker. */
+/** What the lead's call says when a hold keeps its answer from the worker until it is lifted. */
+export const leadAnswerHeld = (control: { readonly halted: boolean }) =>
+  control.halted
+    ? "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again."
+    : "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.";
+
+/** The records of a question that a lead's answer resolves, once a provider accepted it. */
 export const leadAnswerResolution = (input: {
   readonly request: OrchestrationV2RuntimeRequest;
   readonly node: OrchestrationV2ExecutionNode | undefined;
@@ -1177,6 +1183,8 @@ const make = Effect.gen(function* () {
             return yield* denied("The lead was stopped. Message the lead first.");
           const accepted = yield* store.commitCommand(input, actor);
           yield* raiseEpochs(sql, heldThreads, "hold");
+          // Resume also lifts a Stop of the lead, as a person's message to it does.
+          if (action._tag === "resume") yield* liftStop(sql, scope.leadThreadId);
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
           return accepted;
         }),

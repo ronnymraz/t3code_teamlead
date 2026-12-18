@@ -54,7 +54,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
-import { TeamleadDeliveryFenced } from "./TeamleadDeliveryFence.ts";
+import { handoffRefusal } from "./ProviderHandoff.ts";
 import { readMessageMediaSizes } from "../assets/MessageMediaSizes.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -699,9 +699,10 @@ export const RunExecutionServiceV2Error = Schema.Union([
 ]);
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
-const isFenced = Schema.is(TeamleadDeliveryFenced);
 const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
-const isFencedStart = (error: unknown) => isTurnStartError(error) && isFenced(error.cause);
+// A TeamLead fence refused the start at its handoff, so nothing reached the provider.
+const isFencedStart = (error: unknown) =>
+  isTurnStartError(error) && handoffRefusal(error) !== undefined;
 
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;

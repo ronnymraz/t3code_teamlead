@@ -1,9 +1,10 @@
-import { type MessageId, type ProviderUserInputAnswers, ThreadId } from "@t3tools/contracts";
+import { type RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -18,25 +19,25 @@ export class TeamleadDeliveryStopped extends Schema.TaggedError<TeamleadDelivery
   }
 }
 
-/** Why a lead's answer did not reach its worker, or that it did. */
+/** What became of a lead's answer: it reached the worker, waits out a hold, or was not sent. */
 export type LeadAnswerOutcome =
   | { readonly _tag: "delivered" }
-  | {
-      readonly _tag: "refused";
-      readonly reason: string;
-      /** The answer was recorded before its turn's provider call, which did not confirm it. */
-      readonly recorded?: true;
-    };
+  | { readonly _tag: "held"; readonly reason: string }
+  | { readonly _tag: "refused"; readonly reason: string };
 
-/**
- * A lead's answer to a question its idle worker can take only as a new turn. The answer's turn
- * start takes it from here at its final decision, and only while the lead's call still waits.
- */
-export interface LeadAnswerOffer {
+/** A lead's answer to one question of one worker. */
+export interface LeadAnswerKey {
   readonly threadId: ThreadId;
-  readonly answers: ProviderUserInputAnswers;
-  readonly outcome: Deferred.Deferred<LeadAnswerOutcome>;
+  readonly requestId: RuntimeRequestId;
 }
+
+/** A held answer that was not sent after its lead's call returned, so the lead is told. */
+export interface DroppedLeadAnswer extends LeadAnswerKey {
+  readonly leadId: ThreadId;
+  readonly reason: string;
+}
+
+const keyOf = (key: LeadAnswerKey) => `${key.threadId} ${key.requestId}`;
 
 export class ThreadCommandExecutor extends Context.Service<
   ThreadCommandExecutor,
@@ -54,27 +55,38 @@ export class ThreadCommandExecutor extends Context.Service<
       threadId: ThreadId,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | TeamleadDeliveryStopped, R>;
-    /** Ends the thread's delivery in flight and refuses a lead's answer waiting to start, as Stop does. */
+    /** Ends the thread's steer or live answer in flight, as Stop does. */
     readonly stopDeliveries: (threadId: ThreadId) => Effect.Effect<void>;
-    /** False when another answer to the same question already waits. */
-    readonly offerLeadAnswer: (
-      messageId: MessageId,
-      offer: LeadAnswerOffer,
+    /** The lead's call waiting on its answer, or undefined while another call waits on it. */
+    readonly awaitLeadAnswer: (
+      key: LeadAnswerKey,
+    ) => Effect.Effect<Deferred.Deferred<LeadAnswerOutcome> | undefined>;
+    /** Removes this call's wait, however the call ends. */
+    readonly forgetLeadAnswer: (
+      key: LeadAnswerKey,
+      waiter: Deferred.Deferred<LeadAnswerOutcome>,
+    ) => Effect.Effect<void>;
+    /** Tells the lead's waiting call; false when no call waits. */
+    readonly settleLeadAnswer: (
+      key: LeadAnswerKey,
+      outcome: LeadAnswerOutcome,
     ) => Effect.Effect<boolean>;
-    /** The waiting answer, which no longer waits once taken. */
-    readonly takeLeadAnswer: (messageId: MessageId) => Effect.Effect<LeadAnswerOffer | undefined>;
-    /** False when its turn start took it first. */
-    readonly withdrawLeadAnswer: (
-      messageId: MessageId,
-      offer: LeadAnswerOffer,
-    ) => Effect.Effect<boolean>;
+    /** For a caller inside a dispatch lock: the orchestrator tells the lead once it is free. */
+    readonly tellLeadLater: (dropped: DroppedLeadAnswer) => Effect.Effect<void>;
+    readonly droppedLeadAnswers: Queue.Dequeue<DroppedLeadAnswer>;
+    /** Marks the answer as handed to its provider, which a person's answer then waits out. */
+    readonly markLeadAnswerSent: (key: LeadAnswerKey) => Effect.Effect<void>;
+    readonly clearLeadAnswerSent: (key: LeadAnswerKey) => Effect.Effect<void>;
+    readonly isLeadAnswerSent: (key: LeadAnswerKey) => Effect.Effect<boolean>;
   }
 >()("t3/orchestration-v2/ThreadCommandExecutor") {}
 
 export const make = Effect.gen(function* () {
   const deletion = yield* Semaphore.make(1);
   const stops = new Map<ThreadId, Set<Deferred.Deferred<void>>>();
-  const offers = yield* Ref.make<ReadonlyMap<MessageId, LeadAnswerOffer>>(new Map());
+  const waiters = new Map<string, Deferred.Deferred<LeadAnswerOutcome>>();
+  const sent = yield* Ref.make<ReadonlySet<string>>(new Set());
+  const dropped = yield* Queue.unbounded<DroppedLeadAnswer>();
 
   const deliver = Effect.fn("ThreadCommandExecutor.deliver")(function* <A, E, R>(
     threadId: ThreadId,
@@ -99,6 +111,16 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const settleLeadAnswer = Effect.fn("ThreadCommandExecutor.settleLeadAnswer")(function* (
+    key: LeadAnswerKey,
+    outcome: LeadAnswerOutcome,
+  ) {
+    const waiting = waiters.get(keyOf(key));
+    if (waiting === undefined) return false;
+    waiters.delete(keyOf(key));
+    return yield* Deferred.succeed(waiting, outcome);
+  });
+
   return ThreadCommandExecutor.of({
     ...(yield* KeyedLock.make<ThreadId>()),
     deliver,
@@ -110,62 +132,49 @@ export const make = Effect.gen(function* () {
         (stopped) => Deferred.succeed(stopped, undefined),
         { discard: true },
       );
-      const stopped = yield* Ref.modify(
-        offers,
-        (
-          current,
-        ): readonly [ReadonlyArray<LeadAnswerOffer>, ReadonlyMap<MessageId, LeadAnswerOffer>] => {
-          const next = new Map(current);
-          const waiting: Array<LeadAnswerOffer> = [];
-          for (const [messageId, offer] of current) {
-            if (offer.threadId !== threadId) continue;
-            next.delete(messageId);
-            waiting.push(offer);
-          }
-          return [waiting, next];
-        },
-      );
-      yield* Effect.forEach(
-        stopped,
-        (offer) =>
-          Deferred.succeed(offer.outcome, {
-            _tag: "refused",
-            reason: "The worker was stopped, so the answer was not sent.",
-          }),
-        { discard: true },
-      );
     }),
-    offerLeadAnswer: Effect.fn("ThreadCommandExecutor.offerLeadAnswer")(function* (
-      messageId: MessageId,
-      offer: LeadAnswerOffer,
+    awaitLeadAnswer: Effect.fn("ThreadCommandExecutor.awaitLeadAnswer")(function* (
+      key: LeadAnswerKey,
     ) {
-      return yield* Ref.modify(offers, (current) =>
-        current.has(messageId)
-          ? ([false, current] as const)
-          : ([true, new Map(current).set(messageId, offer)] as const),
-      );
+      if (waiters.has(keyOf(key))) return undefined;
+      const waiter = yield* Deferred.make<LeadAnswerOutcome>();
+      waiters.set(keyOf(key), waiter);
+      return waiter;
     }),
-    takeLeadAnswer: Effect.fn("ThreadCommandExecutor.takeLeadAnswer")(function* (
-      messageId: MessageId,
+    forgetLeadAnswer: Effect.fn("ThreadCommandExecutor.forgetLeadAnswer")(function* (
+      key: LeadAnswerKey,
+      waiter: Deferred.Deferred<LeadAnswerOutcome>,
     ) {
-      return yield* Ref.modify(offers, (current) => {
-        const offer = current.get(messageId);
-        if (offer === undefined) return [undefined, current] as const;
-        const next = new Map(current);
-        next.delete(messageId);
-        return [offer, next] as const;
+      if (waiters.get(keyOf(key)) !== waiter) return;
+      waiters.delete(keyOf(key));
+      // Nothing settled it, so the outcome Deferred is left for no one.
+      yield* Deferred.interrupt(waiter);
+    }),
+    settleLeadAnswer,
+    tellLeadLater: Effect.fn("ThreadCommandExecutor.tellLeadLater")(function* (
+      answer: DroppedLeadAnswer,
+    ) {
+      yield* Queue.offer(dropped, answer);
+    }),
+    droppedLeadAnswers: dropped,
+    markLeadAnswerSent: Effect.fn("ThreadCommandExecutor.markLeadAnswerSent")(function* (
+      key: LeadAnswerKey,
+    ) {
+      yield* Ref.update(sent, (current) => new Set(current).add(keyOf(key)));
+    }),
+    clearLeadAnswerSent: Effect.fn("ThreadCommandExecutor.clearLeadAnswerSent")(function* (
+      key: LeadAnswerKey,
+    ) {
+      yield* Ref.update(sent, (current) => {
+        const next = new Set(current);
+        next.delete(keyOf(key));
+        return next;
       });
     }),
-    withdrawLeadAnswer: Effect.fn("ThreadCommandExecutor.withdrawLeadAnswer")(function* (
-      messageId: MessageId,
-      offer: LeadAnswerOffer,
+    isLeadAnswerSent: Effect.fn("ThreadCommandExecutor.isLeadAnswerSent")(function* (
+      key: LeadAnswerKey,
     ) {
-      return yield* Ref.modify(offers, (current) => {
-        if (current.get(messageId) !== offer) return [false, current] as const;
-        const next = new Map(current);
-        next.delete(messageId);
-        return [true, next] as const;
-      });
+      return (yield* Ref.get(sent)).has(keyOf(key));
     }),
     withDeletionLock: Effect.fn("ThreadCommandExecutor.withDeletionLock")(function* <A, E, R>(
       effect: Effect.Effect<A, E, R>,

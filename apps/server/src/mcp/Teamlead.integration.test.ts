@@ -269,7 +269,24 @@ type RestartStep =
   /** The user reserves the worker's question, as the client's Reserve for me does. */
   | "reserve question"
   /** The user stops the lead as the client's Stop does; the delegated Stop it queues has not run. */
-  | "stop lead only";
+  | "stop lead only"
+  /** The user stops the lead and leaves its tasks running. */
+  | "stop lead alone"
+  /**
+   * The next turn start holds inside the session manager at its per-turn feedback settings read,
+   * after its other preparation and before the adapter call, until "release start feedback read".
+   */
+  | "hold start feedback read"
+  | "await start feedback read"
+  | "release start feedback read"
+  /** The next live lead answer holds after its call staged it, until "release answer read". */
+  | "hold answer read"
+  | "await answer read held"
+  | "release answer read"
+  /** The lead answers the worker's question in the background. */
+  | "lead answer in background"
+  /** Every lead answer call so far has returned. */
+  | "await lead answers";
 
 interface RestartRow {
   readonly name: string;
@@ -292,7 +309,8 @@ interface RestartRow {
   /** The run whose turn the completed result names. */
   readonly resultBy?: string;
   /** The worker's question after its last step. */
-  readonly question?: "open" | "answered";
+  /** The worker's question at the end: pending, resolved, or cancelled by a Stop. */
+  readonly question?: "open" | "answered" | "closed";
   /** Each lead answer call's outcome, in order: delivered, or the refusal it returned. */
   readonly answers?: ReadonlyArray<string>;
   /** Text no provider input may contain, such as held work in rebuilt history. */
@@ -523,7 +541,8 @@ const restartRows = [
     starts: [1, 1],
     task: "starting",
   },
-  // Stop while held ends the queued continuations, and the stopped lead refuses Retry.
+  // Stop while held ends the queued continuations. t71 B2: Resume lifts the lead's Stop, as a
+  // person's message to the lead does, so admission passes again.
   {
     name: "halt stop",
     steps: ["turns", "halt", "graceful", "continue", "stop lead", "release"],
@@ -531,7 +550,6 @@ const restartRows = [
     worker: ["assignment 1 cancelled", "continue assignment 2 cancelled"],
     starts: [0, 0],
     task: "cancelled",
-    retry: "refused",
   },
   {
     name: "restart disabled",
@@ -566,7 +584,6 @@ const restartRows = [
     ],
     starts: [0, 0],
     task: "cancelled",
-    retry: "refused",
   },
   {
     name: "stop chain",
@@ -1035,37 +1052,37 @@ const restartRows = [
     task: "interrupted",
     provider: [],
   },
-  // t43 S1: a server wake that runs after the user's Stop does not lift it.
+  // t43 S1, t71 B2: a server wake neither starts a lead the user stopped nor lifts its Stop.
   {
     name: "stop wake retry",
     steps: ["turns", "stop", "crash", "wake lead", "deliver"],
     continueAfterRestart: false,
-    lead: ["lead 1 interrupted", "wake 2 running"],
+    lead: ["lead 1 interrupted", "wake 2 queued"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
-    provider: ["lead: wake"],
+    provider: [],
     retry: "refused",
   },
   {
     name: "stop lead wake retry",
     steps: ["turns", "stop lead", "crash", "crash", "wake lead", "deliver"],
-    lead: ["lead 1 cancelled", "wake 2 running"],
+    lead: ["lead 1 cancelled", "wake 2 queued"],
     worker: ["assignment 1 cancelled"],
     starts: [0, 0],
     task: "cancelled",
-    provider: ["lead: wake"],
+    provider: [],
     retry: "refused",
   },
   {
     name: "stop lead wake retry disabled",
     steps: ["turns", "stop lead", "crash", "crash", "wake lead", "deliver"],
     continueAfterRestart: false,
-    lead: ["lead 1 interrupted", "wake 2 running"],
+    lead: ["lead 1 interrupted", "wake 2 queued"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
-    provider: ["lead: wake"],
+    provider: [],
     retry: "refused",
   },
   // t50 B1: the put-back assignment ran after the person's note, so its turn is the result.
@@ -1466,8 +1483,8 @@ const restartRows = [
     starts: [0, 0],
     task: "interrupted",
     provider: ["worker: assignment"],
-    question: "answered",
-    answers: ["Stop ended the delivery before the worker's provider confirmed the answer."],
+    question: "closed",
+    answers: ["Stop ended the delivery before the worker's provider confirmed your answer."],
   },
   // A steer in flight when Stop lands never reaches the stopped turn.
   {
@@ -1577,9 +1594,10 @@ const restartRows = [
     task: "interrupted",
     provider: ["worker: assignment"],
     question: "open",
-    answers: ["The worker was stopped, so the answer was not sent."],
+    answers: ["The worker was stopped, so your answer was not sent."],
   },
-  // A hold that lands while the answer's turn starts refuses it; the task keeps its own run.
+  // t71 S1 (user decision): a hold that lands before the answer's turn starts keeps the answer
+  // queued until Release, and the lead's call says it is held; the task keeps its own run.
   {
     name: "message answer hold",
     steps: [
@@ -1592,13 +1610,13 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 completed"],
-    worker: ["assignment 1 completed", "answer 2 cancelled"],
+    worker: ["assignment 1 completed", "answer 2 queued"],
     starts: [0, 0],
-    task: "completed",
+    task: "starting",
     provider: ["worker: assignment"],
     question: "open",
     answers: [
-      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
     ],
   },
   // t57 B1: a replacement native session's history holds only what a provider accepted.
@@ -1744,8 +1762,8 @@ const restartRows = [
     starts: [0, 0],
     task: "interrupted",
     provider: ["worker: assignment", "worker: fresh"],
-    question: "answered",
-    answers: ["Stop ended the delivery before the worker's provider confirmed the answer."],
+    question: "closed",
+    answers: ["Stop ended the delivery before the worker's provider confirmed your answer."],
     notSent: ["Use the second approach"],
   },
   {
@@ -1819,8 +1837,8 @@ const restartRows = [
     starts: [0, 0],
     task: "running",
     provider: ["worker: assignment", "worker: fresh"],
-    question: "answered",
-    answers: ["The answer was recorded, but the worker's provider did not confirm it."],
+    question: "open",
+    answers: ["The worker's provider did not confirm your answer, so the question stays open."],
     notSent: ["Use the second approach"],
   },
   // t63 B4: a person who reserves the question while the lead's answer waits for the worker's
@@ -1842,9 +1860,7 @@ const restartRows = [
     task: "completed",
     provider: ["worker: assignment"],
     question: "open",
-    answers: [
-      "The question was reserved, answered or closed before the lead's answer reached the worker, so it was not sent.",
-    ],
+    answers: ["The question was answered or closed before your answer reached the worker."],
   },
   // t63 B5: a person's reply under the same message id runs once, in its own run.
   {
@@ -1867,7 +1883,7 @@ const restartRows = [
     task: "running",
     provider: ["worker: assignment", "worker: answer"],
     question: "answered",
-    answers: ["The question was answered before the lead's answer reached the worker."],
+    answers: ["A person answered the question first, so your answer was not sent."],
     notSent: ["Use the second approach"],
   },
   // t63 B6: Stop ends a turn start whose provider already reported its turn running: the worker
@@ -2015,6 +2031,297 @@ const restartRows = [
     question: "open",
     answers: ["interrupted"],
   },
+  // t71 B1: the fence is checked right before the adapter call, after the session manager's own
+  // preparation. A hold that commits while a start waits at its per-turn feedback settings read
+  // (t71's pause point) keeps the start from the provider; the work waits in the queue.
+  {
+    name: "take control at assignment handoff",
+    steps: [
+      "lead turn",
+      "hold start feedback read",
+      "deliver in background",
+      "await start feedback read",
+      "take control",
+      "release start feedback read",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 queued"],
+    starts: [0, 0],
+    task: "starting",
+    provider: [],
+  },
+  {
+    name: "halt at scheduled lead start handoff",
+    steps: [
+      "lead turn",
+      "deliver",
+      "complete lead",
+      "scheduled lead",
+      "hold start feedback read",
+      "deliver in background",
+      "await start feedback read",
+      "halt",
+      "release start feedback read",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "check 2 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+  },
+  // t71 B1 and the user's decision on held answers: Take control at the handoff of the turn that
+  // carries a lead's answer keeps the answer queued until Release, and the lead's call says so.
+  {
+    name: "take control at message answer handoff",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "hold start feedback read",
+      "lead answer waiting",
+      "deliver in background",
+      "await start feedback read",
+      "take control",
+      "release start feedback read",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 completed", "answer 2 queued"],
+    starts: [0, 0],
+    task: "starting",
+    provider: ["worker: assignment"],
+    question: "open",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+  },
+  // A held answer is delivered once after Release.
+  {
+    name: "held message answer delivered after release",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "hold start feedback read",
+      "lead answer waiting",
+      "deliver in background",
+      "await start feedback read",
+      "take control",
+      "release start feedback read",
+      "deliver",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 completed", "answer 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+  },
+  // A person who answers during the hold wins: the lead's answer is dropped, the lead is told,
+  // and Release delivers only the person's answer.
+  {
+    name: "held message answer then person answers",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "hold start feedback read",
+      "lead answer waiting",
+      "deliver in background",
+      "await start feedback read",
+      "take control",
+      "release start feedback read",
+      "deliver",
+      "person answer",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running", "dropped 2 queued"],
+    worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+    notSent: ["Use the second approach"],
+  },
+  // The same for a live answer: the hold lands after the lead's call staged it.
+  {
+    name: "held live answer delivered after release",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "hold answer read",
+      "lead answer in background",
+      "await answer read held",
+      "take control",
+      "release answer read",
+      "await lead answers",
+      "deliver",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+  },
+  {
+    name: "held live answer then person answers",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "hold answer read",
+      "lead answer in background",
+      "await answer read held",
+      "take control",
+      "release answer read",
+      "await lead answers",
+      "person answer",
+      "deliver",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running", "dropped 2 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+    notSent: ["Use the second approach"],
+  },
+  // t71 B3: a turn start that a lost native session refused before its prompt does not resolve
+  // the lead's answer. Take control while the replacement session opens holds the answer, the
+  // question stays open, and the person's own answer wins.
+  {
+    name: "take control during answer replacement",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "lose native session worker",
+      "hold replacement thread",
+      "lead answer waiting",
+      "deliver in background",
+      "await replacement held",
+      "take control",
+      "release replacement",
+      "deliver",
+      "person answer",
+      "deliver",
+    ],
+    lead: ["lead 1 running", "dropped 2 queued"],
+    worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker before your answer reached it, so it is held. It is sent when they release control unless they answer the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+    notSent: ["Use the second approach"],
+  },
+  {
+    name: "halt during answer replacement",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "lose native session worker",
+      "hold replacement thread",
+      "lead answer waiting",
+      "deliver in background",
+      "await replacement held",
+      "halt",
+      "release replacement",
+      "deliver",
+      "person answer",
+      "deliver",
+    ],
+    lead: ["lead 1 running", "dropped 2 queued"],
+    worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "The team was halted before your answer reached the worker, so it is held. It is sent after Resume unless a person answers the question first, and you are told if it is not sent. Do not answer again.",
+    ],
+    notSent: ["Use the second approach"],
+  },
+  // t71 B2: a server wake after a Stop of the lead neither starts the lead nor lets it answer; a
+  // Stop that leaves the lead's tasks running holds the same.
+  {
+    name: "lead stopped alone then wake and answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "stop lead alone",
+      "complete lead",
+      "wake lead",
+      "deliver",
+      "lead answer",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "wake 2 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+    question: "open",
+    retry: "stopped",
+    // With no run of its own, the stopped lead cannot call its tools at all.
+    answers: ["The calling provider no longer owns an active thread run."],
+  },
+  // Only a person's message to the lead lifts it.
+  {
+    name: "person message lifts lead stop",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "stop lead alone",
+      "complete lead",
+      "wake lead",
+      "deliver",
+      "lead answer",
+      "message lead",
+      "lead answer",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "wake 2 queued", "note 3 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer", "lead: note"],
+    question: "answered",
+    answers: ["The calling provider no longer owns an active thread run.", "delivered"],
+  },
   {
     name: "lead answer",
     steps: ["lead turn", "deliver", "worker question", "lead answer", "deliver"],
@@ -2078,6 +2385,29 @@ it.live.each([
           }
         | undefined;
     } = {};
+    // Holds a turn start inside the session manager at its per-turn feedback settings read, the
+    // last step of its preparation before the adapter call (t71's pause point). Run execution reads
+    // the streaming mode first, so the second read of a start after arming is the feedback one.
+    const feedbackReads: {
+      hold?:
+        | {
+            readonly held: Deferred.Deferred<void>;
+            readonly release: Deferred.Deferred<void>;
+            passes: number;
+          }
+        | undefined;
+    } = {};
+    // Holds a lead's live answer call after its answer was staged: its admission reads the staged
+    // answers once, so the second read after arming is the delivery's.
+    const answerReads: {
+      hold?:
+        | {
+            readonly held: Deferred.Deferred<void>;
+            readonly release: Deferred.Deferred<void>;
+            passes: number;
+          }
+        | undefined;
+    } = {};
     let branchNumber = 0;
     const layer = Layer.mergeAll(
       OrchestratorMcpService.layer,
@@ -2109,8 +2439,41 @@ it.live.each([
           settings: {
             continueThreadsAfterServerUpdate: restart?.continueAfterRestart !== false,
           },
+          wrapServerSettings: (settings) => ({
+            ...settings,
+            getSettings: Effect.suspend(() => {
+              const hold = feedbackReads.hold;
+              if (hold === undefined) return settings.getSettings;
+              return Effect.currentSpan.pipe(
+                Effect.option,
+                Effect.flatMap((span) => {
+                  if (
+                    Option.isNone(span) ||
+                    (span.value.name !== "RunExecutionService.startRootRun" &&
+                      span.value.name !== "ProviderTurnStartService.startWithHandoffs") ||
+                    ++hold.passes < 2
+                  )
+                    return settings.getSettings;
+                  feedbackReads.hold = undefined;
+                  return Deferred.succeed(hold.held, undefined).pipe(
+                    Effect.andThen(Deferred.await(hold.release)),
+                    Effect.andThen(settings.getSettings),
+                  );
+                }),
+              );
+            }),
+          }),
           wrapProjectionStore: (store) => ({
             ...store,
+            getLeadAnswers: (where) => {
+              const hold = answerReads.hold;
+              if (hold === undefined || ++hold.passes < 2) return store.getLeadAnswers(where);
+              answerReads.hold = undefined;
+              return Deferred.succeed(hold.held, undefined).pipe(
+                Effect.andThen(Deferred.await(hold.release)),
+                Effect.andThen(store.getLeadAnswers(where)),
+              );
+            },
             getTeamleadControl: (leadId, workerId) => {
               const hold = gateReads.hold;
               if (hold === undefined || workerId !== hold.workerId || ++hold.passes < 2)
@@ -2816,6 +3179,7 @@ it.live.each([
           ["resume-apply", "resume"],
           ["async-answer:worker-question", "answer"],
           ["fresh", "fresh"],
+          [`message:lead-answer-dropped:${childThreadId}:worker-question`, "dropped"],
         ]);
         const workerScope: McpInvocationScope = {
           ...scope,
@@ -2967,6 +3331,10 @@ it.live.each([
         const replacementRelease = Deferred.makeUnsafe<void>();
         const runningHeld = Deferred.makeUnsafe<void>();
         const runningRelease = Deferred.makeUnsafe<void>();
+        const feedbackHeld = Deferred.makeUnsafe<void>();
+        const feedbackRelease = Deferred.makeUnsafe<void>();
+        const answerReadHeld = Deferred.makeUnsafe<void>();
+        const answerReadRelease = Deferred.makeUnsafe<void>();
         let workerStart: Fiber.Fiber<boolean, unknown> | undefined;
         const answerLead = () =>
           callTool("t3_pending_request", {
@@ -3741,6 +4109,38 @@ it.live.each([
             case "deliver in background":
               background.push(yield* Effect.forkChild(effectWorker.drain()));
               break;
+            case "hold start feedback read":
+              feedbackReads.hold = { held: feedbackHeld, release: feedbackRelease, passes: 0 };
+              break;
+            case "await start feedback read":
+              yield* Deferred.await(feedbackHeld).pipe(Effect.timeout("10 seconds"));
+              break;
+            case "release start feedback read":
+              yield* Deferred.succeed(feedbackRelease, undefined);
+              break;
+            case "hold answer read":
+              answerReads.hold = { held: answerReadHeld, release: answerReadRelease, passes: 0 };
+              break;
+            case "lead answer in background":
+              answerCalls.push(yield* Effect.forkChild(answerLead()));
+              break;
+            case "await answer read held":
+              yield* Deferred.await(answerReadHeld).pipe(Effect.timeout("10 seconds"));
+              break;
+            case "release answer read":
+              yield* Deferred.succeed(answerReadRelease, undefined);
+              break;
+            case "await lead answers":
+              for (const call of answerCalls) yield* Fiber.await(call);
+              break;
+            case "stop lead alone":
+              yield* orchestrator.dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make("stop-lead-alone"),
+                threadId,
+                stopDelegatedTasks: false,
+              });
+              break;
             case "run control lane": {
               // The interrupt Stop enqueued runs while the answer is held: nothing holds it back.
               yield* effectWorker.runOnce({ lane: "control" });
@@ -4068,7 +4468,14 @@ it.live.each([
           const question = asked.runtimeRequests.find(
             (request) => request.id === "worker-question",
           );
-          assert.equal(question?.status, restart.question === "open" ? "pending" : "resolved");
+          assert.equal(
+            question?.status,
+            restart.question === "open"
+              ? "pending"
+              : restart.question === "closed"
+                ? "cancelled"
+                : "resolved",
+          );
         }
         if (restart.review === true) {
           const result = { ...attempt, resultSha: yield* head(cwd) };

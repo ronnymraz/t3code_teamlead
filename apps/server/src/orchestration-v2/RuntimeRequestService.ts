@@ -14,7 +14,8 @@ import * as Schema from "effect/Schema";
 
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { fenceOf, handOff } from "./TeamleadDeliveryFence.ts";
+import { handoffRefusal, ProviderHandoff } from "./ProviderHandoff.ts";
+import { deliveryGate, fenceOf } from "./TeamleadDeliveryFence.ts";
 import { teamleadControlTarget } from "./TeamleadExecution.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
@@ -142,6 +143,7 @@ export const layer: Layer.Layer<
             fenceThreads,
             yield* projections.getDeliveryEpochs(fenceThreads),
             true,
+            target.leadId,
           );
           const asking = (yield* projections.getRuntimeResponseContext(
             input.threadId,
@@ -155,12 +157,17 @@ export const layer: Layer.Layer<
           });
           if (asking != null && (yield* projections.hasRunInterruptRequest(input.threadId, asking)))
             return yield* stopped;
-          yield* handOff({
-            dispatch,
-            read: projections.getDeliveryEpochs,
-            fence,
-            submit: respond,
-          }).pipe(Effect.catchTags({ TeamleadDeliveryFenced: () => Effect.fail(stopped) }));
+          // The session manager checks the fence right before the adapter call.
+          yield* respond.pipe(
+            Effect.provideService(
+              ProviderHandoff,
+              deliveryGate({ dispatch, read: projections.getDeliveryEpochs, fence }),
+            ),
+            Effect.catchIf(
+              (error) => handoffRefusal(error) !== undefined,
+              () => Effect.fail(stopped),
+            ),
+          );
           // The provider confirmed it, so rebuilt history may show the answer.
           if (asking != null)
             yield* projections

@@ -10,12 +10,27 @@ export default Effect.gen(function* () {
     GENERATED ALWAYS AS (json_extract(attempt_json, '$.control') IS 'user') VIRTUAL`;
   yield* sql`CREATE INDEX teamlead_by_thread ON teamlead_sessions(lead_id)`;
   // A hold or Stop raises a thread's counter in its own commit. A TeamLead delivery reaches its
-  // provider only while the counters it was decided under are unchanged.
+  // provider only while the counters it was decided under are unchanged. A lead stays stopped
+  // until a person's message or Resume lifts its Stops: lifted_epoch catches up with stop_epoch.
   yield* sql`CREATE TABLE teamlead_delivery_fences (
     thread_id TEXT PRIMARY KEY,
     hold_epoch INTEGER NOT NULL DEFAULT 0,
-    stop_epoch INTEGER NOT NULL DEFAULT 0
+    stop_epoch INTEGER NOT NULL DEFAULT 0,
+    lifted_epoch INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID`;
+  // A lead's answer to a worker's question from its decision until a provider accepts it, waiting
+  // out a hold on the way. The Stop counters it was decided under refuse it after any later Stop.
+  yield* sql`CREATE TABLE teamlead_lead_answers (
+    thread_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    lead_id TEXT NOT NULL,
+    answers_json TEXT NOT NULL,
+    worker_stop_epoch INTEGER NOT NULL,
+    lead_stop_epoch INTEGER NOT NULL,
+    held INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (thread_id, request_id)
+  ) WITHOUT ROWID`;
+  yield* sql`CREATE INDEX teamlead_lead_answers_by_lead ON teamlead_lead_answers(lead_id)`;
   // A person's or agent's message inside a TeamLead run that its provider confirmed. Rebuilt
   // history on a TeamLead thread keeps only these and each run's own accepted prompt.
   yield* sql`CREATE TABLE teamlead_accepted_inputs (
