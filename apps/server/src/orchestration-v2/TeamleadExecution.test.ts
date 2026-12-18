@@ -29,8 +29,9 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { accepted } from "./TeamleadProjection.ts";
+import { accepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Execution from "./TeamleadExecution.ts";
+import * as Landing from "./TeamleadLanding.ts";
 
 const scope = { environmentId: EnvironmentId.make("owner"), leadThreadId: ThreadId.make("lead") };
 const landingSupport = Layer.mergeAll(
@@ -43,6 +44,32 @@ const landingSupport = Layer.mergeAll(
     getDescriptor: Effect.die("unused"),
   }),
 ).pipe(Layer.provideMerge([NodeServices.layer, NodeCrypto.layer]));
+// Landing reads each accepted prerequisite's worker; here that is the fake worker runtime.
+const acceptedEvidence = Layer.effect(
+  Landing.TeamleadLanding,
+  Effect.gen(function* () {
+    const landing = yield* Landing.TeamleadLanding;
+    const store = yield* Store.TeamleadProjectionStore;
+    const workers = yield* Execution.WorkerRuntime;
+    return Landing.TeamleadLanding.of({
+      ...landing,
+      prerequisites: Effect.fn(function* (owner, plan, taskId) {
+        const session = yield* store.getSession(owner).pipe(Effect.orDie);
+        const results: Landing.ShownResult[] = [];
+        for (const id of requiredBy(plan, taskId)) {
+          const task = session?.tasks.find((t) => t.taskId === id);
+          const spec = plan.tasks.find((t) => t.taskId === id);
+          if (!spec || !task?.currentAttempt || !task.acceptedResult || !accepted(task))
+            return { _tag: "unavailable", taskId: id, reason: `${id} is not accepted.` } as const;
+          yield* workers.reconcile(owner, plan, spec, task.currentAttempt, Effect.succeed(false));
+          results.push({ taskId: id, result: task.acceptedResult, runId: "run", branch: id });
+        }
+        return { _tag: "shown", results } as const;
+      }),
+    });
+  }),
+).pipe(Layer.provide(Landing.layer));
+const executionLayer = Execution.layerWithoutLanding.pipe(Layer.provide(acceptedEvidence));
 const baseSha = "a".repeat(40);
 // Dependents start from the plan base here; TeamleadDependencyInputs.test.ts covers real candidates.
 const pinnedInputs = {
@@ -288,7 +315,7 @@ it.effect(
       assert.equal(replacement.model, failed.model);
     }).pipe(
       Effect.provide(
-        Execution.layer.pipe(
+        executionLayer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             landingSupport,
@@ -328,7 +355,9 @@ it.effect(
         Effect.gen(function* () {
           if (task.taskId === "first" && attempt.resultSha) {
             verification++;
-            if (failure && (failure !== "not-found" || verification === 2))
+            // With not-found, only the read before dispatch fails: after the pass's signoff read
+            // and the read that reserved the dependent.
+            if (failure && (failure !== "not-found" || verification === 3))
               return yield* new TeamleadError({ code: failure, message: "temporary failure" });
           }
           if (task.taskId === "dependent") dispatches++;
@@ -418,7 +447,7 @@ it.effect(
       assert.equal(dispatches, 1);
     }).pipe(
       Effect.provide(
-        Execution.layer.pipe(
+        executionLayer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             landingSupport,
@@ -443,7 +472,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     let failures = 0;
     let launches = 0;
     let committed: Effect.Effect<boolean> = Effect.succeed(false);
-    let verified = false;
+    let verified = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       ...pinnedInputs,
@@ -454,8 +483,9 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
         Effect.gen(function* () {
           if (scenario !== "observe" && !failures && !unavailable) {
             unavailable = yield* committed;
-            if (scenario === "reserved" && unavailable && !verified) {
-              verified = true;
+            // The pass's signoff read and the read that reserves the dependent succeed.
+            if (scenario === "reserved" && unavailable && verified < 2) {
+              verified++;
               unavailable = false;
             }
           }
@@ -599,7 +629,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
       assert.equal((yield* read).tasks[1]!.currentAttempt?.status, "running");
     }).pipe(
       Effect.provide(
-        Execution.layer.pipe(
+        executionLayer.pipe(
           Layer.provideMerge([
             Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
             landingSupport,
@@ -694,7 +724,7 @@ it.effect("starts a sibling dependent while another cannot be prepared", () => {
     assert.equal(other!.currentAttempt?.status, "running");
   }).pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,
@@ -794,7 +824,7 @@ it.effect("schedules ready work in a pass where another accepted result cannot b
     assert.equal((yield* task("dependent")).currentAttempt?.status, "running");
   }).pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,
@@ -917,7 +947,7 @@ it.effect("does not launch a recovered reviewer for a result whose prerequisite 
     assert.deepInclude(stale.reviewGate, { status: "blocked", reasonCode: "prerequisites" });
   }).pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,
@@ -1266,7 +1296,7 @@ it.effect.each([
     const restart = Execution.TeamleadExecution.pipe(
       Effect.flatMap((restarted) => restarted.recover),
       Effect.provide(
-        Layer.fresh(Execution.layer).pipe(
+        Layer.fresh(executionLayer).pipe(
           Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
         ),
       ),
@@ -1336,7 +1366,7 @@ it.effect.each([
     assert.lengthOf(launches, 12);
   }).pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,
@@ -1392,7 +1422,7 @@ it.effect(
             };
           }),
       });
-      const runtime = Execution.layer.pipe(
+      const runtime = executionLayer.pipe(
         Layer.provide([landingSupport, Layer.succeed(Execution.WorkerRuntime, workers)]),
       );
       const store = yield* Store.TeamleadProjectionStore;
@@ -1519,7 +1549,7 @@ const withExecution = <A, E>(
 ) =>
   body.pipe(
     Effect.provide(
-      Execution.layer.pipe(
+      executionLayer.pipe(
         Layer.provideMerge([
           Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
           landingSupport,

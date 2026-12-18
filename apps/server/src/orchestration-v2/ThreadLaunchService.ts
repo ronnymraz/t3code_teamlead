@@ -161,6 +161,7 @@ type PreparationInput = Pick<
 > & {
   readonly reusedWorktree?: { readonly baseRef: string };
   readonly expectedBaseSha?: string;
+  readonly canRelease?: Effect.Effect<boolean>;
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -169,6 +170,8 @@ export interface ThreadLaunchPreparationInput {
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
+  /** Read after the workspace is ready; the run fails instead of starting unless it is true. */
+  readonly canRelease?: Effect.Effect<boolean>;
 }
 
 export interface ThreadLaunchResult {
@@ -1388,6 +1391,12 @@ const make = Effect.gen(function* () {
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
       yield* verifyBase;
+      if (input.canRelease && !(yield* input.canRelease))
+        return yield* mapError(
+          input,
+          "release-run",
+          threadId,
+        )("The worker's prerequisites changed or could not be verified before it started.");
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
@@ -2187,6 +2196,7 @@ const make = Effect.gen(function* () {
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
+        ...(input.canRelease && { canRelease: input.canRelease }),
         ...(message === undefined
           ? {}
           : {

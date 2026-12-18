@@ -3217,6 +3217,7 @@ const make = Effect.gen(function* () {
       inputs?: readonly TeamleadResultRef[];
     },
     predecessors: readonly TeamleadAttempt[] = [],
+    canRelease?: Effect.Effect<boolean, TeamleadError>,
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
     const independent = (driver: string) =>
@@ -3472,7 +3473,19 @@ const make = Effect.gen(function* () {
       yield* clearWorkerQueue(childThreadId, stopId, attempt.delegationId);
       delegated = (yield* lookup) ?? delegated;
     } else if (run.status === "preparing" && (yield* canLaunch))
-      yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
+      yield* threadLaunch.prepareRun({
+        commandId,
+        threadId: childThreadId,
+        runId: run.id,
+        // The checkout and setup take time, so the prerequisites are read again just before the
+        // agent starts. Holds and cancellation stop a released run themselves.
+        ...(canRelease && {
+          canRelease: canRelease.pipe(
+            Effect.tapError(Effect.logWarning),
+            Effect.orElseSucceed(() => false),
+          ),
+        }),
+      });
     const controls = yield* taskControls(childThreadId).pipe(
       Effect.mapError(threadManagementFailure),
       Effect.mapError(workerFailure),
