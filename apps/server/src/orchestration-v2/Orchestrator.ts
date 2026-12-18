@@ -1452,6 +1452,18 @@ function withoutSection({ section: _, ...stamp }: MonitorPullRequestStamp) {
   return stamp;
 }
 
+/**
+ * TeamLead restart work that never left the queue carried none of its source's work, so it ends
+ * as a run that never started: it supersedes nothing and is no task's result.
+ */
+function withoutRestartSource({
+  restartContinuationOfRunId: _source,
+  heldBackAt: _heldBackAt,
+  ...run
+}: OrchestrationV2Run): OrchestrationV2Run {
+  return run;
+}
+
 function queuedRunCancellationEvents(
   projection: Pick<OrchestrationV2ThreadProjection, "nodes" | "attempts">,
   run: OrchestrationV2Run,
@@ -1459,9 +1471,6 @@ function queuedRunCancellationEvents(
 ): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> {
   const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
   const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
-  // A continuation that never left the queue carried none of its source's work, so it ends
-  // as a run that never started: it supersedes nothing and is no task's result.
-  const { restartContinuationOfRunId: _source, ...unstarted } = run;
   const events: Array<Omit<OrchestrationV2DomainEvent, "id">> = [
     {
       type: "run.updated",
@@ -1470,7 +1479,7 @@ function queuedRunCancellationEvents(
       ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...unstarted, status: "cancelled", queuePosition: null, completedAt: now },
+      payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
     },
   ];
   if (attempt !== undefined && rootNode !== undefined) {
@@ -2900,7 +2909,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (retired.length > 0) {
           const now = yield* DateTime.now;
           yield* writeSystemEvents(
-            retired.flatMap((run) => queuedRunCancellationEvents(projection, run, now)),
+            retired.flatMap((run) =>
+              queuedRunCancellationEvents(projection, withoutRestartSource(run), now),
+            ),
           );
           projection = yield* readCommandProjection(threadId, recentRuns);
         }
@@ -14260,7 +14271,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {}),
       });
     }
-    yield* emitQueuedRunCancellation({ command, events, projection, run: queuedRun, now });
+    yield* emitQueuedRunCancellation({
+      command,
+      events,
+      projection,
+      run: isTeamleadRestartWork(projection.thread, queuedRun)
+        ? withoutRestartSource(queuedRun)
+        : queuedRun,
+      now,
+    });
     const emitEvent = emit(events, command);
     const guest = queuedMessage?.context?.guest;
     if (guest !== undefined) {
