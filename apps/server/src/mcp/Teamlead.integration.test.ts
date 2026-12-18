@@ -49,6 +49,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   RunId,
+  ScheduledTaskId,
   TurnItemId,
   RuntimeRequestId,
   type TeamleadAttempt,
@@ -171,7 +172,30 @@ type RestartStep =
   /** The release commits, then the server exits before any queue moves. */
   | "release cut"
   /** The client retries the cut release after the restart. */
-  | "replay release";
+  | "replay release"
+  /** The worker's running assignment commits its result. */
+  | "commit result"
+  /** The user edits the worker's queued follow-up. */
+  | "edit later"
+  /** The client sends the Send now on the worker's follow-up again with the same command. */
+  | "replay send now later"
+  /** A Send now on the lead's follow-up reuses the command id of an accepted message. */
+  | "mismatched pick step two"
+  /** A scheduled prompt for the lead, which starts at once when the lead is idle. */
+  | "scheduled lead"
+  /** The user queues a note for the lead. */
+  | "queue lead note"
+  /** The recurring scheduler steers the lead's queued scheduled prompt into its running turn. */
+  | "steer check"
+  /** A scheduled prompt in auto mode steers the running turn of the lead or the worker. */
+  | "scheduled steer lead"
+  | "scheduled steer worker"
+  /** A scheduled prompt in auto mode for the running lead, which may steer or queue. */
+  | "scheduled send lead"
+  /** The worker's running assignment asks a live question. */
+  | "worker question"
+  /** The lead answers the worker's question. */
+  | "lead answer";
 
 interface RestartRow {
   readonly name: string;
@@ -189,8 +213,12 @@ interface RestartRow {
   readonly retry?: "admitted" | "refused" | "unavailable";
   /** Assign reviewer starts a reviewer for the worker's completed result. */
   readonly review?: true;
-  /** Each turn the provider received, as `thread: label`, through the capturing adapter. */
+  /** What reached the provider: `thread: label` per turn, `thread: steer label`, `thread: answer`. */
   readonly provider?: ReadonlyArray<string>;
+  /** The run whose turn the completed result names. */
+  readonly resultBy?: string;
+  /** The worker's question after its last step. */
+  readonly question?: "open" | "answered";
 }
 
 // t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
@@ -962,6 +990,233 @@ const restartRows = [
     provider: ["lead: wake"],
     retry: "refused",
   },
+  // t50 B1: the put-back assignment ran after the person's note, so its turn is the result.
+  {
+    name: "takeover note result",
+    steps: [
+      "lead turn",
+      "later",
+      "take control",
+      "push back",
+      "release",
+      "deliver",
+      "finish turns",
+      "deliver",
+      "commit result",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["later 2 completed", "assignment 3 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: later", "worker: assignment"],
+    review: true,
+    resultBy: "assignment",
+  },
+  {
+    name: "takeover tagged note result",
+    steps: [
+      "lead turn",
+      "take control",
+      "later",
+      "push back",
+      "release",
+      "deliver",
+      "finish turns",
+      "deliver",
+      "commit result",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["later 2 completed", "assignment 3 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: later", "worker: assignment"],
+    review: true,
+    resultBy: "assignment",
+  },
+  {
+    name: "takeover tagged note cut",
+    continueAfterRestart: false,
+    steps: [
+      "lead turn",
+      "take control",
+      "later",
+      "push back",
+      "release",
+      "deliver",
+      "finish turns",
+      "deliver",
+      "commit result",
+      "crash",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["later 2 completed", "assignment 3 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: later", "worker: assignment"],
+  },
+  // t50 B2: a replayed Send now starts nothing a restart put back, edited or not.
+  {
+    name: "takeover replayed edited pick",
+    continueAfterRestart: false,
+    steps: [
+      "lead turn",
+      "take control",
+      "later",
+      "push back",
+      "send now later",
+      "crash",
+      "edit later",
+      "replay send now later",
+      "deliver",
+    ],
+    lead: ["lead 1 interrupted"],
+    worker: ["assignment 1 queued", "later 2 queued held"],
+    starts: [0, 0],
+    task: "starting",
+    provider: [],
+  },
+  {
+    name: "mismatched pick",
+    continueAfterRestart: false,
+    steps: [
+      "turns",
+      "complete lead",
+      "message lead",
+      "follow-up",
+      "crash",
+      "mismatched pick step two",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "note 2 queued held", "step two 3 queued"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
+  },
+  // t50 B3: an unattended steer meets supersession and person-first before it leaves the queue.
+  {
+    name: "halt scheduled steer superseded",
+    steps: [
+      "turns",
+      "complete lead",
+      "scheduled lead",
+      "halt",
+      "deliver",
+      "redirect",
+      "deliver",
+      "release",
+      "steer check",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "check 2 queued", "redirect 3 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: redirect"],
+  },
+  {
+    name: "scheduled steer behind note",
+    steps: [
+      "turns",
+      "complete lead",
+      "message lead",
+      "deliver",
+      "scheduled lead",
+      "queue lead note",
+      "steer check",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "note 2 running", "check 3 queued", "wait 4 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: note"],
+  },
+  {
+    name: "scheduled send behind note",
+    steps: [
+      "turns",
+      "complete lead",
+      "message lead",
+      "deliver",
+      "queue lead note",
+      "scheduled send lead",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "note 2 running", "wait 3 queued", "check 4 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: note"],
+  },
+  // t50 S1: a steer accepted before a hold reaches the provider only after release.
+  {
+    name: "halt accepted steer",
+    steps: [
+      "turns",
+      "complete lead",
+      "message lead",
+      "deliver",
+      "scheduled steer lead",
+      "halt",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "note 2 running", "check 3 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: note"],
+  },
+  {
+    name: "takeover accepted steer",
+    steps: ["lead turn", "deliver", "scheduled steer worker", "take control", "deliver"],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running", "check 2 queued"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+  },
+  {
+    name: "takeover accepted steer release",
+    steps: [
+      "lead turn",
+      "deliver",
+      "scheduled steer worker",
+      "take control",
+      "deliver",
+      "release",
+      "finish turns",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "check 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: check"],
+  },
+  // The lead's answer to a worker's question meets the same gate when it is sent.
+  {
+    name: "takeover held answer",
+    steps: ["lead turn", "deliver", "worker question", "lead answer", "take control", "deliver"],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+    question: "open",
+  },
+  {
+    name: "lead answer",
+    steps: ["lead turn", "deliver", "worker question", "lead answer", "deliver"],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+  },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
 it.live.each([
@@ -1720,6 +1975,8 @@ it.live.each([
           ["redirect", "redirect"],
           ["lead-note", "note"],
           ["wake", "wake"],
+          ["check", "check"],
+          ["lead-wait", "wait"],
         ]);
         const workerScope: McpInvocationScope = {
           ...scope,
@@ -1824,6 +2081,30 @@ it.live.each([
             })),
           });
           yield* recovery.reconcile("shutdown");
+        });
+        // The capturing adapter reports a turn's start through the provider event stream.
+        const awaitProviderTurn = Effect.fn("Story.awaitProviderTurn")(function* (
+          id: ThreadId,
+          messageId?: string,
+        ) {
+          const run = (yield* orchestrator.getThreadProjection(id)).runs.find((candidate) =>
+            messageId === undefined
+              ? candidate.status === "running"
+              : candidate.userMessageId === messageId,
+          )!;
+          yield* events
+            .stream({ threadId: id, afterSequence: 0, eventType: "provider-turn.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "provider-turn.updated" &&
+                  event.payload.runAttemptId === run.activeAttemptId &&
+                  event.payload.status === "running",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.timeout("10 seconds"),
+            );
         });
         let cutRelease: TeamleadCommand | undefined;
         for (const step of restart.steps) {
@@ -2209,6 +2490,192 @@ it.live.each([
             case "replay release":
               yield* rpc("administrative-bootstrap")(cutRelease!);
               break;
+            case "commit result":
+              yield* run("-C", cwd, "commit", "--allow-empty", "-m", "assignment result");
+              break;
+            case "edit later": {
+              const later = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+                (candidate) => candidate.userMessageId === "later",
+              )!;
+              yield* orchestrator.dispatch({
+                type: "queued-run.edit",
+                commandId: CommandId.make("edit-later"),
+                threadId: childThreadId,
+                runId: later.id,
+                text: "Different text, not approved to send",
+              });
+              break;
+            }
+            case "replay send now later": {
+              const replayed = yield* sendNow(childThreadId, "later");
+              assert.isTrue(Result.isSuccess(replayed) && replayed.success.replayed === true);
+              break;
+            }
+            case "mismatched pick step two": {
+              const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (candidate) => labels.get(candidate.userMessageId) === "step two",
+              )!;
+              // The id of the accepted "message lead" dispatch on this thread.
+              yield* orchestrator.dispatch({
+                type: "queued-run.start",
+                commandId: CommandId.make("lead-note"),
+                threadId,
+                runId: queued.id,
+              });
+              break;
+            }
+            case "scheduled lead":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("scheduled-check"),
+                threadId,
+                messageId: MessageId.make("check"),
+                text: "Check progress",
+                attachments: [],
+                scheduledTaskId: ScheduledTaskId.make("task:check"),
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+              });
+              break;
+            case "queue lead note":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("lead-wait"),
+                threadId,
+                messageId: MessageId.make("lead-wait"),
+                text: "Please wait",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "queue_after_active" },
+              });
+              break;
+            case "steer check": {
+              const check = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (candidate) => candidate.userMessageId === "check",
+              )!;
+              assert.equal(check.status, "queued");
+              yield* awaitProviderTurn(threadId);
+              // What the recurring scheduler's next auto interval calls; a refusal leaves it queued.
+              yield* threads
+                .steerQueuedRun({
+                  threadId,
+                  commandId: CommandId.make("scheduled-task-steer-queued:check"),
+                  queuedRunId: check.id,
+                })
+                .pipe(Effect.result);
+              break;
+            }
+            case "scheduled steer lead":
+            case "scheduled steer worker":
+            case "scheduled send lead": {
+              const target = step === "scheduled steer worker" ? childThreadId : threadId;
+              yield* awaitProviderTurn(target);
+              const sent = yield* threads.sendToThread({
+                projectId,
+                commandId: CommandId.make("scheduled-steer"),
+                threadId: target,
+                messageId: MessageId.make("check"),
+                scheduledTaskId: ScheduledTaskId.make("task:check"),
+                text: "Check progress",
+                attachments: [],
+                mode: "auto",
+                createdBy: "user",
+                creationSource: "web",
+              });
+              if (step !== "scheduled send lead") assert.equal(sent.delivery, "steered");
+              break;
+            }
+            case "worker question": {
+              yield* awaitProviderTurn(childThreadId, first.userMessageId);
+              const asking = yield* orchestrator.getThreadProjection(childThreadId);
+              const assignment = asking.runs.find((candidate) => candidate.id === first.id)!;
+              const providerThread = asking.providerThreads.find(
+                (candidate) => candidate.id === assignment.providerThreadId,
+              )!;
+              const providerTurn = asking.providerTurns.find(
+                (candidate) =>
+                  candidate.runAttemptId === assignment.activeAttemptId &&
+                  candidate.status === "running",
+              )!;
+              const now = yield* DateTime.now;
+              const requestId = RuntimeRequestId.make("worker-question");
+              yield* events.write({
+                events: [
+                  {
+                    type: "runtime-request.updated",
+                    threadId: childThreadId,
+                    runId: assignment.id,
+                    id: EventId.make("worker-question"),
+                    occurredAt: now,
+                    payload: {
+                      id: requestId,
+                      nodeId: assignment.rootNodeId!,
+                      providerTurnId: providerTurn.id,
+                      nativeRequestRef: null,
+                      kind: "user_input",
+                      status: "pending",
+                      responseCapability: {
+                        type: "live",
+                        providerSessionId: providerThread.providerSessionId!,
+                      },
+                      createdAt: now,
+                      resolvedAt: null,
+                    },
+                  },
+                  {
+                    type: "turn-item.updated",
+                    threadId: childThreadId,
+                    runId: assignment.id,
+                    id: EventId.make("worker-question-card"),
+                    occurredAt: now,
+                    payload: {
+                      id: TurnItemId.make("turn-item:worker-question"),
+                      threadId: childThreadId,
+                      runId: assignment.id,
+                      nodeId: assignment.rootNodeId,
+                      providerThreadId: providerThread.id,
+                      providerTurnId: providerTurn.id,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 0,
+                      status: "waiting",
+                      title: null,
+                      startedAt: now,
+                      completedAt: null,
+                      updatedAt: now,
+                      type: "user_input_request",
+                      requestId,
+                      questions: [
+                        {
+                          id: "choice",
+                          header: "Approach",
+                          question: "Which approach?",
+                          options: [],
+                        },
+                      ],
+                    },
+                  },
+                ],
+              });
+              // TeamLead records the question as the lead's to answer.
+              yield* execution.recover;
+              break;
+            }
+            case "lead answer":
+              yield* orchestrator
+                .dispatch({
+                  type: "runtime-request.respond",
+                  threadId: childThreadId,
+                  requestId: RuntimeRequestId.make("worker-question"),
+                  commandId: CommandId.make("lead-answer"),
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  answers: { choice: "Use the second approach" },
+                })
+                .pipe(Effect.provideService(answeringLead, owner));
+              break;
           }
         }
         yield* execution.recover;
@@ -2227,13 +2694,17 @@ it.live.each([
           const received = yield* Effect.forEach(yield* Ref.get(capturedTurns), (turn) =>
             orchestrator.getThreadProjection(turn.threadId).pipe(
               Effect.map(({ runs, messages }) => {
+                const thread = turn.threadId === threadId ? "lead" : "worker";
+                if (turn.delivery === "answer") return `${thread}: answer`;
                 // An agent's message reaches the provider after a line naming its sender.
                 const sent =
                   messages.find((message) => message.text === turn.text) ??
                   messages.find((message) => turn.text.endsWith("\n" + message.text));
                 const run = runs.find((candidate) => candidate.userMessageId === sent?.id);
-                const thread = turn.threadId === threadId ? "lead" : "worker";
-                return `${thread}: ${run === undefined ? turn.text : label(runs, run)}`;
+                const name =
+                  (sent && labels.get(sent.id)) ??
+                  (run === undefined ? turn.text : label(runs, run));
+                return `${thread}: ${turn.delivery === "steer" ? "steer " : ""}${name}`;
               }),
             ),
           );
@@ -2295,10 +2766,35 @@ it.live.each([
         const settled = yield* readAttempt(0);
         assert.equal(settled.attemptId, worker.attemptId);
         assert.equal(settled.status, restart.task);
+        if (restart.question !== undefined) {
+          const asked = yield* orchestrator.getThreadProjection(childThreadId);
+          const question = asked.runtimeRequests.find(
+            (request) => request.id === "worker-question",
+          );
+          assert.equal(question?.status, restart.question === "open" ? "pending" : "resolved");
+          // The withheld answer stays in the history, beside why it was not sent.
+          assert.deepEqual(
+            asked.turnItems.flatMap((item) =>
+              item.type === "system_notice" && item.title === "Answer not sent"
+                ? [item.message]
+                : [],
+            ),
+            restart.question === "open"
+              ? [
+                  "A person took control of this worker before the lead's answer reached it, so the question is open again. The lead answered:\n\nWhich approach?\nUse the second approach",
+                ]
+              : [],
+          );
+        }
         if (restart.review === true) {
           const result = { ...attempt, resultSha: yield* head(cwd) };
           assert.equal(settled.resultSha, result.resultSha);
           assert.isDefined(settled.resultIdentity);
+          if (restart.resultBy !== undefined) {
+            const { runs } = yield* orchestrator.getThreadProjection(childThreadId);
+            const resultRun = runs.find((run) => run.id === settled.resultIdentity?.runId);
+            assert.equal(resultRun && label(runs, resultRun), restart.resultBy);
+          }
           yield* control({
             _tag: "attachReviewer",
             result,

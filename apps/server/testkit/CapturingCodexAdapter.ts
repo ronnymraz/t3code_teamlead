@@ -19,11 +19,12 @@ import * as Stream from "effect/Stream";
 import * as CodexAdapterSupport from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
-/** A turn the adapter was asked to run: its thread and the text the provider got. */
+/** Content the provider got: a turn start, a steer into a running turn, or an answer. */
 export interface CapturedTurn {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly text: string;
+  readonly delivery?: "steer" | "answer";
 }
 
 const driver = ProviderDriverKind.make("codex");
@@ -33,8 +34,8 @@ const unimplemented = (detail: string) =>
   Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
 
 /**
- * A Codex-shaped adapter that records every turn's input text and completes
- * each turn at once with `response`. For tests of what a provider is sent.
+ * A Codex-shaped adapter that records every turn's input text, steer and answer,
+ * and completes each turn at once with `response`. For tests of what a provider is sent.
  */
 export const makeCapturingCodexAdapter = (
   capturedTurns: Ref.Ref<ReadonlyArray<CapturedTurn>>,
@@ -195,9 +196,29 @@ export const makeCapturingCodexAdapter = (
               }
               yield* finishTurn(turnInput);
             }),
-          steerTurn: () => Effect.void,
+          steerTurn: (steerInput) =>
+            Ref.update(capturedTurns, (turns) => [
+              ...turns,
+              {
+                threadId: steerInput.threadId,
+                providerThreadId: steerInput.providerThread.id,
+                text: steerInput.message.text,
+                delivery: "steer" as const,
+              },
+            ]),
           interruptTurn: () => Effect.void,
-          respondToRuntimeRequest: () => Effect.void,
+          respondToRuntimeRequest: (response) =>
+            Ref.update(capturedTurns, (turns) => [
+              ...turns,
+              {
+                threadId: sessionInput.threadId,
+                providerThreadId: ProviderThreadId.make(
+                  `provider-thread:${driver}:${sessionInput.threadId}`,
+                ),
+                text: JSON.stringify(response.answers ?? response.decision ?? null),
+                delivery: "answer" as const,
+              },
+            ]),
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in this test"),
           rollbackThread: () => unimplemented("rollbackThread unused in this test"),
           forkThread: () => unimplemented("forkThread unused in this test"),
