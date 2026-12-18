@@ -392,7 +392,7 @@ it("a lead draft launches as a lead, keeps its role when refused, and sends as o
   const editor = page.getByTestId("composer-editor");
   await expect.element(editor).toBeVisible();
   await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
-  await expect.element(page.getByText("Sends as a Teamlead lead")).toBeVisible();
+  await expect.element(page.getByText("Sends as a TeamLead lead")).toBeVisible();
 
   await userEvent.click(editor);
   await insertText("Plan the release");
@@ -401,7 +401,7 @@ it("a lead draft launches as a lead, keeps its role when refused, and sends as o
   expect(refused.calls[0]?.teamleadRole).toBe("lead");
   refused.release();
   await expect.element(editor).toHaveTextContent("Plan the release");
-  await expect.element(page.getByText("Sends as a Teamlead lead")).toBeVisible();
+  await expect.element(page.getByText("Sends as a TeamLead lead")).toBeVisible();
   expect(useComposerDraftStore.getState().getDraftSession(draftId)?.teamleadRole).toBe("lead");
   refused[Symbol.dispose]();
 
@@ -422,8 +422,8 @@ it("a lead draft launches as a lead, keeps its role when refused, and sends as o
     .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByText("Sending once image is ready")).toBeVisible();
-  await page.getByRole("button", { name: "Remove the Teamlead role" }).click();
-  await expect.element(page.getByText("Sends as a Teamlead lead")).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Remove the TeamLead role" }).click();
+  await expect.element(page.getByText("Sends as a TeamLead lead")).not.toBeInTheDocument();
   compressed.resolve();
   await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
   expect(launch.calls[0]).not.toHaveProperty("teamleadRole");

@@ -2721,7 +2721,7 @@
   "643ce90b70e3e880": "Worktrees",
   "bc8eac5a8919c85d": "Maintenance",
   "e6535d88f90039cc": "Inherit",
-  "750644884d474a34": "Use the repository's t3.json, or the current checkout.",
+  "ff100bd27960d5d9": "Use the repository's teamlead.json, or the current checkout.",
   "5d846b3658d199c0": "Start new threads in the existing workspace.",
   "8026905e4e0749c4": "Give each new thread a separate checkout.",
   "112aa42155af0019": "Ask before commands and file changes.",
@@ -2732,7 +2732,7 @@
   "5289ecdc32c9f73d": "Show the answer when the agent finishes.",
   "edb858c509e59378": "Finished paragraphs",
   "4049cded13bd35e9": "Show each paragraph or code block as it completes.",
-  "daf7725a67ee91fe": "Use the repository's t3.json, or initialize recursively.",
+  "3c4b3faf0faaaa6c": "Use the repository's teamlead.json, or initialize recursively.",
   "4f2415e4e64f745b": "Recursive",
   "ce56f2b3158d3b23": "Initialize nested submodules too.",
   "6da640c1bb806b85": "Top level only",
@@ -7300,6 +7300,11 @@
   "d3136d981487784d": "Your DNS or firewall may be blocking T3 Connect. Try another network, such as a different Wi-Fi or mobile data.",
   "6fe2a1d2cdd2b639": "It may be overloaded, asleep, or off the network.",
   "94bf1f38fc8b649e": [["host"], " did not confirm the message within 60 seconds."],
+  "7f28fa8299c45464": [
+    "TeamLead on ",
+    ["host"],
+    " is too old to start a TeamLead lead. Update it, then send again."
+  ],
   "43f8b64a91308514": "Git URL",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Enter the full owner/repository name.",
@@ -10253,7 +10258,7 @@
   "359a378d204fef31": "Dev",
   "5d4dcc8a1fbee6bf": "Preview",
   "72204cfcf2944f48": "Mobile control surface for your live coding environments",
-  "4dff75c6cde64b6e": "T3 Code, Threads",
+  "aa4f6eaad0458d4d": [["product"], ", Threads"],
   "fef8fba3d31d6e90": ["Retry uploading ", ["name"]],
   "c487d01b5d9e8bf4": ["Uploading ", ["name"], ", ", ["percent"], "%"],
   "b7fc3c8b11777d62": ["Open ", ["name"]],
@@ -14169,10 +14174,5 @@
     "”."
   ],
   "1d39176684bf17b3": "Couldn't insert skill instructions. Choose a complete, readable local skill file.",
-  "184a922d82984a2b": "These skill instructions would make the message too long to send. Shorten the draft or choose a shorter skill.",
-  "e7574b194b654c5a": [
-    "T3 Code on ",
-    ["host"],
-    " is too old to start a Teamlead lead. Update it, then send again."
-  ]
+  "184a922d82984a2b": "These skill instructions would make the message too long to send. Shorten the draft or choose a shorter skill."
 }

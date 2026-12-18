@@ -1,5 +1,6 @@
 <resources>
-  <string name="app_name">T3 Code</string>
+  <string name="app_name">TeamLead</string>
+  <string name="app_scheme" translatable="false">teamlead-nitro</string>
   <string name="widget_subscription_usage_label">Subscription Usage</string>
   <string name="widget_subscription_usage_description">Track remaining Codex and Claude subscription limits.</string>
   <string name="widget_agent_activity_label">Agent Activity</string>

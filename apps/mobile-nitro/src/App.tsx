@@ -1,3 +1,4 @@
+import { cloudConfigured } from "./cloud/config.ts";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
@@ -179,7 +180,7 @@ export function App() {
 
   return (
     <RegistryContext.Provider value={appAtomRegistry}>
-      <ConnectDeviceApprovalCoordinator />
+      {cloudConfigured ? <ConnectDeviceApprovalCoordinator /> : null}
       <WidgetSyncCoordinator />
       <NavigationContainer
         ref={attachRootNavigation}

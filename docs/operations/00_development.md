@@ -9,15 +9,22 @@ curl -fsSL https://vite.plus | bash
 # Windows PowerShell: irm https://vite.plus/ps1 | iex
 ```
 
-On Windows, clone with long paths enabled so `.repos/` checks out cleanly:
-
-```powershell
-git clone -c core.longpaths=true https://github.com/pingdotgg/t3code.git
-```
-
-From the repository root:
+On macOS or Linux, clone TeamLead with Git.
 
 ```sh
+git clone https://github.com/ronnymraz/t3code_teamlead.git
+```
+
+On Windows, enable long paths so `.repos/` checks out cleanly.
+
+```powershell
+git clone -c core.longpaths=true https://github.com/ronnymraz/t3code_teamlead.git
+```
+
+Start the app from the new checkout.
+
+```sh
+cd t3code_teamlead
 vp i
 vp run dev
 ```
@@ -26,29 +33,21 @@ Open the pairing URL printed by the dev runner (the bare origin does not authent
 
 ## Forge mirror (optional)
 
-GitHub is the source of truth; [source.tanstack.com/@pingdotgg/t3code](https://source.tanstack.com/@pingdotgg/t3code) is a two-way mirror for parallel agent work:
-
-```sh
-git remote set-url origin https://source.tanstack.com/@pingdotgg/t3code.git
-git remote add github https://github.com/pingdotgg/t3code.git
-src auth login --web && src auth setup-git
-```
-
-With `origin` on the mirror, use `src` instead of `gh`. PRs into `main` still merge on GitHub, and numbers can differ between forges—use the GitHub number in text that reaches GitHub.
+TeamLead uses [its GitHub repository](https://github.com/ronnymraz/t3code_teamlead) as the source of truth. The upstream T3 Code mirror does not host TeamLead. Keep `origin` pointed at the fork.
 
 ## Running dev servers
 
 - `vp run dev` (server + web), `vp run dev:desktop` (Electron), `vp run dev:server`, `vp run dev:web`. See [apps/mobile/README.md](../../apps/mobile/README.md) for mobile.
 - To hot reload a trusted worktree in the desktop app you already have open, run `vp run dev:web` in that worktree and paste its **Local** URL into **View → Use Custom Frontend…**. This starts only Vite. The checkout needs the desktop frontend plugin in its Vite config and a compatible desktop bridge and server API. Leave T3 Connect settings unset to inherit the desktop build’s public configuration. See [custom frontends](../user/custom-frontends.md) for LAN and Tailscale setup, verification and recovery.
 - Pass flags directly after the task name (e.g. `vp run dev --home-dir /tmp/t3code-dev`, `--browser`).
-- **State and ports:** Linked worktrees default to `<worktree>/.t3/userdata` (outranking `T3CODE_HOME`) and seed on first start from a read-only snapshot of `~/.t3/userdata/statev2.sqlite` when it is at most 500 MiB (`--no-seed` or `T3CODE_DEV_SEED=0` skips; `vp run migrate-dev-db` refreshes manually). Plain clones and the main checkout default to `~/.t3/dev`. Never point a dev server at `~/.t3/userdata`. Read actual ports from `[dev-runner]` output (`T3CODE_PORT_OFFSET` / `T3CODE_DEV_INSTANCE` override).
+- **State and ports:** Linked worktrees default to `<worktree>/.teamlead-app/userdata` (outranking `TEAMLEAD_APP_HOME`) and seed on first start from a read-only snapshot of `~/.teamlead-app/userdata/statev2.sqlite` when it is at most 500 MiB (`--no-seed` or `TEAMLEAD_APP_DEV_SEED=0` skips; `vp run migrate-dev-db` refreshes manually). Plain clones and the main checkout default to `~/.teamlead-app/dev`. Never point a dev server at `~/.teamlead-app/userdata` or `~/.t3/userdata`. Read actual ports from `[dev-runner]` output (`TEAMLEAD_APP_PORT_OFFSET` / `TEAMLEAD_APP_DEV_INSTANCE` override).
 - **Resource monitor:** First start builds `native/resource-monitor` via Cargo when missing; without Rust, dev starts without process telemetry.
 - **Sharing:** `vp run dev --share` exposes the web port over Tailscale and prints a pairing URL. Add `--built` to serve `apps/web/dist` via `vp build --watch` (no HMR, faster over slow links). Never set `VITE_HTTP_URL` or `VITE_WS_URL` in dev—Vite proxies `/api` and `/ws` single-origin.
 - **Startup profiling:** `vp run profile:startup` captures the first 20 s of Node processes under `.t3/startup-profiles/<timestamp>`.
 
 ### Measure history reads locally
 
-Set `T3CODE_DEBUG_HISTORY_READS=1` in the **server process** environment and restart that server. For a managed service, put the line in `service.env` under its T3 home. Only the exact value `1` enables the probe. Unset it and restart to stop. Existing files remain on disk.
+Set `TEAMLEAD_APP_DEBUG_HISTORY_READS=1` in the **server process** environment and restart that server. For a managed service, put the line in `service.env` under its T3 home. Only the exact value `1` enables the probe. Unset it and restart to stop. Existing files remain on disk.
 
 Each minute and on clean shutdown, the server appends one aggregate to `debug/history-reads.ndjson` next to the database, with up to three numbered backups at 4 MiB per file. The probe has no upload path. It keeps source thread IDs in memory for a batched read-only lookup. It writes no IDs, titles, search terms, commands, tool names or content.
 
@@ -63,11 +62,11 @@ Each minute and on clean shutdown, the server appends one aggregate to `debug/hi
 
 ### Reusable dev credential
 
-Only use this on a hostname where you trust every service (browsers share cookies across ports on the same hostname). Generate one secret once and put it in the main checkout's gitignored `.env` (which `t3.json` links into worktrees):
+Only use this on a hostname where you trust every service (browsers share cookies across ports on the same hostname). Generate one secret once and put it in the main checkout's gitignored `.env` (which `teamlead.json` links into worktrees):
 
 ```sh
 openssl rand -hex 32
-# Add to .env: T3CODE_DEV_AUTH_TOKEN=<value>
+# Add to .env: TEAMLEAD_APP_DEV_AUTH_TOKEN=<value>
 ```
 
 Restart `vp run dev --share` and open its printed pairing URL once per browser profile. Never commit or publish the token or startup URLs. Desktop and non-dev servers ignore it; see [environment auth](../internals/04_environment-auth.md#reusable-dev-credential).

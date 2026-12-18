@@ -14,7 +14,7 @@ android {
   compileSdk = 36
   ndkVersion = "29.0.14206865"
   defaultConfig {
-    applicationId = "com.t3tools.nitrotrial"
+    applicationId = "io.arcantus.teamlead.nitro"
     minSdk = 26
     targetSdk = 36
     versionCode = providers.gradleProperty("nitroVersionCode").orNull?.toInt() ?: 1
@@ -40,6 +40,7 @@ android {
   }
   buildTypes {
     getByName("debug") {
+      applicationIdSuffix = ".dev"
       signingConfig = signingConfigs.getByName("debug")
     }
     getByName("release") {

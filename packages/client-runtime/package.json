@@ -6,7 +6,6 @@
     "./mobile-terminal-input": "./src/mobileTerminalInput.ts",
     "./mobile-thread-title": "./src/mobileThreadTitle.ts",
     "./read-aloud": "./src/readAloud.ts",
-    "./welcome-motion": "./src/welcomeMotion.ts",
     "./navigation-entries": {
       "types": "./src/navigationEntries.ts",
       "default": "./src/navigationEntries.ts"
@@ -478,6 +477,10 @@
     "./state/source-control": {
       "types": "./src/state/sourceControl.ts",
       "default": "./src/state/sourceControl.ts"
+    },
+    "./state/teamlead": {
+      "types": "./src/state/teamlead.ts",
+      "default": "./src/state/teamlead.ts"
     },
     "./state/terminal": {
       "types": "./src/state/terminal.ts",

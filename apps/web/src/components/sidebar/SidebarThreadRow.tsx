@@ -1353,7 +1353,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    roleLabel: thread.teamleadRole === "lead" ? gt`Teamlead lead` : null,
+    roleLabel: thread.teamleadRole === "lead" ? gt`TeamLead lead` : null,
     statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
@@ -2365,7 +2365,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
     useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    roleLabel: thread.teamleadRole === "lead" ? gt`Teamlead lead` : null,
+    roleLabel: thread.teamleadRole === "lead" ? gt`TeamLead lead` : null,
     statusLabel: null,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isRouteActive,

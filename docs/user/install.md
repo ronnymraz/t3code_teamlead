@@ -8,66 +8,15 @@ You need at least one installed, authenticated coding agent (provider) before st
 
 ## Command line
 
-Install the `t3` command to `~/.local/bin`:
-
-```bash
-# macOS / Linux
-curl -fsSL https://t3.codes/install.sh | sh
-```
-
-```powershell
-# Windows (PowerShell)
-irm https://t3.codes/install.ps1 | iex
-```
-
-Set `T3CODE_CHANNEL=nightly` for nightly builds or `T3CODE_VERSION=<ver>` to pin a version. To try once without installing, run `npx t3@latest` (requires Node.js; always runs the latest stable release).
-
-| Task                          | Command                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Start server and open web app | `t3` (or `t3 ./my-project`)                                             |
-| Start server without browser  | `t3 serve`                                                              |
-| Set up remote access          | `t3 up` ([Remote access](./remote-access.md))                           |
-| Run in the background         | `t3 service install` ([Background service](./background-service.md))    |
-| Update                        | `t3 update`                                                             |
-| Reclaim database space        | `t3 doctor` ([Details](./background-service.md#reclaim-database-space)) |
-| Uninstall                     | `t3 uninstall`                                                          |
-
-If `t3` reports a server is already running, connect with `t3 pair` or pass a separate `--base-dir`. Run `t3 --help` for all commands.
+Follow the [development runbook](https://github.com/ronnymraz/t3code_teamlead/blob/main/docs/operations/00_development.md#first-checkout) to run TeamLead from source. With the TeamLead CLI installed, run `teamlead-app` on the host to start the server and open its web app.
 
 ### Intel Macs
 
-There is no standalone `t3` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/pingdotgg/t3code/blob/main/docs/operations/00_development.md#first-checkout)):
-
-```bash
-git clone https://github.com/pingdotgg/t3code
-cd t3code && vp i && vp run build:desktop
-node apps/server/dist/bin.mjs
-```
+There is no standalone Intel Mac CLI archive. Follow the development runbook above to run the server from source.
 
 ## Desktop app
 
-Choose your installer on the [download page](https://t3.codes/download) or install via a package manager:
-
-| Platform                | Command                                                          |
-| ----------------------- | ---------------------------------------------------------------- |
-| macOS                   | `brew install --cask t3-code`                                    |
-| Windows                 | `winget install T3Tools.T3Code` or `scoop install extras/t3code` |
-| Debian / Ubuntu         | `sudo apt install ./T3-Code-*.deb`                               |
-| Arch Linux              | `yay -S t3code-bin` (or `yay -S t3code-nightly-bin`)             |
-| Nix (flakes, Nix 2.30+) | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`     |
-
-If you haven't added the Extras bucket, run `scoop bucket add extras` before installing with Scoop.
-
-- **Ubuntu and Debian**: Install the `.deb` package. T3 Code asks for your password when it installs an update.
-- **Linux AppImage**: Make the file executable and run it directly (`chmod +x ./T3-Code-*.AppImage && ./T3-Code-*.AppImage`). Extracted copies cannot update themselves. If you already extracted the app, point your shortcut to the original AppImage. On Ubuntu or Debian, you can also install the `.deb` and use its launcher.
-- **Arch Linux**: Update AUR packages with your AUR helper (`yay -Syu`).
-- **NixOS / Home Manager**: Add `pkgs.t3code` to `environment.systemPackages` or `home.packages` (`t3code-desktop` launches the app; `t3` is included). Update via Nix rather than the in-app updater.
-
-### The `t3` command
-
-The desktop app bundles `t3` and sets it up on first launch (manage anytime under **Settings → About → t3 command**). Use **Add to PATH** if needed, then open a new terminal.
-
-- **Open a folder in the running desktop app**: Run `t3 app` (or `t3 app ../my-project`) from a terminal, or drag folders from your file manager onto the desktop sidebar.
+Check [TeamLead releases](https://github.com/ronnymraz/t3code_teamlead/releases) for packaged builds. If your platform has no release yet, use the development runbook above.
 
 ### Windows Subsystem for Linux
 
@@ -75,10 +24,7 @@ Select a WSL distro in **Settings → Sharing & access** to run agents and proje
 
 ## Mobile app
 
-Install from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code) (QR codes are also in **Settings → About → Mobile app**). The mobile app connects to a server on another machine via [remote access](./remote-access.md).
-
-- Store builds work with both Stable and Nightly servers. Optional Android beta APKs are under [Android beta releases](https://github.com/pingdotgg/t3code/releases?q=android-beta-).
-- If the mobile app crashes on launch, open **Settings → Diagnostics** on the next launch to copy recent startup crash reports.
+TeamLead has no store listing yet. Open the host’s one-time pairing link in your phone’s browser or use a TeamLead mobile build. Keep the host awake and connected to the same LAN or Tailscale network. See [Remote access](./remote-access.md).
 
 ## Providers
 
@@ -106,21 +52,21 @@ Open **Settings → Providers** (web or desktop), select the environment, and en
 If a working CLI times out during T3 Code's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
 
 ```bash
-T3CODE_CODEX_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 t3 serve
+TEAMLEAD_APP_CODEX_PROBE_TIMEOUT_MS=60000 TEAMLEAD_APP_CLAUDE_PROBE_TIMEOUT_MS=60000 teamlead-app serve
 ```
 
-| Provider     | Environment variable                   |
-| ------------ | -------------------------------------- |
-| Codex        | `T3CODE_CODEX_PROBE_TIMEOUT_MS`        |
-| Claude       | `T3CODE_CLAUDE_PROBE_TIMEOUT_MS`       |
-| Grok Build   | `T3CODE_CURSOR_PROBE_TIMEOUT_MS`       |
-| Antigravity  | `T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
-| Kiro         | `T3CODE_KIRO_PROBE_TIMEOUT_MS`         |
-| fx           | `T3CODE_FX_PROBE_TIMEOUT_MS`           |
-| Pi           | `T3CODE_PI_PROBE_TIMEOUT_MS`           |
-| Muse Code    | `T3CODE_MUSE_PROBE_TIMEOUT_MS`         |
-| OpenCode     | `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`     |
-| ACP Registry | `T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
+| Provider     | Environment variable                         |
+| ------------ | -------------------------------------------- |
+| Codex        | `TEAMLEAD_APP_CODEX_PROBE_TIMEOUT_MS`        |
+| Claude       | `TEAMLEAD_APP_CLAUDE_PROBE_TIMEOUT_MS`       |
+| Grok Build   | `TEAMLEAD_APP_CURSOR_PROBE_TIMEOUT_MS`       |
+| Antigravity  | `TEAMLEAD_APP_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
+| Kiro         | `TEAMLEAD_APP_KIRO_PROBE_TIMEOUT_MS`         |
+| fx           | `TEAMLEAD_APP_FX_PROBE_TIMEOUT_MS`           |
+| Pi           | `TEAMLEAD_APP_PI_PROBE_TIMEOUT_MS`           |
+| Muse Code    | `TEAMLEAD_APP_MUSE_PROBE_TIMEOUT_MS`         |
+| OpenCode     | `TEAMLEAD_APP_OPENCODE_PROBE_TIMEOUT_MS`     |
+| ACP Registry | `TEAMLEAD_APP_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
 
 ## Next steps
 

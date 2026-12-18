@@ -100,8 +100,8 @@ describe("teamleadDraftSendBlock", () => {
 
     expect(banner(true, true)).toMatchObject({
       variant: "info",
-      title: "Sends as a Teamlead lead",
-      dismissLabel: "Remove the Teamlead role",
+      title: "Sends as a TeamLead lead",
+      dismissLabel: "Remove the TeamLead role",
       onDismiss: onRemove,
     });
     expect(banner(true, false)).toMatchObject({
@@ -111,9 +111,9 @@ describe("teamleadDraftSendBlock", () => {
     });
     expect(banner(false, true)).toMatchObject({
       variant: "warning",
-      title: "This server cannot start a Teamlead lead",
+      title: "This server cannot start a TeamLead lead",
       description:
-        "Update T3 Code on Studio to send this as a lead, or remove the Teamlead role to send an ordinary thread.",
+        "Update TeamLead on Studio to send this as a lead, or remove the TeamLead role to send an ordinary thread.",
       onDismiss: onRemove,
     });
   });

@@ -2,10 +2,11 @@ import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthTerminalOperateScope,
+  T3_PROJECT_FILE_NAME,
   type WorktreeLayoutCommand,
   type WorktreeLayoutCommandKind,
 } from "@t3tools/contracts";
-import { msg, T, useGT, useMessages } from "gt-react";
+import { msg, T, Var, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
@@ -26,7 +27,7 @@ const COMMAND_TITLES: Record<WorktreeLayoutCommandKind, string> = {
   remove: msg("Remove command"),
 };
 
-/** The `worktreeLayout` commands each checkout's `t3.json` declares, and whether they may run. */
+/** The `worktreeLayout` commands each checkout's `teamlead.json` declares, and whether they may run. */
 export function ProjectWorktreeLayoutSettings({
   members,
 }: {
@@ -119,9 +120,13 @@ function CheckoutWorktreeLayout({
       <p className="px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
         {policyDenial ?? (
           <T>
-            This project's <code>t3.json</code> sets up worktree threads with its own commands. They
-            run on this environment's machine with your permissions, and only as approved here: a
-            command whose text changes needs approval again.
+            This project's{" "}
+            <code>
+              <Var>{query.data?.fileName ?? T3_PROJECT_FILE_NAME}</Var>
+            </code>{" "}
+            sets up worktree threads with its own commands. They run on this environment's machine
+            with your permissions, and only as approved here: a command whose text changes needs
+            approval again.
           </T>
         )}
         {showCheckout ? (

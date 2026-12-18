@@ -35,6 +35,38 @@ const nextPublishedState = (emit: () => void) =>
   });
 
 describe("DesktopUpdates", () => {
+  it.effect("requires opt-in and the fork's packaged GitHub feed", () =>
+    Effect.gen(function* () {
+      const check = (repository: string, disable: string | undefined) => {
+        const [owner, repo] = repository.split("/");
+        const harness = makeHarness({
+          updateManifest: `provider: github\nowner: ${owner}\nrepo: ${repo}\n`,
+          env: {
+            TEAMLEAD_APP_DESKTOP_MOCK_UPDATES: "false",
+            TEAMLEAD_APP_DISABLE_AUTO_UPDATE: disable,
+          },
+        });
+        return Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          return {
+            checked: (yield* updates.check("menu")).checked,
+            message: (yield* updates.getState).message,
+          };
+        }).pipe(Effect.scoped, Effect.provide(harness.layer));
+      };
+      assert.deepEqual(yield* check("ronnymraz/t3code_teamlead", undefined), {
+        checked: false,
+        message: "Automatic updates are off by default.",
+      });
+      assert.deepEqual(yield* check("pingdotgg/t3code", "false"), {
+        checked: false,
+        message: "This update source cannot supply TeamLead releases.",
+      });
+      assert.isTrue((yield* check("ronnymraz/t3code_teamlead", "false")).checked);
+    }),
+  );
+
   it.effect("updates Linux .deb installs and leaves other non-AppImage installs off", () =>
     Effect.gen(function* () {
       const linuxState = (packageType: string | undefined) =>
@@ -908,10 +940,28 @@ describe("DesktopUpdates under a managed policy", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it.effect("rejects an upstream release URL in a managed feed", () => {
+    const harness = makeHarness({
+      policy: managed({ feedUrl: "https://github.com/pingdotgg/t3code/releases/latest/download" }),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        assert.isFalse((yield* updates.check("menu")).checked);
+        assert.equal(
+          (yield* updates.getState).message,
+          "This update source cannot supply TeamLead releases.",
+        );
+        assert.deepEqual(harness.feedUrls(), []);
+      }),
+    ).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("updates from the administrator's feed", () => {
     const harness = makeHarness({
       // Any user can set the mock flag; it must not redirect a managed feed.
-      env: { T3CODE_DESKTOP_MOCK_UPDATES: "true" },
+      env: { TEAMLEAD_APP_DESKTOP_MOCK_UPDATES: "true" },
       policy: managed({ feedUrl: "https://updates.example.com/t3code" }),
     });
 

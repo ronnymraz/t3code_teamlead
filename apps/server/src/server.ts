@@ -1,3 +1,6 @@
+import * as TeamleadLanding from "./orchestration-v2/TeamleadLanding.ts";
+import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
+import * as TeamleadExecutionWorker from "./orchestration-v2/TeamleadExecutionWorker.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -614,6 +617,7 @@ const layerWorkspaceFileSystem = WorkspaceFileSystem.layer.pipe(
 );
 
 const layerWorkspace = Layer.mergeAll(
+  T3ProjectFileLoader.layer,
   WorkspacePaths.layer,
   layerWorkspaceEntries,
   layerWorkspaceFileSystem,
@@ -694,6 +698,7 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
     WorkflowForge.layer.pipe(
+      Layer.provide(TeamleadLanding.layer.pipe(Layer.provide(GitVcsDriver.layer))),
       Layer.provide(layerIssueService),
       Layer.provide(layerPullRequestService),
       Layer.provide(RuntimeLayer.layerProjectService),
@@ -1006,7 +1011,13 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer,
+    Layer.merge(
+      Ws.layer,
+      TeamleadExecutionWorker.layer.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
+    ).pipe(
+      Layer.provide(OrchestratorMcpService.layerTeamlead),
+      Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+    ),
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),

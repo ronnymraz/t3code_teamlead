@@ -1,4 +1,16 @@
 import {
+  TeamleadScope,
+  TeamleadStoredPlan,
+  TeamleadPlanInput,
+  TeamleadHistoryInput,
+  TeamleadHistoryPage,
+  TeamleadUpdate,
+  TeamleadSnapshot,
+  TeamleadCommand,
+  TeamleadError,
+  TeamleadReceipt,
+} from "./teamlead.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -3021,6 +3033,32 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
+  Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadSnapshot, {
+    payload: TeamleadScope,
+    success: TeamleadSnapshot,
+    error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
+  }),
+  Rpc.make(ORCHESTRATION_V2_WS_METHODS.subscribeTeamlead, {
+    payload: TeamleadScope,
+    success: TeamleadUpdate,
+    error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
+    stream: true,
+  }),
+  Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadPlan, {
+    payload: TeamleadPlanInput,
+    success: TeamleadStoredPlan,
+    error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
+  }),
+  Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadHistory, {
+    payload: TeamleadHistoryInput,
+    success: TeamleadHistoryPage,
+    error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
+  }),
+  Rpc.make(ORCHESTRATION_V2_WS_METHODS.teamleadCommand, {
+    payload: TeamleadCommand,
+    success: TeamleadReceipt,
+    error: Schema.Union([TeamleadError, EnvironmentAuthorizationError]),
+  }),
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

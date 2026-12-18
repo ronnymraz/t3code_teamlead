@@ -49,14 +49,14 @@
   "1f0546c43b56fda7": "T3 Code utilisera le backend Windows pour ce lancement et réessaiera WSL au prochain démarrage de l’app.",
   "1d2cdba7f33a334f": "Le backend WSL n’a pas pu démarrer",
   "c3833e8fb4e7d79b": "Retour au backend Windows pour que T3 Code puisse s’ouvrir. Réactivez le backend WSL depuis Paramètres > Partage et accès une fois la distribution WSL réparée.",
-  "f2fcf18e12c0e62e": "Un autre serveur T3 Code, comme le service en arrière-plan, utilise ce répertoire de données, ou un ancien service en arrière-plan est configuré pour lui. Arrêtez ce serveur ou essayez `t3 update`. Si l’ancien lanceur ne peut pas se mettre à jour, exécutez `t3 service uninstall` puis, si besoin, réinstallez avec `t3 service install` depuis une CLI à jour. Utilisez `npx t3@latest` si `t3` est absent ou obsolète, et passez `--base-dir` avec le home T3 du service à chaque commande. Rouvrez ensuite T3 Code. Vous pouvez aussi définir un T3CODE_HOME distinct et vous appairer avec le serveur en cours d’exécution.",
-  "f0c0472d40ded9c8": [
-    "Un autre serveur T3 Code, comme le service en arrière-plan, utilise ce répertoire de données, ou un ancien service en arrière-plan est configuré pour lui. Arrêtez ce serveur ou essayez `t3 update`. Si l’ancien lanceur ne peut pas se mettre à jour, exécutez `t3 service uninstall` puis, si besoin, réinstallez avec `t3 service install` depuis une CLI à jour. Utilisez `npx t3@latest` si `t3` est absent ou obsolète, et passez `",
+  "7d0a2a25482d8aaa": "Un autre serveur TeamLead, comme le service en arrière-plan, utilise ce répertoire de données, ou un ancien service en arrière-plan est configuré pour lui. Arrêtez ce serveur ou essayez `teamlead-app update`. Si l’ancien lanceur ne peut pas se mettre à jour, exécutez `teamlead-app service uninstall` puis, si besoin, réinstallez avec `teamlead-app service install` depuis une CLI à jour. Utilisez `npx teamlead-app@latest` si `teamlead-app` est absent ou obsolète, et passez `--base-dir` avec le home TeamLead du service à chaque commande. Rouvrez ensuite TeamLead. Vous pouvez aussi définir un TEAMLEAD_APP_HOME distinct et vous appairer avec le serveur en cours d’exécution.",
+  "066ca7944b0a0a3a": [
+    "Un autre serveur TeamLead, comme le service en arrière-plan, utilise ce répertoire de données, ou un ancien service en arrière-plan est configuré pour lui. Arrêtez ce serveur ou essayez `teamlead-app update`. Si l’ancien lanceur ne peut pas se mettre à jour, exécutez `teamlead-app service uninstall` puis, si besoin, réinstallez avec `teamlead-app service install` depuis une CLI à jour. Utilisez `npx teamlead-app@latest` si `teamlead-app` est absent ou obsolète, et passez `",
     ["flag"],
-    "` à chaque commande. Rouvrez ensuite T3 Code. Vous pouvez aussi définir un T3CODE_HOME distinct et vous appairer avec le serveur en cours d’exécution."
+    "` à chaque commande. Rouvrez ensuite TeamLead. Vous pouvez aussi définir un TEAMLEAD_APP_HOME distinct et vous appairer avec le serveur en cours d’exécution."
   ],
-  "da633553704329ef": [
-    "Le service en arrière-plan de T3 Code utilise ce home T3 (PID ",
+  "02b780ab5d6fdc17": [
+    "Le service en arrière-plan de TeamLead utilise ce home TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
@@ -64,32 +64,32 @@
     ["version"],
     "). Arrêtez-le avec `",
     ["command"],
-    "`, puis rouvrez T3 Code. Vous pouvez aussi définir un T3CODE_HOME distinct et vous appairer avec le serveur en cours d’exécution."
+    "`, puis rouvrez TeamLead. Vous pouvez aussi définir un TEAMLEAD_APP_HOME distinct et vous appairer avec le serveur en cours d’exécution."
   ],
-  "8d2a42527fff502b": [
-    "Le service en arrière-plan de T3 Code utilise ce home T3 (PID ",
+  "871d3d31fcea8ed9": [
+    "Le service en arrière-plan de TeamLead utilise ce home TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
     "). Arrêtez-le avec `",
     ["command"],
-    "`, puis rouvrez T3 Code. Vous pouvez aussi définir un T3CODE_HOME distinct et vous appairer avec le serveur en cours d’exécution."
+    "`, puis rouvrez TeamLead. Vous pouvez aussi définir un TEAMLEAD_APP_HOME distinct et vous appairer avec le serveur en cours d’exécution."
   ],
-  "57a607f86f2e172e": [
-    "Un autre serveur T3 Code (par exemple `t3 serve`, ou un serveur démarré via SSH) utilise ce home T3 (PID ",
+  "d45b255ea9ef1596": [
+    "Un autre serveur TeamLead (par exemple `teamlead-app serve`, ou un serveur démarré via SSH) utilise ce home TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
     ", version ",
     ["version"],
-    "). Si une app T3 Code sur une autre machine l’a démarré via SSH, cette app le redémarre : supprimez ou déconnectez-y cet environnement SSH, ou quittez cette app. Arrêtez ensuite le serveur et rouvrez T3 Code. Vous pouvez aussi définir un T3CODE_HOME distinct et vous appairer avec le serveur en cours d’exécution."
+    "). Si une app TeamLead sur une autre machine l’a démarré via SSH, cette app le redémarre : supprimez ou déconnectez-y cet environnement SSH, ou quittez cette app. Arrêtez ensuite le serveur et rouvrez TeamLead. Vous pouvez aussi définir un TEAMLEAD_APP_HOME distinct et vous appairer avec le serveur en cours d’exécution."
   ],
-  "ced465c680b76749": [
-    "Un autre serveur T3 Code (par exemple `t3 serve`, ou un serveur démarré via SSH) utilise ce home T3 (PID ",
+  "1a6109979b79bacb": [
+    "Un autre serveur TeamLead (par exemple `teamlead-app serve`, ou un serveur démarré via SSH) utilise ce home TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
-    "). Si une app T3 Code sur une autre machine l’a démarré via SSH, cette app le redémarre : supprimez ou déconnectez-y cet environnement SSH, ou quittez cette app. Arrêtez ensuite le serveur et rouvrez T3 Code. Vous pouvez aussi définir un T3CODE_HOME distinct et vous appairer avec le serveur en cours d’exécution."
+    "). Si une app TeamLead sur une autre machine l’a démarré via SSH, cette app le redémarre : supprimez ou déconnectez-y cet environnement SSH, ou quittez cette app. Arrêtez ensuite le serveur et rouvrez TeamLead. Vous pouvez aussi définir un TEAMLEAD_APP_HOME distinct et vous appairer avec le serveur en cours d’exécution."
   ],
   "8d0e24a49eef1cd1": "Vérifiez le serveur de développement et réessayez.",
   "84da4a267b180590": "Compilez l’application web dans ce dossier. La fenêtre se recharge dès que index.html apparaît.",
@@ -140,6 +140,9 @@
   "5fc83e63e028cfed": "Aperçu du navigateur",
   "9a977b37cce7d9ea": "Clé d’accès sans nom",
   "8cfcc2b2943aae3e": "Choisir une clé d’accès",
+  "19f58b1148ddfff3": "Cette source de mises à jour ne peut pas fournir de versions de TeamLead.",
+  "64004f494450104c": "Les mises à jour automatiques sont désactivées par défaut.",
+  "b9fe599d56f1ab1a": "Les mises à jour automatiques sont désactivées.",
   "1cf3eda3c00343a1": "Si vous avez extrait une AppImage, faites pointer votre raccourci vers le fichier AppImage d’origine ou installez le paquet .deb sous Ubuntu ou Debian. Si vous avez utilisé un gestionnaire de paquets, passez par celui-ci pour les mises à jour.",
   "936b24e87270b744": "Nightly",
   "e0b83984bb26f730": "Stable",
@@ -223,8 +226,6 @@
   "d0e24bc088b596e9": "Parcourir…",
   "823f1de841139edb": "N’utilisez que du code de confiance.",
   "bcc8af7701664bbc": "Cette interface et ses futures modifications peuvent accéder à vos environnements connectés et exécuter des commandes avec vos droits.",
-  "913be9aaf7c9ef7c": "Utilisation à vos risques et périls. La responsabilité de T3 Tools est limitée.",
-  "5b9857a9cd0e7a6f": "Conditions d’utilisation",
   "da5fddb339325f89": "Guide des interfaces personnalisées",
   "cb27bf7770f47446": "Faire confiance et utiliser",
   "0b5b18ce5695dd0c": "L’identité du serveur de l’interface a changé",

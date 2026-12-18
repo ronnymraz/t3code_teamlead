@@ -178,7 +178,7 @@ function AgentActivity(
   const deepLinkRow = attentionRow ?? row0;
   const deepLink =
     deepLinkRow && deepLinkRow.deepLink.startsWith("/") && !deepLinkRow.deepLink.startsWith("//")
-      ? `t3code://${deepLinkRow.deepLink.slice(1)}`
+      ? `teamlead-app://${deepLinkRow.deepLink.slice(1)}`
       : null;
   const linkModifiers = deepLink ? [widgetURL(deepLink)] : [];
 
@@ -252,10 +252,8 @@ function AgentActivity(
   // tint it through the container's foreground style, which the template image
   // inherits.
   const renderLogo = (height: number, color: Foreground, modifiers: typeof linkModifiers = []) => (
-    <HStack
-      modifiers={[frame({ width: height * 1.5, height }), foregroundStyle(color), ...modifiers]}
-    >
-      <Image assetName="T3Mark" modifiers={[resizable()]} />
+    <HStack modifiers={[frame({ width: height, height }), foregroundStyle(color), ...modifiers]}>
+      <Image assetName="TeamLeadMark" modifiers={[resizable()]} />
     </HStack>
   );
 

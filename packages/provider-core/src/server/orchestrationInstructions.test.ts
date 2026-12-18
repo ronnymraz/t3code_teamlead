@@ -66,8 +66,15 @@ describe("T3 Teamlead", () => {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");
       const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
       assert.include(lead, "## T3 Teamlead");
+      assert.notInclude(lead, "verdict approved or");
+      assert.include(lead, "reviewer");
+      assert.include(lead, "autoAccept");
+      assert.include(lead, "Never approve");
+      assert.include(lead, "Assign reviewer");
       const options = { themeRouting: true, widgetRouting: true };
       const sections = t3CodeOrchestrationSections(native, { ...options, teamleadRole: "lead" });
+      for (const section of sections)
+        assert.isBelow(new TextEncoder().encode(section).byteLength, 4000);
       assert.deepEqual(sections, [
         T3_TEAMLEAD_INSTRUCTIONS,
         ...t3CodeOrchestrationSections(native, options).slice(1),
@@ -85,18 +92,25 @@ describe("T3 Teamlead", () => {
         ".teamlead/memory/MEMORY.md",
         "confirmation",
         'role:"implementation"',
-        'isolation:"worktree"',
-        'mode:"async"',
-        'role:"review"',
+        "teamlead_propose",
+        "teamlead_status",
+        "teamlead_action",
+        "teamlead_check_landing",
+        "Stop on failure",
+        "Approval covers only planned local work",
+        "Retain all workers",
+        "changes-requested",
+        "Approve and start",
+        "Chat confirmation never authorizes work",
         "Refuse remote targets",
         "If unsure, ask here.",
-        "expectedBaseSha",
+        "baseSha",
         "t3_pending_request",
         "permission prompts",
         "P1",
         "P2",
         "P3",
-        "Recovery. If a worker ends `failed` because its provider process died, it keeps its worktree, commits and history. Resume it with `t3_thread_send` to the same child instead of delegating again, track the new `taskId` and tell the user you resumed it.",
+        "Never restart work from chat",
         "diff",
         "SHA",
         "closing",

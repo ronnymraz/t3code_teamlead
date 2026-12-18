@@ -2971,6 +2971,11 @@
   "d3136d981487784d": "Votre DNS ou votre pare-feu bloque peut-être T3 Connect. Essayez un autre réseau, comme un autre Wi-Fi ou les données mobiles.",
   "6fe2a1d2cdd2b639": "Il est peut-être surchargé, en veille ou hors réseau.",
   "94bf1f38fc8b649e": [["host"], " n’a pas confirmé le message dans les 60 secondes."],
+  "7f28fa8299c45464": [
+    "TeamLead sur ",
+    ["host"],
+    " est trop ancien pour lancer un lead TeamLead. Mettez-le à jour, puis renvoyez."
+  ],
   "43f8b64a91308514": "URL Git",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Saisissez le nom complet propriétaire/dépôt.",
@@ -6733,6 +6738,7 @@
   "a20baba0c6f9c47f": "Connecter un environnement",
   "5480cdeb9795f7a1": "Aucun environnement connecté ne peut ajouter de projet",
   "abd95723403df0ca": ["Nouveau fil dans ", ["project"]],
+  "7183112428c33f5f": ["Nouveau TeamLead dans ", ["project"]],
   "7ad1ff3a368cfe88": "Nouveau fil dans...",
   "571ffaa4bc0b1432": "Nouveau fil sans projet",
   "9a9813c9ac981d18": "Trier un ticket",
@@ -6820,6 +6826,18 @@
   "1fe6afb5ec4534b7": "Configuration requise",
   "f94fbc833a41a38e": [
     "Nouveau fil dans",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Nouveau TeamLead dans",
     " ",
     {
       "t": "span",
@@ -7400,7 +7418,6 @@
   "809d74fd98dd8b0f": "Basculer sur une branche de fonctionnalité et continuer",
   "cfb1a85746fe42a4": "Ajout de l’étoile…",
   "567b7f461cf778d0": "Merci pour l’étoile !",
-  "db949852ac5b4c41": "Ça aide vraiment T3 Code à grandir.",
   "3c5be802ccc64b05": "Ouvrir GitHub",
   "dd3a8796f47ecdb8": "Vous aimez T3 Code ?",
   "99020a2649fd8ba8": "Donnez-nous une étoile sur GitHub pour nous le faire savoir !",
@@ -7505,7 +7522,7 @@
   "6e30afb274560bad": [["action"], " (", ["shortcut"], ")"],
   "f1dbe77128fab63a": ["Échec de l’import de « ", ["name"], " »."],
   "4cd9e3c9e76dcc21": "Échec de l’import de l’action.",
-  "3988622e7c9694b3": "Importer",
+  "bdb76ab0daae870a": "Importer",
   "3245c3d5a462059a": ["Modifier ", ["name"]],
   "4c40c9be772c27e6": "Ajouter un script de projet",
   "f551cf1d56d50a62": "Ajouter une action",
@@ -7870,7 +7887,7 @@
   "ec8df24926ead85a": ["Échec de la mise à jour de ", ["serverLabel"]],
   "29a18fcd5f9d57b0": [["serverLabel"], " mis à jour"],
   "4b827101f8a6eebf": ["App desktop relancée en version ", ["version"], "."],
-  "a3bb3a0a88263cca": ["Reconnecté sur t3@", ["version"], "."],
+  "3d87e7ac6578ff54": ["Reconnecté sur teamlead-app@", ["version"], "."],
   "90d7f42565532a9d": "L’API Presse-papiers n’est pas disponible pour copier la commande de mise à jour.",
   "a44c52a5872e5f6a": "Impossible de copier la commande de mise à jour dans le presse-papiers.",
   "d301890d58e8e79d": "L’API Presse-papiers n’est pas disponible pour copier la commande de relance.",
@@ -7883,19 +7900,19 @@
   "4b615738deb70c94": "Tout mettre à jour",
   "fcd997c4fbc229c5": "Commande de mise à jour copiée",
   "8b21f11b7c0996f8": "Commande de relance copiée",
-  "9aebed060b7e8b35": [
+  "1d6be59713ab1885": [
     "Exécutez `",
     ["command"],
     "` sur ",
     ["serverLabel"],
-    ", puis redémarrez t3 avec vos options habituelles."
+    ", puis redémarrez teamlead-app avec vos options habituelles."
   ],
-  "966bdcf0e0beaf09": [
-    "Arrêtez t3 sur ",
+  "8fefef9b0127bbf0": [
+    "Arrêtez teamlead-app sur ",
     ["serverLabel"],
     ", puis relancez-le avec `",
     ["command"],
-    "` en utilisant la même sous-commande et les mêmes options. Cela ne met pas à jour une commande t3 installée."
+    "` en utilisant la même sous-commande et les mêmes options. Cela ne met pas à jour une commande teamlead-app installée."
   ],
   "bb3c0629dd10fa7b": "Impossible de copier la commande de mise à jour",
   "1b9a7ec8537ef018": [
@@ -7926,6 +7943,7 @@
   "b80b9f86f2172c46": "Tous les projets",
   "7f1ecb85ce32596b": "Échec de la copie de la branche",
   "373e4ba119612e4e": "Échec de la copie de l’ID du fil",
+  "bc55e31e196f921b": "Nouveau TeamLead",
   "98fc8937fe327596": "Le titre du fil ne peut pas être vide",
   "44d341907571bd4f": "Échec du renommage du fil",
   "19180f7cff28da58": "Échec de la clôture du fil",
@@ -8431,7 +8449,11 @@
           [
             "term",
             "select",
-            { "cr": "demande de modification", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "demande de modification",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8440,7 +8462,11 @@
           [
             "term",
             "select",
-            { "cr": "demandes de modification", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "demandes de modification",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -8493,7 +8519,7 @@
   "f49a87f1d9610d58": "S’exécute au démarrage d’un fil dans un worktree et à la restauration de son dossier",
   "98afc858aabb8604": "S’exécute à la suppression du worktree d’un fil",
   "7e8476e7306acabe": "Autoriser ce projet à exécuter ses commandes de worktree ?",
-  "eb50e9faa38ad9eb": [
+  "fb0d5b59b6ff8d23": [
     {
       "i": 1,
       "v": "v"
@@ -8502,7 +8528,10 @@
     {
       "t": "code",
       "i": 2,
-      "c": "t3.json"
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
     },
     ". Elles s’exécutent sur la machine de cet environnement avec vos autorisations, hors de tout bac à sable d’agent. La question vous sera reposée chaque fois que leur texte changera."
   ],
@@ -9233,8 +9262,8 @@
   "1b97c33e42a717f1": "L’environnement du brouillon n’est pas disponible pour nettoyer la transcription.",
   "1db011556ef33d67": "La transcription d’origine a été ajoutée.",
   "6efe47ed9a984825": "Échec du nettoyage de la transcription",
-  "148bdf408bc16284": "La commande t3 n’est pas disponible.",
-  "1fd1fd941607f813": "Échec du chargement de l’état de la commande t3.",
+  "11e937dc5c282974": "La commande teamlead-app n’est pas disponible.",
+  "0f6b4637e033c0f7": "Échec du chargement de l’état de la commande teamlead-app.",
   "9b0bc9933df21dd0": "L’accès réseau de l’app desktop n’est pas disponible.",
   "cd762e21e23327b2": "Échec du chargement de l’état d’exposition du serveur desktop.",
   "fdc822182cb2f080": "Échec du chargement des points de terminaison desktop annoncés.",
@@ -9558,6 +9587,7 @@
   "5ccdfad88d67abce": "Fil d’Ariane du fil",
   "e250dd3ecc9f364a": ["Ouvrir le fil parent : ", ["title"]],
   "8db02b98d4297404": ["Actions du fil ", ["title"]],
+  "6180ca2d4251cb0e": "Ouvrir TeamLead",
   "6776c8c65bce6d94": [
     "Nouveau fil dans ",
     {
@@ -9847,6 +9877,16 @@
     },
     " avec un prompt dans la zone de saisie pour le mettre de côté."
   ],
+  "a2345d1aa53ddfff": "Ce serveur ne peut pas lancer de lead TeamLead",
+  "fb3e48a5c955756d": [
+    "Mettez à jour TeamLead sur ",
+    ["host"],
+    " pour envoyer ceci en tant que lead, ou retirez le rôle TeamLead pour envoyer un fil ordinaire."
+  ],
+  "7d18952e25baf6e7": "Un lead TeamLead utilise un seul modèle",
+  "7751518068956320": "Choisissez un modèle, ou retirez le rôle TeamLead pour envoyer à plusieurs modèles.",
+  "41854510d2fe5d50": "Retirer le rôle TeamLead",
+  "b4267f7130196629": "Envoyé en tant que lead TeamLead",
   "07937f191225f79b": [
     [
       "count",
@@ -10484,6 +10524,9 @@
   "bfec903268f98568": "en échec",
   "f89100d54ae622a7": "annulé",
   "80c1884a08d542b2": "interrompu",
+  "a520d2aeb4737f3f": "Lead TeamLead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
+  "7bde58ccb12946d1": "Lead TeamLead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Extrait du terminal, ", ["label"]],
   "f983c86e40757526": ["Ligne ", ["lineStart"]],
   "5ab46cb99970414f": "Sortie du terminal capturée",
@@ -10780,6 +10823,9 @@
   "1cbc8b5db51b4c77": "Fusionner",
   "9f6da3c4955bdd3a": "Non commencé",
   "8e87a705b94895b2": "En cours",
+  "153dca26049e2574": "Terminé",
+  "8bcb2174415df170": "Résultat",
+  "e2d822a16278d7de": "Ouvrir l’agent",
   "923f23c203c37117": "Tâches",
   "4cfac1a091aae90a": "Tout est terminé",
   "89ff0ce41685e2e8": ["Replier les tâches, ", ["done"], " sur ", ["total"], " terminées"],
@@ -11383,6 +11429,7 @@
   "4de003568e8815a2": "Vérification des ressources des machines",
   "f78afb774a96163b": "Les vérifications des ressources sont en cours. Vous pouvez choisir une machine dans la zone de saisie.",
   "07d96b279f79c972": "Choisissez une machine pour continuer",
+  "bae52c520cbaa318": "Aucune machine connectée avec ce projet ne peut démarrer un lead TeamLead. Choisissez une machine dans le compositeur ou retirez le rôle TeamLead.",
   "bab76e798ed2c746": "Aucune machine ne peut lire tous les fils joints. Choisissez une machine dans la zone de saisie ou retirez les fils.",
   "9c1ce0ddc95aba57": "Aucune machine éligible n’a de ressources disponibles. Choisissez une machine dans la zone de saisie pour passer outre.",
   "82421569f3db4125": "Approbation refusée. Votre message a changé, il n’a donc pas été envoyé.",
@@ -11956,7 +12003,7 @@
   "c246e33dafd359cc": "Ajouter",
   "6e9c8c936d00accd": "Demande d’autorisation",
   "574d77de110f6229": "Ce lien de connexion est incomplet",
-  "44a4ac4b96c80f53": "Il manque la demande d’autorisation dans le lien. Relancez `t3 connect` dans votre terminal et ouvrez l’URL qui vient d’être affichée.",
+  "69504d795bded40d": "Il manque la demande d’autorisation dans le lien. Relancez `teamlead-app connect` dans votre terminal et ouvrez l’URL qui vient d’être affichée.",
   "07f8d431b51259fc": "Autorisation dans le navigateur",
   "4875506ed308b0d1": "Connexion de votre terminal",
   "1bde34f41322fad2": "Redirection pour autoriser T3 Connect pour votre CLI…",
@@ -12243,6 +12290,11 @@
   "a7f7db481296601d": "Installées",
   "010a240f0d18e933": "Les versions n’ont pas été vérifiées.",
   "ba30007427030d21": "Aucun",
+  "b18e3e588eda37c4": "Approuvé",
+  "91fdde424733dafd": "Approuver et démarrer",
+  "fd0a7c2b18ce228b": "Non démarré",
+  "6e7ae38b4db329ff": "En attente des sous-agents",
+  "5fd3e9d8430ef53c": "En file d’attente",
   "4c34950054e6bfaf": "Niveaux de gris",
   "4616108b82f69568": "Rouge / vert (protanopie)",
   "1d1ad81fc523bcc6": "Vert / rouge (deutéranopie)",
@@ -12468,6 +12520,14 @@
   "b0e67819483ba238": "Échec de la copie de la mention",
   "95acc5776c80a51d": "Ouvrez une discussion pour ce projet et réessayez.",
   "da538f16f19de0d3": "Chargement…",
+  "bf1eaad21319e24e": "Équipe",
+  "297f415036fbc412": "Historique",
+  "855b6c45ebf3832f": "Impossible de charger le plan",
+  "02794d666b643986": "Échec de l’action. Vérifiez l’état actuel de l’équipe.",
+  "421f2cb32573dd66": "TeamLead",
+  "b4bcb4293ca19313": "Impossible de synchroniser l’équipe",
+  "8f761dd2e82d6d3d": "Synchronisation…",
+  "8ae1de0ed96b6231": "En attente d’un plan",
   "4a60f865b23293c1": ["Rechercher dans les fichiers de ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Cliquez pour réessayer."],
   "2610f6db57c5e312": ["Fichiers de ", ["projectName"]],
@@ -13208,6 +13268,7 @@
   "b56e9401514cd4dd": "Impossible de terminer la configuration",
   "33d42c9d59f5feb3": "Impossible d’enregistrer vos paramètres. Réessayez.",
   "271368293f28803c": "Bienvenue",
+  "c7cdc09400dfe9c4": ["Bienvenue dans ", ["product"]],
   "6736fa884520a914": "Projets · après votre premier agent prêt",
   "20ef7845b99603bb": "Import…",
   "e15b25bd53fb80a4": [
@@ -13673,7 +13734,17 @@
   "ec4bf0bce12d6b9c": "Association...",
   "3e42814d5a07cf27": "Associer",
   "2fa87a620c5db1e0": "Associer une pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " veut fusionner dans ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " veut fusionner dans ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Impossible d’enregistrer l’accès des mainteneurs",
   "0132728080519974": [
     "Impossible de copier le lien de la ",
@@ -14587,6 +14658,16 @@
   "2d1a5f9429b12bf0": "Masquer les brouillons",
   "76182af1ca82e194": "Approuvée",
   "b2278352631abb42": "Modifications demandées",
+  "e2a544133f483dc2": "Accepter sans examen indépendant",
+  "f8747fff499adffb": "Attribuer un réviseur",
+  "f9cb01898e611e57": "Instance du fournisseur",
+  "1cd49c30f92bef56": "Approuver et attribuer",
+  "fa9bd1a16bc85e25": "Répondre dans le fil",
+  "d427a8aee03faad8": "Accepté sans examen",
+  "9db30902441e85e6": "En cours de révision",
+  "57760afbb4e4c303": "Annuler la tentative",
+  "c473aaf93dfb864c": "Examiner le plan",
+  "cd510d9826cff631": "Question",
   "b2ba395d5f642f3f": "Revue requise",
   "dc7b9a7105f8a050": "Aucune revue",
   "7b3f43b0c3409434": "Réussies",
@@ -14693,6 +14774,13 @@
   "f398801cdffd7c63": "Vous avez approuvé",
   "7a05b13179a956f4": "Sans accès en écriture, votre approbation est visible mais ne compte pas pour les revues requises.",
   "0521b5748d7f17ca": "Demander des modifications",
+  "13bda6fbcb955dc3": "Approuver la revue",
+  "87c9edbdb4945831": "Accepter le résultat",
+  "606da4937ca8dd58": "Consigner une décision",
+  "e6a26e148e451b3e": "Décision",
+  "e861546c2df47d46": "Motif",
+  "554beb788809780d": "Réservée pour vous",
+  "d810a89e253fce99": "Examiné",
   "3b15f9504d621ef8": "Impossible de soumettre la revue",
   "796008d45d7ae861": "L’hôte a refusé la revue. Votre brouillon est toujours là pour réessayer.",
   "58b486c702e22919": "Résumez votre revue (facultatif)",
@@ -15325,7 +15413,14 @@
   "90084d8fffa782d8": "Associée par vous",
   "d7ed527e069220cf": "Créée depuis ce fil",
   "8f6d43742110dd63": "Associée par l’agent",
-  "a3d03da7c8b9912e": ["associée", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "associée",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Trouvée dans la pile",
   "edd5611a96a67013": "Écartée",
   "3d6039f3e56f6448": "En attente de l’état de l’hôte",
@@ -15358,10 +15453,24 @@
   "5f029a6440de2840": "Éléments associés indisponibles",
   "f4c3f09d10b451b3": "L’environnement du fil n’est pas disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " associée"], "other": [["count"], " associées"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " associée"],
+        "other": [["count"], " associées"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " ouverte"], "other": [["count"], " ouvertes"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ouverte"],
+        "other": [["count"], " ouvertes"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Surveillance : l’agent se réveille quand les checks se terminent, que quelqu’un commente ou que la branche entre en conflit",
   "15a560968264b0ed": "Ouvrir",
@@ -15393,6 +15502,8 @@
     ", son code peut donc différer. Les commits locaux ou le travail non commité maintiennent une extraction là où elle est."
   ],
   "c16daa997ef15f38": "Merge",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squash and merge",
   "04d5b11def8ab0fe": "Rebase and merge",
   "861dd46ff249853c": "Fusion fast-forward",
@@ -16054,7 +16165,16 @@
   "e05df18a60c4310e": "Politique partagée",
   "1a242d5421628927": "Détermine si le travail en arrière-plan peut s’exécuter après le déclenchement d’un intervalle abonné.",
   "77fdf9a4e5c0285d": "Actualiser l’état des branches distantes en arrière-plan.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "seconde", "other": "secondes" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "seconde",
+        "other": "secondes"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalle de santé des fournisseurs",
   "bae66b38e31db722": "Actualise la disponibilité, les versions et l’état d’authentification des fournisseurs. Les mises à jour du catalogue de modèles suivent les vérifications de mise à jour des fournisseurs.",
   "4105164e21ea3baf": "Moniteur d’alimentation de l’hôte",
@@ -16299,15 +16419,15 @@
       "v": "v"
     }
   ],
-  "e2965944edd98775": "Impossible d’installer t3",
-  "53d25c6a8148e181": "Impossible de supprimer t3",
-  "c5e4d388ae5d901d": "Impossible d’ajouter t3 au PATH",
-  "c194e14b8355cfd1": [
-    "Un autre t3 situé à ",
+  "764ccc10d5c164be": "Impossible d’installer teamlead-app",
+  "c948dc13baf9a13a": "Impossible de supprimer teamlead-app",
+  "08a03aaae5ce4476": "Impossible d’ajouter teamlead-app au PATH",
+  "155a04fb522d4b83": [
+    "Un autre teamlead-app situé à ",
     ["path"],
-    " passe en premier dans un nouveau terminal. Supprimez-le pour utiliser celui de T3 Code."
+    " passe en premier dans un nouveau terminal. Supprimez-le pour utiliser celui de TeamLead."
   ],
-  "003d296d65c98d09": "Exécutez la CLI de T3 Code sous le nom `t3` depuis n’importe quel terminal.",
+  "fdaa3d7e52c70d42": "Exécutez la CLI de TeamLead sous le nom `teamlead-app` depuis n’importe quel terminal.",
   "497204e7b2dfae2d": ["Installé dans ", ["path"], ". Ouvrez un nouveau terminal pour l’utiliser."],
   "08a21c563e58a6e1": [
     "Installé dans ",
@@ -16317,13 +16437,13 @@
     ". Ouvrez un nouveau terminal pour l’utiliser."
   ],
   "0f4950bf5da43e32": ["Installé dans ", ["path"], ", qui n’est pas encore dans votre PATH."],
-  "06d1d1d6663b2bf2": [
+  "9d6674476c81d7c7": [
     "Installé dans ",
     ["path"],
-    ", qui n’est pas encore dans votre PATH. Ajoutez son dossier à votre PATH pour exécuter `t3`."
+    ", qui n’est pas encore dans votre PATH. Ajoutez son dossier à votre PATH pour exécuter `teamlead-app`."
   ],
-  "9fcba6ab75be131d": "Supprimer",
-  "5a7141d30e272792": "Installer",
+  "aad889546201a0d0": "Supprimer",
+  "5cc6de54d2be1ce4": "Installer",
   "73076e4b1abe7154": "Modèle OpenRouter",
   "3dd684fce2f7fd48": "Rechercher des modèles de transcription",
   "d6a83a50104ff552": "Impossible d’enregistrer cette modification. Vérifiez votre connexion et réessayez.",
@@ -17753,7 +17873,7 @@
     ["target"],
     " en accès complet et récupère donc le code d’appairage. Aucun code à coller."
   ],
-  "d7417ba9f3a49bf5": "Depuis Partage et accès sur cette machine, ou t3 pair",
+  "c09ecf5e5c3c2627": "Depuis Partage et accès sur cette machine, ou teamlead-app pair",
   "6cb06b0b48367329": ["Associer aussi ", ["target"], " en retour à ", ["source"]],
   "0af6c0790a164197": [
     "Les agents de ",
@@ -17941,17 +18061,21 @@
   "cb07d6a2663a0d1d": "Aucune action configurée.",
   "b6153d9339da71e2": "à la clôture",
   "bb6cd3da051f9de8": "aperçu · bureau uniquement",
+  "736ff23d202ab0ec": ["Importer depuis ", ["fileName"]],
   "53504c3ce6a2d7d3": "Actions par défaut",
   "863dde9b86f04626": "Héritées par chaque projet de cet environnement, sauf si elles y sont remplacées.",
   "eafd7a8385a152ce": "S’exécute dans le checkout ou le worktree de chaque projet, avec un raccourci facultatif.",
   "fc15ae821dce55c3": "S’exécute dans ce checkout ou son worktree, avec un raccourci facultatif.",
   "35d8256c1b3e02ba": "Ajouter",
+  "cae14548be4f5095": [["fileName"], " n’est pas valide"],
+  "f11a5483db78159d": [
+    "Un fichier ",
+    ["fileName"],
+    " existe dans ce checkout mais son analyse échoue, donc toutes les actions et icônes qu’il déclare sont ignorées. Vérifiez la syntaxe JSON et les valeurs des icônes."
+  ],
   "ad1f1aefc728e522": "Actions différentes selon les checkouts",
   "05cca2c86b13b183": "Réduisez la sélection ci-dessus à un seul checkout pour modifier sa liste. Ajouter une action ici l’ajoute à chaque checkout sélectionné.",
-  "90e03ca401b2b7cc": "t3.json n’est pas valide",
-  "29095c755b4a1320": "Un fichier t3.json existe dans ce checkout mais son analyse échoue, donc toutes les actions et icônes qu’il déclare sont ignorées. Vérifiez la syntaxe JSON et les valeurs des icônes.",
   "df4cf566c6d08a4b": "Importer des scripts",
-  "2aaeffe4fe3d29d7": "Importer depuis t3.json",
   "84f1752d64c3152e": "Ajoute les actions déclarées par ce checkout sans les modifier d’abord.",
   "7802c1a28d81ded4": "Ce fournisseur n’est pas disponible dans cet environnement.",
   "ac497701853768ee": [["provider"], " est désactivé."],
@@ -17967,7 +18091,7 @@
   "0f9de8001f153304": "Automatique (mixte)",
   "3ce0179b0a9e5c69": "Aucun fournisseur disponible",
   "aee9e20e0eff89be": "Où démarrent les nouveaux fils de ce projet.",
-  "fe36b9c792852ca1": "Où démarrent les nouveaux fils. Les projets et leur t3.json peuvent le remplacer.",
+  "3d7395fe55b1dc55": "Où démarrent les nouveaux fils. Les projets et leur teamlead.json peuvent le remplacer.",
   "7e8a1d4610743a59": "Réinitialiser l’espace de travail par défaut à la valeur par défaut",
   "8a0d63098b57730b": "Espace de travail par défaut",
   "8c7ad7f810c97e18": "Indisponible",
@@ -17998,7 +18122,7 @@
   "2d16a9e7dc76fa4f": "Méthode de fusion par défaut des pull requests",
   "6654edf7c3238f59": "Dernière sélection",
   "79f4de2e5f7f5a95": "Comment les nouveaux worktrees de ce projet remplissent les sous-modules git.",
-  "f57d3bd76279358a": "Comment les nouveaux worktrees remplissent les sous-modules git. Les projets et leur t3.json peuvent le remplacer.",
+  "88d72f4c00cb6684": "Comment les nouveaux worktrees remplissent les sous-modules git. Les projets et leur teamlead.json peuvent le remplacer.",
   "cd0d6666e9f8a577": "Réinitialiser les sous-modules des worktrees à la valeur par défaut",
   "c6cf90f7bf8cd51f": "Sous-modules des worktrees",
   "2c2b437431e4cd1d": "Aucun fournisseur disponible",
@@ -18111,12 +18235,15 @@
   "010aab97503c9cb2": "Impossible de révoquer l’approbation",
   "4a9a62174b3b0632": ["Révoquer l’approbation de la commande ", ["kind"]],
   "6bf1a44aeca7a170": ["Approuver la commande ", ["kind"]],
-  "f206891e124c77b0": [
+  "abd17e2b01d8e8db": [
     "Le ",
     {
       "t": "code",
       "i": 1,
-      "c": "t3.json"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     " de ce projet prépare les fils en worktree avec ses propres commandes. Elles s’exécutent sur la machine de cet environnement avec vos autorisations, et uniquement telles qu’approuvées ici : une commande dont le texte change doit être approuvée de nouveau."
   ],
@@ -18245,6 +18372,11 @@
   "9cd256a649ccf009": "Accès à l'utilisation",
   "8b47a54db7cec7b7": ["Accès à l'utilisation pour ", ["provider"]],
   "35ec87449559ba42": "Configuration",
+  "a97a2bca7216d622": "Ouvrir la demande d’approbation",
+  "5534e6a895e3f8bf": "Rendre au responsable",
+  "6ee5645abf2ec4d0": "Me réserver la question",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Vérifier la cible",
   "7785b9c923092c58": "Environnement d’exécution",
   "245c4473a9c5c88f": "Modèles",
   "e141c49816ed7a1f": "Remplacé pour ce projet",
@@ -18741,8 +18873,8 @@
   "ab9e1df2e5b6ad0b": "T3 Connect est activé, mais les autres appareils ne peuvent pas joindre cet environnement.",
   "62af7bbbac72b205": "T3 Connect est activé. L’accessibilité n’a pas encore été vérifiée.",
   "fecead165d17a845": "T3 Connect est désynchronisé. Cet environnement est associé uniquement pour publier l’activité des agents, les autres appareils ne peuvent donc pas se connecter. Activez T3 Connect pour le réparer.",
-  "96c9afd98d0a44c0": "Cet environnement a été retiré de T3 Connect. Lancez `t3 connect link` sur l’hôte pour l’associer à nouveau.",
-  "a34cfac991ecd766": "Lancez `t3 connect link` sur l’hôte, puis redémarrez T3 Code sur cette machine.",
+  "41aa37b911ab1dc3": "Cet environnement a été retiré de T3 Connect. Lancez `teamlead-app connect link` sur l’hôte pour l’associer à nouveau.",
+  "f1b93af6251913d2": "Lancez `teamlead-app connect link` sur l’hôte, puis redémarrez T3 Code sur cette machine.",
   "6e2e0ba1e1976ebf": "Connectez-vous pour envoyer l’activité vers les notifications mobiles et les Live Activities.",
   "ca17332d83eb1bd3": "Envoie l’activité vers les notifications mobiles et les Live Activities sans T3 Connect.",
   "d7034d415686736e": "Publier l’activité des agents sur les clients mobiles",
@@ -18859,6 +18991,39 @@
   "245d7f75e82193d6": "Chaque exécution poursuit cette conversation, dans son espace de travail et avec son modèle actuel.",
   "a75a0689bcb3fae9": "Chaque exécution démarre une nouvelle session dans ce fil, sans le contexte des exécutions précédentes.",
   "1a1bbef01a4c2aaf": "Destination",
+  "9bd73de65d3cd07e": "Créer cette branche uniquement si elle n’existe pas.",
+  "b814695428f5f7f0": "Dernier commit cible",
+  "25d904d0f0f293dd": "La cible a changé",
+  "e2409a74e480d0c1": "Bloqué",
+  "77b78b43a10e62cd": "Prêt pour autorisation",
+  "58d7fc72258b9450": "Autorisé",
+  "9476db5469d9ddd1": "Une seule tentative est autorisée, même en cas d’échec. Aucune opération Git n’est exécutée ici.",
+  "75d168df24cdd1d6": "L’autorisation ne lance pas l’opération Git.",
+  "0e7b8376e5541450": "Autoriser une fois",
+  "dd286e70a7d10daf": "Autoriser la cible",
+  "9c7925256c2a1faf": "Révoquer l’autorisation",
+  "dce5da85ae6bf08a": "L’implémentation a changé. Confirmez un nouvel examen.",
+  "7af993be4f5334cf": "La copie de travail de l’implémentation est absente ou contient des modifications locales.",
+  "00cf5b0cbc39b81f": "Le fournisseur ou le modèle requis pour l’examen est indisponible.",
+  "0c553e9d4bc6a3cf": "Le fil du responsable est indisponible pour l’examen.",
+  "c7868f8473a56381": "Git n’a pas pu vérifier les copies de travail de l’examen.",
+  "001d0b3d39f334d9": "Impossible de démarrer le réviseur.",
+  "9f5f1c2c6b12e27e": "L’examen ne correspond pas à la mission attribuée.",
+  "22dfb27da1b2cf13": "Le réviseur s’est arrêté avant la fin de l’examen.",
+  "515b1352dafd668c": "Le réviseur a demandé une intervention ou commencé un autre travail.",
+  "02b4eb0be6f86b7a": "La copie de travail du réviseur contient des modifications ou pointe vers le mauvais commit.",
+  "fc6f6551241e498c": "Le réviseur n’a pas fourni de verdict valide pour ce commit.",
+  "666d2b0cb032db2e": "Impossible de vérifier le résultat ou le réviseur.",
+  "d9ddc36be4dfcde7": "Impossible de confirmer l’arrêt du réviseur. Son verdict sera ignoré.",
+  "c2e1e09c7624e5d1": "Accepté par l’utilisateur sans examen indépendant",
+  "0dc8cfedcec14553": "Ouvrir le réviseur",
+  "97fb28ed50c6dc34": "Révision bloquée",
+  "c819c59e538178ee": "Révision révoquée",
+  "965a5708731b7a8e": "Révoquer la révision",
+  "638f736034fd91fa": "Responsable de la revue",
+  "ac6705ff15d6b572": "Accepter automatiquement après approbation",
+  "0247bc38eac154c8": "Accepter manuellement",
+  "0e489172c940a272": "Notes de revue",
   "5c4e7c23312b0d86": "Fil de destination",
   "8b479a8cc85ec5d8": "Rechercher des fils",
   "93b04434101c9bf1": "Rechercher dans tous les fils...",
@@ -19350,8 +19515,8 @@
   ],
   "f21837892a7c1322": "Voyez vos agents, importez des projets et configurez votre téléphone.",
   "4caaafb5bd6e5556": "Mentions légales",
-  "3f03f3e80b3c8c28": "Comment nous traitons vos données, y compris les données d’utilisation du produit pseudonymisées collectées par T3 Code.",
   "839480a750be0623": ["Comment nous traitons vos données. ", ["telemetryOff"]],
+  "e36a9e484510a94c": "Comment nous traitons vos données.",
   "54519fa37a8ba2b2": "Mentions relatives aux dépendances, ressources et outils facultatifs utilisés par T3 Code.",
   "e39a57514be028e9": "Consulter",
   "7c0512387c3a42ea": "Stable",
@@ -19995,7 +20160,6 @@
   "2cc1ee6977e4b43a": "Approuvez l’app sur GitHub pour terminer la connexion.",
   "7979a498bb621ce5": "Une limite de débit de l’API GitHub bien plus élevée qu’avec un jeton personnel ou gh login.",
   "f3884f4e29e50718": "Se connecter avec GitHub",
-  "edf393ff951b533a": "Bienvenue dans T3 Code",
   "f932a5c20cca3fa7": "Connectez-vous ci-dessous pour une expérience optimale",
   "4ce0ed431793c08c": "Se connecter avec Google",
   "ac1c9d60f51adb0b": "Se connecter par e-mail",
@@ -21237,7 +21401,7 @@
   "ef28651b439c7ef2": "Enregistré sur cet appareil. Sélectionnez Tous les projets pour le modifier.",
   "4bec371d2bc40155": "Varie selon les environnements sélectionnés",
   "3e5dfaef8d5cc08a": "Remplacé pour ce projet",
-  "d8e7674da43f3186": "Hérité du t3.json du dépôt",
+  "edcf062052c2981f": ["Hérité du ", ["fileName"], " du dépôt"],
   "c4477849dc0359c1": "Hérité de l’environnement",
   "84fa83b8efce4497": ["Hérité de ", ["environment"]],
   "c57cf74f4032f4ac": "Défini sur l’environnement",
@@ -21249,6 +21413,9 @@
   "a1b1741582304d10": "Ce projet n’a pas de checkout dans cet environnement.",
   "0ece23c84a555473": "L’environnement de ce checkout n’est plus disponible.",
   "236a3358c0e50ed0": "Général",
+  "a0739059cbd92da8": "Commit de base",
+  "93374513eec29740": "Agents en parallèle",
+  "931ceeb630e6fe9e": "Dépend de",
   "009cca2f3dd7fb4d": "Discussion",
   "057b5e3a90013be0": "Diffs et pull requests",
   "6cc80e231e32f6d3": "Raccourcis clavier",
@@ -21367,7 +21534,7 @@
   "97da9f198299a802": "équilibré performances économie batterie avancé git fetch fournisseur état actualisation hôte énergie surveillance inactif politique",
   "2daed4667c7dad3b": "espace de travail par défaut mode brouillon local worktree",
   "bc2c491bd598d957": "Sous-modules",
-  "8eebb69fcd317398": "git sous-module init récursif premier niveau aucun worktree t3.json",
+  "73e170750b5095a7": "git sous-module init récursif premier niveau aucun worktree teamlead.json",
   "1e665270ce85b8a5": "Partir du remote",
   "67470327cb21eb7f": "nouveaux worktrees démarrer remote origin dernière branche récupérée locale",
   "00c6864b8b2efc98": "Dossier de départ d’Ajouter un projet",
@@ -21381,7 +21548,7 @@
   "d503b7b5c884e329": "titres de fils générés prompt style personnalisé nommage renommer régénérer",
   "4a586e2689f2d497": "à propos rechercher des mises à jour télécharger installer mettre à niveau version",
   "44d8a71d6a8af6ff": "canal de publication stable latest nightly préversion",
-  "57e546f4a6e5972e": "Commande t3",
+  "6c9a663263843514": "Commande teamlead-app",
   "53950e7deed2d40e": "cli terminal shell chemin installer ligne de commande",
   "91b2507cf21becbe": "App mobile",
   "9fd00997254ee3c0": "téléphone tablette iPhone iPad iOS Android App Store Google Play QR",
@@ -21441,7 +21608,7 @@
   "6dcb9d27a381bc78": "pull request pr revue guidée guide visite bêta expérimental",
   "e8e2f9a0ecbe0493": "pull request pr revue guidée guide résumé mainteneur",
   "2188f8c4a49df39f": "pull request pr revue guidée guide préférences goût prompt personnalisé",
-  "461a015c5a76d153": "commandes scripts configuration exécuter serveur de dev extraction worktree t3.json importer",
+  "28eeab068060f4da": "commandes scripts configuration exécuter serveur de dev extraction worktree teamlead.json importer",
   "fa837fdbe5649031": "dossiers suivis multi dépôt espace de travail code-workspace réanalyser ajouter dossier",
   "56530cce23d87a06": "Icône de l’environnement",
   "1101a5eddb2993e3": "machine glyphe barre latérale mac mini studio portable bureau serveur cloud vm",
@@ -21533,7 +21700,7 @@
   "5d79960ab601b701": "Choisir un raccourci",
   "2fbd421139ce3c29": "Revenir en arrière",
   "c4828c33d09ed09c": "Avancer",
-  "18600b36873c0a35": "Accueil T3 Code",
+  "cd281a2db6d8d32f": ["Accueil ", ["product"]],
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -21645,6 +21812,9 @@
   "615d2fdc0a93bb24": "Réveillé",
   "3289313a9cc92802": "Terminé",
   "915c92ecde05b381": "En attente",
+  "8dcb6743dc763353": "Plus récents",
+  "49907284853c4fab": "Plus anciens",
+  "89c7cc265eaaf404": "Impossible de charger l’historique",
   "231c9f85d96ddef0": ["Ticket ", ["key"], " : ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23767,39 +23937,30 @@
   "a0a40e4f3b7652dd": ["Entrées du ", ["label"]],
   "6bfbb7478e35f0f6": "dictionnaire",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Impossible d'insérer les instructions de la compétence. Choisissez un fichier de compétence local complet et lisible.",
   "215ec8bfe5df602c": "Insertion des instructions de la compétence dans ce message en cours.",
   "3f03e263cdc77407": "Renvoyez quand elles apparaissent dans le brouillon.",
-  "e7574b194b654c5a": [
-    "T3 Code sur ",
-    ["host"],
-    " est trop ancien pour lancer un lead Teamlead. Mettez-le à jour, puis renvoyez."
-  ],
-  "e91df8be1c0a1995": ["Nouveau Teamlead dans ", ["project"]],
   "82de812bbe15b076": "Un lead qui planifie le travail avec vous et exécute les tâches dans des fils de workers",
-  "3d01d3317e1b220e": [
-    "Nouveau Teamlead dans",
-    " ",
-    { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }
-  ],
-  "5e0af112eed4d37f": "Nouveau Teamlead",
-  "0c77bc831cd8666e": "Ce serveur ne peut pas lancer de lead Teamlead",
-  "1deae99788d7b85c": [
-    "Mettez à jour T3 Code sur ",
-    ["host"],
-    " pour envoyer ceci en tant que lead, ou retirez le rôle Teamlead pour envoyer un fil ordinaire."
-  ],
-  "cb0277214c084e4d": "Un lead Teamlead utilise un seul modèle",
-  "b44b390a8085016f": "Choisissez un modèle, ou retirez le rôle Teamlead pour envoyer à plusieurs modèles.",
-  "d1230ebd9f8d5b36": "Retirer le rôle Teamlead",
-  "25ac09f15f100664": "Envoyé en tant que lead Teamlead",
   "ebeab72a64e8fdf3": "Ce dossier n'est pas un dépôt Git, les workers du lead ne peuvent donc pas travailler dans des worktrees séparés.",
   "9e6ef2f9e38157a9": "Le lead planifie le travail avec vous et exécute les tâches dans des fils de workers. Le modèle, le checkout de base et les autorisations ci-dessous s'appliquent au lead.",
-  "2f563f7371656783": "Lead Teamlead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
-  "3ae47b7dffcb32b8": "Lead Teamlead",
-  "39d2c401782cb142": "Teamlead",
-  "3f752012be31cd7d": "Aucune machine connectée avec ce projet ne peut démarrer un lead Teamlead. Choisissez une machine dans le compositeur ou retirez le rôle Teamlead."
+  "4b155ec368397cd9": "Implémentation",
+  "c88e416e195a76ea": "Recherche",
+  "80eea8bf570080ab": "Revue",
+  "32f47ed89434ad8f": "Conception"
 }

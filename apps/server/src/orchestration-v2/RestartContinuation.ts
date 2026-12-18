@@ -1,3 +1,4 @@
+import { isReviewer } from "./TeamleadReviewer.ts";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -50,8 +51,10 @@ function restartContinuationBlockReason(
   source: OrchestrationV2Run,
   now: DateTime.Utc,
   settled: boolean,
+  mode: "resend" | "continue" = "continue",
 ) {
   const { thread } = projection;
+  if (mode === "continue" && isReviewer(thread.id)) return "reviewer";
   if (thread.archivedAt !== null) return "archived";
   if (thread.deletedAt !== null) return "deleted";
   if (thread.settledOverride === "settled") return "settled";

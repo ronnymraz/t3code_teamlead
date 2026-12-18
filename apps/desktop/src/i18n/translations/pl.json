@@ -45,14 +45,14 @@
   "1f0546c43b56fda7": "Przy tym uruchomieniu T3 Code użyje backendu Windows i spróbuje ponownie z WSL przy następnym starcie aplikacji.",
   "1d2cdba7f33a334f": "Nie udało się uruchomić backendu WSL",
   "c3833e8fb4e7d79b": "Przechodzimy na backend Windows, aby T3 Code mógł się otworzyć. Po naprawieniu dystrybucji WSL włącz ponownie backend WSL w Ustawienia > Udostępnianie i dostęp.",
-  "f2fcf18e12c0e62e": "Inny serwer T3 Code, na przykład usługa w tle, korzysta z tego katalogu danych albo jest dla niego skonfigurowana starsza usługa w tle. Zatrzymaj ten serwer lub wykonaj `t3 update`. Jeśli starszy program uruchamiający nie może się zaktualizować, wykonaj `t3 service uninstall`, a opcjonalnie zainstaluj ponownie poleceniem `t3 service install` z aktualnego interfejsu CLI. Użyj `npx t3@latest`, jeśli polecenie `t3` nie istnieje lub jest nieaktualne, i do każdego polecenia przekaż `--base-dir` z katalogiem domowym T3 usługi. Następnie otwórz T3 Code ponownie. Możesz też ustawić oddzielne T3CODE_HOME i sparować się z uruchomionym serwerem.",
-  "f0c0472d40ded9c8": [
-    "Inny serwer T3 Code, na przykład usługa w tle, korzysta z tego katalogu danych albo jest dla niego skonfigurowana starsza usługa w tle. Zatrzymaj ten serwer lub wykonaj `t3 update`. Jeśli starszy program uruchamiający nie może się zaktualizować, wykonaj `t3 service uninstall`, a opcjonalnie zainstaluj ponownie poleceniem `t3 service install` z aktualnego interfejsu CLI. Użyj `npx t3@latest`, jeśli polecenie `t3` nie istnieje lub jest nieaktualne, i do każdego polecenia przekaż `",
+  "7d0a2a25482d8aaa": "Inny serwer TeamLead, na przykład usługa w tle, korzysta z tego katalogu danych albo jest dla niego skonfigurowana starsza usługa w tle. Zatrzymaj ten serwer lub wykonaj `teamlead-app update`. Jeśli starszy program uruchamiający nie może się zaktualizować, wykonaj `teamlead-app service uninstall`, a opcjonalnie zainstaluj ponownie poleceniem `teamlead-app service install` z aktualnego interfejsu CLI. Użyj `npx teamlead-app@latest`, jeśli polecenie `teamlead-app` nie istnieje lub jest nieaktualne, i do każdego polecenia przekaż `--base-dir` z katalogiem domowym TeamLead usługi. Następnie otwórz TeamLead ponownie. Możesz też ustawić oddzielne TEAMLEAD_APP_HOME i sparować się z uruchomionym serwerem.",
+  "066ca7944b0a0a3a": [
+    "Inny serwer TeamLead, na przykład usługa w tle, korzysta z tego katalogu danych albo jest dla niego skonfigurowana starsza usługa w tle. Zatrzymaj ten serwer lub wykonaj `teamlead-app update`. Jeśli starszy program uruchamiający nie może się zaktualizować, wykonaj `teamlead-app service uninstall`, a opcjonalnie zainstaluj ponownie poleceniem `teamlead-app service install` z aktualnego interfejsu CLI. Użyj `npx teamlead-app@latest`, jeśli polecenie `teamlead-app` nie istnieje lub jest nieaktualne, i do każdego polecenia przekaż `",
     ["flag"],
-    "`. Następnie otwórz T3 Code ponownie. Możesz też ustawić oddzielne T3CODE_HOME i sparować się z uruchomionym serwerem."
+    "`. Następnie otwórz TeamLead ponownie. Możesz też ustawić oddzielne TEAMLEAD_APP_HOME i sparować się z uruchomionym serwerem."
   ],
-  "da633553704329ef": [
-    "Usługa w tle T3 Code korzysta z tego katalogu domowego T3 (PID ",
+  "02b780ab5d6fdc17": [
+    "Usługa w tle TeamLead korzysta z tego katalogu domowego TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
@@ -60,32 +60,32 @@
     ["version"],
     "). Zatrzymaj ją poleceniem `",
     ["command"],
-    "`, a następnie otwórz T3 Code ponownie. Możesz też ustawić oddzielne T3CODE_HOME i sparować się z uruchomionym serwerem."
+    "`, a następnie otwórz TeamLead ponownie. Możesz też ustawić oddzielne TEAMLEAD_APP_HOME i sparować się z uruchomionym serwerem."
   ],
-  "8d2a42527fff502b": [
-    "Usługa w tle T3 Code korzysta z tego katalogu domowego T3 (PID ",
+  "871d3d31fcea8ed9": [
+    "Usługa w tle TeamLead korzysta z tego katalogu domowego TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
     "). Zatrzymaj ją poleceniem `",
     ["command"],
-    "`, a następnie otwórz T3 Code ponownie. Możesz też ustawić oddzielne T3CODE_HOME i sparować się z uruchomionym serwerem."
+    "`, a następnie otwórz TeamLead ponownie. Możesz też ustawić oddzielne TEAMLEAD_APP_HOME i sparować się z uruchomionym serwerem."
   ],
-  "57a607f86f2e172e": [
-    "Inny serwer T3 Code (na przykład `t3 serve` albo serwer uruchomiony przez SSH) korzysta z tego katalogu domowego T3 (PID ",
+  "d45b255ea9ef1596": [
+    "Inny serwer TeamLead (na przykład `teamlead-app serve` albo serwer uruchomiony przez SSH) korzysta z tego katalogu domowego TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
     ", wersja ",
     ["version"],
-    "). Jeśli aplikacja T3 Code na innym komputerze uruchomiła go przez SSH, ta aplikacja zrestartuje go ponownie: usuń lub rozłącz tam to środowisko SSH albo zamknij tę aplikację. Następnie zatrzymaj serwer i otwórz T3 Code ponownie. Możesz też ustawić oddzielne T3CODE_HOME i sparować się z uruchomionym serwerem."
+    "). Jeśli aplikacja TeamLead na innym komputerze uruchomiła go przez SSH, ta aplikacja zrestartuje go ponownie: usuń lub rozłącz tam to środowisko SSH albo zamknij tę aplikację. Następnie zatrzymaj serwer i otwórz TeamLead ponownie. Możesz też ustawić oddzielne TEAMLEAD_APP_HOME i sparować się z uruchomionym serwerem."
   ],
-  "ced465c680b76749": [
-    "Inny serwer T3 Code (na przykład `t3 serve` albo serwer uruchomiony przez SSH) korzysta z tego katalogu domowego T3 (PID ",
+  "1a6109979b79bacb": [
+    "Inny serwer TeamLead (na przykład `teamlead-app serve` albo serwer uruchomiony przez SSH) korzysta z tego katalogu domowego TeamLead (PID ",
     ["pid"],
     ", port ",
     ["port"],
-    "). Jeśli aplikacja T3 Code na innym komputerze uruchomiła go przez SSH, ta aplikacja zrestartuje go ponownie: usuń lub rozłącz tam to środowisko SSH albo zamknij tę aplikację. Następnie zatrzymaj serwer i otwórz T3 Code ponownie. Możesz też ustawić oddzielne T3CODE_HOME i sparować się z uruchomionym serwerem."
+    "). Jeśli aplikacja TeamLead na innym komputerze uruchomiła go przez SSH, ta aplikacja zrestartuje go ponownie: usuń lub rozłącz tam to środowisko SSH albo zamknij tę aplikację. Następnie zatrzymaj serwer i otwórz TeamLead ponownie. Możesz też ustawić oddzielne TEAMLEAD_APP_HOME i sparować się z uruchomionym serwerem."
   ],
   "8d0e24a49eef1cd1": "Sprawdź serwer deweloperski i spróbuj ponownie.",
   "84da4a267b180590": "Zbuduj aplikację webową do tego folderu. Okno przeładuje się, gdy pojawi się index.html.",
@@ -133,6 +133,9 @@
   "5fc83e63e028cfed": "Podgląd w przeglądarce",
   "9a977b37cce7d9ea": "Klucz dostępu bez nazwy",
   "8cfcc2b2943aae3e": "Wybierz klucz dostępu",
+  "19f58b1148ddfff3": "To źródło aktualizacji nie może dostarczać wydań TeamLead.",
+  "64004f494450104c": "Automatyczne aktualizacje są domyślnie wyłączone.",
+  "b9fe599d56f1ab1a": "Automatyczne aktualizacje są wyłączone.",
   "1cf3eda3c00343a1": "Jeśli plik AppImage został rozpakowany, zmień cel skrótu na oryginalny plik AppImage lub zainstaluj pakiet .deb w Ubuntu lub Debianie. Jeśli do instalacji użyto menedżera pakietów, użyj go też do aktualizacji.",
   "936b24e87270b744": "Nightly",
   "e0b83984bb26f730": "Stabilna",
@@ -216,8 +219,6 @@
   "d0e24bc088b596e9": "Przeglądaj…",
   "823f1de841139edb": "Używaj tylko zaufanego kodu.",
   "bcc8af7701664bbc": "Ten interfejs i jego przyszłe wersje mogą uzyskiwać dostęp do połączonych środowisk i uruchamiać polecenia z Twoimi uprawnieniami.",
-  "913be9aaf7c9ef7c": "Używasz na własne ryzyko. Odpowiedzialność T3 Tools jest ograniczona.",
-  "5b9857a9cd0e7a6f": "Warunki korzystania z usługi",
   "da5fddb339325f89": "Przewodnik po własnych interfejsach",
   "cb27bf7770f47446": "Zaufaj i użyj",
   "0b5b18ce5695dd0c": "Zmieniła się tożsamość serwera interfejsu",

@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import * as WorkspaceFolders from "./WorkspaceFolders.ts";
@@ -93,7 +94,9 @@ const makeTempDir = Effect.gen(function* () {
   );
 });
 
-it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
+const layerTest = T3ProjectFileLoader.layer.pipe(Layer.provideMerge(NodeServices.layer));
+
+it.layer(layerTest)("WorkspaceFolders", (it) => {
   it.effect("keeps sibling repositories when an entry vanishes during a directory listing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -1,13 +1,12 @@
 import {
   MAX_HANDOFF_SUBAGENT_BRANCHES,
-  T3_PROJECT_FILE_NAME,
   VcsProcessTimeoutError,
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import { readGitProjectFile } from "../../vcs/gitProjectFile.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -189,7 +188,7 @@ export class HandoffGit extends Context.Service<
       readonly branch: string | null;
       readonly tip: string;
       readonly snapshot: string;
-      /** Project's saved worktreeSubmodules setting; null falls back to repoRoot's HEAD:t3.json. */
+      /** Project's saved worktreeSubmodules setting; null falls back to the project file at repoRoot's HEAD. */
       readonly submodules?: WorktreeSubmodules | null | undefined;
       /** True when the move arrived over a non-full-access peer link. */
       readonly fenced?: boolean | undefined;
@@ -1558,16 +1557,9 @@ const make = Effect.gen(function* () {
         savedSetting != null
           ? null
           : // Read repoRoot's own HEAD so incoming bundle content cannot override destination policy.
-            yield* git(repoRoot, ["show", `HEAD:${T3_PROJECT_FILE_NAME}`], {
-              allowNonZeroExit: true,
-            }).pipe(
-              Effect.map((result) =>
-                result.exitCode === 0 && !result.stdoutTruncated
-                  ? parseT3ProjectFile(result.stdout)
-                  : null,
-              ),
-              Effect.orElseSucceed(() => null),
-            );
+            yield* readGitProjectFile("HEAD", (args) =>
+              git(repoRoot, args, { allowNonZeroExit: true }),
+            ).pipe(Effect.orElseSucceed(() => null));
       return resolveProjectFileBackedSetting(
         "worktreeSubmodules",
         savedSetting ?? null,

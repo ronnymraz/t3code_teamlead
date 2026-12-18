@@ -1,3 +1,4 @@
+import { AsyncResult, AtomRegistry } from "effect/reactivity";
 import type { ProjectReadFileResult } from "@t3tools/contracts";
 import { EnvironmentId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -21,6 +22,9 @@ import {
   clearProjectFileQueryData,
   confirmProjectFileQueryData,
   getOptimisticProjectFileQueryData,
+  getProjectConfigQueryAtom,
+  getProjectFileQueryAtom,
+  optimisticFileAtom,
   resolveProjectFileQueryData,
   setProjectFileQueryData,
 } from "./projectFilesQueryState";
@@ -41,6 +45,50 @@ describe("project files queries", () => {
     drainRegistryTasks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("replaces the legacy config as soon as teamlead.json exists, even during an invalid edit", () => {
+    const cwd = "/repo";
+    const primary = {
+      relativePath: "teamlead.json",
+      exists: false,
+      contents: "",
+      byteLength: 0,
+      truncated: false,
+    };
+    const legacy = {
+      relativePath: "t3.json",
+      contents: '{"defaultThreadEnvMode":"worktree"}',
+      byteLength: 35,
+      truncated: false,
+    };
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          getProjectFileQueryAtom(environmentId, cwd, primary.relativePath),
+          AsyncResult.success(primary),
+          { skipInitialRun: true },
+        ],
+        [
+          getProjectFileQueryAtom(environmentId, cwd, legacy.relativePath),
+          AsyncResult.success(legacy),
+          { skipInitialRun: true },
+        ],
+      ],
+    });
+    try {
+      const config = getProjectConfigQueryAtom(environmentId, cwd);
+      const read = () => AsyncResult.getOrElse(registry.get(config), () => null);
+      expect(read()).toEqual(legacy);
+      const edit = optimisticFileAtom(environmentId, cwd, primary.relativePath);
+      const draft = { ...primary, exists: true, contents: "{", byteLength: 1 };
+      registry.set(edit, { saved: false, data: draft });
+      expect(read()).toEqual(draft);
+      registry.set(edit, null);
+      expect(read()).toEqual(legacy);
+    } finally {
+      registry.dispose();
+    }
   });
 
   it("keeps the latest optimistic draft when an older write finishes", () => {

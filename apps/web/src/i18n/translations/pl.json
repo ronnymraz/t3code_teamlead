@@ -3600,6 +3600,11 @@
   "d3136d981487784d": "Twoje DNS lub zapora sieciowa może blokować T3 Connect. Spróbuj innej sieci, na przykład innego Wi-Fi lub danych komórkowych.",
   "6fe2a1d2cdd2b639": "Może być przeciążony, uśpiony lub poza siecią.",
   "94bf1f38fc8b649e": [["host"], " nie potwierdził wiadomości w ciągu 60 sekund."],
+  "7f28fa8299c45464": [
+    "TeamLead na ",
+    ["host"],
+    " jest za stary, aby uruchomić lidera TeamLead. Zaktualizuj go, a potem wyślij ponownie."
+  ],
   "43f8b64a91308514": "Adres URL gita",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Wpisz pełną nazwę właściciel/repozytorium.",
@@ -7420,6 +7425,7 @@
   "a20baba0c6f9c47f": "Połącz środowisko",
   "5480cdeb9795f7a1": "Żadne połączone środowisko nie może dodać projektu",
   "abd95723403df0ca": ["Nowy wątek w ", ["project"]],
+  "7183112428c33f5f": ["Nowy TeamLead w ", ["project"]],
   "7ad1ff3a368cfe88": "Nowy wątek w...",
   "571ffaa4bc0b1432": "Nowy wątek bez projektu",
   "9a9813c9ac981d18": "Klasyfikuj zgłoszenie",
@@ -7507,6 +7513,18 @@
   "1fe6afb5ec4534b7": "Wymagana konfiguracja",
   "f94fbc833a41a38e": [
     "Nowy wątek w",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "Nowy TeamLead w",
     " ",
     {
       "t": "span",
@@ -8102,7 +8120,6 @@
   "809d74fd98dd8b0f": "Checkoutnij gałąź funkcjonalności i kontynuuj",
   "cfb1a85746fe42a4": "Dodawanie gwiazdki…",
   "567b7f461cf778d0": "Dzięki za gwiazdkę!",
-  "db949852ac5b4c41": "To naprawdę pomaga T3 Code rosnąć.",
   "3c5be802ccc64b05": "Otwórz GitHuba",
   "dd3a8796f47ecdb8": "Podoba Ci się T3 Code?",
   "99020a2649fd8ba8": "Daj nam gwiazdkę na GitHubie, żebyśmy wiedzieli!",
@@ -8217,7 +8234,7 @@
   "6e30afb274560bad": [["action"], " (", ["shortcut"], ")"],
   "f1dbe77128fab63a": ["Nie udało się zaimportować ", ["name"], "."],
   "4cd9e3c9e76dcc21": "Nie udało się zaimportować działania.",
-  "3988622e7c9694b3": "Importuj",
+  "bdb76ab0daae870a": "Importuj",
   "3245c3d5a462059a": ["Edytuj ", ["name"]],
   "4c40c9be772c27e6": "Dodaj skrypt projektu",
   "f551cf1d56d50a62": "Dodaj działanie",
@@ -8591,7 +8608,7 @@
   "ec8df24926ead85a": ["Aktualizacja ", ["serverLabel"], " nie powiodła się"],
   "29a18fcd5f9d57b0": [["serverLabel"], " zaktualizowany"],
   "4b827101f8a6eebf": ["Aplikacja desktopowa ponownie uruchomiona na ", ["version"], "."],
-  "a3bb3a0a88263cca": ["Połączono ponownie z t3@", ["version"], "."],
+  "3d87e7ac6578ff54": ["Połączono ponownie z teamlead-app@", ["version"], "."],
   "90d7f42565532a9d": "Clipboard API jest niedostępne podczas kopiowania polecenia aktualizacji.",
   "a44c52a5872e5f6a": "Nie udało się skopiować polecenia aktualizacji do schowka.",
   "d301890d58e8e79d": "Clipboard API jest niedostępne podczas kopiowania polecenia ponownego uruchomienia.",
@@ -8604,19 +8621,19 @@
   "4b615738deb70c94": "Zaktualizuj wszystkie",
   "fcd997c4fbc229c5": "Polecenie aktualizacji skopiowane",
   "8b21f11b7c0996f8": "Polecenie ponownego uruchomienia skopiowane",
-  "9aebed060b7e8b35": [
+  "1d6be59713ab1885": [
     "Uruchom `",
     ["command"],
     "` na ",
     ["serverLabel"],
-    ", a następnie uruchom ponownie t3 z Twoimi zwykłymi opcjami."
+    ", a następnie uruchom ponownie teamlead-app z Twoimi zwykłymi opcjami."
   ],
-  "966bdcf0e0beaf09": [
-    "Zatrzymaj t3 na ",
+  "8fefef9b0127bbf0": [
+    "Zatrzymaj teamlead-app na ",
     ["serverLabel"],
     ", a następnie uruchom ponownie z `",
     ["command"],
-    "` używając tego samego podpolecenia i opcji. To nie aktualizuje zainstalowanego polecenia t3."
+    "` używając tego samego podpolecenia i opcji. To nie aktualizuje zainstalowanego polecenia teamlead-app."
   ],
   "bb3c0629dd10fa7b": "Nie udało się skopiować polecenia aktualizacji",
   "1b9a7ec8537ef018": [
@@ -8647,6 +8664,7 @@
   "b80b9f86f2172c46": "Wszystkie projekty",
   "7f1ecb85ce32596b": "Nie udało się skopiować gałęzi",
   "373e4ba119612e4e": "Nie udało się skopiować identyfikatora wątku",
+  "bc55e31e196f921b": "Nowy TeamLead",
   "98fc8937fe327596": "Tytuł wątku nie może być pusty",
   "44d341907571bd4f": "Nie udało się zmienić nazwy wątku",
   "19180f7cff28da58": "Nie udało się dokończyć wątku",
@@ -9280,7 +9298,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9289,7 +9311,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9298,7 +9324,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9307,7 +9337,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -9360,7 +9394,7 @@
   "f49a87f1d9610d58": "Uruchamia się podczas uruchamiania wątku worktree i przy przywracaniu jego folderu",
   "98afc858aabb8604": "Uruchamia się podczas usuwania worktree wątku",
   "7e8476e7306acabe": "Pozwolić temu projektowi uruchamiać jego własne polecenia worktree?",
-  "eb50e9faa38ad9eb": [
+  "fb0d5b59b6ff8d23": [
     {
       "i": 1,
       "v": "v"
@@ -9369,7 +9403,10 @@
     {
       "t": "code",
       "i": 2,
-      "c": "t3.json"
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
     },
     ". Działają one na maszynie tego środowiska z Twoimi uprawnieniami, poza piaskownicą agenta. O każdej zmianie ich tekstu zostaniesz zapytany ponownie."
   ],
@@ -10143,8 +10180,8 @@
   "1b97c33e42a717f1": "Środowisko szkicu jest niedostępne do czyszczenia transkrypcji.",
   "1db011556ef33d67": "Oryginalna transkrypcja została dodana.",
   "6efe47ed9a984825": "Czyszczenie transkrypcji nie powiodło się",
-  "148bdf408bc16284": "Polecenie t3 jest niedostępne.",
-  "1fd1fd941607f813": "Nie udało się wczytać stanu polecenia t3.",
+  "11e937dc5c282974": "Polecenie teamlead-app jest niedostępne.",
+  "0f6b4637e033c0f7": "Nie udało się wczytać stanu polecenia teamlead-app.",
   "9b0bc9933df21dd0": "Dostęp sieciowy desktopa jest niedostępny.",
   "cd762e21e23327b2": "Nie udało się wczytać stanu eksponowania serwera desktopa.",
   "fdc822182cb2f080": "Nie udało się wczytać rozgłaszanych punktów końcowych desktopa.",
@@ -10476,6 +10513,7 @@
   "5ccdfad88d67abce": "Ścieżka nawigacyjna wątku",
   "e250dd3ecc9f364a": ["Otwórz nadrzędny wątek: ", ["title"]],
   "8db02b98d4297404": ["Działania wątku dla ", ["title"]],
+  "6180ca2d4251cb0e": "Otwórz TeamLead",
   "6776c8c65bce6d94": [
     "Nowy wątek w ",
     {
@@ -10771,6 +10809,16 @@
     },
     " z promptem w kompozytorze, aby go odłożyć."
   ],
+  "a2345d1aa53ddfff": "Ten serwer nie może uruchomić lidera TeamLead",
+  "fb3e48a5c955756d": [
+    "Zaktualizuj TeamLead na ",
+    ["host"],
+    ", aby wysłać to jako lidera, albo usuń rolę TeamLead, aby wysłać zwykły wątek."
+  ],
+  "7d18952e25baf6e7": "Lider TeamLead używa jednego modelu",
+  "7751518068956320": "Wybierz jeden model albo usuń rolę TeamLead, aby wysłać do kilku modeli.",
+  "41854510d2fe5d50": "Usuń rolę TeamLead",
+  "b4267f7130196629": "Wysyłane jako lider TeamLead",
   "07937f191225f79b": [
     [
       "count",
@@ -11419,6 +11467,9 @@
   "bfec903268f98568": "zakończone niepowodzeniem",
   "f89100d54ae622a7": "anulowane",
   "80c1884a08d542b2": "przerwane",
+  "a520d2aeb4737f3f": "Lider TeamLead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
+  "7bde58ccb12946d1": "Lider TeamLead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Fragment terminala, ", ["label"]],
   "f983c86e40757526": ["Wiersz ", ["lineStart"]],
   "5ab46cb99970414f": "Przechwycone wyjście terminala",
@@ -11721,6 +11772,9 @@
   "1cbc8b5db51b4c77": "Scal",
   "9f6da3c4955bdd3a": "Nie rozpoczęto",
   "8e87a705b94895b2": "W toku",
+  "153dca26049e2574": "Zakończono",
+  "8bcb2174415df170": "Wynik",
+  "e2d822a16278d7de": "Otwórz agenta",
   "923f23c203c37117": "Zadania",
   "4cfac1a091aae90a": "Wszystko gotowe",
   "89ff0ce41685e2e8": ["Zwiń zadania, ukończono ", ["done"], " z ", ["total"]],
@@ -12336,6 +12390,7 @@
   "4de003568e8815a2": "Sprawdzanie zasobów komputera",
   "f78afb774a96163b": "Sprawdzanie zasobów nadal trwa. Możesz wybrać komputer w kompozytorze.",
   "07d96b279f79c972": "Wybierz komputer, aby kontynuować",
+  "bae52c520cbaa318": "Żadna połączona maszyna z tym projektem nie może uruchomić leada TeamLead. Wybierz maszynę w edytorze lub usuń rolę TeamLead.",
   "bab76e798ed2c746": "Żaden komputer nie może odczytać wszystkich załączonych wątków. Wybierz komputer w kompozytorze albo usuń wątki.",
   "9c1ce0ddc95aba57": "Żaden kwalifikujący się komputer nie ma dostępnych zasobów. Wybierz komputer w kompozytorze, aby wymusić.",
   "82421569f3db4125": "Zatwierdzenie odrzucone. Twoja wiadomość zmieniła się, więc nie została wysłana.",
@@ -12948,7 +13003,7 @@
   "c246e33dafd359cc": "Dodaj",
   "6e9c8c936d00accd": "Prośba o autoryzację",
   "574d77de110f6229": "Ten link połączenia jest niekompletny",
-  "44a4ac4b96c80f53": "W tym linku brakuje prośby o autoryzację. Uruchom ponownie \\`t3 connect\\` w terminalu i otwórz świeżo wypisany adres URL.",
+  "69504d795bded40d": "W tym linku brakuje prośby o autoryzację. Uruchom ponownie \\`teamlead-app connect\\` w terminalu i otwórz świeżo wypisany adres URL.",
   "07f8d431b51259fc": "Autoryzacja w przeglądarce",
   "4875506ed308b0d1": "Łączenie Twojego terminala",
   "1bde34f41322fad2": "Przekierowanie, aby autoryzować T3 Connect dla Twojego CLI…",
@@ -13232,6 +13287,11 @@
   "a7f7db481296601d": "Zainstalowane",
   "010a240f0d18e933": "Wersje nie zostały sprawdzone.",
   "ba30007427030d21": "Brak",
+  "b18e3e588eda37c4": "Zatwierdzono",
+  "91fdde424733dafd": "Zatwierdź i rozpocznij",
+  "fd0a7c2b18ce228b": "Nie rozpoczęto",
+  "6e7ae38b4db329ff": "Oczekiwanie na podagentów",
+  "5fd3e9d8430ef53c": "W kolejce",
   "4c34950054e6bfaf": "Skala szarości",
   "4616108b82f69568": "Czerwony / zielony (protanopia)",
   "1d1ad81fc523bcc6": "Zielony / czerwony (deuteranopia)",
@@ -13463,6 +13523,14 @@
   "b0e67819483ba238": "Nie udało się skopiować wzmianki",
   "95acc5776c80a51d": "Otwórz czat dla tego projektu i spróbuj ponownie.",
   "da538f16f19de0d3": "Wczytywanie…",
+  "bf1eaad21319e24e": "Zespół",
+  "297f415036fbc412": "Historia",
+  "855b6c45ebf3832f": "Nie udało się wczytać planu",
+  "02794d666b643986": "Działanie nie powiodło się. Sprawdź bieżący stan zespołu.",
+  "421f2cb32573dd66": "TeamLead",
+  "b4bcb4293ca19313": "Nie udało się zsynchronizować zespołu",
+  "8f761dd2e82d6d3d": "Synchronizacja…",
+  "8ae1de0ed96b6231": "Oczekiwanie na plan",
   "4a60f865b23293c1": ["Szukaj plików ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Kliknij, aby ponowić próbę."],
   "2610f6db57c5e312": ["Pliki ", ["projectName"]],
@@ -14237,6 +14305,7 @@
   "b56e9401514cd4dd": "Nie udało się ukończyć konfiguracji",
   "33d42c9d59f5feb3": "Nie udało się zapisać ustawień. Spróbuj ponownie.",
   "271368293f28803c": "Witamy",
+  "c7cdc09400dfe9c4": ["Witamy w ", ["product"]],
   "6736fa884520a914": "Projekty · gdy pierwszy agent będzie gotowy",
   "20ef7845b99603bb": "Importowanie…",
   "e15b25bd53fb80a4": [
@@ -14739,7 +14808,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -15722,6 +15801,16 @@
   "2d1a5f9429b12bf0": "Ukryj wersje robocze",
   "76182af1ca82e194": "Zatwierdzone",
   "b2278352631abb42": "Zażądano zmian",
+  "e2a544133f483dc2": "Zaakceptuj bez niezależnej weryfikacji",
+  "f8747fff499adffb": "Przypisz recenzenta",
+  "f9cb01898e611e57": "Instancja dostawcy",
+  "1cd49c30f92bef56": "Zatwierdź i przypisz",
+  "fa9bd1a16bc85e25": "Odpowiedz w wątku",
+  "d427a8aee03faad8": "Zaakceptowano bez weryfikacji",
+  "9db30902441e85e6": "W trakcie recenzji",
+  "57760afbb4e4c303": "Anuluj próbę",
+  "c473aaf93dfb864c": "Sprawdź plan",
+  "cd510d9826cff631": "Pytanie",
   "b2ba395d5f642f3f": "Wymagany przegląd",
   "dc7b9a7105f8a050": "Brak przeglądów",
   "7b3f43b0c3409434": "Przechodzą",
@@ -15837,6 +15926,13 @@
   "f398801cdffd7c63": "Zatwierdzono przez Ciebie",
   "7a05b13179a956f4": "Bez uprawnień do zapisu Twoje zatwierdzenie jest widoczne, ale nie liczy się do wymaganych przeglądów.",
   "0521b5748d7f17ca": "Zażądaj zmian",
+  "13bda6fbcb955dc3": "Zatwierdź przegląd",
+  "87c9edbdb4945831": "Zaakceptuj wynik",
+  "606da4937ca8dd58": "Zapisz decyzję",
+  "e6a26e148e451b3e": "Decyzja",
+  "e861546c2df47d46": "Powód",
+  "554beb788809780d": "Zarezerwowane dla Ciebie",
+  "d810a89e253fce99": "Sprawdzono",
   "3b15f9504d621ef8": "Nie udało się przesłać przeglądu",
   "796008d45d7ae861": "Host odrzucił przegląd. Twoja wersja robocza jest nadal tutaj, aby spróbować ponownie.",
   "58b486c702e22919": "Podsumuj swój przegląd (opcjonalne)",
@@ -16585,7 +16681,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -16671,6 +16774,8 @@
     ", więc jego kod może się różnić. Lokalne commity albo nieprzesłane zmiany utrzymują checkout w miejscu."
   ],
   "c16daa997ef15f38": "Scal",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squash i scal",
   "04d5b11def8ab0fe": "Rebase i scal",
   "861dd46ff249853c": "Scalenie fast-forward",
@@ -17361,7 +17466,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -17633,15 +17743,15 @@
       "v": "v"
     }
   ],
-  "e2965944edd98775": "Nie udało się zainstalować t3",
-  "53d25c6a8148e181": "Nie udało się usunąć t3",
-  "c5e4d388ae5d901d": "Nie udało się dodać t3 do PATH",
-  "c194e14b8355cfd1": [
-    "Inne t3 w ",
+  "764ccc10d5c164be": "Nie udało się zainstalować teamlead-app",
+  "c948dc13baf9a13a": "Nie udało się usunąć teamlead-app",
+  "08a03aaae5ce4476": "Nie udało się dodać teamlead-app do PATH",
+  "155a04fb522d4b83": [
+    "Inne teamlead-app w ",
     ["path"],
-    " uruchamia się pierwsze w nowym terminalu. Usuń je, aby korzystać z wersji T3 Code."
+    " uruchamia się pierwsze w nowym terminalu. Usuń je, aby korzystać z wersji TeamLead."
   ],
-  "003d296d65c98d09": "Uruchamiaj CLI T3 Code jako `t3` z dowolnego terminala.",
+  "fdaa3d7e52c70d42": "Uruchamiaj CLI TeamLead jako `teamlead-app` z dowolnego terminala.",
   "497204e7b2dfae2d": [
     "Zainstalowano w ",
     ["path"],
@@ -17659,13 +17769,13 @@
     ["path"],
     ", ale ten katalog nie jest jeszcze w Twoim PATH."
   ],
-  "06d1d1d6663b2bf2": [
+  "9d6674476c81d7c7": [
     "Zainstalowano w ",
     ["path"],
-    ", ale ten katalog nie jest jeszcze w Twoim PATH. Dodaj jego folder do PATH, aby uruchamiać `t3`."
+    ", ale ten katalog nie jest jeszcze w Twoim PATH. Dodaj jego folder do PATH, aby uruchamiać `teamlead-app`."
   ],
-  "9fcba6ab75be131d": "Usuń",
-  "5a7141d30e272792": "Zainstaluj",
+  "aad889546201a0d0": "Usuń",
+  "5cc6de54d2be1ce4": "Zainstaluj",
   "73076e4b1abe7154": "Model OpenRouter",
   "3dd684fce2f7fd48": "Wyszukaj modele transkrypcji",
   "d6a83a50104ff552": "Nie udało się zapisać tej zmiany. Sprawdź połączenie i spróbuj ponownie.",
@@ -19134,7 +19244,7 @@
     ["target"],
     " z pełnym dostępem, więc to on dostaje kod parowania. Brak kodu do wklejenia."
   ],
-  "d7417ba9f3a49bf5": "Tam w sekcji Udostępnianie i dostęp, albo t3 pair",
+  "c09ecf5e5c3c2627": "Tam w sekcji Udostępnianie i dostęp, albo teamlead-app pair",
   "6cb06b0b48367329": ["Powiąż także ", ["target"], " z powrotem z ", ["source"]],
   "0af6c0790a164197": [
     "Agenci na ",
@@ -19320,17 +19430,21 @@
   "cb07d6a2663a0d1d": "Brak skonfigurowanych akcji.",
   "b6153d9339da71e2": "po zakończeniu",
   "bb6cd3da051f9de8": "podgląd · tylko na pulpicie",
+  "736ff23d202ab0ec": ["Zaimportuj z ", ["fileName"]],
   "53504c3ce6a2d7d3": "Domyślne akcje",
   "863dde9b86f04626": "Dziedziczy je każdy projekt w tym środowisku, chyba że je nadpisze.",
   "eafd7a8385a152ce": "Działa w checkoucie lub worktree każdego projektu, z opcjonalnym skrótem.",
   "fc15ae821dce55c3": "Działa w tym checkoucie lub jego worktree, z opcjonalnym skrótem.",
   "35d8256c1b3e02ba": "Dodaj",
+  "cae14548be4f5095": [["fileName"], " jest nieprawidłowy"],
+  "f11a5483db78159d": [
+    "W tym checkoucie istnieje ",
+    ["fileName"],
+    ", ale nie daje się sparsować, więc każda zadeklarowana w nim akcja i ikona jest ignorowana. Sprawdź składnię JSON i wartości ikon."
+  ],
   "ad1f1aefc728e522": "Różne akcje między checkoutami",
   "05cca2c86b13b183": "Zawęż powyższy wybór do jednego checkoutu, aby edytować jego listę. Dodanie akcji tutaj dodaje ją do każdego wybranego checkoutu.",
-  "90e03ca401b2b7cc": "t3.json jest nieprawidłowy",
-  "29095c755b4a1320": "W tym checkoucie istnieje t3.json, ale nie daje się sparsować, więc każda zadeklarowana w nim akcja i ikona jest ignorowana. Sprawdź składnię JSON i wartości ikon.",
   "df4cf566c6d08a4b": "Zaimportuj skrypty",
-  "2aaeffe4fe3d29d7": "Zaimportuj z t3.json",
   "84f1752d64c3152e": "Dodaj akcje zadeklarowane przez ten checkout bez ich wcześniejszej edycji.",
   "7802c1a28d81ded4": "Ten dostawca nie jest dostępny w tym środowisku.",
   "ac497701853768ee": [["provider"], " jest wyłączony."],
@@ -19346,7 +19460,7 @@
   "0f9de8001f153304": "Automatycznie (mieszane)",
   "3ce0179b0a9e5c69": "Brak dostępnych dostawców",
   "aee9e20e0eff89be": "Gdzie zaczynają się nowe wątki w tym projekcie.",
-  "fe36b9c792852ca1": "Gdzie zaczynają się nowe wątki. Projekty i ich t3.json mogą to nadpisać.",
+  "3d7395fe55b1dc55": "Gdzie zaczynają się nowe wątki. Projekty i ich teamlead.json mogą to nadpisać.",
   "7e8a1d4610743a59": "Resetuj domyślny workspace do wartości domyślnej",
   "8a0d63098b57730b": "Domyślny workspace",
   "8c7ad7f810c97e18": "Niedostępny",
@@ -19377,7 +19491,7 @@
   "2d16a9e7dc76fa4f": "Domyślna metoda scalania pull requestów",
   "6654edf7c3238f59": "Ostatnio wybrane",
   "79f4de2e5f7f5a95": "Jak nowe worktree w tym projekcie wypełniają submoduły gita.",
-  "f57d3bd76279358a": "Jak nowe worktree wypełniają submoduły gita. Projekty i ich t3.json mogą to nadpisać.",
+  "88d72f4c00cb6684": "Jak nowe worktree wypełniają submoduły gita. Projekty i ich teamlead.json mogą to nadpisać.",
   "cd0d6666e9f8a577": "Resetuj submoduły worktree do wartości domyślnej",
   "c6cf90f7bf8cd51f": "Submoduły worktree",
   "2c2b437431e4cd1d": "Brak dostępnych dostawców",
@@ -19489,12 +19603,15 @@
   "010aab97503c9cb2": "Nie udało się cofnąć zatwierdzenia",
   "4a9a62174b3b0632": ["Cofnij zatwierdzenie polecenia ", ["kind"]],
   "6bf1a44aeca7a170": ["Zatwierdź polecenie ", ["kind"]],
-  "f206891e124c77b0": [
+  "abd17e2b01d8e8db": [
     "Projekt konfiguruje wątki worktree w pliku ",
     {
       "t": "code",
       "i": 1,
-      "c": "t3.json"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     " własnymi poleceniami. Działają one na maszynie tego środowiska z Twoimi uprawnieniami i wyłącznie po zatwierdzeniu tutaj: polecenie, którego tekst się zmieni, wymaga ponownego zatwierdzenia."
   ],
@@ -19623,6 +19740,11 @@
   "9cd256a649ccf009": "Dostęp do użycia",
   "8b47a54db7cec7b7": ["Dostęp do użycia dla ", ["provider"]],
   "35ec87449559ba42": "Konfiguracja",
+  "a97a2bca7216d622": "Otwórz prośbę o zgodę",
+  "5534e6a895e3f8bf": "Oddaj liderowi",
+  "6ee5645abf2ec4d0": "Zarezerwuj dla mnie",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Sprawdź cel",
   "7785b9c923092c58": "Runtime",
   "245c4473a9c5c88f": "Modele",
   "e141c49816ed7a1f": "Nadpisane dla tego projektu",
@@ -20116,8 +20238,8 @@
   "ab9e1df2e5b6ad0b": "T3 Connect jest włączone, ale inne urządzenia nie mogą uzyskać dostępu do tego środowiska.",
   "62af7bbbac72b205": "T3 Connect jest włączone. Dostępność nie została jeszcze sprawdzona.",
   "fecead165d17a845": "T3 Connect jest poza synchronizacją. To środowisko jest powiązane tylko w celu publikowania aktywności agenta, więc inne urządzenia nie mogą się połączyć. Włącz T3 Connect, aby to naprawić.",
-  "96c9afd98d0a44c0": "To środowisko zostało usunięte z T3 Connect. Uruchom `t3 connect link` na hoście, aby powiązać je ponownie.",
-  "a34cfac991ecd766": "Uruchom `t3 connect link` na hoście, a następnie uruchom tam ponownie T3 Code.",
+  "41aa37b911ab1dc3": "To środowisko zostało usunięte z T3 Connect. Uruchom `teamlead-app connect link` na hoście, aby powiązać je ponownie.",
+  "f1b93af6251913d2": "Uruchom `teamlead-app connect link` na hoście, a następnie uruchom tam ponownie T3 Code.",
   "6e2e0ba1e1976ebf": "Zaloguj się, aby wysyłać aktywność do powiadomień mobilnych i Live Activities.",
   "ca17332d83eb1bd3": "Wysyła aktywność do powiadomień mobilnych i Live Activities bez T3 Connect.",
   "d7034d415686736e": "Publikuj aktywność agenta do klientów mobilnych",
@@ -20236,6 +20358,39 @@
   "245d7f75e82193d6": "Każde uruchomienie kontynuuje tę rozmowę, w swoim workspace i z bieżącym modelem.",
   "a75a0689bcb3fae9": "Każde uruchomienie rozpoczyna nową sesję w tym wątku, bez kontekstu wcześniejszych uruchomień.",
   "1a1bbef01a4c2aaf": "Miejsce docelowe",
+  "9bd73de65d3cd07e": "Utwórz tę gałąź tylko wtedy, gdy nie istnieje.",
+  "b814695428f5f7f0": "Ostatni commit gałęzi docelowej",
+  "25d904d0f0f293dd": "Cel się zmienił",
+  "e2409a74e480d0c1": "Zablokowano",
+  "77b78b43a10e62cd": "Gotowe do autoryzacji",
+  "58d7fc72258b9450": "Autoryzowano",
+  "9476db5469d9ddd1": "Zgoda obejmuje jedną próbę, nawet jeśli się nie powiedzie. Tutaj nie są wykonywane operacje Git.",
+  "75d168df24cdd1d6": "Autoryzacja nie uruchamia operacji Git.",
+  "0e7b8376e5541450": "Zezwól raz",
+  "dd286e70a7d10daf": "Autoryzuj cel",
+  "9c7925256c2a1faf": "Cofnij zgodę",
+  "dce5da85ae6bf08a": "Implementacja się zmieniła. Potwierdź ponowną weryfikację.",
+  "7af993be4f5334cf": "Brakuje kopii roboczej implementacji lub zawiera ona lokalne zmiany.",
+  "00cf5b0cbc39b81f": "Wymagany dostawca lub model recenzenta jest niedostępny.",
+  "0c553e9d4bc6a3cf": "Wątek lidera jest niedostępny do weryfikacji.",
+  "c7868f8473a56381": "Git nie mógł sprawdzić kopii roboczych używanych do weryfikacji.",
+  "001d0b3d39f334d9": "Nie udało się uruchomić recenzenta.",
+  "9f5f1c2c6b12e27e": "Weryfikacja nie odpowiada przydzielonemu zadaniu.",
+  "22dfb27da1b2cf13": "Recenzent zatrzymał się przed zakończeniem weryfikacji.",
+  "515b1352dafd668c": "Recenzent poprosił o dane lub rozpoczął inną pracę.",
+  "02b4eb0be6f86b7a": "Kopia robocza recenzenta zawiera zmiany lub wskazuje niewłaściwy commit.",
+  "fc6f6551241e498c": "Recenzent nie przesłał prawidłowego werdyktu dla tego commitu.",
+  "666d2b0cb032db2e": "Nie udało się zweryfikować wyniku lub recenzenta.",
+  "d9ddc36be4dfcde7": "Nie udało się potwierdzić zatrzymania recenzenta. Jego werdykt zostanie zignorowany.",
+  "c2e1e09c7624e5d1": "Użytkownik zaakceptował wynik bez niezależnej weryfikacji",
+  "0dc8cfedcec14553": "Otwórz recenzenta",
+  "97fb28ed50c6dc34": "Recenzja zablokowana",
+  "c819c59e538178ee": "Recenzja wycofana",
+  "965a5708731b7a8e": "Wycofaj recenzję",
+  "638f736034fd91fa": "Recenzent",
+  "ac6705ff15d6b572": "Akceptuj automatycznie po zatwierdzeniu",
+  "0247bc38eac154c8": "Akceptuj ręcznie",
+  "0e489172c940a272": "Uwagi z przeglądu",
   "5c4e7c23312b0d86": "Wątek docelowy",
   "8b479a8cc85ec5d8": "Szukaj w wątkach",
   "93b04434101c9bf1": "Szukaj we wszystkich wątkach...",
@@ -20737,8 +20892,8 @@
   ],
   "f21837892a7c1322": "Zobacz swoje agenty, zaimportuj projekty i skonfiguruj telefon.",
   "4caaafb5bd6e5556": "Informacje prawne",
-  "3f03f3e80b3c8c28": "Jak postępujemy z Twoimi danymi, w tym z pseudonimowymi danymi o użytkowaniu produktu, które zbiera T3 Code.",
   "839480a750be0623": ["Jak przetwarzamy Twoje dane. ", ["telemetryOff"]],
+  "e36a9e484510a94c": "Jak przetwarzamy Twoje dane.",
   "54519fa37a8ba2b2": "Uwagi o zależnościach, zasobach i opcjonalnych narzędziach używanych przez T3 Code.",
   "e39a57514be028e9": "Przegląd",
   "7c0512387c3a42ea": "Stable",
@@ -21389,7 +21544,6 @@
   "2cc1ee6977e4b43a": "Zatwierdź aplikację na GitHubie, aby dokończyć logowanie.",
   "7979a498bb621ce5": "Znacznie wyższy limit zapytań API GitHuba niż token osobisty lub login gh.",
   "f3884f4e29e50718": "Zaloguj się przez GitHub",
-  "edf393ff951b533a": "Witamy w T3 Code",
   "f932a5c20cca3fa7": "Zaloguj się poniżej, aby w pełni korzystać z aplikacji",
   "4ce0ed431793c08c": "Zaloguj się przez Google",
   "ac1c9d60f51adb0b": "Zaloguj się przez e-mail",
@@ -22667,7 +22821,7 @@
   "ef28651b439c7ef2": "Zapisane na tym urządzeniu. Wybierz Wszystkie projekty, aby to zmienić.",
   "4bec371d2bc40155": "Mieszane na wybranych środowiskach",
   "3e5dfaef8d5cc08a": "Nadpisane dla tego projektu",
-  "d8e7674da43f3186": "Dziedziczone z pliku t3.json repozytorium",
+  "edcf062052c2981f": ["Dziedziczone z pliku ", ["fileName"], " repozytorium"],
   "c4477849dc0359c1": "Dziedziczone ze środowiska",
   "84fa83b8efce4497": ["Dziedziczone z ", ["environment"]],
   "c57cf74f4032f4ac": "Ustawione w środowisku",
@@ -22679,6 +22833,9 @@
   "a1b1741582304d10": "Ten projekt nie ma checkoutu w tym środowisku.",
   "0ece23c84a555473": "Środowisko tego checkoutu nie jest już dostępne.",
   "236a3358c0e50ed0": "Ogólne",
+  "a0739059cbd92da8": "Commit bazowy",
+  "93374513eec29740": "Równolegli agenci",
+  "931ceeb630e6fe9e": "Zależy od",
   "009cca2f3dd7fb4d": "Czat",
   "057b5e3a90013be0": "Diffy i pull requesty",
   "6cc80e231e32f6d3": "Skróty klawiszowe",
@@ -22797,7 +22954,7 @@
   "97da9f198299a802": "zrównoważony wydajność oszczędzanie baterii zaawansowane git fetch dostawca zdrowie odśwież host zasilanie monitor bezczynność zasady",
   "2daed4667c7dad3b": "domyślny obszar roboczy tryb szkic lokalny worktree",
   "bc2c491bd598d957": "Submoduły",
-  "8eebb69fcd317398": "git submoduł init rekurencyjny najwyższy poziom brak worktree t3.json",
+  "73e170750b5095a7": "git submoduł init rekurencyjny najwyższy poziom brak worktree teamlead.json",
   "1e665270ce85b8a5": "Zaczynaj od zdalnego",
   "67470327cb21eb7f": "nowe worktree start zdalne origin najnowsze pobrane gałąź lokalna",
   "00c6864b8b2efc98": "Nowe projekty zaczynają się w",
@@ -22811,7 +22968,7 @@
   "d503b7b5c884e329": "generowane tytuły wątków prompt własny styl nazewnictwo zmień nazwę wygeneruj ponownie",
   "4a586e2689f2d497": "o programie sprawdź aktualizacje pobierz zainstaluj uaktualnij wydanie",
   "44d8a71d6a8af6ff": "kanał wydań stable najnowszy nightly przedpremierowy",
-  "57e546f4a6e5972e": "komenda t3",
+  "6c9a663263843514": "komenda teamlead-app",
   "53950e7deed2d40e": "cli terminal shell ścieżka instalacja wiersz poleceń",
   "91b2507cf21becbe": "Aplikacja mobilna",
   "9fd00997254ee3c0": "telefon tablet iPhone iPad iOS Android App Store Google Play QR",
@@ -22871,7 +23028,7 @@
   "6dcb9d27a381bc78": "pull request pr prowadzony przegląd przewodnik oprowadzanie beta eksperymentalne",
   "e8e2f9a0ecbe0493": "pull request pr prowadzony przegląd przewodnik skrót opiekun",
   "2188f8c4a49df39f": "pull request pr prowadzony przegląd przewodnik preferencje gust prompt własne",
-  "461a015c5a76d153": "komendy skrypty konfiguracja uruchom serwer dev checkout worktree t3.json import",
+  "28eeab068060f4da": "komendy skrypty konfiguracja uruchom serwer dev checkout worktree teamlead.json import",
   "fa837fdbe5649031": "śledzone foldery multi repo obszar roboczy code-workspace przeskanuj ponownie dodaj folder",
   "56530cce23d87a06": "Ikona środowiska",
   "1101a5eddb2993e3": "maszyna glif panel boczny mac mini studio laptop pulpit serwer chmura vm",
@@ -22983,7 +23140,7 @@
   "5d79960ab601b701": "Wybierz skrót",
   "2fbd421139ce3c29": "Wstecz",
   "c4828c33d09ed09c": "Do przodu",
-  "18600b36873c0a35": "Strona główna T3 Code",
+  "cd281a2db6d8d32f": ["Strona główna ", ["product"]],
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -23143,6 +23300,9 @@
   "615d2fdc0a93bb24": "Obudzony",
   "3289313a9cc92802": "Gotowe",
   "915c92ecde05b381": "Oczekujące",
+  "8dcb6743dc763353": "Najnowsze",
+  "49907284853c4fab": "Starsze",
+  "89c7cc265eaaf404": "Nie udało się wczytać historii",
   "231c9f85d96ddef0": ["Zgłoszenie ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -25360,35 +25520,30 @@
   "a0a40e4f3b7652dd": [["label"], ": wpisy"],
   "6bfbb7478e35f0f6": "słownik",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" przez ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " przez ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "215ec8bfe5df602c": "Nadal trwa wstawianie instrukcji umiejętności do tej wiadomości.",
   "3f03e263cdc77407": "Wyślij ponownie, gdy pojawią się w wersji roboczej.",
-  "e7574b194b654c5a": [
-    "T3 Code na ",
-    ["host"],
-    " jest za stary, aby uruchomić lidera Teamlead. Zaktualizuj go, a potem wyślij ponownie."
-  ],
-  "e91df8be1c0a1995": ["Nowy Teamlead w ", ["project"]],
   "82de812bbe15b076": "Lider, który planuje z tobą pracę i wykonuje zadania w wątkach workerów",
-  "3d01d3317e1b220e": ["Nowy Teamlead w", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
-  "5e0af112eed4d37f": "Nowy Teamlead",
-  "0c77bc831cd8666e": "Ten serwer nie może uruchomić lidera Teamlead",
-  "1deae99788d7b85c": [
-    "Zaktualizuj T3 Code na ",
-    ["host"],
-    ", aby wysłać to jako lidera, albo usuń rolę Teamlead, aby wysłać zwykły wątek."
-  ],
-  "cb0277214c084e4d": "Lider Teamlead używa jednego modelu",
-  "b44b390a8085016f": "Wybierz jeden model albo usuń rolę Teamlead, aby wysłać do kilku modeli.",
-  "d1230ebd9f8d5b36": "Usuń rolę Teamlead",
-  "25ac09f15f100664": "Wysyłane jako lider Teamlead",
   "ebeab72a64e8fdf3": "Ten folder nie jest repozytorium Git, więc workery lidera nie mogą pracować w osobnych worktree.",
   "9e6ef2f9e38157a9": "Lider planuje z tobą pracę i wykonuje zadania w wątkach workerów. Model, bazowy checkout i uprawnienia poniżej dotyczą lidera.",
-  "2f563f7371656783": "Lider Teamlead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
-  "3ae47b7dffcb32b8": "Lider Teamlead",
-  "39d2c401782cb142": "Teamlead",
-  "3f752012be31cd7d": "Żadna połączona maszyna z tym projektem nie może uruchomić leada Teamlead. Wybierz maszynę w edytorze lub usuń rolę Teamlead."
+  "4b155ec368397cd9": "Implementacja",
+  "c88e416e195a76ea": "Badania",
+  "80eea8bf570080ab": "Przegląd",
+  "32f47ed89434ad8f": "Projektowanie"
 }

@@ -117,7 +117,7 @@ private final class T3PreconnectDelegate: NSObject, URLSessionWebSocketDelegate,
 public final class T3StartupPrefetch: @unchecked Sendable {
   public static let shared = T3StartupPrefetch()
 
-  private static let keychainService = "com.t3tools.nitrotrial.secure-store"
+  private static let keychainService = "io.arcantus.teamlead.nitro.secure-store"
   private static let catalogKey = "t3code.connection-catalog.v1"
   private static let prefetchTTL: TimeInterval = 5.0
   private static let maxPrefetchHosts = 4

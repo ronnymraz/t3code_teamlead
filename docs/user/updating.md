@@ -1,4 +1,6 @@
-# Updating T3 Code
+# Updating TeamLead
+
+Desktop updates are off by default. Check [TeamLead releases](https://github.com/ronnymraz/t3code_teamlead/releases) for published builds. To opt in, quit the packaged desktop app and start it with the environment variable `TEAMLEAD_APP_DISABLE_AUTO_UPDATE=false`. Keep the variable set for future launches. To turn updates off again, remove it and restart the app. Managed update restrictions still apply.
 
 T3 Code clients and servers can run on different machines and must share a compatible orchestration protocol. When a server or provider is behind, the sidebar update button and **Settings → Environments** handle updates.
 
@@ -16,7 +18,7 @@ Click the **Update** button at the bottom of the sidebar (web or desktop) to upd
 
 In the desktop app, change **Settings → About → Update track** to switch connected machines together.
 
-- Moving a background service to an older Stable release requires running `t3 update --channel stable --allow-downgrade` on that host.
+- Moving a background service to an older Stable release requires running `teamlead-app update --channel stable --allow-downgrade` on that host.
 - A switch is blocked if the machine's database has schema changes the target track doesn't support yet. macOS desktop apps must switch on that Mac.
 
 ## Continue threads after restarts
@@ -29,12 +31,12 @@ In the desktop app, change **Settings → About → Update track** to switch con
 
 ## Update a connected server manually
 
-| Situation                           | Action                                                                                                |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Background service / desktop server | Click **Update server** in **Settings → Environments** (desktop hosts relaunch automatically).        |
-| Installed `t3` CLI                  | Run `t3 update <version>` on the host (then `t3 service restart` if you declined the restart prompt). |
-| `npx` server                        | Stop the server and relaunch with `npx t3@<version>` and your usual flags.                            |
-| Package manager (Nix, AUR)          | Update via your package manager.                                                                      |
+| Situation                           | Action                                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Background service / desktop server | Click **Update server** in **Settings → Environments** (desktop hosts relaunch automatically).                            |
+| Installed `teamlead-app` CLI        | Run `teamlead-app update <version>` on the host (then `teamlead-app service restart` if you declined the restart prompt). |
+| `npx` server                        | Stop the server and relaunch with `npx teamlead-app@<version>` and your usual flags.                                      |
+| Package manager (Nix, AUR)          | Update via your package manager.                                                                                          |
 
 Each server checks npm/Homebrew/pnpm using its own local registry and proxy settings.
 
@@ -47,7 +49,7 @@ Turn on **Automatically update provider CLIs** in **Settings → Providers → A
 ## Mobile updates
 
 - Update connected environments and providers from **Settings → Environments** on mobile.
-- Update the mobile app via the App Store or Google Play (background over-the-air updates apply on next app switch and preserve drafts/queued messages).
+- Install the latest TeamLead mobile build from the same source as your current build.
 
 ## Troubleshooting
 

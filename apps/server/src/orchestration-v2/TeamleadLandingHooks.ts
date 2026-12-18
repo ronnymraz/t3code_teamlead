@@ -1,0 +1,44 @@
+import type { PullRequestStack, ProjectId, TeamleadError } from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
+
+export type PushGuard = (
+  cwd: string,
+  remote: string | undefined,
+  ref: string | undefined,
+) => Effect.Effect<
+  | {
+      url: string;
+      sha: string;
+      tip: string | null;
+      onPushed?: Effect.Effect<void, TeamleadError>;
+    }
+  | undefined,
+  TeamleadError
+>;
+
+export type MergeGuard = (input: {
+  projectId: ProjectId;
+  host: string;
+  repository: string;
+  number: number;
+  unattended: boolean;
+  read: Effect.Effect<
+    {
+      headSha?: string | null | undefined;
+      headBranch: string;
+      headRepositoryNameWithOwner?: string | null | undefined;
+      layerSource?: (number: number) => Effect.Effect<string | null | undefined, TeamleadError>;
+      baseBranch: string;
+      layers?: PullRequestStack["layers"] | undefined;
+    },
+    TeamleadError
+  >;
+}) => Effect.Effect<string | undefined, TeamleadError>;
+
+export const beforePush = Context.Reference<PushGuard | undefined>("t3/teamlead/beforePush", {
+  defaultValue: () => undefined,
+});
+export const beforeMerge = Context.Reference<MergeGuard | undefined>("t3/teamlead/beforeMerge", {
+  defaultValue: () => undefined,
+});

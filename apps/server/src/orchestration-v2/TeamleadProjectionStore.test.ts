@@ -1,0 +1,734 @@
+import { assert, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  AuthOrchestrationReadScope,
+  ORCHESTRATION_V2_WS_METHODS as methods,
+  type TeamleadUpdate,
+  WsRpcGroup,
+  CommandId,
+  EnvironmentId,
+  NodeId,
+  RunId,
+  RuntimeRequestId,
+  TEAMLEAD_HISTORY_MAX_BYTES,
+  TeamleadAttempt,
+  TeamleadAttemptId,
+  type TeamleadCommand,
+  TeamleadHistoryPage,
+  TeamleadPlan,
+  TeamleadTaskId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as Stream from "effect/Stream";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as RpcTest from "effect/rpc/RpcTest";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as TeamleadSync from "./TeamleadSync.ts";
+import * as Store from "./TeamleadProjectionStore.ts";
+
+const actor = { kind: "user", id: "owner" } as const;
+const scope = { environmentId: EnvironmentId.make("owner"), leadThreadId: ThreadId.make("lead") };
+const other = { ...scope, environmentId: EnvironmentId.make("other") };
+const baseSha = "a".repeat(40);
+const worker = {
+  environmentId: "remote",
+  providerInstanceId: "codex",
+  model: "model",
+  role: "implementation",
+};
+const plan = Schema.decodeUnknownSync(TeamleadPlan)({
+  version: 1,
+  brief: "Build",
+  baseSha,
+  maxParallelism: 1,
+  tasks: ["first", "second", "third"].map((taskId) => ({
+    taskId,
+    title: taskId,
+    brief: "Implement",
+    worker,
+    dependsOn: taskId === "second" ? ["first"] : [],
+  })),
+});
+const command = (expectedRevision: number, action: TeamleadCommand["action"]): TeamleadCommand => ({
+  scope,
+  commandId: CommandId.make("cmd-" + expectedRevision),
+  expectedRevision,
+  action,
+});
+const proposal = command(0, { _tag: "propose", plan });
+const approval = command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha });
+const queued = Schema.decodeSync(TeamleadAttempt)({
+  planVersion: 1,
+  taskId: "first",
+  attemptId: "one",
+  delegationId: "delegate",
+  child: null,
+  childRunId: null,
+  providerInstanceId: "codex",
+  model: "model",
+  status: "queued",
+  workState: "working",
+  hasPendingChildRuns: false,
+  pendingApproval: null,
+  questions: [],
+});
+const ref = { planVersion: 1, taskId: queued.taskId, attemptId: queued.attemptId };
+const child = { environmentId: EnvironmentId.make("remote"), threadId: ThreadId.make("child") };
+const runId = RunId.make("run");
+const running: TeamleadAttempt = {
+  ...queued,
+  child,
+  childRunId: runId,
+  status: "running",
+  actualBaseSha: baseSha,
+  executedModel: "actual",
+  branchProvenance: "feature",
+};
+const result = { ...ref, resultSha: "b".repeat(40) };
+const done: TeamleadAttempt = {
+  ...running,
+  status: "completed",
+  workState: "result_available",
+  resultSha: result.resultSha,
+};
+const ready = Effect.gen(function* () {
+  const store = yield* Store.TeamleadProjectionStore;
+  yield* store.commitCommand(proposal, actor);
+  yield* store.commitCommand(approval, actor);
+  return store;
+});
+const memory = Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
+const validPage = Schema.is(TeamleadHistoryPage);
+
+it.effect(
+  "upgrades M1 without inferring supervision, then reopens queued work and receipts after event pruning",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const filename = path.join(yield* fs.makeTempDirectoryScoped(), "statev2.sqlite");
+      const question = {
+        child,
+        runId,
+        requestId: RuntimeRequestId.make("persisted"),
+        status: "pending",
+        ownership: "lead-answerable",
+        blocking: true,
+      } as const;
+      const blocked = { ...scope, leadThreadId: ThreadId.make("blocked") };
+      const database = Store.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename })));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 149 });
+        yield* sql`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json, completion_delivery_state)
+        VALUES ('legacy','lead','parent','codex','child','app_owned','completed','2026-12-16T00:00:00Z','{}','delivered')`;
+        yield* runMigrations();
+        const store = yield* Store.TeamleadProjectionStore;
+        assert.isNull(yield* store.getSession(scope));
+        assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);
+        yield* ready;
+        yield* store.reserveLaunch(scope, 2, queued);
+        yield* store.commitCommand(command(3, { _tag: "cancel", attempt: ref }), actor);
+        yield* store.commitCommand({ ...proposal, scope: blocked }, actor);
+        yield* store.commitCommand({ ...approval, scope: blocked }, actor);
+        yield* store.reserveLaunch(blocked, 2, {
+          ...queued,
+          delegationId: NodeId.make("blocked-delegation"),
+        });
+        yield* store.recordAttempt(blocked, 3, {
+          ...running,
+          delegationId: NodeId.make("blocked-delegation"),
+          questions: [question],
+        });
+        yield* store.commitCommand(
+          { ...command(4, { _tag: "reserveQuestion", attempt: ref, question }), scope: blocked },
+          actor,
+        );
+        yield* sql`INSERT INTO orchestration_events
+          (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+          VALUES ('event','thread','lead',1,'thread.created','2026-12-16T00:00:00Z','user','{}','{}',2)`;
+        assert.lengthOf(
+          yield* sql`DELETE FROM orchestration_events WHERE stream_id='lead' RETURNING event_id`,
+          1,
+        );
+      }).pipe(Effect.provide(database));
+      yield* Effect.gen(function* () {
+        const store = yield* Store.TeamleadProjectionStore;
+        const active = yield* store.listActive(scope.environmentId);
+        assert.lengthOf(active, 2);
+        assert.deepStrictEqual(
+          active.find((row) => row.scope.leadThreadId === scope.leadThreadId),
+          { scope, attempt: queued, cancelRequested: true },
+        );
+        const handlers = TeamleadSync.handlers(scope.environmentId, store);
+        const restored = yield* handlers[methods.subscribeTeamlead](blocked).pipe(
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        assert.deepStrictEqual(
+          restored._tag === "snapshot" && restored.session?.tasks[0]?.currentAttempt?.questions,
+          [{ ...question, ownership: "human-reserved" }],
+        );
+        assert.deepStrictEqual((yield* store.getSession(scope))?.tasks[0]?.currentAttempt, queued);
+        assert.deepStrictEqual(yield* store.getPlan({ scope, planVersion: 1 }), plan);
+        assert.strictEqual((yield* store.commitCommand(approval, actor)).revision, 2);
+        assert.strictEqual((yield* store.getSession(scope))?.revision, 4);
+        assert.isNull(yield* store.getSession(other));
+        assert.isNull(yield* store.getAttempt(other, ref));
+        assert.isNull(yield* store.getPlan({ scope: other, planVersion: 1 }));
+        assert.deepStrictEqual(yield* store.listActive(other.environmentId), []);
+        assert.isEmpty((yield* store.history({ scope: other, limit: 1 })).entries);
+        yield* store.commitCommand({ ...proposal, scope: other }, actor);
+        assert.strictEqual((yield* store.getSession(other))?.revision, 1);
+      }).pipe(Effect.provide(database));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rolls back the command, history and reservation with the surrounding transaction and serializes competing writes",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* Store.TeamleadProjectionStore;
+      const handlers = TeamleadSync.handlers(scope.environmentId, store);
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+            keyof typeof handlers
+          > => !(tag in handlers),
+        ),
+      );
+      const client = (allowed = true) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              group.toLayer(handlers),
+              RpcAuthorization.layer(allowed ? [AuthOrchestrationReadScope] : []),
+            ),
+          ),
+        );
+      const outsider = yield* client(false);
+      assert.strictEqual(
+        (yield* outsider[methods.subscribeTeamlead](scope).pipe(Stream.runHead, Effect.flip))._tag,
+        "EnvironmentAuthorizationError",
+      );
+      const first = yield* client();
+      const second = yield* client();
+      assert.strictEqual(
+        (yield* first[methods.teamleadSnapshot](other).pipe(Effect.flip))._tag,
+        "TeamleadError",
+      );
+      assert.strictEqual(
+        (yield* first[methods.teamleadHistory]({ scope: other, limit: 1 }).pipe(Effect.flip))._tag,
+        "TeamleadError",
+      );
+      assert.strictEqual(
+        (yield* first[methods.subscribeTeamlead](other).pipe(Stream.runHead, Effect.flip))._tag,
+        "TeamleadError",
+      );
+      const watch = Effect.fnUntraced(function* (rpc: typeof first) {
+        const queue = yield* Queue.unbounded<TeamleadUpdate>();
+        yield* rpc[methods.subscribeTeamlead](scope).pipe(
+          Stream.runForEach((item) => Queue.offer(queue, item)),
+          Effect.forkScoped,
+        );
+        assert.deepStrictEqual(yield* Queue.take(queue), {
+          _tag: "snapshot",
+          scope,
+          session: null,
+        });
+        return Queue.take(queue);
+      });
+      const a = yield* watch(first);
+      const b = yield* watch(second);
+      const rolledBack = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* ready;
+            yield* store.reserveLaunch(scope, 2, queued);
+            return yield* Effect.fail("abort");
+          }),
+        )
+        .pipe(Effect.flip);
+      assert.strictEqual(rolledBack, "abort");
+      assert.isNull(yield* store.getReceipt(proposal, actor));
+      assert.isNull(yield* store.getPlan({ scope, planVersion: 1 }));
+      assert.isNull(yield* store.getSession(scope));
+      assert.isNull(yield* store.getAttempt(scope, ref));
+      const attempts = yield* Effect.all(
+        [store.commitCommand(proposal, actor), store.commitCommand(proposal, actor)],
+        { concurrency: 2 },
+      );
+      assert.deepStrictEqual(attempts[0], attempts[1]);
+      for (const next of [a, b])
+        assert.deepStrictEqual(yield* next, { _tag: "changed", scope, revision: 1 });
+      assert.deepStrictEqual(
+        yield* first[methods.teamleadSnapshot](scope),
+        yield* second[methods.teamleadSnapshot](scope),
+      );
+      assert.deepStrictEqual(yield* first[methods.teamleadPlan]({ scope, planVersion: 1 }), plan);
+      assert.strictEqual(
+        (yield* first[methods.teamleadPlan]({ scope: other, planVersion: 1 }).pipe(Effect.flip))
+          ._tag,
+        "TeamleadError",
+      );
+      assert.lengthOf((yield* second[methods.teamleadHistory]({ scope, limit: 1 })).entries, 1);
+      const conflict = yield* Effect.flip(store.commitCommand(proposal, { ...actor, id: "other" }));
+      assert.strictEqual(conflict._tag === "TeamleadError" && conflict.code, "command-conflict");
+      yield* Effect.flip(
+        store.commitCommand(
+          { ...proposal, action: { _tag: "propose", plan: { ...plan, brief: "changed" } } },
+          actor,
+        ),
+      );
+      yield* Effect.flip(store.commitCommand(command(1, { _tag: "propose", plan }), actor));
+      yield* Effect.flip(
+        store.commitCommand(
+          command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: "d".repeat(40) }),
+          actor,
+        ),
+      );
+      yield* Effect.flip(store.reserveLaunch(scope, 1, queued));
+      yield* store.commitCommand(approval, actor);
+      yield* Effect.flip(store.reserveLaunch(scope, 1, queued));
+      yield* Effect.flip(
+        store.reserveLaunch(scope, 2, { ...queued, taskId: TeamleadTaskId.make("second") }),
+      );
+      yield* store.reserveLaunch(scope, 2, queued);
+      yield* Effect.flip(
+        store.reserveLaunch(scope, 3, {
+          ...queued,
+          taskId: TeamleadTaskId.make("third"),
+          attemptId: TeamleadAttemptId.make("other"),
+          delegationId: NodeId.make("other"),
+        }),
+      );
+      yield* store.recordAttempt(scope, 3, {
+        ...running,
+        status: "failed",
+        workState: "result_available",
+      });
+      yield* store.commitCommand(command(4, { _tag: "retry", attempt: ref }), actor);
+      yield* Effect.flip(store.reserveLaunch(scope, 5, queued));
+      yield* store.reserveLaunch(scope, 5, {
+        ...queued,
+        attemptId: TeamleadAttemptId.make("two"),
+        delegationId: NodeId.make("new"),
+      });
+      yield* Effect.flip(store.recordAttempt(scope, 6, done));
+      assert.strictEqual((yield* store.getAttempt(scope, ref))?.status, "failed");
+      assert.strictEqual(
+        (yield* store.getSession(scope))?.tasks[0]?.currentAttempt?.attemptId,
+        "two",
+      );
+      assert.strictEqual((yield* store.history({ scope, limit: 50 })).entries.length, 6);
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "binds question ownership, reviews and revocable authority to the current child and exact result",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      yield* store.reserveLaunch(scope, 2, queued);
+      const question = { child, runId, requestId: RuntimeRequestId.make("q") };
+      const pending = {
+        ...question,
+        blocking: true,
+        ownership: "lead-answerable",
+        status: "pending",
+      } as const;
+      yield* Effect.flip(
+        store.recordAttempt(scope, 3, {
+          ...running,
+          questions: [{ ...pending, runId: RunId.make("other") }],
+        }),
+      );
+      yield* Effect.flip(
+        store.recordAttempt(scope, 3, {
+          ...running,
+          pendingApproval: {
+            kind: "command",
+            requestId: question.requestId,
+            runId: RunId.make("other"),
+          },
+        }),
+      );
+      yield* Effect.flip(
+        store.recordAttempt(scope, 3, { ...running, actualBaseSha: result.resultSha }),
+      );
+      yield* Effect.flip(
+        store.recordAttempt(scope, 3, {
+          ...running,
+          child: { ...child, environmentId: scope.environmentId },
+        }),
+      );
+      yield* Effect.flip(
+        store.recordAttempt(scope, 3, { ...running, delegationId: NodeId.make("wrong") }),
+      );
+      yield* store.recordAttempt(scope, 3, { ...running, questions: [pending] });
+      const reserve = { _tag: "reserveQuestion", question, attempt: ref } as const;
+      yield* Effect.flip(
+        store.commitCommand(
+          command(4, {
+            ...reserve,
+            question: { ...question, child: { ...child, environmentId: scope.environmentId } },
+          }),
+          actor,
+        ),
+      );
+      yield* store.commitCommand(command(4, reserve), actor);
+      assert.strictEqual(
+        (yield* store.getAttempt(scope, ref))?.questions[0]?.ownership,
+        "human-reserved",
+      );
+      yield* Effect.flip(store.recordAttempt(scope, 5, { ...running, questions: [pending] }));
+      yield* Effect.flip(store.recordAttempt(scope, 5, running));
+      yield* store.commitCommand(command(5, { ...reserve, _tag: "releaseQuestion" }), actor);
+      yield* store.recordAttempt(scope, 6, {
+        ...done,
+        questions: [{ ...pending, status: "resolved" }],
+      });
+      yield* Effect.flip(
+        store.commitCommand(
+          command(7, { _tag: "accept", result: { ...result, resultSha: baseSha } }),
+          actor,
+        ),
+      );
+      const review = { result, verdict: "approved" } as const;
+      yield* store.commitCommand(command(7, { _tag: "review", review }), actor);
+      yield* store.commitCommand(command(8, { _tag: "accept", result }), actor);
+      const target = {
+        result,
+        operation: "merge",
+        repositoryId: "repo",
+        destinationRef: "refs/heads/main",
+        destinationTipSha: baseSha,
+      } as const;
+      yield* store.commitCommand(command(9, { _tag: "checkLanding", target }), actor);
+      yield* Effect.flip(
+        store.recordLandingCheck(scope, 10, {
+          target: { ...target, repositoryId: "wrong" },
+          status: "ready",
+          checkedAt: "2026-12-16T00:00:00Z",
+        }),
+      );
+      yield* store.recordLandingCheck(scope, 10, {
+        target,
+        status: "ready",
+        checkedAt: "2026-12-16T00:00:00Z",
+      });
+      yield* Effect.flip(
+        store.commitCommand(
+          command(11, {
+            _tag: "authorizeLanding",
+            target: { ...target, destinationTipSha: result.resultSha },
+          }),
+          actor,
+        ),
+      );
+      yield* store.commitCommand(command(11, { _tag: "authorizeLanding", target }), actor);
+      const task = (yield* store.getSession(scope))?.tasks[0];
+      assert.deepStrictEqual(task?.landingAuthorization, target);
+      assert.deepStrictEqual(task?.review, review);
+      assert.strictEqual(task?.currentAttempt?.executedModel, "actual");
+      yield* store.commitCommand(command(12, { _tag: "revokeLanding", target }), actor);
+      assert.isNull((yield* store.getSession(scope))?.tasks[0]?.landingAuthorization);
+      const dependent = {
+        ...queued,
+        taskId: TeamleadTaskId.make("second"),
+        attemptId: TeamleadAttemptId.make("next"),
+        delegationId: NodeId.make("next"),
+      };
+      yield* store.reserveLaunch(scope, 13, dependent);
+      yield* Effect.flip(
+        store.recordAttempt(scope, 14, {
+          ...dependent,
+          child,
+          childRunId: runId,
+          status: "running",
+        }),
+      );
+      yield* store.recordAttempt(scope, 14, {
+        ...dependent,
+        status: "cancelled",
+        workState: "result_available",
+      });
+      yield* store.commitCommand(
+        command(15, { _tag: "propose", plan: { ...plan, version: 2 } }),
+        actor,
+      );
+      assert.isNull((yield* store.getSession(scope))?.startApproval);
+      assert.deepStrictEqual(yield* store.getPlan({ scope, planVersion: 1 }), plan);
+      assert.strictEqual((yield* store.getAttempt(scope, ref))?.resultSha, result.resultSha);
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "pages by UTF-8 entry sizes before decoding bodies, returning one oversized record alone",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      const sql = yield* SqlClient.SqlClient;
+      yield* store.reserveLaunch(scope, 2, queued);
+      yield* store.recordAttempt(scope, 3, {
+        ...running,
+        branchProvenance: "界".repeat(TEAMLEAD_HISTORY_MAX_BYTES / 2),
+      });
+      const decision = { taskId: ref.taskId, summary: "Continue", rationale: "界".repeat(16_000) };
+      for (let revision = 4; revision < 10; revision++) {
+        yield* store.commitCommand(command(revision, { _tag: "decide", decision }), actor);
+      }
+      const page = yield* store.history({ scope, limit: 50 });
+      assert.isTrue(validPage(page));
+      assert.deepStrictEqual(
+        page.entries.map((e) => e.revision),
+        [10, 9, 8, 7, 6],
+      );
+      assert.strictEqual(page.nextBeforeRevision, 6);
+      assert.deepStrictEqual(page.entries[0]?.change, {
+        _tag: "command",
+        actor,
+        commandId: CommandId.make("cmd-9"),
+        action: { _tag: "decide", decision },
+      });
+      const large = yield* store.history({ scope, limit: 50, beforeRevision: 5 });
+      assert.isTrue(validPage(large));
+      assert.strictEqual(large.nextBeforeRevision, 4);
+      assert.lengthOf(large.entries, 1);
+      assert.strictEqual(
+        (yield* store.history({ scope, limit: 2, beforeRevision: 4 })).nextBeforeRevision,
+        2,
+      );
+      assert.isNull(
+        (yield* store.history({ scope, limit: 2, beforeRevision: 2 })).nextBeforeRevision,
+      );
+      yield* sql`UPDATE teamlead_history SET entry_json = zeroblob(300000) WHERE revision = 4`;
+      assert.strictEqual(
+        (yield* store.history({ scope, limit: 50, beforeRevision: 6 })).nextBeforeRevision,
+        5,
+      );
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect("does not write an unchanged observation or allow it to bypass the revision guard", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const sql = yield* SqlClient.SqlClient;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, running);
+    const before = yield* sql`SELECT total_changes() AS writes`;
+    assert.strictEqual(yield* store.recordAttempt(scope, 4, { ...running }), 4);
+    assert.strictEqual(yield* store.recordAttempt(scope, 4, { ...running, setup: undefined }), 4);
+    assert.deepStrictEqual(yield* sql`SELECT total_changes() AS writes`, before);
+    const stale = yield* Effect.flip(store.recordAttempt(scope, 3, running));
+    assert.strictEqual(stale._tag === "TeamleadError" && stale.code, "stale-revision");
+    assert.lengthOf((yield* store.history({ scope, limit: 50 })).entries, 4);
+  }).pipe(Effect.provide(memory)),
+);
+
+it.effect("consumes only the latest landing request for its task across unrelated commits", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, done);
+    const target = {
+      result,
+      operation: "merge",
+      repositoryId: "repo",
+      destinationRef: "refs/heads/main",
+      destinationTipSha: baseSha,
+    } as const;
+    const request = { _tag: "checkLanding", target } as const;
+    const check = { target, status: "ready", checkedAt: "2026-12-16T00:00:00Z" } as const;
+    yield* store.commitCommand(command(4, request), actor);
+    yield* store.commitCommand(command(5, request), actor);
+    yield* store.commitCommand(
+      command(6, { _tag: "decide", decision: { summary: "Go", rationale: "Ready" } }),
+      actor,
+    );
+    yield* Effect.flip(store.recordLandingCheck(scope, 5, check));
+    yield* Effect.flip(
+      store.recordLandingCheck(scope, 6, {
+        ...check,
+        target: { ...target, repositoryId: "elsewhere" },
+      }),
+    );
+    assert.strictEqual(yield* store.recordLandingCheck(scope, 6, check), 8);
+    yield* Effect.flip(store.recordLandingCheck(scope, 6, check));
+    const third = {
+      ...queued,
+      taskId: TeamleadTaskId.make("third"),
+      attemptId: TeamleadAttemptId.make("third"),
+      delegationId: NodeId.make("third"),
+    };
+    yield* store.reserveLaunch(scope, 8, third);
+    yield* store.recordAttempt(scope, 9, {
+      ...done,
+      taskId: third.taskId,
+      attemptId: third.attemptId,
+      delegationId: third.delegationId,
+      child: { ...child, threadId: ThreadId.make("third") },
+      childRunId: RunId.make("third"),
+    });
+    const thirdTarget = {
+      ...target,
+      result: { ...result, taskId: third.taskId, attemptId: third.attemptId },
+    };
+    yield* store.commitCommand(command(10, request), actor);
+    yield* store.commitCommand(command(11, { ...request, target: thirdTarget }), actor);
+    assert.strictEqual(yield* store.recordLandingCheck(scope, 11, check), 13);
+    assert.strictEqual(
+      yield* store.recordLandingCheck(scope, 12, { ...check, target: thirdTarget }),
+      14,
+    );
+    yield* store.commitCommand(command(14, request), actor);
+    yield* store.commitCommand(command(15, { _tag: "retry", attempt: ref }), actor);
+    yield* Effect.flip(store.recordLandingCheck(scope, 15, check));
+    yield* store.commitCommand(command(16, { ...request, target: thirdTarget }), actor);
+    yield* store.commitCommand(
+      command(17, { _tag: "propose", plan: { ...plan, version: 2 } }),
+      actor,
+    );
+    yield* Effect.flip(store.recordLandingCheck(scope, 17, { ...check, target: thirdTarget }));
+    assert.strictEqual((yield* store.getSession(scope))?.revision, 18);
+  }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "keeps the delegated run pinned while verifying continuation requests against local projections",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* Store.TeamleadProjectionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const localPlan = {
+        ...plan,
+        tasks: plan.tasks.map((task) => ({
+          ...task,
+          worker: { ...task.worker, environmentId: scope.environmentId },
+        })),
+      };
+      yield* store.commitCommand(command(0, { _tag: "propose", plan: localPlan }), actor);
+      yield* store.commitCommand(approval, actor);
+      yield* store.reserveLaunch(scope, 2, queued);
+      const localChild = { ...child, environmentId: scope.environmentId };
+      yield* store.recordAttempt(scope, 3, { ...running, child: localChild });
+      yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id,thread_id,parent_node_id,provider,child_thread_id,origin,status,updated_at,payload_json,completion_delivery_state)
+      VALUES ('delegate','lead','parent','codex','child','app_owned','running','2026-12-16T00:00:00Z','{}','pending')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id,thread_id,ordinal,provider,status,requested_at,payload_json) VALUES
+      ('run','child',1,'codex','completed','2026-12-16T00:00:00Z','{"delegatedTaskId":"delegate"}'),
+      ('next','child',2,'codex','waiting','2026-12-16T00:00:00Z','{"delegatedTaskId":"delegate"}'),
+      ('unrelated','child',3,'codex','waiting','2026-12-16T00:00:00Z','{"delegatedTaskId":"different"}'),
+      ('elsewhere','other-child',1,'codex','waiting','2026-12-16T00:00:00Z','{"delegatedTaskId":"delegate"}')`;
+      const next = RunId.make("next");
+      const question = {
+        child: localChild,
+        runId: next,
+        requestId: RuntimeRequestId.make("real"),
+        ownership: "lead-answerable",
+        status: "pending",
+        blocking: true,
+      } as const;
+      const pendingApproval = {
+        kind: "command",
+        requestId: RuntimeRequestId.make("approval"),
+        runId: next,
+      } as const;
+      const observation = { ...running, child: localChild, questions: [question], pendingApproval };
+      yield* Effect.flip(
+        store.recordAttempt(scope, 4, {
+          ...observation,
+          questions: [{ ...question, runId: RunId.make("unrelated") }],
+        }),
+      );
+      yield* Effect.flip(
+        store.recordAttempt(scope, 4, {
+          ...observation,
+          pendingApproval: { ...pendingApproval, runId: RunId.make("elsewhere") },
+        }),
+      );
+      yield* store.recordAttempt(scope, 4, observation);
+      yield* store.commitCommand(
+        command(5, { _tag: "reserveQuestion", attempt: ref, question }),
+        actor,
+      );
+      const saved = yield* store.getAttempt(scope, ref);
+      assert.strictEqual(saved?.childRunId, runId);
+      assert.deepStrictEqual(saved?.pendingApproval, pendingApproval);
+      assert.deepStrictEqual(saved?.questions, [{ ...question, ownership: "human-reserved" }]);
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "accepts only one concurrent command at a revision and discovers idle eligible sessions",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* Store.TeamleadProjectionStore;
+      const tasks = plan.tasks.filter((task) => task.taskId !== "third");
+      yield* store.commitCommand(command(0, { _tag: "propose", plan: { ...plan, tasks } }), actor);
+      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      const results = yield* Effect.forEach(
+        ["approve-a", "approve-b"],
+        (id) =>
+          store.commitCommand({ ...approval, commandId: CommandId.make(id) }, actor).pipe(
+            Effect.match({
+              onFailure: (error) => (error._tag === "TeamleadError" ? error.code : error._tag),
+              onSuccess: (receipt) => receipt.revision,
+            }),
+          ),
+        { concurrency: 2 },
+      );
+      assert.sameMembers(results, [2, "stale-revision"]);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      assert.isEmpty(yield* store.listLaunchable(other.environmentId));
+      yield* store.reserveLaunch(scope, 2, queued);
+      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      yield* Effect.flip(
+        store.commitCommand(command(3, { _tag: "propose", plan: { ...plan, version: 2 } }), actor),
+      );
+      yield* store.recordAttempt(scope, 3, {
+        ...queued,
+        status: "failed",
+        workState: "result_available",
+      });
+      yield* Effect.flip(store.commitCommand(command(4, { _tag: "cancel", attempt: ref }), actor));
+      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      yield* store.commitCommand(command(4, { _tag: "retry", attempt: ref }), actor);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      const retry = {
+        ...queued,
+        attemptId: TeamleadAttemptId.make("retry"),
+        delegationId: NodeId.make("retry"),
+      };
+      yield* store.reserveLaunch(scope, 5, retry);
+      yield* store.recordAttempt(scope, 6, {
+        ...done,
+        attemptId: retry.attemptId,
+        delegationId: retry.delegationId,
+      });
+      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      const retried = { ...result, attemptId: retry.attemptId };
+      yield* store.commitCommand(
+        command(7, { _tag: "review", review: { result: retried, verdict: "approved" } }),
+        actor,
+      );
+      yield* store.commitCommand(command(8, { _tag: "accept", result: retried }), actor);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+    }).pipe(Effect.provide(memory)),
+);

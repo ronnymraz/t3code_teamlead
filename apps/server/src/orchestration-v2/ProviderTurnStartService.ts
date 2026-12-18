@@ -1,3 +1,4 @@
+import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
   classifyCodexManagedError,
@@ -1308,7 +1309,27 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const reviewer = isReviewer(projection.thread.id);
+      if (
+        reviewer &&
+        (run.ordinal !== 1 ||
+          !run.outputSchema ||
+          projection.thread.runtimeMode !== "approval-required" ||
+          (providerThread.driver !== "codex" && providerThread.driver !== "claudeAgent") ||
+          !(yield* projectionStore
+            .reviewerAuthorized(projection.thread, run, providerThread.driver)
+            .pipe(Effect.orElseSucceed(() => false))))
+      ) {
+        yield* settleStartFailure({
+          signal: "reviewer-identity",
+          title: "Cannot start reviewer",
+          error: new Error("A review requires its original read-only run."),
+        });
+        return;
+      }
+      const recreateResult = yield* Effect.result(
+        reviewer ? Effect.undefined : restoreMissingWorktree(projection.thread),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         const { worktreePath } = projection.thread;
@@ -1331,7 +1352,7 @@ export const layer: Layer.Layer<
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
       const recreated =
         recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
-      if (recreated !== undefined) {
+      if (recreated !== undefined && !reviewer) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
         return {
@@ -1424,7 +1445,13 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      const resolvedRuntimePolicy = reviewer
+        ? {
+            ...resolvedPolicy.success,
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly" },
+          }
+        : resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,

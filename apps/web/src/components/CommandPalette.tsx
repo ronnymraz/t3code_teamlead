@@ -1613,13 +1613,13 @@ function OpenCommandPaletteDialog(props: {
         searchTerms: ["teamlead", "lead", "team", "delegate", "workers", "plan"],
         title: (
           <T>
-            New Teamlead in{" "}
+            New TeamLead in{" "}
             <span className="font-semibold">
               <Var>{activeProjectTitle}</Var>
             </span>
           </T>
         ),
-        searchTitle: gt`New Teamlead in ${{ project: activeProjectTitle }}`,
+        searchTitle: gt`New TeamLead in ${{ project: activeProjectTitle }}`,
         description: gt`A lead that plans the work with you and runs tasks in worker threads`,
         descriptionBelow: true,
         icon: <UsersIcon className={ITEM_ICON_CLASS} />,
@@ -2191,7 +2191,7 @@ function OpenCommandPaletteDialog(props: {
         "grouping",
         "checkout",
         "remove",
-        "t3.json",
+        "teamlead.json",
       ],
       title: gt`Project settings`,
       description: contextualProjectGroup.displayName,

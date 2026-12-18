@@ -2896,6 +2896,11 @@
   "d3136d981487784d": "Your DNS or firewall may be blocking T3 Connect. Try another network, such as a different Wi-Fi or mobile data.",
   "6fe2a1d2cdd2b639": "It may be overloaded, asleep, or off the network.",
   "94bf1f38fc8b649e": [["host"], " did not confirm the message within 60 seconds."],
+  "7f28fa8299c45464": [
+    "TeamLead on ",
+    ["host"],
+    " is too old to start a TeamLead lead. Update it, then send again."
+  ],
   "43f8b64a91308514": "Git URL",
   "6e7f53f8debf9323": "URL",
   "ea08b989910e23f7": "Enter the full owner/repository name.",
@@ -6556,6 +6561,7 @@
   "a20baba0c6f9c47f": "Connect an environment",
   "5480cdeb9795f7a1": "No connected environment can add a project",
   "abd95723403df0ca": ["New thread in ", ["project"]],
+  "7183112428c33f5f": ["New TeamLead in ", ["project"]],
   "7ad1ff3a368cfe88": "New thread in...",
   "571ffaa4bc0b1432": "New thread without a project",
   "9a9813c9ac981d18": "Triage an issue",
@@ -6643,6 +6649,18 @@
   "1fe6afb5ec4534b7": "Setup Required",
   "f94fbc833a41a38e": [
     "New thread in",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "eb72d439ddf13f14": [
+    "New TeamLead in",
     " ",
     {
       "t": "span",
@@ -7219,7 +7237,6 @@
   "809d74fd98dd8b0f": "Check out feature branch & continue",
   "cfb1a85746fe42a4": "Starring…",
   "567b7f461cf778d0": "Thanks for the star!",
-  "db949852ac5b4c41": "It really helps T3 Code grow.",
   "3c5be802ccc64b05": "Open GitHub",
   "dd3a8796f47ecdb8": "Enjoying T3 Code?",
   "99020a2649fd8ba8": "Give us a star on GitHub to let us know!",
@@ -7324,7 +7341,7 @@
   "6e30afb274560bad": [["action"], " (", ["shortcut"], ")"],
   "f1dbe77128fab63a": ["Failed to import ", ["name"], "."],
   "4cd9e3c9e76dcc21": "Failed to import action.",
-  "3988622e7c9694b3": "Import",
+  "bdb76ab0daae870a": "Import",
   "3245c3d5a462059a": ["Edit ", ["name"]],
   "4c40c9be772c27e6": "Add project script",
   "f551cf1d56d50a62": "Add action",
@@ -7684,7 +7701,7 @@
   "ec8df24926ead85a": [["serverLabel"], " update failed"],
   "29a18fcd5f9d57b0": [["serverLabel"], " updated"],
   "4b827101f8a6eebf": ["Desktop app relaunched on ", ["version"], "."],
-  "a3bb3a0a88263cca": ["Reconnected on t3@", ["version"], "."],
+  "3d87e7ac6578ff54": ["Reconnected on teamlead-app@", ["version"], "."],
   "90d7f42565532a9d": "Clipboard API is unavailable while copying update command.",
   "a44c52a5872e5f6a": "Failed to copy update command to the clipboard.",
   "d301890d58e8e79d": "Clipboard API is unavailable while copying relaunch command.",
@@ -7697,19 +7714,19 @@
   "4b615738deb70c94": "Update all",
   "fcd997c4fbc229c5": "Update command copied",
   "8b21f11b7c0996f8": "Relaunch command copied",
-  "9aebed060b7e8b35": [
+  "1d6be59713ab1885": [
     "Run `",
     ["command"],
     "` on ",
     ["serverLabel"],
-    ", then restart t3 with your usual options."
+    ", then restart teamlead-app with your usual options."
   ],
-  "966bdcf0e0beaf09": [
-    "Stop t3 on ",
+  "8fefef9b0127bbf0": [
+    "Stop teamlead-app on ",
     ["serverLabel"],
     ", then relaunch with `",
     ["command"],
-    "` using the same subcommand and options. This does not update an installed t3 command."
+    "` using the same subcommand and options. This does not update an installed teamlead-app command."
   ],
   "bb3c0629dd10fa7b": "Could not copy update command",
   "1b9a7ec8537ef018": [
@@ -7740,6 +7757,7 @@
   "b80b9f86f2172c46": "All projects",
   "7f1ecb85ce32596b": "Failed to copy branch",
   "373e4ba119612e4e": "Failed to copy thread ID",
+  "bc55e31e196f921b": "New TeamLead",
   "98fc8937fe327596": "Thread title cannot be empty",
   "44d341907571bd4f": "Failed to rename thread",
   "19180f7cff28da58": "Failed to settle thread",
@@ -8245,7 +8263,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8254,7 +8276,11 @@
           [
             "term",
             "select",
-            { "cr": "change requests", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "change requests",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -8307,16 +8333,20 @@
   "f49a87f1d9610d58": "Runs when a worktree thread starts, and when its folder is restored",
   "98afc858aabb8604": "Runs when a thread's worktree is removed",
   "7e8476e7306acabe": "Let this project run its worktree commands?",
-  "eb50e9faa38ad9eb": [
+  "fb0d5b59b6ff8d23": [
     {
       "i": 1,
       "v": "v"
     },
-    " sets up worktree threads with its own commands from ",
+    " sets up worktree threads with its own commands from",
+    " ",
     {
       "t": "code",
       "i": 2,
-      "c": "t3.json"
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
     },
     ". They run on this environment's machine with your permissions, outside any agent sandbox. You are asked again whenever their text changes."
   ],
@@ -9028,8 +9058,8 @@
   "1b97c33e42a717f1": "The draft's environment is unavailable for transcript cleanup.",
   "1db011556ef33d67": "The original transcript was added.",
   "6efe47ed9a984825": "Transcript cleanup failed",
-  "148bdf408bc16284": "The t3 command is unavailable.",
-  "1fd1fd941607f813": "Failed to load the t3 command state.",
+  "11e937dc5c282974": "The teamlead-app command is unavailable.",
+  "0f6b4637e033c0f7": "Failed to load the teamlead-app command state.",
   "9b0bc9933df21dd0": "Desktop network access is unavailable.",
   "cd762e21e23327b2": "Failed to load desktop server exposure state.",
   "fdc822182cb2f080": "Failed to load advertised desktop endpoints.",
@@ -9353,6 +9383,7 @@
   "5ccdfad88d67abce": "Thread breadcrumb",
   "e250dd3ecc9f364a": ["Open parent thread: ", ["title"]],
   "8db02b98d4297404": ["Thread actions for ", ["title"]],
+  "6180ca2d4251cb0e": "Open TeamLead",
   "6776c8c65bce6d94": [
     "New thread in ",
     {
@@ -9622,6 +9653,16 @@
     },
     " with a prompt in the composer to stash it."
   ],
+  "a2345d1aa53ddfff": "This server cannot start a TeamLead lead",
+  "fb3e48a5c955756d": [
+    "Update TeamLead on ",
+    ["host"],
+    " to send this as a lead, or remove the TeamLead role to send an ordinary thread."
+  ],
+  "7d18952e25baf6e7": "A TeamLead lead uses one model",
+  "7751518068956320": "Choose one model, or remove the TeamLead role to send to several models.",
+  "41854510d2fe5d50": "Remove the TeamLead role",
+  "b4267f7130196629": "Sends as a TeamLead lead",
   "07937f191225f79b": [
     [
       "count",
@@ -10250,6 +10291,9 @@
   "bfec903268f98568": "failed",
   "f89100d54ae622a7": "cancelled",
   "80c1884a08d542b2": "interrupted",
+  "a520d2aeb4737f3f": "TeamLead lead: plans the work with you and runs tasks in worker threads.",
+  "7bde58ccb12946d1": "TeamLead lead",
+  "f24edee7f15d476e": "TeamLead",
   "a004925201ea5f96": ["Terminal excerpt, ", ["label"]],
   "f983c86e40757526": ["Line ", ["lineStart"]],
   "5ab46cb99970414f": "Captured terminal output",
@@ -10546,6 +10590,9 @@
   "1cbc8b5db51b4c77": "Merge",
   "9f6da3c4955bdd3a": "Pending",
   "8e87a705b94895b2": "Running",
+  "153dca26049e2574": "Finished",
+  "8bcb2174415df170": "Result",
+  "e2d822a16278d7de": "Open worker",
   "923f23c203c37117": "Tasks",
   "4cfac1a091aae90a": "All done",
   "89ff0ce41685e2e8": ["Collapse tasks, ", ["done"], " of ", ["total"], " completed"],
@@ -11145,6 +11192,7 @@
   "4de003568e8815a2": "Checking machine resources",
   "f78afb774a96163b": "Resource checks are still running. You can choose a machine in the composer.",
   "07d96b279f79c972": "Choose a machine to continue",
+  "bae52c520cbaa318": "No connected machine with this project can start a TeamLead lead. Choose a machine in the composer, or remove the TeamLead role.",
   "bab76e798ed2c746": "No machine can read every attached thread. Choose a machine in the composer or remove the threads.",
   "9c1ce0ddc95aba57": "No eligible machine has available resources. Choose a machine in the composer to override.",
   "82421569f3db4125": "Approval declined. Your message changed, so it wasn't sent.",
@@ -11690,7 +11738,7 @@
   "c246e33dafd359cc": "Add",
   "6e9c8c936d00accd": "Authorization request",
   "574d77de110f6229": "This connect link is incomplete",
-  "44a4ac4b96c80f53": "The link is missing its authorization request. Re-run `t3 connect` in your terminal and open the freshly printed URL.",
+  "69504d795bded40d": "The link is missing its authorization request. Re-run `teamlead-app connect` in your terminal and open the freshly printed URL.",
   "07f8d431b51259fc": "Browser authorization",
   "4875506ed308b0d1": "Connecting your terminal",
   "1bde34f41322fad2": "Redirecting to authorize T3 Connect for your CLI…",
@@ -11970,6 +12018,11 @@
   "a7f7db481296601d": "Installed",
   "010a240f0d18e933": "Versions have not been checked.",
   "ba30007427030d21": "None",
+  "b18e3e588eda37c4": "Approved",
+  "91fdde424733dafd": "Approve and start",
+  "fd0a7c2b18ce228b": "Not started",
+  "6e7ae38b4db329ff": "Waiting for subagents",
+  "5fd3e9d8430ef53c": "Queued",
   "4c34950054e6bfaf": "Grayscale",
   "4616108b82f69568": "Red / green (protanopia)",
   "1d1ad81fc523bcc6": "Green / red (deuteranopia)",
@@ -12195,6 +12248,14 @@
   "b0e67819483ba238": "Failed to copy mention",
   "95acc5776c80a51d": "Open a chat for this project and try again.",
   "da538f16f19de0d3": "Loading…",
+  "bf1eaad21319e24e": "Team",
+  "297f415036fbc412": "History",
+  "855b6c45ebf3832f": "Could not load plan",
+  "02794d666b643986": "Action failed. Check the current team state.",
+  "421f2cb32573dd66": "TeamLead",
+  "b4bcb4293ca19313": "Could not sync team",
+  "8f761dd2e82d6d3d": "Syncing…",
+  "8ae1de0ed96b6231": "Waiting for a plan",
   "4a60f865b23293c1": ["Search ", ["projectName"], " files"],
   "2a318dcf1e4415f9": [["error"], " Click to retry."],
   "2610f6db57c5e312": [["projectName"], " files"],
@@ -12920,6 +12981,7 @@
   "b56e9401514cd4dd": "Could not finish setup",
   "33d42c9d59f5feb3": "Your settings could not be saved. Try again.",
   "271368293f28803c": "Welcome",
+  "c7cdc09400dfe9c4": ["Welcome to ", ["product"]],
   "6736fa884520a914": "Projects · after your first agent is ready",
   "20ef7845b99603bb": "Importing…",
   "e15b25bd53fb80a4": [
@@ -13386,7 +13448,17 @@
   "ec4bf0bce12d6b9c": "Linking...",
   "3e42814d5a07cf27": "Link",
   "2fa87a620c5db1e0": "Link pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " wants to merge into ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " wants to merge into ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Could not save maintainer access",
   "0132728080519974": [
     "Failed to copy ",
@@ -14324,6 +14396,16 @@
   "2d1a5f9429b12bf0": "Hide drafts",
   "76182af1ca82e194": "Approved",
   "b2278352631abb42": "Changes requested",
+  "e2a544133f483dc2": "Accept without independent review",
+  "f8747fff499adffb": "Assign reviewer",
+  "f9cb01898e611e57": "Provider instance",
+  "1cd49c30f92bef56": "Approve and assign",
+  "fa9bd1a16bc85e25": "Answer in thread",
+  "d427a8aee03faad8": "Accepted without review",
+  "9db30902441e85e6": "Reviewing",
+  "57760afbb4e4c303": "Cancel attempt",
+  "c473aaf93dfb864c": "Review plan",
+  "cd510d9826cff631": "Question",
   "b2ba395d5f642f3f": "Review required",
   "dc7b9a7105f8a050": "No reviews",
   "7b3f43b0c3409434": "Passing",
@@ -14430,6 +14512,13 @@
   "f398801cdffd7c63": "You approved",
   "7a05b13179a956f4": "Without write access, your approval is visible but doesn't count toward required reviews.",
   "0521b5748d7f17ca": "Request changes",
+  "13bda6fbcb955dc3": "Approve review",
+  "87c9edbdb4945831": "Accept result",
+  "606da4937ca8dd58": "Record decision",
+  "e6a26e148e451b3e": "Decision",
+  "e861546c2df47d46": "Reason",
+  "554beb788809780d": "Reserved for you",
+  "d810a89e253fce99": "Reviewed",
   "3b15f9504d621ef8": "The review could not be submitted",
   "796008d45d7ae861": "The host refused the review. Your draft is still here to try again.",
   "58b486c702e22919": "Summarize your review (optional)",
@@ -15059,7 +15148,14 @@
   "90084d8fffa782d8": "Linked by you",
   "d7ed527e069220cf": "Created from this thread",
   "8f6d43742110dd63": "Linked by the agent",
-  "a3d03da7c8b9912e": ["linked", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "linked",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Found in the stack",
   "edd5611a96a67013": "Dismissed",
   "3d6039f3e56f6448": "Waiting for host state",
@@ -15091,10 +15187,24 @@
   "5f029a6440de2840": "Linked items unavailable",
   "f4c3f09d10b451b3": "The thread's environment is not available.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " linked"], "other": [["count"], " linked"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " linked"],
+        "other": [["count"], " linked"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " open"], "other": [["count"], " open"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " open"],
+        "other": [["count"], " open"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
   "15a560968264b0ed": "Open",
@@ -15126,6 +15236,8 @@
     "'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
   ],
   "c16daa997ef15f38": "Merge",
+  "eb4b4bdfec9dbb03": "Push",
+  "1fbbd7287ae4c919": "Cherry-pick",
   "6cc017d9a8cb9ab3": "Squash and merge",
   "04d5b11def8ab0fe": "Rebase and merge",
   "861dd46ff249853c": "Fast-forward merge",
@@ -15782,7 +15894,16 @@
   "e05df18a60c4310e": "Shared policy",
   "1a242d5421628927": "Controls whether background work may run after a subscribed interval fires.",
   "77fdf9a4e5c0285d": "Refresh remote branch status in the background.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "second", "other": "seconds" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "second",
+        "other": "seconds"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Provider health interval",
   "bae66b38e31db722": "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.",
   "4105164e21ea3baf": "Host power monitor",
@@ -16024,15 +16145,15 @@
       "v": "v"
     }
   ],
-  "e2965944edd98775": "Could not install t3",
-  "53d25c6a8148e181": "Could not remove t3",
-  "c5e4d388ae5d901d": "Could not add t3 to PATH",
-  "c194e14b8355cfd1": [
-    "Another t3 at ",
+  "764ccc10d5c164be": "Could not install teamlead-app",
+  "c948dc13baf9a13a": "Could not remove teamlead-app",
+  "08a03aaae5ce4476": "Could not add teamlead-app to PATH",
+  "155a04fb522d4b83": [
+    "Another teamlead-app at ",
     ["path"],
-    " runs first in a new terminal. Remove it to use T3 Code's."
+    " runs first in a new terminal. Remove it to use TeamLead's."
   ],
-  "003d296d65c98d09": "Run T3 Code's CLI as `t3` from any terminal.",
+  "fdaa3d7e52c70d42": "Run TeamLead's CLI as `teamlead-app` from any terminal.",
   "497204e7b2dfae2d": ["Installed at ", ["path"], ". Open a new terminal to use it."],
   "08a21c563e58a6e1": [
     "Installed at ",
@@ -16042,13 +16163,13 @@
     ". Open a new terminal to use it."
   ],
   "0f4950bf5da43e32": ["Installed at ", ["path"], ", which is not on your PATH yet."],
-  "06d1d1d6663b2bf2": [
+  "9d6674476c81d7c7": [
     "Installed at ",
     ["path"],
-    ", which is not on your PATH yet. Add its folder to your PATH to run `t3`."
+    ", which is not on your PATH yet. Add its folder to your PATH to run `teamlead-app`."
   ],
-  "9fcba6ab75be131d": "Remove",
-  "5a7141d30e272792": "Install",
+  "aad889546201a0d0": "Remove",
+  "5cc6de54d2be1ce4": "Install",
   "73076e4b1abe7154": "OpenRouter model",
   "3dd684fce2f7fd48": "Search transcription models",
   "d6a83a50104ff552": "Couldn’t save this change. Check your connection and try again.",
@@ -17461,7 +17582,7 @@
     ["target"],
     " at full access, so it gets the pairing code. No code to paste."
   ],
-  "d7417ba9f3a49bf5": "From Sharing & access there, or t3 pair",
+  "c09ecf5e5c3c2627": "From Sharing & access there, or teamlead-app pair",
   "6cb06b0b48367329": ["Also link ", ["target"], " back to ", ["source"]],
   "0af6c0790a164197": ["Agents on ", ["target"], " can then work on ", ["source"], " too."],
   "390b19792f7b1601": [
@@ -17639,17 +17760,21 @@
   "cb07d6a2663a0d1d": "No actions configured.",
   "b6153d9339da71e2": "on settle",
   "bb6cd3da051f9de8": "preview · desktop only",
+  "736ff23d202ab0ec": ["Import from ", ["fileName"]],
   "53504c3ce6a2d7d3": "Default actions",
   "863dde9b86f04626": "Inherited by every project on this environment unless overridden.",
   "eafd7a8385a152ce": "Runs in each project's checkout or worktree, with an optional shortcut.",
   "fc15ae821dce55c3": "Runs in this checkout or its worktree, with an optional shortcut.",
   "35d8256c1b3e02ba": "Add",
+  "cae14548be4f5095": [["fileName"], " is invalid"],
+  "f11a5483db78159d": [
+    "A ",
+    ["fileName"],
+    " exists in this checkout but fails to parse, so every action and icon it declares is ignored. Check the JSON syntax and icon values."
+  ],
   "ad1f1aefc728e522": "Different actions across checkouts",
   "05cca2c86b13b183": "Narrow the selection above to one checkout to edit its list. Adding an action here adds it to every selected checkout.",
-  "90e03ca401b2b7cc": "t3.json is invalid",
-  "29095c755b4a1320": "A t3.json exists in this checkout but fails to parse, so every action and icon it declares is ignored. Check the JSON syntax and icon values.",
   "df4cf566c6d08a4b": "Import scripts",
-  "2aaeffe4fe3d29d7": "Import from t3.json",
   "84f1752d64c3152e": "Add actions declared by this checkout without editing them first.",
   "7802c1a28d81ded4": "This provider is not available on this environment.",
   "ac497701853768ee": [["provider"], " is turned off."],
@@ -17665,7 +17790,7 @@
   "0f9de8001f153304": "Automatic (mixed)",
   "3ce0179b0a9e5c69": "No providers available",
   "aee9e20e0eff89be": "Where new threads in this project start.",
-  "fe36b9c792852ca1": "Where new threads start. Projects and their t3.json can override it.",
+  "3d7395fe55b1dc55": "Where new threads start. Projects and their teamlead.json can override it.",
   "7e8a1d4610743a59": "Reset default workspace to default",
   "8a0d63098b57730b": "Default workspace",
   "8c7ad7f810c97e18": "Unavailable",
@@ -17696,7 +17821,7 @@
   "2d16a9e7dc76fa4f": "Default pull request merge method",
   "6654edf7c3238f59": "Last selected",
   "79f4de2e5f7f5a95": "How new worktrees in this project populate git submodules.",
-  "f57d3bd76279358a": "How new worktrees populate git submodules. Projects and their t3.json can override it.",
+  "88d72f4c00cb6684": "How new worktrees populate git submodules. Projects and their teamlead.json can override it.",
   "cd0d6666e9f8a577": "Reset worktree submodules to default",
   "c6cf90f7bf8cd51f": "Worktree submodules",
   "2c2b437431e4cd1d": "No providers available",
@@ -17808,14 +17933,19 @@
   "010aab97503c9cb2": "Could not revoke the approval",
   "4a9a62174b3b0632": ["Revoke approval of the ", ["kind"], " command"],
   "6bf1a44aeca7a170": ["Approve the ", ["kind"], " command"],
-  "f206891e124c77b0": [
-    "This project's ",
+  "abd17e2b01d8e8db": [
+    "This project's",
+    " ",
     {
       "t": "code",
       "i": 1,
-      "c": "t3.json"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
-    " sets up worktree threads with its own commands. They run on this environment's machine with your permissions, and only as approved here: a command whose text changes needs approval again."
+    " ",
+    "sets up worktree threads with its own commands. They run on this environment's machine with your permissions, and only as approved here: a command whose text changes needs approval again."
   ],
   "8e73b883d41d4102": "Off",
   "f6a91589456cca50": "Approved",
@@ -17942,6 +18072,11 @@
   "9cd256a649ccf009": "Usage access",
   "8b47a54db7cec7b7": ["Usage access for ", ["provider"]],
   "35ec87449559ba42": "Setup",
+  "a97a2bca7216d622": "Open approval",
+  "5534e6a895e3f8bf": "Release to lead",
+  "6ee5645abf2ec4d0": "Reserve for me",
+  "f1e1dc74eb233c16": "Plan",
+  "584713e3ebf56477": "Check target",
   "7785b9c923092c58": "Runtime",
   "245c4473a9c5c88f": "Models",
   "e141c49816ed7a1f": "Overridden for this project",
@@ -18421,8 +18556,8 @@
   "ab9e1df2e5b6ad0b": "T3 Connect is on, but other devices cannot reach this environment.",
   "62af7bbbac72b205": "T3 Connect is on. Reachability has not been checked yet.",
   "fecead165d17a845": "T3 Connect is out of sync. This environment is linked only to publish agent activity, so other devices cannot connect. Turn T3 Connect on to repair it.",
-  "96c9afd98d0a44c0": "This environment was removed from T3 Connect. Run `t3 connect link` on the host to link it again.",
-  "a34cfac991ecd766": "Run `t3 connect link` on the host, then restart T3 Code there.",
+  "41aa37b911ab1dc3": "This environment was removed from T3 Connect. Run `teamlead-app connect link` on the host to link it again.",
+  "f1b93af6251913d2": "Run `teamlead-app connect link` on the host, then restart T3 Code there.",
   "6e2e0ba1e1976ebf": "Sign in to send activity to mobile notifications and Live Activities.",
   "ca17332d83eb1bd3": "Send activity to mobile notifications and Live Activities without T3 Connect.",
   "d7034d415686736e": "Publish agent activity to mobile clients",
@@ -18539,6 +18674,39 @@
   "245d7f75e82193d6": "Each run continues this conversation, in its workspace and with its current model.",
   "a75a0689bcb3fae9": "Each run starts a fresh session in this thread, without earlier runs' context.",
   "1a1bbef01a4c2aaf": "Destination",
+  "9bd73de65d3cd07e": "Create this branch only if it does not exist.",
+  "b814695428f5f7f0": "Destination tip",
+  "25d904d0f0f293dd": "Target changed",
+  "e2409a74e480d0c1": "Blocked",
+  "77b78b43a10e62cd": "Ready for authorization",
+  "58d7fc72258b9450": "Authorized",
+  "9476db5469d9ddd1": "This allows one attempt, even if it fails. No Git operation runs here.",
+  "75d168df24cdd1d6": "Authorization does not run the Git operation.",
+  "0e7b8376e5541450": "Authorize once",
+  "dd286e70a7d10daf": "Authorize target",
+  "9c7925256c2a1faf": "Revoke authorization",
+  "dce5da85ae6bf08a": "The implementation changed. Confirm a new review.",
+  "7af993be4f5334cf": "The implementation checkout is missing or not clean.",
+  "00cf5b0cbc39b81f": "The required reviewer provider or model is unavailable.",
+  "0c553e9d4bc6a3cf": "The lead thread is unavailable for review.",
+  "c7868f8473a56381": "Git could not verify the review checkouts.",
+  "001d0b3d39f334d9": "The reviewer could not start.",
+  "9f5f1c2c6b12e27e": "The review run does not match its assignment.",
+  "22dfb27da1b2cf13": "The reviewer stopped before completing the review.",
+  "515b1352dafd668c": "The reviewer requested input or started other work.",
+  "02b4eb0be6f86b7a": "The reviewer checkout is dirty or on the wrong commit.",
+  "fc6f6551241e498c": "The reviewer did not submit a valid verdict for this commit.",
+  "666d2b0cb032db2e": "The result or reviewer could not be verified.",
+  "d9ddc36be4dfcde7": "Could not confirm the reviewer stopped. Its verdict will be ignored.",
+  "c2e1e09c7624e5d1": "Accepted by the user without independent review",
+  "0dc8cfedcec14553": "Open reviewer",
+  "97fb28ed50c6dc34": "Review blocked",
+  "c819c59e538178ee": "Review revoked",
+  "965a5708731b7a8e": "Revoke review",
+  "638f736034fd91fa": "Reviewer",
+  "ac6705ff15d6b572": "Accept automatically after approval",
+  "0247bc38eac154c8": "Accept manually",
+  "0e489172c940a272": "Review notes",
   "5c4e7c23312b0d86": "Destination thread",
   "8b479a8cc85ec5d8": "Search threads",
   "93b04434101c9bf1": "Search all threads...",
@@ -19030,8 +19198,8 @@
   ],
   "f21837892a7c1322": "See your agents, import projects, and set up your phone.",
   "4caaafb5bd6e5556": "Legal",
-  "3f03f3e80b3c8c28": "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
   "839480a750be0623": ["How we handle your data. ", ["telemetryOff"]],
+  "e36a9e484510a94c": "How we handle your data.",
   "54519fa37a8ba2b2": "Notices for dependencies, assets, and optional tools used by T3 Code.",
   "e39a57514be028e9": "Review",
   "7c0512387c3a42ea": "Stable",
@@ -19675,7 +19843,6 @@
   "2cc1ee6977e4b43a": "Approve the app on GitHub to finish signing in.",
   "7979a498bb621ce5": "A far higher GitHub API rate limit than a personal token or gh login.",
   "f3884f4e29e50718": "Sign in with GitHub",
-  "edf393ff951b533a": "Welcome to T3 Code",
   "f932a5c20cca3fa7": "Sign in below for the best experience",
   "4ce0ed431793c08c": "Sign in with Google",
   "ac1c9d60f51adb0b": "Sign in with email",
@@ -20861,7 +21028,7 @@
   "ef28651b439c7ef2": "Saved on this device. Select All projects to change it.",
   "4bec371d2bc40155": "Mixed across selected environments",
   "3e5dfaef8d5cc08a": "Overridden for this project",
-  "d8e7674da43f3186": "Inherited from the repository's t3.json",
+  "edcf062052c2981f": ["Inherited from the repository's ", ["fileName"]],
   "c4477849dc0359c1": "Inherited from environment",
   "84fa83b8efce4497": ["Inherited from ", ["environment"]],
   "c57cf74f4032f4ac": "Set on the environment",
@@ -20873,6 +21040,9 @@
   "a1b1741582304d10": "This project has no checkout on this environment.",
   "0ece23c84a555473": "This checkout's environment is no longer available.",
   "236a3358c0e50ed0": "General",
+  "a0739059cbd92da8": "Base commit",
+  "93374513eec29740": "Parallel workers",
+  "931ceeb630e6fe9e": "Depends on",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & pull requests",
   "6cc80e231e32f6d3": "Keybindings",
@@ -20991,7 +21161,7 @@
   "97da9f198299a802": "balanced performance battery saver advanced git fetch provider health refresh host power monitor idle policy",
   "2daed4667c7dad3b": "default workspace mode draft local worktree",
   "bc2c491bd598d957": "Submodules",
-  "8eebb69fcd317398": "git submodule init recursive top-level none worktree t3.json",
+  "73e170750b5095a7": "git submodule init recursive top-level none worktree teamlead.json",
   "1e665270ce85b8a5": "Start from remote",
   "67470327cb21eb7f": "new worktrees start remote origin latest fetched branch local",
   "00c6864b8b2efc98": "Add project starts in",
@@ -21005,7 +21175,7 @@
   "d503b7b5c884e329": "generated thread titles prompt custom style naming rename regenerate",
   "4a586e2689f2d497": "about check for updates download install upgrade release",
   "44d8a71d6a8af6ff": "release channel stable latest nightly prerelease",
-  "57e546f4a6e5972e": "t3 command",
+  "6c9a663263843514": "teamlead-app command",
   "53950e7deed2d40e": "cli terminal shell path install command line",
   "91b2507cf21becbe": "Mobile app",
   "9fd00997254ee3c0": "phone tablet iPhone iPad iOS Android App Store Google Play QR",
@@ -21065,7 +21235,7 @@
   "6dcb9d27a381bc78": "pull request pr guided review guide tour beta experimental",
   "e8e2f9a0ecbe0493": "pull request pr guided review guide brief maintainer",
   "2188f8c4a49df39f": "pull request pr guided review guide preferences taste prompt custom",
-  "461a015c5a76d153": "commands scripts setup run dev server checkout worktree t3.json import",
+  "28eeab068060f4da": "commands scripts setup run dev server checkout worktree teamlead.json import",
   "fa837fdbe5649031": "tracked folders multi repo workspace code-workspace rescan add folder",
   "56530cce23d87a06": "Environment icon",
   "1101a5eddb2993e3": "machine glyph sidebar mac mini studio laptop desktop server cloud vm",
@@ -21153,7 +21323,7 @@
   "5d79960ab601b701": "Choose shortcut",
   "2fbd421139ce3c29": "Go back",
   "c4828c33d09ed09c": "Go forward",
-  "18600b36873c0a35": "T3 Code home",
+  "cd281a2db6d8d32f": [["product"], " home"],
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -21264,6 +21434,9 @@
   "615d2fdc0a93bb24": "Woke",
   "3289313a9cc92802": "Done",
   "915c92ecde05b381": "Pending",
+  "8dcb6743dc763353": "Latest",
+  "49907284853c4fab": "Older",
+  "89c7cc265eaaf404": "Could not load history",
   "231c9f85d96ddef0": ["Issue ", ["key"], ": ", ["title"], ", ", ["state"]],
   "aa39617918698ec0": [
     [
@@ -23355,35 +23528,32 @@
   "a0a40e4f3b7652dd": [["label"], " entries"],
   "6bfbb7478e35f0f6": "dictionary",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" ", "via", " ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " ",
+        "via",
+        " ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Couldn't insert skill instructions. Choose a complete, readable local skill file.",
   "215ec8bfe5df602c": "Still inserting skill instructions into this message.",
   "3f03e263cdc77407": "Send again once they appear in the draft.",
-  "e7574b194b654c5a": [
-    "T3 Code on ",
-    ["host"],
-    " is too old to start a Teamlead lead. Update it, then send again."
-  ],
-  "e91df8be1c0a1995": ["New Teamlead in ", ["project"]],
   "82de812bbe15b076": "A lead that plans the work with you and runs tasks in worker threads",
-  "3d01d3317e1b220e": ["New Teamlead in", " ", { "t": "span", "i": 1, "c": { "i": 2, "v": "v" } }],
-  "5e0af112eed4d37f": "New Teamlead",
-  "0c77bc831cd8666e": "This server cannot start a Teamlead lead",
-  "1deae99788d7b85c": [
-    "Update T3 Code on ",
-    ["host"],
-    " to send this as a lead, or remove the Teamlead role to send an ordinary thread."
-  ],
-  "cb0277214c084e4d": "A Teamlead lead uses one model",
-  "b44b390a8085016f": "Choose one model, or remove the Teamlead role to send to several models.",
-  "d1230ebd9f8d5b36": "Remove the Teamlead role",
-  "25ac09f15f100664": "Sends as a Teamlead lead",
   "ebeab72a64e8fdf3": "This folder is not a Git repository, so the lead's workers cannot run in separate worktrees.",
   "9e6ef2f9e38157a9": "The lead plans the work with you and runs tasks in worker threads. The model, base checkout and permissions below apply to the lead.",
-  "2f563f7371656783": "Teamlead lead: plans the work with you and runs tasks in worker threads.",
-  "3ae47b7dffcb32b8": "Teamlead lead",
-  "39d2c401782cb142": "Teamlead",
-  "3f752012be31cd7d": "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role."
+  "4b155ec368397cd9": "Implementation",
+  "c88e416e195a76ea": "Research",
+  "80eea8bf570080ab": "Review",
+  "32f47ed89434ad8f": "Design"
 }

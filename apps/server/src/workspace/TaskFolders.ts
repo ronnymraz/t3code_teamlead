@@ -18,7 +18,6 @@ import {
   type VcsCreateWorktreeResult,
   type WorkspaceLayoutCommandsResult,
   type WorktreeLayoutCommandKind,
-  T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
 import { isNetworkPath, isSameOrInsideProjectPath, isWslSharePath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -26,7 +25,7 @@ import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -267,7 +266,7 @@ export class TaskFolders extends Context.Service<
       readonly branch: string;
       readonly recreate: (checkout: TaskFolderCheckout) => Effect.Effect<void, E>;
     }) => Effect.Effect<void, TaskFolderError | TaskFolderCheckoutBlockedError | E>;
-    /** The project's layout commands as its `t3.json` holds them now, and whether each is approved. */
+    /** The project's layout commands as its `teamlead.json` holds them now, and whether each is approved. */
     readonly layoutCommands: (
       projectId: ProjectId,
     ) => Effect.Effect<WorkspaceLayoutCommandsResult, TaskFolderError>;
@@ -345,9 +344,6 @@ interface ClearedLayoutCommand {
     { readonly command: ClearedLayoutCommand } | { readonly refusal: string } | null
   >;
 }
-
-const layoutRefusedDetail = (refusal: string) =>
-  `This project lays out its worktrees with its own command (worktreeLayout in ${T3_PROJECT_FILE_NAME}), ${refusal}`;
 
 /**
  * The bindings whose path is `worktreePath` or inside it, as written or once both sides are
@@ -430,6 +426,7 @@ const isGitCommandError = Schema.is(GitCommandError);
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -474,6 +471,7 @@ const make = Effect.gen(function* () {
     projectFolders(project).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(T3ProjectFileLoader.T3ProjectFileLoader, projectFiles),
     );
   // The repository that pins a submodule owns its checkout: Git, a hook or a setup script puts it
   // in that repository's worktree, so it never gets one of its own here.
@@ -498,17 +496,11 @@ const make = Effect.gen(function* () {
     (cause: unknown): TaskFolderError =>
       new TaskFolderError({ operation, detail: `${prefix}: ${failureDetail(cause)}`, cause });
 
-  // A project that lays its own thread folder out says so in its `t3.json`.
   const projectFile = (projectRoot: string) =>
-    fileSystem.readFileString(path.join(projectRoot, T3_PROJECT_FILE_NAME)).pipe(
-      Effect.map(parseT3ProjectFile),
-      Effect.orElseSucceed(() => null),
-    );
-  const worktreeLayout = (projectRoot: string) =>
-    projectFile(projectRoot).pipe(Effect.map((config) => config?.worktreeLayout ?? null));
+    projectFiles.load(projectRoot).pipe(Effect.map(Option.getOrNull));
   /**
    * The project's command for `kind` as its file holds it now: cleared to run, or the reason it
-   * stays unrun, worded to end a sentence about the command. Null when the project declares none.
+   * stays unrun. Null when the project declares none.
    * The text checked is the text run, so a file that changes in between changes nothing.
    * Untraced: every caller is a traced operation, and its span covers these reads.
    */
@@ -518,9 +510,13 @@ const make = Effect.gen(function* () {
     projectCommands: ProjectCommandsNow,
   ) => ClearedLayoutCommand["recheck"] = Effect.fnUntraced(
     function* (project, kind, projectCommands) {
-      const text = (yield* worktreeLayout(project.projectRoot))?.[kind];
+      const file = yield* projectFile(project.projectRoot);
+      if (!file?.worktreeLayout) return null;
+      const text = file.worktreeLayout[kind];
       if (text === undefined) return null;
-      const refuse = (refusal: string) => ({ refusal }) as const;
+      const refuse = (reason: string) => ({
+        refusal: `This project lays out its worktrees with its own command (worktreeLayout in ${file.fileName}), ${reason}`,
+      });
       const asked = typeof projectCommands === "string" ? projectCommands : yield* projectCommands;
       if (asked === "request-not-permitted")
         return refuse("which this request is not permitted to run.");
@@ -586,11 +582,10 @@ const make = Effect.gen(function* () {
         if (now === null || !("command" in now) || now.command.text !== command.text) {
           return yield* new TaskFolderError({
             operation,
-            detail: layoutRefusedDetail(
+            detail:
               now !== null && "refusal" in now
                 ? now.refusal
-                : "which changed while this request waited for its turn. Try again.",
-            ),
+                : "The project's worktree layout command changed while this request waited for its turn. Try again.",
           });
         }
         noteStart();
@@ -726,7 +721,7 @@ const make = Effect.gen(function* () {
     const tracked = classified.filter(
       (folder) => folder.git && !folder.submodule && folder.path !== projectRoot,
     );
-    const layout = yield* worktreeLayout(projectRoot);
+    const layout = (yield* projectFile(projectRoot))?.worktreeLayout ?? null;
     // A project that lays its own thread folder out gets one even with nothing else to check out.
     // An explicit choice still goes through the checks below, so it is refused, not dropped.
     if (tracked.length === 0 && (input.repositories ?? []).length === 0 && layout === null)
@@ -1357,7 +1352,7 @@ const make = Effect.gen(function* () {
         if (layout !== null && "refusal" in layout) {
           return yield* new TaskFolderError({
             operation: "create",
-            detail: layoutRefusedDetail(layout.refusal),
+            detail: layout.refusal,
           });
         }
         if (layout !== null) {
@@ -2025,12 +2020,14 @@ const make = Effect.gen(function* () {
     "TaskFolders.layoutCommands",
   )(function* (projectId) {
     const project = yield* readProject("read", projectId);
-    const layout = yield* worktreeLayout(path.resolve(project.workspaceRoot));
+    const file = yield* projectFile(path.resolve(project.workspaceRoot));
+    const layout = file?.worktreeLayout;
     const declared = (["create", "remove"] as const).flatMap((kind) => {
       const command = layout?.[kind];
       return command === undefined ? [] : [{ kind, command }];
     });
     return {
+      ...(file ? { fileName: file.fileName } : {}),
       commands: yield* Effect.forEach(declared, ({ kind, command }) =>
         approvals
           .isApproved({ projectId, kind, command })
@@ -2054,4 +2051,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(TaskFolders, make);
+export const layer = Layer.effect(TaskFolders, make).pipe(Layer.provide(T3ProjectFileLoader.layer));

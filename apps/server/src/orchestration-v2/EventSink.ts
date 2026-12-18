@@ -1,6 +1,7 @@
 import {
   CommandId,
   type OrchestrationV2Run,
+  type TeamleadScope,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
@@ -224,6 +225,10 @@ export interface EventSinkV2Shape {
     EventSinkV2Error
   >;
   readonly commitCommand: (input: {
+    readonly teamleadAnswer?: {
+      readonly requestId: RuntimeRequestId;
+      readonly scope: TeamleadScope | undefined;
+    };
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
@@ -1118,6 +1123,44 @@ const layerBase: Layer.Layer<
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
+          }
+
+          // Serialize with human reservations in the same transaction that resolves the request.
+          if (input.teamleadAnswer) {
+            const { requestId, scope } = input.teamleadAnswer;
+            const allowed =
+              scope &&
+              (yield* sql`
+              SELECT 1 FROM teamlead_attempts a JOIN teamlead_sessions s
+                ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id AND s.plan_version=a.plan_version
+              JOIN orchestration_v2_projection_runtime_requests r ON r.thread_id=a.child_thread_id
+              JOIN orchestration_v2_projection_nodes n ON n.node_id=r.node_id AND n.thread_id=r.thread_id
+              JOIN json_each(a.attempt_json,'$.questions') q
+              WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId} AND a.child_thread_id=${input.threadId} AND a.is_current=1
+                AND a.cancel_requested=0 AND a.active=1 AND a.child_environment_id=a.environment_id
+                AND r.runtime_request_id=${requestId} AND r.kind='user_input' AND r.status='pending'
+                AND json_extract(q.value,'$.requestId')=r.runtime_request_id
+                AND json_extract(q.value,'$.runId')=n.run_id AND json_extract(q.value,'$.status')='pending'
+                AND json_extract(q.value,'$.ownership')='lead-answerable' LIMIT 1`).length;
+            if (!allowed) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                status: "rejected",
+                error:
+                  "Only the owning lead may answer an unreserved worker question. Leave permissions to the user.",
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+              };
+            }
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance

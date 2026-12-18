@@ -1,3 +1,4 @@
+import { isReviewer } from "./TeamleadReviewer.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -448,6 +449,7 @@ const make = Effect.gen(function* () {
     input: PreparationInput,
     threadId: ThreadId,
   ) {
+    if (isReviewer(threadId)) return "agent-below-full-access" as const;
     if (input.askedByAgent === undefined)
       return TaskFolders.projectCommandsForLink(input.linkOrigin);
     const live = (id: ThreadId) =>
@@ -1115,7 +1117,7 @@ const make = Effect.gen(function* () {
         const { commitSha } = yield* gitDriver
           .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
           .pipe(Effect.mapError(fail));
-        if (commitSha !== input.expectedBaseSha) {
+        if (commitSha.toLowerCase() !== input.expectedBaseSha.toLowerCase()) {
           return yield* fail(
             `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
           );

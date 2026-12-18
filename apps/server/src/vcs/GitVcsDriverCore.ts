@@ -1,3 +1,4 @@
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
 // oxlint-disable effecttsgo/node-builtin-import -- the index swap holds Git's lock, so it runs synchronously
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 import * as NodeFS from "node:fs";
@@ -32,13 +33,13 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import {
   GitCommandError,
   type GitCommandFailureReason,
-  T3_PROJECT_FILE_NAME,
   type ReviewBranchCommitsInput,
   type ReviewDiffChangeType,
   type ReviewDiffFileContentsInput,
   type ReviewDiffPreviewInput,
   type ReviewDiffFileStat,
   type ReviewDiffPreviewSource,
+  type TeamleadError,
   trimAsciiWhitespace,
   type VcsCreateWorktreeInput,
   type VcsRef,
@@ -51,7 +52,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import { readGitProjectFile } from "./gitProjectFile.ts";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { collapseBinaryFormatPatches, isBinaryFormat } from "./binaryFormatDiff.ts";
@@ -5836,15 +5837,77 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // The branch read above is compared and pushed by its own ref, so a checkout that changes
     // meanwhile cannot send, or vouch for, another branch's commits.
     const source = details.branch ? `refs/heads/${details.branch}` : "HEAD";
+    const pushTo = Effect.fn("GitVcsDriver.pushTo")(function* (
+      operation: string,
+      remote?: string,
+      name?: string,
+    ) {
+      const ref = name && "refs/heads/" + name;
+      const guard = yield* beforePush;
+      const guardError = Effect.mapError(
+        (error: TeamleadError) =>
+          new GitCommandError({
+            ...gitCommandContext({
+              operation: "GitVcsDriver.pushCurrentBranch",
+              cwd,
+              args: ["push"],
+            }),
+            detail: error.message,
+            cause: error,
+          }),
+      );
+      const pin = guard && (yield* guard(cwd, remote, ref).pipe(guardError));
+      const options = { timeoutMs: null, pushes: true };
+      if (!pin || !ref) {
+        const args = remote && ref ? ["push", "--", remote, source + ":" + ref] : ["push"];
+        return yield* executeGitWithStableDiagnostics(operation, cwd, args, options);
+      }
+      const result = yield* executeGitWithStableDiagnostics(
+        operation,
+        cwd,
+        [
+          "push",
+          "--porcelain",
+          "--no-follow-tags",
+          "--recurse-submodules=no",
+          "--force-with-lease=" + ref + ":" + (pin.tip ?? ""),
+          "--",
+          pin.url,
+          pin.sha + ":" + ref,
+        ],
+        options,
+      );
+      // Git reports success without checking the lease if a competing writer pushed the same SHA.
+      if (
+        pin.tip === null &&
+        !result.stdout
+          .split("\n")
+          .some((line) => line.startsWith("*\t" + pin.sha + ":" + ref + "\t"))
+      )
+        return yield* new GitCommandError({
+          ...gitCommandContext({ operation, cwd, args: ["push"] }),
+          detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
+        });
+      if (pin.onPushed) yield* pin.onPushed.pipe(guardError);
+      // Pushing a pinned URL bypasses Git's automatic remote-tracking update. Refresh it
+      // before the PR step checks for unpublished commits.
+      if (remote && name && (yield* pushesOnlyToFetchUrl(cwd, remote))) {
+        yield* fetchRemoteTrackingBranch({ cwd, remoteName: remote, remoteBranch: name }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Pushed, but could not refresh the tracking ref", { cause }),
+          ),
+        );
+      }
+      return result;
+    });
     // Callers pass exact Git remote names; trim() would strip Unicode whitespace Git allows.
     const requestedRemoteName = options?.remoteName || null;
     if (requestedRemoteName) {
       const publishBranch = resolvePublishBranchName(branch, requestedRemoteName);
-      yield* executeGitWithStableDiagnostics(
+      yield* pushTo(
         "GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote",
-        cwd,
-        ["push", "--", requestedRemoteName, `${source}:refs/heads/${publishBranch}`],
-        { timeoutMs: null, pushes: true },
+        requestedRemoteName,
+        publishBranch,
       );
       return {
         status: "pushed" as const,
@@ -5959,13 +6022,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         }
       }
-      yield* executeGitWithStableDiagnostics(
+      yield* pushTo(
         upstream
           ? "GitVcsDriver.pushCurrentBranch.pushOwnBranch"
           : "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
-        cwd,
-        ["push", "--", remoteName, `${source}:refs/heads/${publishBranch}`],
-        { timeoutMs: null, pushes: true },
+        remoteName,
+        publishBranch,
       );
       return {
         status: "pushed" as const,
@@ -5976,11 +6038,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     if (destination?.upstream) {
-      yield* executeGitWithStableDiagnostics(
+      yield* pushTo(
         "GitVcsDriver.pushCurrentBranch.pushUpstream",
-        cwd,
-        ["push", "--", destination.remoteName, `${source}:refs/heads/${destination.branchName}`],
-        { timeoutMs: null, pushes: true },
+        destination.remoteName,
+        destination.branchName,
       );
       return {
         status: "pushed" as const,
@@ -6006,10 +6067,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         detail: `Could not resolve where to push ${options.expectedBranch}. Nothing was pushed.`,
       });
     }
-    yield* executeGitWithStableDiagnostics("GitVcsDriver.pushCurrentBranch.push", cwd, ["push"], {
-      timeoutMs: null,
-      pushes: true,
-    });
+    yield* pushTo("GitVcsDriver.pushCurrentBranch.push");
     return {
       status: "pushed" as const,
       branch,
@@ -8943,26 +9001,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     },
   );
 
-  // A new worktree has no files yet, so t3.json and its pattern file come from the ref itself.
+  const readProjectFile = (cwd: string, ref: string) =>
+    readGitProjectFile(ref, (args) =>
+      executeGit("GitVcsDriver.createWorktree.readProjectFile", cwd, args, {
+        allowNonZeroExit: true,
+      }),
+    );
+
+  // A new worktree has no files yet, so the project file and its pattern file come from the ref itself.
   const readWorktreeSparsePatterns = Effect.fn("readWorktreeSparsePatterns")(function* (
     cwd: string,
     refName: string,
   ) {
-    // `git show` does not read a lone - as the previous checkout either.
+    // `git ls-tree` does not read a lone - as the previous checkout.
     const ref = refName === "-" ? "@{-1}" : refName;
-    const projectFile = yield* executeGit(
-      "GitVcsDriver.createWorktree.readProjectFile",
-      cwd,
-      ["show", `${ref}:${T3_PROJECT_FILE_NAME}`],
-      { allowNonZeroExit: true },
-    );
-    if (projectFile.exitCode !== 0) return null;
-    const file = parseT3ProjectFile(projectFile.stdout);
-    if (file === null) {
-      yield* Effect.logWarning("t3.json is invalid; checking out the full worktree", { cwd, ref });
-      return null;
-    }
-    if (file.worktreeSparsePatternsPath === undefined) return null;
+    const file = yield* readProjectFile(cwd, ref);
+    if (file?.worktreeSparsePatternsPath === undefined) return null;
     // Git reads <ref>:./path from the working directory, so keep the path repository-relative.
     const patternsPath = file.worktreeSparsePatternsPath.replace(/^(?:\.\/)+/, "");
     const patterns = patternsPath.split("/").includes("..")
@@ -8978,7 +9032,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         operation: "GitVcsDriver.createWorktree",
         command: "git worktree add",
         cwd,
-        detail: `t3.json names the sparse-checkout pattern file "${file.worktreeSparsePatternsPath}", which is not a file in ${refName}.`,
+        detail: `${file.fileName} names the sparse-checkout pattern file "${file.worktreeSparsePatternsPath}", which is not a file in ${refName}.`,
       });
     }
     return patterns.stdout;
@@ -9141,28 +9195,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           options?.submodules ?? null,
           options?.submodules != null
             ? null
-            : // Read HEAD for the same reason: sparse patterns can leave t3.json out too.
-              yield* executeGit(
-                "GitVcsDriver.createWorktree.readProjectFile",
-                worktreePath,
-                ["show", `HEAD:${T3_PROJECT_FILE_NAME}`],
-                { allowNonZeroExit: true },
-              ).pipe(
-                Effect.flatMap((result) => {
-                  if (result.exitCode !== 0) return Effect.succeed(null);
-                  const file = parseT3ProjectFile(result.stdout);
-                  return file === null
-                    ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
-                        worktreePath,
-                      }).pipe(Effect.as(null))
-                    : Effect.succeed(file);
-                }),
-                Effect.orElseSucceed(() => null),
-              ),
+            : // Sparse patterns can leave the project file out of the checkout.
+              yield* readProjectFile(worktreePath, "HEAD").pipe(Effect.orElseSucceed(() => null)),
         );
     if (hasSubmodules && submoduleMode.value === "none" && progress?.onSubmodulesDisabled) {
       yield* progress.onSubmodulesDisabled({
-        source: submoduleMode.source === "t3.json" ? "t3.json" : "settings",
+        source: submoduleMode.source === "environment" ? "settings" : submoduleMode.source,
       });
     }
     if (submoduleMode.value !== "none") {

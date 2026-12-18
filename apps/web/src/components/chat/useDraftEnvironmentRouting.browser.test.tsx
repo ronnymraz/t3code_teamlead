@@ -37,7 +37,7 @@ const resources = vi.hoisted(() => ({
   refsEnvironment: "machine-b",
   beforeRefs: vi.fn<() => Promise<void>>(),
   projectListeners: new Set<(projects: readonly EnvironmentProject[]) => void>(),
-  getProjectFileQueryAtom:
+  getProjectConfigQueryAtom:
     vi.fn<
       (
         environmentId: EnvironmentId,
@@ -141,12 +141,12 @@ vi.mock(import("../../state/vcs"), async (original) => {
 });
 vi.mock(import("../files/projectFilesQueryState"), async (original) => ({
   ...(await original()),
-  getProjectFileQueryAtom: resources.getProjectFileQueryAtom,
+  getProjectConfigQueryAtom: resources.getProjectConfigQueryAtom,
 }));
 
 function projectFileResult(contents: string) {
   return AsyncResult.success<ProjectReadFileResult>({
-    relativePath: "t3.json",
+    relativePath: "teamlead.json",
     byteLength: new TextEncoder().encode(contents).byteLength,
     contents,
     truncated: false,
@@ -161,13 +161,13 @@ function holdProjectFile() {
   const pending = Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(
     AsyncResult.initial(),
   );
-  resources.getProjectFileQueryAtom.mockReturnValue(pending);
+  resources.getProjectConfigQueryAtom.mockReturnValue(pending);
   return (contents: string) => appAtomRegistry.set(pending, projectFileResult(contents));
 }
 
 function setup() {
   resources.refreshSelection.mockReset();
-  resources.getProjectFileQueryAtom.mockReset().mockReturnValue(projectFileAtom("{}"));
+  resources.getProjectConfigQueryAtom.mockReset().mockReturnValue(projectFileAtom("{}"));
   resources.refs = [];
   resources.refsEnvironment = "machine-b";
   resources.beforeRefs.mockReset().mockResolvedValue(undefined);
@@ -435,7 +435,7 @@ it("routes a lead draft automatically only to machines that start leads", async 
   expect(toast).toHaveBeenLastCalledWith(
     expect.objectContaining({
       description:
-        "No connected machine with this project can start a Teamlead lead. Choose a machine in the composer, or remove the Teamlead role.",
+        "No connected machine with this project can start a TeamLead lead. Choose a machine in the composer, or remove the TeamLead role.",
     }),
   );
 });
@@ -502,7 +502,7 @@ it.each([
   );
 
   await screen.getByRole("button", { name: "Send" }).click();
-  await vi.waitFor(() => expect(resources.getProjectFileQueryAtom).toHaveBeenCalled());
+  await vi.waitFor(() => expect(resources.getProjectConfigQueryAtom).toHaveBeenCalled());
   expect(onPrepared).not.toHaveBeenCalled();
   await act(async () => resolveFile('{"defaultThreadEnvMode":"worktree"}'));
   await vi.waitFor(() => expect(onPrepared).toHaveBeenCalledWith(true));
