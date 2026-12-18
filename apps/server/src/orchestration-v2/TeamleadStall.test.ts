@@ -7,7 +7,7 @@ import {
   RuntimeRequestId,
   TeamleadAttempt,
   TeamleadAttemptId,
-  TeamleadPlan,
+  TeamleadStoredPlan,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
   type TeamleadSession,
@@ -45,7 +45,7 @@ const worker = {
   model: "model",
   role: "implementation",
 };
-const plan = Schema.decodeUnknownSync(TeamleadPlan)({
+const plan = Schema.decodeUnknownSync(TeamleadStoredPlan)({
   version: 1,
   brief: "Build",
   baseSha,

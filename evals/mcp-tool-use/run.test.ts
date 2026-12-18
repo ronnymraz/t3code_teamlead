@@ -163,6 +163,23 @@ const failed = (expect: Parameters<typeof gradeSample>[0], run: SampleRun) =>
     .filter((check) => !check.pass)
     .map((check) => check.check);
 
+it("requires two distinct additions in a single TeamLead split", () => {
+  const add = { _tag: "add" };
+  const expect = { calls: [{ tool: "teamlead_action", args: { "action.edits": [add, add] } }] };
+  const run = (...edits: (typeof add)[][]) =>
+    failed(expect, {
+      calls: edits.map((edits, step) => ({
+        tool: "teamlead_action",
+        step,
+        input: { action: { _tag: "revise", edits } },
+      })),
+      text: "",
+      stopReason: "end_turn",
+    });
+  assert.isNotEmpty(run([add], [add]));
+  assert.isEmpty(run([add, add]));
+});
+
 it("passes a good run and names every rule a bad run breaks", () => {
   const expect = {
     calls: [{ tool: "delegate_task", args: { task: "~FINDING", "target.options": "~max" } }],

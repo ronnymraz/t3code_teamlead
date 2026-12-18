@@ -11,7 +11,6 @@ import {
   TeamleadHistoryInput,
   type TeamleadHistoryPage,
   TeamleadLandingCheck,
-  type TeamleadPlan,
   TeamleadStoredPlan,
   type TeamleadPlanInput,
   type TeamleadReceipt,
@@ -34,7 +33,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import {
   active,
+  applyEdits,
   launchable,
+  launchConfirmed,
   projectAttempt,
   projectCheck,
   projectGate,
@@ -75,7 +76,8 @@ export class TeamleadProjectionStore extends Context.Service<
       scope: TeamleadScope,
     ) => Stream.Stream<TeamleadUpdate, SqlError.SqlError | Schema.SchemaError>;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
-    readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadPlan | null>;
+    readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
+    readonly latestVersion: (scope: TeamleadScope) => Read<number>;
     readonly getAttempt: (
       scope: TeamleadScope,
       ref: TeamleadAttemptRef,
@@ -103,6 +105,7 @@ export class TeamleadProjectionStore extends Context.Service<
     ) => Write<number>;
     readonly reserveLaunch: AttemptWrite;
     readonly recordAttempt: AttemptWrite;
+    readonly supersede: (scope: TeamleadScope, successor: TeamleadAttempt) => Write<void>;
     readonly recordLandingCheck: (
       scope: TeamleadScope,
       requestRevision: number,
@@ -196,6 +199,14 @@ const make = Effect.gen(function* () {
       plan_json: string;
     }>`SELECT plan_json FROM teamlead_plans WHERE ${owned(scope)} AND version = ${planVersion}`;
     return row ? yield* decodePlan(row.plan_json) : null;
+  });
+
+  const latestVersion = Effect.fn("TeamleadProjectionStore.latestVersion")(function* (
+    scope: TeamleadScope,
+  ) {
+    const [row] = yield* sql<{ latest: number }>`SELECT coalesce(max(version),0) AS latest
+      FROM teamlead_plans WHERE ${owned(scope)}`;
+    return row!.latest;
   });
 
   const getAttempt = Effect.fn("TeamleadProjectionStore.getAttempt")(function* (
@@ -319,7 +330,7 @@ const make = Effect.gen(function* () {
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
   const save = Effect.fn("TeamleadProjectionStore.save")(function* (
     session: TeamleadSession,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     change: TeamleadHistoryEntry["change"],
     request: string | null = null,
   ) {
@@ -360,6 +371,45 @@ const make = Effect.gen(function* () {
       });
   });
 
+  const supersede = Effect.fn("TeamleadProjectionStore.supersede")(function* (
+    scope: TeamleadScope,
+    successor: TeamleadAttempt,
+  ) {
+    const session = yield* load(scope);
+    const current = session?.tasks.find((t) => t.taskId === successor.taskId)?.currentAttempt;
+    const from = current?.correction?.from;
+    const previous = from && (yield* getAttempt(scope, from));
+    if (
+      !session ||
+      !current ||
+      current.attemptId !== successor.attemptId ||
+      !active(current) ||
+      !launchConfirmed(successor) ||
+      !previous?.child ||
+      active(previous) ||
+      previous.control === "user"
+    )
+      return yield* new TeamleadError({
+        code: "invalid-transition",
+        message: "No confirmed replacement for this worker.",
+      });
+    if (previous.supersededBy === successor.attemptId) return;
+    const attempt = { ...previous, supersededBy: successor.attemptId };
+    const body = yield* encodeAttempt(attempt);
+    const rows = yield* sql`UPDATE teamlead_attempts SET attempt_json=${body}
+      WHERE ${owned(scope)} AND attempt_id=${previous.attemptId} AND is_current=0 AND active=0
+        AND json_extract(attempt_json,'$.supersededBy') IS NULL RETURNING attempt_id`;
+    if (!rows.length)
+      return yield* new TeamleadError({
+        code: "invalid-transition",
+        message: "Predecessor changed.",
+      });
+    yield* save({ ...session, revision: session.revision + 1 }, yield* requirePlan(session), {
+      _tag: "attempt",
+      attempt,
+    });
+  }, sql.withTransaction);
+
   const commitCommand = Effect.fn("TeamleadProjectionStore.commitCommand")(function* (
     command: TeamleadCommand,
     actor: TeamleadActor,
@@ -370,9 +420,7 @@ const make = Effect.gen(function* () {
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
     if (action._tag === "propose") {
-      const [row] = yield* sql<{ latest: number }>`SELECT coalesce(max(version),0) AS latest
-        FROM teamlead_plans WHERE ${owned(scope)}`;
-      if (action.plan.version <= row!.latest)
+      if (action.plan.version <= (yield* latestVersion(scope)))
         return yield* new TeamleadError({
           code: "invalid-transition",
           message: "Propose a version newer than all previous proposals.",
@@ -385,12 +433,16 @@ const make = Effect.gen(function* () {
     const plan =
       action._tag === "propose"
         ? action.plan
-        : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
-          ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
-          : currentPlan;
+        : action._tag === "revise"
+          ? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1)
+          : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
+            ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
+            : currentPlan;
+    if (isTeamleadError(plan)) return yield* plan;
     const session = projectCommand(previous, command, plan, actor, currentPlan);
     if (isTeamleadError(session)) return yield* session;
     switch (action._tag) {
+      case "revise":
       case "propose": {
         const body = yield* encodePlan(plan);
         yield* sql`INSERT INTO teamlead_plans(environment_id,lead_id,version,plan_json)
@@ -418,6 +470,12 @@ const make = Effect.gen(function* () {
         break;
       }
     }
+    if (action._tag === "revise" || action._tag === "approveAndStart") {
+      const cancelled = plan.tasks.filter((t) => t.cancelled).map((t) => t.taskId);
+      if (cancelled.length)
+        yield* sql`UPDATE teamlead_attempts SET cancel_requested=1 WHERE ${owned(scope)}
+          AND is_current=1 AND active=1 AND task_id IN ${sql.in(cancelled)}`;
+    }
     const revision = yield* save(
       session,
       session.planVersion === plan.version ? plan : currentPlan,
@@ -425,7 +483,12 @@ const make = Effect.gen(function* () {
         _tag: "command",
         commandId,
         actor,
-        action: action._tag === "propose" ? { _tag: "propose", planVersion: plan.version } : action,
+        action:
+          action._tag === "propose"
+            ? { _tag: "propose", planVersion: plan.version }
+            : action._tag === "revise"
+              ? { ...action, planVersion: plan.version }
+              : action,
       },
       request,
     );
@@ -536,6 +599,7 @@ const make = Effect.gen(function* () {
     subscribe,
     getSession,
     getPlan,
+    latestVersion,
     getAttempt,
     listActive,
     listLaunchable,
@@ -545,6 +609,7 @@ const make = Effect.gen(function* () {
     recordGate,
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
+    supersede,
     recordLandingCheck,
   });
 });

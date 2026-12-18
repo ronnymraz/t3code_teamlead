@@ -116,6 +116,7 @@ export function teamleadModelAllowed(
 
 export const TeamleadTaskSpec = Schema.Struct({
   taskId: TeamleadTaskId,
+  cancelled: Schema.optionalKey(Schema.Literal(true)),
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   brief: Text,
   worker: TeamleadWorker,
@@ -124,10 +125,32 @@ export const TeamleadTaskSpec = Schema.Struct({
 });
 export type TeamleadTaskSpec = typeof TeamleadTaskSpec.Type;
 
+export const TeamleadTaskEdit = Schema.Union([
+  Schema.TaggedStruct("add", {
+    task: TeamleadTaskSpec,
+    before: Schema.optionalKey(TeamleadTaskId),
+  }),
+  Schema.TaggedStruct("update", {
+    taskId: TeamleadTaskId,
+    title: Schema.optionalKey(TeamleadTaskSpec.fields.title),
+    brief: Schema.optionalKey(Text),
+    worker: Schema.optionalKey(TeamleadWorker),
+    reviewer: Schema.optionalKey(Schema.NullOr(TeamleadReviewerPolicy)),
+    dependsOn: Schema.optionalKey(TeamleadTaskSpec.fields.dependsOn),
+    before: Schema.optionalKey(Schema.NullOr(TeamleadTaskId)),
+  }),
+  Schema.TaggedStruct("cancel", { taskId: TeamleadTaskId }),
+  Schema.TaggedStruct("restore", { taskId: TeamleadTaskId }),
+]);
+export type TeamleadTaskEdit = typeof TeamleadTaskEdit.Type;
+
+const edits = Schema.NonEmptyArray(TeamleadTaskEdit).check(Schema.isMaxLength(maxTasks));
+
 const validDependencies = Schema.makeFilter(
   (tasks: readonly TeamleadTaskSpec[]) => {
     const graph = new Map(tasks.map((task) => [task.taskId, task.dependsOn]));
     if (graph.size !== tasks.length) return false;
+    const cancelled = new Set(tasks.filter((t) => t.cancelled).map((t) => t.taskId));
     const visiting = new Set<TeamleadTaskId>();
     const visited = new Set<TeamleadTaskId>();
     function visit(id: TeamleadTaskId): boolean {
@@ -141,30 +164,37 @@ const validDependencies = Schema.makeFilter(
       return true;
     }
     return tasks.every(
-      ({ taskId, worker, reviewer }) =>
-        visit(taskId) && (!reviewer || worker.role === "implementation"),
+      ({ taskId, worker, reviewer, dependsOn }) =>
+        (cancelled.has(taskId) || !dependsOn.some((id) => cancelled.has(id))) &&
+        visit(taskId) &&
+        (!reviewer || worker.role === "implementation"),
     );
   },
   { expected: "unique tasks with distinct, known, acyclic dependencies" },
 );
 
 // The owning thread's plan version identifies the entire immutable proposal, including briefs.
-export const TeamleadStoredPlan = Schema.Struct({
+const planFields = {
   version: PositiveInt,
   brief: Text,
   baseSha: TeamleadSha,
   maxParallelism: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)),
-  limits: Schema.optionalKey(TeamleadLimits),
   tasks: Schema.Array(TeamleadTaskSpec).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(maxTasks),
     validDependencies,
   ),
-}).check(
-  Schema.makeFilter((plan) => jsonBytes(plan) <= TEAMLEAD_PLAN_MAX_BYTES, {
+};
+const planBudget = Schema.makeFilter(
+  (plan: unknown) => jsonBytes(plan) <= TEAMLEAD_PLAN_MAX_BYTES,
+  {
     expected: "a plan within the UTF-8 JSON byte budget",
-  }),
+  },
 );
+export const TeamleadStoredPlan = Schema.Struct({
+  ...planFields,
+  limits: Schema.optionalKey(TeamleadLimits),
+}).check(planBudget);
 
 export type TeamleadStoredPlan = typeof TeamleadStoredPlan.Type;
 
@@ -182,20 +212,20 @@ export function reviewMinimum(plan: TeamleadStoredPlan) {
 }
 
 // Stored plans remain readable independently of proposal admission rules.
-export const TeamleadPlan = TeamleadStoredPlan.check(
+export const TeamleadPlan = Schema.Struct({ ...planFields, limits: TeamleadLimits }).check(
+  planBudget,
   Schema.makeFilter(
     ({ tasks, limits }) =>
-      !limits ||
-      (tasks.length <= limits.maxTasks &&
-        (!limits.requireReview || limits.reviewers.length > 0) &&
-        tasks.every(
-          ({ worker, reviewer }) =>
-            teamleadModelAllowed(limits.workers, worker) &&
-            (reviewer
-              ? teamleadModelAllowed(limits.reviewers, reviewer) &&
-                reviewer.autoAccept === limits.autoAccept
-              : !limits.requireReview || worker.role !== "implementation"),
-        )),
+      tasks.length <= limits.maxTasks &&
+      (!limits.requireReview || limits.reviewers.length > 0) &&
+      tasks.every(
+        ({ worker, reviewer, cancelled }) =>
+          teamleadModelAllowed(limits.workers, worker) &&
+          (reviewer
+            ? teamleadModelAllowed(limits.reviewers, reviewer) &&
+              reviewer.autoAccept === limits.autoAccept
+            : !!cancelled || !limits.requireReview || worker.role !== "implementation"),
+      ),
     { expected: "tasks, models and review policies within the proposed limits" },
   ),
 );
@@ -211,6 +241,17 @@ export const TeamleadAttemptRef = Schema.Struct({
   attemptId: TeamleadAttemptId,
 });
 export type TeamleadAttemptRef = typeof TeamleadAttemptRef.Type;
+
+const notes = Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(4096)));
+export const TeamleadCorrection = Schema.Struct({
+  from: TeamleadAttemptRef,
+  resultSha: Schema.optionalKey(TeamleadSha),
+  branch: Schema.optionalKey(GitRefName),
+  findings: Schema.optionalKey(Text),
+  notes,
+  by: Schema.Literals(["lead", "user"]),
+});
+export type TeamleadCorrection = typeof TeamleadCorrection.Type;
 
 export const TeamleadResultRef = Schema.Struct({
   ...TeamleadAttemptRef.fields,
@@ -251,6 +292,8 @@ const delegate = OrchestratorMcpDelegateTaskResult.fields;
 export const TeamleadAttempt = Schema.Struct({
   ...TeamleadAttemptRef.fields,
   delegationId: NodeId,
+  correction: Schema.optionalKey(TeamleadCorrection),
+  supersededBy: Schema.optionalKey(TeamleadAttemptId),
   control: Schema.optionalKey(Schema.Literals(["lead", "user"])),
   child: Schema.NullOr(Child),
   childRunId: Schema.NullOr(RunId),
@@ -356,6 +399,8 @@ export const TeamleadTask = Schema.Struct({
   currentAttempt: Schema.NullOr(TeamleadAttempt),
   review: Schema.NullOr(TeamleadReview),
   reviewGate: Schema.optionalKey(TeamleadReviewGate),
+  correction: Schema.optionalKey(TeamleadCorrection),
+  failureCount: Schema.optionalKey(NonNegativeInt),
   rejectionCount: Schema.optionalKey(NonNegativeInt),
   counted: Schema.optionalKey(TeamleadAttemptId),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
@@ -390,27 +435,36 @@ export const TeamleadSession = Schema.Struct({
 export type TeamleadSession = typeof TeamleadSession.Type;
 
 const questionTarget = { attempt: TeamleadAttemptRef, question: TeamleadQuestionRef };
-const sharedActions = [
-  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
-  Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
+const revise = Schema.TaggedStruct("revise", { edits }).check(
+  Schema.makeFilter((revision) => jsonBytes(revision) <= TEAMLEAD_PLAN_MAX_BYTES, {
+    expected: "a revision within the UTF-8 JSON byte budget",
+  }),
+);
+const leadActions = [
   Schema.TaggedStruct("attachReviewer", {
     result: TeamleadResultRef,
     policy: TeamleadReviewerPolicy,
   }),
+  Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef, notes }),
+  Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
+  Schema.TaggedStruct("review", { review: TeamleadReview }),
+  Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+  Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
+  Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
+] as const;
+export const TeamleadLeadAction = Schema.Union([revise, ...leadActions]);
+const sharedActions = [
+  ...leadActions,
+  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
   Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
   Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("takeControl", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("releaseControl", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("halt", { planVersion: PositiveInt }),
   Schema.TaggedStruct("resume", { planVersion: PositiveInt }),
-  Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef }),
-  Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("reserveQuestion", questionTarget),
   Schema.TaggedStruct("releaseQuestion", questionTarget),
-  Schema.TaggedStruct("review", { review: TeamleadReview }),
-  Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
-  Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
-  Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
 ] as const;
@@ -420,7 +474,11 @@ export const TeamleadCommand = Schema.Struct({
   scope: TeamleadScope,
   commandId: CommandId,
   expectedRevision: NonNegativeInt,
-  action: Schema.Union([Schema.TaggedStruct("propose", { plan: TeamleadPlan }), ...sharedActions]),
+  action: Schema.Union([
+    Schema.TaggedStruct("propose", { plan: TeamleadPlan }),
+    revise,
+    ...sharedActions,
+  ]),
 });
 export type TeamleadCommand = typeof TeamleadCommand.Type;
 
@@ -453,6 +511,7 @@ export const TeamleadHistoryEntry = Schema.Struct({
       actor: TeamleadActor,
       action: Schema.Union([
         Schema.TaggedStruct("propose", { planVersion: PositiveInt }),
+        Schema.TaggedStruct("revise", { planVersion: PositiveInt, edits }),
         ...sharedActions,
       ]),
     }),

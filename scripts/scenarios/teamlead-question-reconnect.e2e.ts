@@ -39,6 +39,12 @@ test(
           baseSha,
           brief: "Check release requirements",
           maxParallelism: 1,
+          limits: {
+            workers: [{ providerInstanceId: "devReplay", model: "question" }],
+            reviewers: [],
+            requireReview: false,
+            maxTasks: 1,
+          },
           tasks: [
             {
               taskId: "release",

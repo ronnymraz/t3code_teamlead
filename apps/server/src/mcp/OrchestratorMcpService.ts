@@ -13,13 +13,12 @@ import {
   reviewMinimum,
   independenceAllows,
   type TeamleadModelChoice,
-  type ProviderInstanceId,
   teamleadModelAllowed,
   type TeamleadReviewTarget,
   type TeamleadScope,
   type TeamleadAttempt,
   type TeamleadTaskSpec,
-  type TeamleadPlan,
+  type TeamleadStoredPlan,
   ProviderDriverKind,
   type RunId,
   idleCompactionOf,
@@ -111,6 +110,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -742,6 +742,45 @@ function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
     result.pendingApproval !== null ||
     isTerminalTaskStatus(result.status)
   );
+}
+
+function retryBrief(
+  brief: string,
+  correction: NonNullable<TeamleadAttempt["correction"]>,
+  predecessors: readonly TeamleadAttempt[],
+) {
+  const { from, resultSha, branch, findings, notes } = correction;
+  const lines = [brief, ""];
+  if (resultSha) {
+    const previous = predecessors[0];
+    const reason =
+      previous && previous.status !== "completed"
+        ? `Retry of attempt ${from.attemptId}, which ended ${previous.status} during correction.`
+        : `Correction of attempt ${from.attemptId}.`;
+    lines.push(
+      `${reason} Your worktree starts at the rejected commit ${resultSha}${branch ? ` (branch ${branch})` : ""}. Keep the work the findings do not mention, fix every finding, commit on top and report as the brief asks.`,
+    );
+    if (findings) lines.push("Findings", findings);
+  } else
+    lines.push(
+      `Retry of attempt ${from.attemptId}, which ended ${predecessors[0]?.status}. Start from the base.`,
+    );
+  if (notes) lines.push("Notes", notes);
+  if (resultSha) {
+    const earlier = predecessors.flatMap((attempt, index) => {
+      const prior = attempt.correction;
+      if (!prior || (!prior.findings && !prior.notes)) return [];
+      // Retries of a crashed correction carry the same findings as the failed attempt.
+      if (prior.resultSha && attempt.status !== "completed") return [];
+      const rejected = prior.resultSha
+        ? predecessors.slice(index + 1).find((entry) => entry.status === "completed")
+        : undefined;
+      const id = rejected?.attemptId ?? prior.from.attemptId;
+      return [`${id} · ${[prior.findings, prior.notes].filter(Boolean).join(" / ")}`];
+    });
+    if (earlier.length) lines.push("Earlier corrections of this task, newest first", ...earlier);
+  }
+  return lines.join("\n");
 }
 
 const isTeamleadVerdict = Schema.is(TeamleadVerdict);
@@ -2814,7 +2853,7 @@ const make = Effect.gen(function* () {
 
   const leadCheckout = Effect.fn("OrchestratorMcpService.leadCheckout")(function* (
     scope: TeamleadScope,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     reviewOnly: boolean,
   ) {
     const parent = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
@@ -2921,8 +2960,9 @@ const make = Effect.gen(function* () {
 
   const validate = Effect.fn("OrchestratorMcpService.validateTeamlead")(function* (
     scope: TeamleadScope,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     review?: Parameters<TeamleadExecution.Workers["validate"]>[2],
+    prior?: Parameters<TeamleadExecution.Workers["validate"]>[3],
   ) {
     // An already dispatched review can finish after the lead's turn was interrupted.
     if (review === "accept") {
@@ -2967,48 +3007,140 @@ const make = Effect.gen(function* () {
       if (!independenceAllows(minimum, level)) return yield* unsuitable();
       return;
     }
-    const drivers = new Map<ProviderInstanceId, ProviderDriverKind>();
+    const drivers = new Map(providers.map(({ instanceId, driver }) => [instanceId, driver]));
+    const admitsPair = (
+      worker: TeamleadModelChoice,
+      reviewer: TeamleadModelChoice,
+      carried: boolean,
+    ) => {
+      const workerDriver = drivers.get(worker.providerInstanceId);
+      const reviewerDriver = drivers.get(reviewer.providerInstanceId);
+      // New choices must resolve first. A removed instance can remain in the approved history.
+      if (workerDriver === undefined || reviewerDriver === undefined) return carried;
+      return independenceAllows(
+        minimum,
+        teamleadIndependence(
+          { driver: workerDriver, model: worker.model },
+          { driver: reviewerDriver, model: reviewer.model },
+        ),
+      );
+    };
+    const workers: TeamleadModelChoice[] = [];
+    const reviewers: TeamleadModelChoice[] = [];
     const resolve = Effect.fn("Teamlead.resolveChoice")(function* (
       choice: TeamleadModelChoice,
       reviewer: boolean,
     ) {
-      const { driver } = yield* workerTarget(parent, cwd, providers, choice, reviewer);
-      drivers.set(choice.providerInstanceId, driver);
+      const resolved = reviewer ? reviewers : workers;
+      if (teamleadModelAllowed(resolved, choice)) return;
+      yield* workerTarget(parent, cwd, providers, choice, reviewer);
+      resolved.push(choice);
     });
-    const independent = (worker: TeamleadModelChoice, reviewer: TeamleadModelChoice) =>
-      independenceAllows(
-        minimum,
-        teamleadIndependence(
-          { driver: drivers.get(worker.providerInstanceId)!, model: worker.model },
-          { driver: drivers.get(reviewer.providerInstanceId)!, model: reviewer.model },
-        ),
-      );
     const limits = review === "admit" ? plan.limits : undefined;
     if (limits) {
-      for (const pair of limits.workers) yield* resolve(pair, false);
-      for (const pair of limits.reviewers) yield* resolve(pair, true);
-      if (
-        limits.requireReview &&
-        limits.workers.some((worker) => !limits.reviewers.some((pair) => independent(worker, pair)))
-      )
-        return yield* unsuitable();
+      const oldWorkers =
+        prior?.plan.limits?.workers ?? prior?.plan.tasks.map((task) => task.worker) ?? [];
+      const oldReviewers =
+        prior?.plan.limits?.reviewers ??
+        prior?.plan.tasks.flatMap((task) => (task.reviewer ? [task.reviewer] : [])) ??
+        [];
+      for (const pair of limits.reviewers)
+        if (!teamleadModelAllowed(oldReviewers, pair)) yield* resolve(pair, true);
+      for (const pair of limits.workers) {
+        const carried = teamleadModelAllowed(oldWorkers, pair);
+        if (!carried) yield* resolve(pair, false);
+        if (
+          limits.requireReview &&
+          !limits.reviewers.some((reviewer) => admitsPair(pair, reviewer, carried))
+        )
+          return yield* unsuitable();
+      }
     }
-    for (const { worker, reviewer } of plan.tasks) {
-      if (!limits) yield* resolve(worker, false);
+    const previous = new Map(prior?.plan.tasks.map((task) => [task.taskId, task]));
+    for (const spec of plan.tasks) {
+      // Keep historical pairs in the approval even when the provider is no longer installed.
+      const old = previous.get(spec.taskId);
+      const historical =
+        old &&
+        ((spec.cancelled && Equal.equals({ ...old, cancelled: true }, spec)) ||
+          (prior?.started.has(spec.taskId) && Equal.equals(old, spec)));
+      const { worker, reviewer } = spec;
+      if (!historical) yield* resolve(worker, false);
       if (review !== "admit" || !reviewer) continue;
-      if (!limits) yield* resolve(reviewer, true);
-      if (!independent(worker, reviewer)) return yield* unsuitable();
+      if (!historical) yield* resolve(reviewer, true);
+      if (!admitsPair(worker, reviewer, !!historical)) return yield* unsuitable();
     }
+  });
+
+  const clearWorkerQueue = Effect.fn("OrchestratorMcpService.clearWorkerQueue")(function* (
+    childThreadId: ThreadId,
+    stopId: CommandId,
+    delegationId?: TeamleadAttempt["delegationId"],
+  ) {
+    const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]);
+    for (const queued of stopped.runs) {
+      if (queued.status !== "queued" || (delegationId && queued.delegatedTaskId !== delegationId))
+        continue;
+      yield* threadManagement
+        .dispatch({
+          type: "queued-run.cancel",
+          threadId: childThreadId,
+          runId: queued.id,
+          commandId: CommandId.make(`${stopId}:queued:${queued.id}`),
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+    }
+    for (const request of stopped.runtimeRequests) {
+      if (
+        request.kind !== "user_input" ||
+        request.status !== "pending" ||
+        request.responseCapability.type !== "message"
+      )
+        continue;
+      yield* threadManagement
+        .dispatch({
+          type: "thread.user-input.dismiss",
+          threadId: childThreadId,
+          requestId: request.id,
+          commandId: CommandId.make(`${stopId}:dismiss:${request.id}`),
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+    }
+  }, Effect.mapError(workerFailure));
+
+  const retire = Effect.fn("OrchestratorMcpService.retireTeamleadWorker")(function* (
+    scope: TeamleadScope,
+    previous: TeamleadAttempt,
+    successorId: TeamleadAttempt["attemptId"],
+  ) {
+    const threadId = previous.child?.threadId;
+    if (
+      !threadId ||
+      previous.child?.environmentId !== scope.environmentId ||
+      threadId !==
+        IdAllocator.derive.delegatedTaskThread({
+          commandId: TeamleadExecution.workerCommandId(previous.attemptId),
+        }) ||
+      previous.control === "user" ||
+      previous.attemptId === successorId
+    )
+      return yield* TeamleadExecution.denied("Cannot retire this worker.");
+    const commandId = CommandId.make(`teamlead-supersede:${previous.attemptId}`);
+    yield* threadManagement
+      .retireThread({ threadId, commandId })
+      .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
+    yield* clearWorkerQueue(threadId, commandId);
   });
 
   const reconcile = Effect.fn("OrchestratorMcpService.reconcileTeamlead")(function* (
     scope: TeamleadScope,
-    plan: TeamleadPlan,
+    plan: TeamleadStoredPlan,
     task: TeamleadTaskSpec,
     attempt: TeamleadAttempt,
     canLaunch: Effect.Effect<boolean, TeamleadError>,
     cancelRequested = false,
     review?: TeamleadReviewTarget & { requestedModel?: string | null },
+    predecessors: readonly TeamleadAttempt[] = [],
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
     const independent = (driver: string) =>
@@ -3088,7 +3220,9 @@ const make = Effect.gen(function* () {
             message: "Reviewer no longer meets the approved independence level.",
             reviewReason: "provider",
           });
-        let brief = task.brief;
+        let brief = attempt.correction
+          ? retryBrief(task.brief, attempt.correction, predecessors)
+          : task.brief;
         if (review) {
           const diff = (summary: boolean) =>
             gitDriver
@@ -3239,36 +3373,7 @@ const make = Effect.gen(function* () {
             }),
         })
         .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      const stopped = yield* loadThreadRecords(childThreadId, ["runs", "runtimeRequests"]).pipe(
-        Effect.mapError(workerFailure),
-      );
-      for (const queued of stopped.runs) {
-        if (queued.status !== "queued" || queued.delegatedTaskId !== attempt.delegationId) continue;
-        yield* threadManagement
-          .dispatch({
-            type: "queued-run.cancel",
-            threadId: childThreadId,
-            runId: queued.id,
-            commandId: CommandId.make(`${stopId}:queued:${queued.id}`),
-          })
-          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      }
-      for (const request of stopped.runtimeRequests) {
-        if (
-          request.kind !== "user_input" ||
-          request.status !== "pending" ||
-          request.responseCapability.type !== "message"
-        )
-          continue;
-        yield* threadManagement
-          .dispatch({
-            type: "thread.user-input.dismiss",
-            threadId: childThreadId,
-            requestId: request.id,
-            commandId: CommandId.make(`${stopId}:dismiss:${request.id}`),
-          })
-          .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure));
-      }
+      yield* clearWorkerQueue(childThreadId, stopId, attempt.delegationId);
       delegated = (yield* lookup) ?? delegated;
     } else if (run.status === "preparing" && (yield* canLaunch))
       yield* threadLaunch.prepareRun({ commandId, threadId: childThreadId, runId: run.id });
@@ -3444,6 +3549,7 @@ const make = Effect.gen(function* () {
       validate,
       reconcile,
       leadStopped,
+      retire,
       resumeQueue: (threadId) =>
         threadManagement
           .resumeTeamleadQueue(threadId)
