@@ -2953,7 +2953,11 @@ export function makeClaudeQueryOptions(input: {
       ...(input.cwd && { cwd: input.cwd }),
       permissionMode: "dontAsk",
       sandbox: input.sandbox,
-      settingSources: [],
+      // Keep Claude's connection settings and project instructions. Project hooks run outside Bash's sandbox.
+      settings: {
+        ...(typeof options.settings === "object" ? options.settings : {}),
+        disableAllHooks: true,
+      },
     };
   }
   const additionalDirectories = [

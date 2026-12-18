@@ -6233,6 +6233,12 @@ it.live.each([
                 resume: false,
                 nativeThreadId: reviewId,
                 modelSelection: reviewRun.modelSelection,
+                sdkSettings: { env: { REVIEW_SETTING: "kept" }, disableAllHooks: false },
+              });
+              assert.isUndefined(options.settingSources);
+              assert.deepInclude(options.settings, {
+                env: { REVIEW_SETTING: "kept" },
+                disableAllHooks: true,
               });
               assert.deepEqual(options.tools, ["Read", "Glob", "Grep", "Bash"]);
               assert.equal(options.permissionMode, "dontAsk");
