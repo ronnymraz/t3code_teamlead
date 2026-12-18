@@ -21,6 +21,8 @@ import {
   type TeamleadAttemptId,
   type TeamleadTaskId,
   type ThreadId,
+  type RunId,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
 import * as Context from "effect/Context";
@@ -41,7 +43,20 @@ type Target = TeamleadLandingTarget;
 type Ready = { readonly pushUrl: string | undefined; readonly sourceBranch: string };
 export type Observation =
   | { readonly _tag: "shown" }
-  | { readonly _tag: "unavailable"; readonly taskId: TeamleadTaskId; readonly reason: string };
+  | {
+      readonly _tag: "unavailable";
+      readonly taskId: TeamleadTaskId;
+      readonly reason: string;
+      /** The reviewer's checkout or run no longer shows the review. */
+      readonly reviewer?: true;
+    };
+/** The run and checkout a review was recorded from. */
+export type ReviewEvidence = {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly branch: string;
+  readonly providerInstanceId: ProviderInstanceId;
+};
 type AttemptRow = {
   lead: ThreadId;
   child: ThreadId;
@@ -83,6 +98,7 @@ export class TeamleadLanding extends Context.Service<
       plan: TeamleadStoredPlan,
       taskId: TeamleadTaskId,
       result?: TeamleadResultRef,
+      reviewer?: ReviewEvidence,
     ) => Effect.Effect<Observation, TeamleadError>;
   }
 >()("t3/orchestration-v2/TeamleadLanding") {}
@@ -210,6 +226,7 @@ const make = Effect.gen(function* () {
       plan: TeamleadStoredPlan,
       taskId: TeamleadTaskId,
       result?: TeamleadResultRef,
+      reviewer?: ReviewEvidence,
     ) {
       const session = yield* store.getSession(scope);
       const reads: Effect.Effect<Observation | null>[] = [];
@@ -270,6 +287,36 @@ const make = Effect.gen(function* () {
           run(row.cwd, "rev-parse", "--verify", "HEAD").pipe(
             Effect.map((head) => (head.toLowerCase() === result.resultSha ? null : moved)),
             Effect.orElseSucceed(() => moved),
+          ),
+        );
+      }
+      // A signoff from a review reads the reviewer again: the run that gave the verdict is still its
+      // last, settled, and its checkout is clean at the reviewed commit on its branch.
+      if (result && reviewer) {
+        const [row] = yield* sql<{ cwd: string | null; branch: string | null }>`
+          SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,
+            json_extract(t.payload_json,'$.branch') AS branch
+          FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_projection_runs last ON last.thread_id=t.thread_id
+            AND last.ordinal=(SELECT max(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id)
+          WHERE t.thread_id=${reviewer.threadId} AND t.deleted_at IS NULL
+            AND last.run_id=${reviewer.runId} AND last.status='completed'
+            AND json_extract(last.payload_json,'$.providerInstanceId')=${reviewer.providerInstanceId}
+            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r
+              WHERE r.thread_id=t.thread_id AND r.status IN ('queued','preparing','starting','running','waiting'))
+            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+              WHERE q.thread_id=t.thread_id AND q.status='pending')`;
+        const changed: Observation = {
+          _tag: "unavailable",
+          taskId: result.taskId,
+          reason: `The reviewer of ${result.taskId} ran again or its checkout is not clean at the reviewed commit.`,
+          reviewer: true,
+        };
+        if (!row?.cwd || row.branch !== reviewer.branch) return changed;
+        reads.push(
+          workerStatus(row.cwd, reviewer.branch, result.resultSha).pipe(
+            Effect.map((issue) => (issue ? changed : null)),
+            Effect.orElseSucceed(() => changed),
           ),
         );
       }

@@ -779,18 +779,33 @@ const make = Effect.gen(function* () {
               continue;
             }
           }
-          // The final observation: the result and every result it was built on, read right before
-          // the approval, and with auto-accept the acceptance, is recorded.
-          const shown = yield* boundary(landing.observe(scope, plan, row.taskId, target)).pipe(
-            Effect.result,
-          );
+          // The final observation: the result, every result it was built on and the reviewer's
+          // run and checkout, read right before the approval, and with auto-accept the
+          // acceptance, is recorded.
+          const evidence = next.resultIdentity &&
+            next.child && {
+              threadId: next.child.threadId,
+              runId: next.resultIdentity.runId,
+              branch: next.resultIdentity.branch,
+              providerInstanceId: next.providerInstanceId,
+            };
+          const shown = yield* boundary(
+            landing.observe(scope, plan, row.taskId, target, evidence || undefined),
+          ).pipe(Effect.result);
           const missing =
             shown._tag === "Failure"
               ? shown.failure
               : shown.success._tag === "unavailable"
                 ? unshown(shown.success)
                 : undefined;
-          if (missing) {
+          if (
+            !evidence ||
+            (shown._tag === "Success" &&
+              shown.success._tag === "unavailable" &&
+              shown.success.reviewer)
+          )
+            assessment = { status: "blocked", reasonCode: "review-checkout" } as const;
+          else if (missing) {
             // Record a move first; it withdraws whatever was built on the moved result.
             const latest = yield* boundary(refreshPrerequisites(scope, plan, row.taskId)).pipe(
               Effect.result,

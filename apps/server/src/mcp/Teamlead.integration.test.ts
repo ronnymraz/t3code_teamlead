@@ -5261,6 +5261,65 @@ it.live.each(["dependent", "reviewer"] as const)(
   },
 );
 
+// t60.3: an automatic signoff reads the reviewer's run and checkout in its final observation.
+it.live.each(["commit", "tracked edit"] as const)(
+  "settles no automatic review whose reviewer checkout gets a %s during auto-accept validation",
+  (change) => {
+    const armed: { edit?: Effect.Effect<void> | undefined } = {};
+    const { layer } = teamleadLayer(true, false, {
+      workers: (workers) => ({
+        ...workers,
+        validate: (scope, plan, review) =>
+          workers.validate(scope, plan, review).pipe(
+            Effect.tap(() =>
+              Effect.suspend(() => {
+                const edit = review === "accept" ? armed.edit : undefined;
+                if (edit) armed.edit = undefined;
+                return edit ?? Effect.void;
+              }),
+            ),
+          ),
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: true }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      yield* team.worktree("b");
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const reviewer = (yield* team.task("b")).reviewGate!.reviewer!.child!.threadId;
+      const cwd = (yield* team.preparedChild(reviewer)).thread.worktreePath!;
+      // The review is clean when its verdict is read; the reviewer's checkout changes after that.
+      armed.edit = (
+        change === "commit"
+          ? team.write("later.txt", "later\n")(cwd)
+          : fs.writeFileString(`${cwd}/b.txt`, "edited\n")
+      ).pipe(Effect.orDie);
+      yield* team.settleReview(execution, "b", b.resultSha, "approved", "Looks right.");
+      assert.isUndefined(armed.edit, "auto-accept validation did not run");
+      yield* execution.reconcile(team.owner);
+      assert.deepInclude((yield* team.task("b")).reviewGate, {
+        status: "blocked",
+        reasonCode: "review-checkout",
+      });
+      assert.isNull((yield* team.task("b")).acceptedResult);
+      const history = (yield* store.history({ scope: team.owner, limit: 50 })).entries;
+      assert.isFalse(
+        history.some(
+          ({ change }) => change._tag === "reviewGate" && change.gate.status === "settled",
+        ),
+      );
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
 // t53.2: a landing authorization reads origin's destination after it takes the lead's lock.
 it.live.each(["push", "merge"] as const)(
   "refuses a remote %s authorization when origin's destination moves while it waits for the lead's lock",
