@@ -1467,6 +1467,22 @@ function withoutSection({ section: _, ...stamp }: MonitorPullRequestStamp) {
 }
 
 /**
+ * A replayed Send now no longer covers its run: the receipt accepted another command or run, a
+ * restart put the person's message back in the retry queue, or a hold put the run back since.
+ */
+function staleReplayedPick(
+  run: OrchestrationV2Run,
+  replay: { readonly acceptedAt: DateTime.Utc; readonly accepted: boolean } | undefined,
+): boolean {
+  return (
+    replay !== undefined &&
+    (!replay.accepted ||
+      run.queueHeld === true ||
+      (run.heldBackAt !== undefined && !DateTime.isLessThan(run.heldBackAt, replay.acceptedAt)))
+  );
+}
+
+/**
  * TeamLead restart work that never left the queue carried none of its source's work, so it ends
  * as a run that never started: it supersedes nothing and is no task's result.
  */
@@ -2933,8 +2949,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
         /** Decide only TeamLead restart work; start nothing else queued. */
         readonly restartWorkOnly?: boolean;
-        /** A replayed pick's acceptance: a hold that put the run back since then consumed it. */
-        readonly pickAcceptedAt?: DateTime.Utc;
+        /**
+         * A Send now replayed from its receipt, which is no new choice. On a TeamLead thread it
+         * starts only the pick its receipt accepted, and only while the run is as that pick left it.
+         */
+        readonly replayedPick?: { readonly acceptedAt: DateTime.Utc; readonly accepted: boolean };
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -3024,11 +3043,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 run.id === pickedRunId &&
                 run.status === "queued" &&
                 !held(run) &&
-                !(
-                  options?.pickAcceptedAt !== undefined &&
-                  run.heldBackAt !== undefined &&
-                  !DateTime.isLessThan(run.heldBackAt, options.pickAcceptedAt)
-                ),
+                !(hold !== undefined && staleReplayedPick(run, options?.replayedPick)),
             );
       while (
         storedQueuedRun !== undefined &&
@@ -19262,7 +19277,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         startNextQueuedRun(command.threadId, {
           userStarted: true,
           ...(command.type === "queued-run.start"
-            ? { queuedRunId: command.runId, pickAcceptedAt: receipt.acceptedAt }
+            ? {
+                queuedRunId: command.runId,
+                replayedPick: {
+                  acceptedAt: receipt.acceptedAt,
+                  // A pick's events put its run first; another command's receipt proves no pick.
+                  accepted:
+                    receipt.commandType === command.type &&
+                    storedEvents.some(
+                      ({ event }) =>
+                        event.type === "run.updated" &&
+                        event.runId === command.runId &&
+                        event.payload.queuePosition === 1,
+                    ),
+                },
+              }
             : {}),
         }),
       );
