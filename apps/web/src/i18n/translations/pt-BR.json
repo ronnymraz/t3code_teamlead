@@ -10491,10 +10491,15 @@
   "a520d2aeb4737f3f": "Lead do TeamLead: planeja o trabalho com você e executa tarefas em threads de workers.",
   "7bde58ccb12946d1": "Lead do TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "c1aab076bd3682cd": [
+  "7e4b7f5f69052b00": [
     "O Git não consegue combinar de forma limpa o resultado aceito de ",
     ["inputTaskId"],
-    " com os outros pré-requisitos."
+    " com o commit base do plano."
+  ],
+  "8cd1982104d1a955": [
+    "O Git não consegue combinar de forma limpa o resultado aceito de ",
+    ["inputTaskId"],
+    " com o commit base e os pré-requisitos anteriores."
   ],
   "6b350564d0907b43": [
     "O repositório é um clone raso, então o histórico do resultado aceito de ",
@@ -11011,6 +11016,11 @@
   "3c7763243445b28d": "Parar servidor",
   "98221e86b713e652": "Verificando…",
   "82bae19370780d87": "Verificar novamente",
+  "a84e6ff8315c2153": [
+    "A tarefa começa quando seus pré-requisitos ou o commit base mudam. Aprove um plano com um commit base ao qual o resultado de ",
+    ["inputTaskId"],
+    " se aplique, ou peça ao líder para adicionar uma tarefa com revisor que refaça esse trabalho a partir do commit base atual e para fazer esta tarefa depender dela no lugar."
+  ],
   "21d81398336c8cd8": "A tarefa começa quando seus pré-requisitos mudam. Peça ao líder para adicionar uma tarefa com revisor que dependa de uma das tarefas em conflito e mescle o resultado da outra, e para incluir essa tarefa nas dependências desta tarefa.",
   "2247085486ab3a01": "A tarefa começa quando seus pré-requisitos mudam.",
   "16a8dea865f34121": "Projeto de destino",

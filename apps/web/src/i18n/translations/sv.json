@@ -10415,10 +10415,15 @@
   "a520d2aeb4737f3f": "TeamLead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
   "7bde58ccb12946d1": "TeamLead-lead",
   "f24edee7f15d476e": "TeamLead",
-  "c1aab076bd3682cd": [
+  "7e4b7f5f69052b00": [
     "Git kan inte kombinera det godkända resultatet från ",
     ["inputTaskId"],
-    " rent med de andra förutsättningarna."
+    " rent med planens bascommit."
+  ],
+  "8cd1982104d1a955": [
+    "Git kan inte kombinera det godkända resultatet från ",
+    ["inputTaskId"],
+    " rent med bascommiten och förutsättningarna före det."
   ],
   "6b350564d0907b43": [
     "Repositoriet är en grund klon, så historiken för det godkända resultatet från ",
@@ -10936,6 +10941,11 @@
   "3c7763243445b28d": "Stoppa server",
   "98221e86b713e652": "Kontrollerar…",
   "82bae19370780d87": "Kontrollera igen",
+  "a84e6ff8315c2153": [
+    "Uppgiften startar när dess förutsättningar eller bascommiten ändras. Godkänn en plan med en bascommit som resultatet från ",
+    ["inputTaskId"],
+    " går att tillämpa på, eller be ledaren lägga till en uppgift med granskare som gör om det arbetet från den aktuella bascommiten och låta den här uppgiften bero på den i stället."
+  ],
   "21d81398336c8cd8": "Uppgiften startar när dess förutsättningar ändras. Be ledaren lägga till en uppgift med granskare som är beroende av en av de motstridiga uppgifterna och sammanfogar den andras resultat, och lägga till den uppgiften bland den här uppgiftens beroenden.",
   "2247085486ab3a01": "Uppgiften startar när dess förutsättningar ändras.",
   "16a8dea865f34121": "Målprojekt",

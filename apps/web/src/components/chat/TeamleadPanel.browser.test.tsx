@@ -623,6 +623,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
       spec("web", "Build UI", ["left", "right"]),
       spec("docs", "Write docs", ["left"]),
       spec("site", "Build site", ["left"]),
+      spec("api", "Build API", ["left"]),
     ],
   });
   const ref = (taskId: string, sha: string) => ({
@@ -708,6 +709,23 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
         fileCount: 0,
       },
     }),
+    // A single prerequisite that conflicts with the plan's starting commit.
+    decodeTask({
+      taskId: "api",
+      currentAttempt: null,
+      review: null,
+      acceptedResult: null,
+      landingCheck: null,
+      landingAuthorization: null,
+      inputConflict: {
+        inputs: [left],
+        planBaseSha: baseSha,
+        inputTaskId: "left",
+        reason: "conflict",
+        files: ["shared.txt"],
+        fileCount: 1,
+      },
+    }),
   ];
   const publish = (revision: number) =>
     registry.set(readerAtom, {
@@ -767,7 +785,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
   await expect
     .element(
       needsYou.getByText(
-        "Git cannot combine the accepted result of right cleanly with the other prerequisites.",
+        "Git cannot combine the accepted result of right cleanly with the starting commit and the prerequisites before it.",
       ),
     )
     .toBeVisible();
@@ -778,6 +796,24 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
     .element(screen.getByText(/depends on one of the conflicting tasks and merges the result/))
     .toBeVisible();
   await expect.element(button("Check again")).not.toBeInTheDocument();
+  const base = screen
+    .getByRole("listitem")
+    .filter({ hasText: "Build API · Prerequisites conflict" });
+  await expect
+    .element(
+      base.getByText(
+        "Git cannot combine the accepted result of left cleanly with the plan's starting commit.",
+      ),
+    )
+    .toBeVisible();
+  await button("Build API · Prerequisites conflict").click();
+  await expect
+    .element(
+      screen.getByText(
+        /^The task starts when its prerequisites or the starting commit change\. Approve a plan with a starting commit that the result of left applies to/,
+      ),
+    )
+    .toBeVisible();
   await button("Write docs · Prerequisites changed").click();
   await expect
     .element(screen.getByText(/^Its prerequisite results changed after this attempt started\./))

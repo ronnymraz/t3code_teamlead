@@ -10450,10 +10450,15 @@
   "a520d2aeb4737f3f": "Lead de TeamLead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
   "7bde58ccb12946d1": "Lead de TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "c1aab076bd3682cd": [
+  "7e4b7f5f69052b00": [
     "Git no puede combinar limpiamente el resultado aceptado de ",
     ["inputTaskId"],
-    " con los demás requisitos previos."
+    " con el commit base del plan."
+  ],
+  "8cd1982104d1a955": [
+    "Git no puede combinar limpiamente el resultado aceptado de ",
+    ["inputTaskId"],
+    " con el commit base y los requisitos previos anteriores."
   ],
   "6b350564d0907b43": [
     "El repositorio es un clon superficial, por lo que el historial del resultado aceptado de ",
@@ -10967,6 +10972,11 @@
   "3c7763243445b28d": "Detener servidor",
   "98221e86b713e652": "Comprobando…",
   "82bae19370780d87": "Volver a comprobar",
+  "a84e6ff8315c2153": [
+    "La tarea empieza cuando cambian sus requisitos previos o el commit base. Aprueba un plan con un commit base al que se aplique el resultado de ",
+    ["inputTaskId"],
+    ", o pide al líder que añada una tarea con revisor que rehaga ese trabajo desde el commit base actual y que haga que esta tarea dependa de ella en su lugar."
+  ],
   "21d81398336c8cd8": "La tarea empieza cuando cambian sus requisitos previos. Pide al líder que añada una tarea con revisor que dependa de una de las tareas en conflicto y combine el resultado de la otra, y que añada esa tarea a las dependencias de esta tarea.",
   "2247085486ab3a01": "La tarea empieza cuando cambian sus requisitos previos.",
   "16a8dea865f34121": "Proyecto de destino",

@@ -10558,10 +10558,15 @@
   "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
   "7bde58ccb12946d1": "TeamLead-Lead",
   "f24edee7f15d476e": "TeamLead",
-  "c1aab076bd3682cd": [
+  "7e4b7f5f69052b00": [
     "Git kann das angenommene Ergebnis von ",
     ["inputTaskId"],
-    " nicht sauber mit den anderen Voraussetzungen kombinieren."
+    " nicht sauber mit dem Basis-Commit des Plans kombinieren."
+  ],
+  "8cd1982104d1a955": [
+    "Git kann das angenommene Ergebnis von ",
+    ["inputTaskId"],
+    " nicht sauber mit dem Basis-Commit und den davor aufgeführten Voraussetzungen kombinieren."
   ],
   "6b350564d0907b43": [
     "Das Repository ist ein flacher Klon, daher ist der Verlauf des angenommenen Ergebnisses von ",
@@ -11102,6 +11107,11 @@
   "3c7763243445b28d": "Server stoppen",
   "98221e86b713e652": "Wird geprüft…",
   "82bae19370780d87": "Erneut prüfen",
+  "a84e6ff8315c2153": [
+    "Die Aufgabe startet, wenn sich ihre Voraussetzungen oder der Basis-Commit ändern. Genehmige einen Plan mit einem Basis-Commit, auf den das Ergebnis von ",
+    ["inputTaskId"],
+    " passt, oder bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die diese Arbeit ab dem aktuellen Basis-Commit neu erledigt, und diese Aufgabe stattdessen davon abhängig zu machen."
+  ],
   "21d81398336c8cd8": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern. Bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die von einer der widersprüchlichen Aufgaben abhängt und das Ergebnis der anderen zusammenführt, und diese Aufgabe zu den Abhängigkeiten dieser Aufgabe hinzuzufügen.",
   "2247085486ab3a01": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern.",
   "16a8dea865f34121": "Zielprojekt",

@@ -144,6 +144,10 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+// The first input is merged onto the starting commit alone.
+const conflictsWithBase = (conflict: TeamleadInputConflict) =>
+  conflict.inputs[0]?.taskId === conflict.inputTaskId;
+
 function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
   const gt = useGT();
   const { inputTaskId, reason, files } = conflict;
@@ -152,7 +156,9 @@ function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
     <div className="space-y-1">
       <p className="text-warning-foreground">
         {reason === "conflict"
-          ? gt`Git cannot combine the accepted result of ${{ inputTaskId }} cleanly with the other prerequisites.`
+          ? conflictsWithBase(conflict)
+            ? gt`Git cannot combine the accepted result of ${{ inputTaskId }} cleanly with the plan's starting commit.`
+            : gt`Git cannot combine the accepted result of ${{ inputTaskId }} cleanly with the starting commit and the prerequisites before it.`
           : reason === "incomplete-history"
             ? gt`The repository is a shallow clone, so the history of the accepted result of ${{ inputTaskId }} is incomplete.`
             : gt`The accepted result of ${{ inputTaskId }} shares no history with the plan base.`}
@@ -973,7 +979,11 @@ function TeamTask({
                   >{gt`Check again`}</Command>
                 </>
               ) : task.inputConflict.reason === "conflict" ? (
-                <p>{gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to this task's dependencies.`}</p>
+                <p>
+                  {conflictsWithBase(task.inputConflict)
+                    ? gt`The task starts when its prerequisites or the starting commit change. Approve a plan with a starting commit that the result of ${{ inputTaskId: task.inputConflict.inputTaskId }} applies to, or ask the lead to add a task with a reviewer that redoes that work from the current starting commit, and to make this task depend on it instead.`
+                    : gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to this task's dependencies.`}
+                </p>
               ) : (
                 <p>{gt`The task starts when its prerequisites change.`}</p>
               )}

@@ -11470,10 +11470,15 @@
   "a520d2aeb4737f3f": "Lider TeamLead: planuje z tobą pracę i wykonuje zadania w wątkach workerów.",
   "7bde58ccb12946d1": "Lider TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "c1aab076bd3682cd": [
+  "7e4b7f5f69052b00": [
     "Git nie może czysto połączyć zaakceptowanego wyniku ",
     ["inputTaskId"],
-    " z pozostałymi wymaganiami wstępnymi."
+    " z commitem bazowym planu."
+  ],
+  "8cd1982104d1a955": [
+    "Git nie może czysto połączyć zaakceptowanego wyniku ",
+    ["inputTaskId"],
+    " z commitem bazowym i wcześniejszymi wymaganiami wstępnymi."
   ],
   "6b350564d0907b43": [
     "Repozytorium jest płytkim klonem, więc historia zaakceptowanego wyniku ",
@@ -12001,6 +12006,11 @@
   "3c7763243445b28d": "Zatrzymaj serwer",
   "98221e86b713e652": "Sprawdzanie…",
   "82bae19370780d87": "Sprawdź ponownie",
+  "a84e6ff8315c2153": [
+    "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne lub commit bazowy. Zatwierdź plan z commitem bazowym, do którego pasuje wynik ",
+    ["inputTaskId"],
+    ", albo poproś lidera, aby dodał zadanie z recenzentem, które wykona tę pracę od nowa od bieżącego commitu bazowego, i aby to zadanie zależało od niego zamiast tego."
+  ],
   "21d81398336c8cd8": "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne. Poproś lidera, aby dodał zadanie z recenzentem, które zależy od jednego ze sprzecznych zadań i scala wynik drugiego, oraz dodał to zadanie do zależności tego zadania.",
   "2247085486ab3a01": "Zadanie rozpocznie się, gdy zmienią się jego wymagania wstępne.",
   "16a8dea865f34121": "Projekt docelowy",
