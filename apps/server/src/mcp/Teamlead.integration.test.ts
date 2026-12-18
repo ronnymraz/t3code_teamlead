@@ -5310,18 +5310,23 @@ describe("lead wakes, counted at the lead's provider", () => {
         yield* sendLegacyCompletion(story);
         yield* story.quiet;
         yield* upgradedFromBeforeWakes(story, "queued with an ordinary task");
-        // The completion goes on as the lead's queue moves, naming only the ordinary task.
-        const raw = yield* story.rawSent;
-        assert.lengthOf(raw, 3);
-        assert.include(raw[2], `Delegated task ${ordinaryTask} (Ordinary work)`);
-        assert.notInclude(raw[2], delegationId);
-        // a's result is owed once, through a wake.
+        // The restart cut the person's turn; Resume lets what waits go, one turn at a time.
+        yield* story.releaseQueue;
+        const namesA = (text: string) =>
+          text.includes("Delegated task") && text.includes(delegationId);
+        assert.isFalse((yield* story.rawSent).some(namesA));
         yield* story.endTurn;
-        const next = yield* story.rawSent;
-        assert.lengthOf(next, 4);
-        assert.include(next[3], story.review(a));
         yield* story.endTurn;
-        assert.lengthOf(yield* story.rawSent, 4);
+        const raw = (yield* story.rawSent).slice(2);
+        assert.lengthOf(raw, 2);
+        // The completion names only the ordinary task, and a's result is owed once, through a wake.
+        const completion = raw.find((text) => text.includes("Delegated task")) ?? "";
+        assert.include(completion, `Delegated task ${ordinaryTask} (Ordinary work)`);
+        assert.isFalse(namesA(completion));
+        assert.lengthOf(
+          raw.filter((text) => text.includes(story.review(a))),
+          1,
+        );
       }),
     { stopsBeforeWake: true },
   );
