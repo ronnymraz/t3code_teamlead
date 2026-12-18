@@ -878,3 +878,49 @@ describe("Regressions: Steering & Stop Safety", () => {
     },
   );
 });
+
+// t63 B1: an ordinary Stop keeps the base order with a provider call in flight. Its interrupt
+// waits for the answer or turn start to return; only a TeamLead Stop overtakes them.
+describe("Regressions: Ordinary Stop behind a submission in flight", () => {
+  const story = Story.make({ name: "ordinary-stop-order" });
+  const startStory = Story.make({
+    name: "ordinary-stop-order-start",
+    providers: { codex: { reportsTurnBeforeStartReturns: true } },
+  });
+
+  it.effect("interrupts after the runtime answer in flight returns", () => {
+    const t1 = Thread.ref("ordinary-stop-after-answer");
+    return story(
+      Story.runningTurn(t1, "run tests"),
+      Story.emit(Provider.approvalRequest(t1, { id: "req-1" })),
+      Story.when(Thread.respond(t1, "req-1", { decision: "accept" })),
+      Story.call(Provider.respondToRuntimeRequest, {
+        threadId: t1,
+        requestId: RuntimeRequestId.make("req-1"),
+        decision: "accept",
+      }),
+      Story.when(Thread.stop(t1)),
+      Story.noCall(Provider.interruptTurn),
+      Story.runs(t1, ["running"]),
+      Story.succeed(Provider.respondToRuntimeRequest),
+      Story.turnInterrupts(t1),
+      Story.runs(t1, ["interrupted"]),
+    );
+  });
+
+  it.effect("interrupts after the turn start in flight returns", () => {
+    const t1 = Thread.ref("ordinary-stop-after-start");
+    return startStory(
+      Story.when(Thread.create(t1)),
+      Story.when(Thread.send(t1, "start now")),
+      Story.call(Provider.startTurn, { threadId: t1, text: "start now" }),
+      Story.emit(Provider.turnRunning(t1)),
+      Story.when(Thread.stop(t1)),
+      Story.noCall(Provider.interruptTurn),
+      Story.runs(t1, ["running"]),
+      Story.succeed(Provider.startTurn),
+      Story.turnInterrupts(t1),
+      Story.runs(t1, ["interrupted"]),
+    );
+  });
+});

@@ -497,10 +497,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
             )
-            -- A TeamLead Stop does not wait for an answer or a turn start in flight either.
+            -- A TeamLead Stop does not wait for an answer or a turn start in flight either. IS,
+            -- not =: an ordinary interrupt has no flag, and NULL here would unblock it too.
             AND NOT (
               candidate.effect_type = 'provider-turn.interrupt'
-              AND json_extract(candidate.payload_json, '$.overtakesSubmission') = 1
+              AND json_extract(candidate.payload_json, '$.overtakesSubmission') IS 1
               AND active.effect_type IN ('runtime-request.respond', 'provider-turn.start')
             )
         )

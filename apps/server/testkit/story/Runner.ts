@@ -283,6 +283,8 @@ const run = Effect.fn("Story.run")(function* (
             : step.args;
         return yield* calls.check(step.op, args);
       }
+      case "NoCall":
+        return yield* calls.none(step.op);
       case "Answer": {
         yield* step.answer(calls);
         return yield* settle;

@@ -33,6 +33,7 @@ export type Step =
   | { readonly _tag: "When"; readonly commands: ReadonlyArray<CommandBuilder> }
   | { readonly _tag: "Rejected"; readonly errorTag: RejectionTag; readonly message?: RegExp }
   | { readonly _tag: "Call"; readonly op: ProviderOp; readonly args?: unknown }
+  | { readonly _tag: "NoCall"; readonly op: ProviderOp }
   | {
       readonly _tag: "Answer";
       readonly op: ProviderOp;
@@ -101,6 +102,12 @@ export const call = <Name extends ProviderOpName>(
   op: ProviderOp<Name>,
   args?: CallMatcher<Name>,
 ): Step => ({ _tag: "Call", op, ...(args === undefined ? {} : { args }) });
+
+/** Checks that no call to `op` is pending yet, for stories that pin the order of two calls. */
+export const noCall = <Name extends ProviderOpName>(op: ProviderOp<Name>): Step => ({
+  _tag: "NoCall",
+  op,
+});
 
 /** Names one call of `op`, for answering concurrent calls out of order. */
 export const tag = <Name extends ProviderOpName>(

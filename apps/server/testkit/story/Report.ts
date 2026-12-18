@@ -40,6 +40,8 @@ export const describeStep = (step: Step): string => {
         : `${step.errorTag} ${String(step.message)}`;
     case "Call":
       return `${describeOp(step.op)}${step.args === undefined ? "" : ` ${summarize(step.args)}`}`;
+    case "NoCall":
+      return `no ${describeOp(step.op)} yet`;
     case "Answer":
       return `${describeOp(step.op)} → ${step.summary}`;
     case "Emit":
