@@ -146,6 +146,7 @@ it.effect(
           PRIMARY KEY (environment_id, lead_id, command_id))`;
         yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN owed_json TEXT NOT NULL DEFAULT '[]'`;
         yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN delivery_sequence INTEGER NOT NULL DEFAULT 0`;
+        yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN wake_release TEXT`;
         const store = yield* Store.TeamleadProjectionStore;
         assert.isNull(yield* store.getSession(scope));
         assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);

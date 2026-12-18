@@ -324,8 +324,9 @@ export type WakeAtStart =
 
 /**
  * What a lead's wake does at turn start, from what the lead owes then: retired once nothing is owed
- * or withheld, waiting while plan mode or a hold withholds it, held after a Stop until a person's
- * message, held after a cut or failed run until a release, and otherwise naming what is owed.
+ * or withheld, held while a person's pause of the lead's wake stands, waiting while plan mode or a
+ * hold withholds it, held after a Stop until a person's message, held after a cut or failed run
+ * until a release, and otherwise naming what is owed.
  */
 export function teamleadWakeAtStart(input: {
   readonly owed: readonly TeamleadLeadDecision[];
@@ -334,7 +335,9 @@ export function teamleadWakeAtStart(input: {
   readonly planMode: boolean;
   /** A person stopped the lead, and no person's message reached it since. */
   readonly stopped: boolean;
-  /** Resume or a person's message released this wake from a held queue. */
+  /** The lead's pending wake was paused, as by a restart, and no person released it since. */
+  readonly paused: boolean;
+  /** Resume or a person's message released this wake, or the wake it replaced, from a pause. */
   readonly released: boolean;
   readonly previous: {
     readonly status: OrchestrationV2Run["status"];
@@ -345,6 +348,8 @@ export function teamleadWakeAtStart(input: {
   readonly resent: readonly TeamleadHistoryEntry[];
 }): WakeAtStart {
   if (!input.owed.length) return { _tag: input.withheld.length ? "wait" : "retire" };
+  // Held in plan mode too, so its release stays in view.
+  if (input.paused && !input.released) return { _tag: "hold" };
   if (input.planMode) return { _tag: "wait" };
   const { previous } = input;
   if (

@@ -22,6 +22,9 @@ export default Effect.gen(function* () {
   yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN delivery_sequence INTEGER NOT NULL DEFAULT 0`;
   // What of the lead's own thread holds its decisions as last recorded; a change moves the sequence.
   yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN hold TEXT`;
+  // A person's pause (`held`) or release (`released`) of the lead's pending wake, kept when a wake
+  // run is cancelled or replaced, until a wake carries what is owed or nothing waits.
+  yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN wake_release TEXT`;
   // A completion sent before TeamLead wakes is a queued message naming the worker's delegation. Its
   // runs' attempts are recorded as a wake's, so it tells the lead only if its provider kept a turn
   // carrying it, never by the delivery flags. It names no commit: an attempt counts only if its

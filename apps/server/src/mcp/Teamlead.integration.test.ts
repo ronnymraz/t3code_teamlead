@@ -1199,6 +1199,7 @@ it.live.each([
             ...(yield* store.owedDecisions(owner)),
             planMode: false,
             stopped: false,
+            paused: false,
             released: true,
             previous: null,
             resent: [],
@@ -5099,6 +5100,7 @@ describe("lead wakes, counted at the lead's provider", () => {
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN hold`;
+          yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN wake_release`;
           yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
           yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
           // Its flags say delivered whatever the lead's provider did, so they prove nothing.
@@ -5528,9 +5530,10 @@ describe("lead wakes, counted at the lead's provider", () => {
       { tasks: ["a", "b"] },
     );
 
-  // t74-2: a lead restored from the archive is judged again, as after any event of its thread. A
-  // failed, cut, stopped or plan-mode lead gets its hold and release back, a free lead is sent the
-  // decision once and one it received stays received. Nothing starts while it is archived.
+  // t74-2, t76-2: a lead restored from the archive keeps what holds its wake and a person's pause
+  // or release of it: it is held until released, waits for plan mode or a message after a Stop,
+  // and a free or released lead is sent the decision once. A received one stays received, and
+  // nothing starts while the lead is archived.
   const restored = [
     { state: "refused", hold: "held" },
     { state: "cut", hold: "held" },
@@ -5538,6 +5541,8 @@ describe("lead wakes, counted at the lead's provider", () => {
     { state: "plan mode", hold: "plan" },
     { state: "free", hold: undefined },
     { state: "received", hold: undefined },
+    { state: "paused", hold: "held" },
+    { state: "released", hold: "plan" },
   ] as const;
   // What the panel shows: the hold from the lead's thread and the snapshot's owed tasks.
   const panelHold = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
@@ -5578,30 +5583,78 @@ describe("lead wakes, counted at the lead's provider", () => {
             yield* story.stop;
             // The provider's turn the Stop interrupted ends too.
             yield* story.endTurn;
+          } else if (state === "paused") {
+            // The plan turn ends in plan mode; the restart pauses the queued wake, and leaving plan
+            // mode leaves the pause.
+            yield* story.setMode("plan");
+            yield* story.endTurn;
+            yield* story.restart;
+            yield* story.setMode("default");
+          } else if (state === "released") {
+            // The restart cuts the plan turn, and Resume releases the wake, which waits for plan mode.
+            yield* story.restart;
+            yield* story.setMode("plan");
+            yield* story.releaseQueue;
           } else {
             if (state === "plan mode") yield* story.setMode("plan");
             if (state !== "received") yield* story.endTurn;
           }
           const sent = yield* story.sent;
           assert.deepEqual(sent, state === "received" ? [plan, story.review(a)] : [plan]);
+          assert.equal(yield* panelHold(story), hold);
           if (state === "received") yield* story.endTurn;
           yield* archiveCommand(story, "thread.archive");
           // A server that starts while the lead is archived starts nothing for it.
-          if (state === "free") yield* story.restart;
+          if (state === "free" || state === "paused" || state === "released") yield* story.restart;
           assert.deepEqual(yield* story.sent, sent);
           yield* archiveCommand(story, "thread.unarchive");
           assert.equal(yield* panelHold(story), hold);
-          if (state === "refused" || state === "cut") yield* story.releaseQueue;
+          // Only a free lead is sent its decision on restore.
+          if (state !== "free") assert.deepEqual(yield* story.sent, sent);
+          if (state === "refused" || state === "cut" || state === "paused")
+            yield* story.releaseQueue;
           else if (state === "stopped") {
             yield* story.personSays("Check the tests first");
             yield* story.endTurn;
-          } else if (state === "plan mode") yield* story.setMode("default");
+          } else if (state === "plan mode" || state === "released") yield* story.setMode("default");
           assert.deepEqual(
             (yield* story.sent).filter((text) => text === story.review(a)),
             [story.review(a)],
           );
         }),
       { stopsBeforeWake: state === "free" },
+    );
+
+  // t76-2: a pause stays the lead's through a restore while a person controls the task, until a
+  // person releases it by Resume or by a message, which also releases a held queue.
+  for (const release of ["Resume", "a message"] as const)
+    wakeRow(
+      `keeps a restored lead's pause while a person controls its task until ${release}`,
+      (story) =>
+        Effect.gen(function* () {
+          const a = yield* story.finish("a");
+          yield* story.setMode("plan");
+          yield* story.endTurn;
+          yield* story.restart;
+          yield* story.setMode("default");
+          yield* story.command({ _tag: "takeControl", attempt: story.attempt(a) });
+          yield* archiveCommand(story, "thread.archive");
+          yield* archiveCommand(story, "thread.unarchive");
+          if (release === "a message") {
+            yield* story.personSays("Check the tests first");
+            yield* story.endTurn;
+          }
+          yield* story.command({ _tag: "releaseControl", attempt: story.attempt(a) });
+          if (release === "Resume") {
+            assert.deepEqual(yield* story.sent, [plan]);
+            assert.equal(yield* panelHold(story), "held");
+            yield* story.releaseQueue;
+          }
+          assert.deepEqual(
+            (yield* story.sent).filter((text) => text === story.review(a)),
+            [story.review(a)],
+          );
+        }),
     );
 
   // t74-3: a change of what holds the lead's decision moves the delivery sequence by itself.

@@ -105,8 +105,8 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDelivery
         );
         // Nothing is recorded as owed or holding until the server records it; the sequence starts there.
         assert.deepEqual(
-          yield* sql`SELECT owed_json, delivery_sequence, hold FROM teamlead_sessions`,
-          [{ owed_json: "[]", delivery_sequence: 0, hold: null }],
+          yield* sql`SELECT owed_json, delivery_sequence, hold, wake_release FROM teamlead_sessions`,
+          [{ owed_json: "[]", delivery_sequence: 0, hold: null, wake_release: null }],
         );
         yield* sql`INSERT INTO teamlead_receipts VALUES ('env','lead','dup','{}',4)`;
         assert.isEmpty(

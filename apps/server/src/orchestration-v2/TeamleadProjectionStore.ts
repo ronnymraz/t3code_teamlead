@@ -182,6 +182,9 @@ const owedOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: Tea
   return session && plan ? yield* owedFor(sql, scope, session, plan) : none;
 });
 
+/** No wake waits: nothing is owed or held back. A person's pause or release is then spent. */
+const settled = (result: LeadOwed) => !result.owed.length && !result.withheld.length;
+
 // The lead's thread as `teamleadThreadHold` reads it: its mode, its stops, and the runs that can
 // hold or release a wake, those queued and those requested since the last stop, with their messages.
 const leadThread = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, threadId: ThreadId) {
@@ -253,13 +256,29 @@ const leadThread = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, thread
   } satisfies TeamleadLeadThread;
 });
 
-// Lead thread events that can change what holds the lead's decisions.
+// Lead thread events that can change what holds the lead's decisions or a person's pause of them.
 const holdChanges = new Set(["run.created", "run.updated", "thread.interaction-mode-updated"]);
 
 /**
- * Records what holds each TeamLead lead these events touched (`teamleadThreadHold`) and, when a
- * wake's run moved, what it is owed, advancing its delivery sequence on a change. It runs in every
- * event write's transaction, so the event that ends a wake undelivered is owed in its own commit.
+ * A person's last word on a lead's pending wake: `held` while it waits for a release, as after a
+ * restart, a Stop or a cut turn, and `released` once Resume or a person's message let it go.
+ */
+export type WakeRelease = "held" | "released";
+
+// What the lead's queued wakes show of it. With none queued the recorded value stands.
+const queuedRelease = (thread: TeamleadLeadThread): WakeRelease | undefined => {
+  const wakes = thread.runs.filter(
+    (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
+  );
+  if (wakes.some((run) => run.queueHeld === true)) return "held";
+  return wakes.some((run) => run.queueHeld === false) ? "released" : undefined;
+};
+
+/**
+ * Records what holds each TeamLead lead these events touched (`teamleadThreadHold`), a person's
+ * pause or release of its wake, and, when a wake's run moved, what it is owed, advancing the
+ * delivery sequence when the hold or owed changed. It runs in every event write's transaction,
+ * so a wake that ends undelivered is owed in its own commit and a replacement keeps the pause.
  */
 export const recordLeadHolds = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
@@ -267,6 +286,9 @@ export const recordLeadHolds = Effect.fnUntraced(function* (
 ) {
   const threads = new Set<ThreadId>();
   const attempts = new Map<ThreadId, RunAttemptId[]>();
+  const requested = new Map<ThreadId, MessageId[]>();
+  // A wake that started and ended without delivery, as a restart cuts one before its turn start.
+  const cut = new Set<ThreadId>();
   for (const { event } of events) {
     if (
       holdChanges.has(event.type) ||
@@ -278,6 +300,17 @@ export const recordLeadHolds = Effect.fnUntraced(function* (
         ...(attempts.get(event.threadId) ?? []),
         event.payload.activeAttemptId,
       ]);
+    if (
+      event.type === "run.updated" &&
+      (event.payload.status === "interrupted" || event.payload.status === "failed") &&
+      event.payload.userMessageId.startsWith(teamleadWakePrefix)
+    )
+      cut.add(event.threadId);
+    if (event.type === "run.created")
+      requested.set(event.threadId, [
+        ...(requested.get(event.threadId) ?? []),
+        event.payload.userMessageId,
+      ]);
   }
   if (!threads.size) return;
   const leads = yield* sql<{
@@ -285,23 +318,46 @@ export const recordLeadHolds = Effect.fnUntraced(function* (
     lead_id: ThreadId;
     hold: string | null;
     owed_json: string;
-  }>`SELECT environment_id, lead_id, hold, owed_json FROM teamlead_sessions
+    wake_release: WakeRelease | null;
+  }>`SELECT environment_id, lead_id, hold, owed_json, wake_release FROM teamlead_sessions
     WHERE lead_id IN ${sql.in([...threads])}`;
   for (const lead of leads) {
     const scope = { environmentId: lead.environment_id, leadThreadId: lead.lead_id };
     const thread = yield* leadThread(sql, lead.lead_id);
     const hold = (thread && teamleadThreadHold(thread)) ?? null;
+    const queued = thread && queuedRelease(thread);
+    let release = queued ?? lead.wake_release;
+    // A release lets one wake start; after a cut the next waits for another.
+    if (queued === undefined && release === "released" && cut.has(lead.lead_id)) release = null;
+    // A person's message from a client releases a held queue, so also a pause no queued wake shows.
+    const asked = requested.get(lead.lead_id) ?? [];
+    if (
+      queued === undefined &&
+      release === "held" &&
+      asked.length > 0 &&
+      (yield* sql`SELECT 1 FROM orchestration_v2_projection_messages
+        WHERE message_id IN ${sql.in(asked)} AND json_extract(payload_json,'$.createdBy')='user'
+          AND json_extract(payload_json,'$.creationSource') IN ('web','mobile')
+          AND json_extract(payload_json,'$.scheduledTaskId') IS NULL LIMIT 1`).length > 0
+    )
+      release = "released";
+    let owed = lead.owed_json;
     const moved = attempts.get(lead.lead_id) ?? [];
     const carried =
       moved.length > 0 &&
       (yield* sql`SELECT 1 FROM teamlead_wakes
         WHERE ${ownedIn(sql, scope)} AND run_attempt_id IN ${sql.in(moved)} LIMIT 1`).length > 0;
-    const owed = carried
-      ? yield* encodeOwed(owedTasks((yield* owedOf(sql, scope)).owed))
-      : lead.owed_json;
-    if (hold === lead.hold && owed === lead.owed_json) continue;
+    if (carried) {
+      const result = yield* owedOf(sql, scope);
+      owed = yield* encodeOwed(owedTasks(result.owed));
+      if (settled(result)) release = null;
+    }
+    if (hold === lead.hold && owed === lead.owed_json && release === lead.wake_release) continue;
+    // The snapshot shows the hold and what is owed; a pause alone changes neither.
+    const advance = hold !== lead.hold || owed !== lead.owed_json ? 1 : 0;
     yield* sql`UPDATE teamlead_sessions SET hold=${hold}, owed_json=${owed},
-      delivery_sequence=delivery_sequence+1 WHERE ${ownedIn(sql, scope)}`;
+      wake_release=${release}, delivery_sequence=delivery_sequence+${advance}
+      WHERE ${ownedIn(sql, scope)}`;
   }
 });
 
@@ -312,6 +368,11 @@ export interface LeadOwed {
   readonly withheld: readonly TeamleadLeadDecision[];
   /** A wake's run that named some decision is still running, so its delivery is not settled. */
   readonly inFlight: boolean;
+}
+
+/** What a lead owes, with a person's pause or release of the wake that waits for it. */
+export interface LeadWake extends LeadOwed {
+  readonly release: WakeRelease | null;
 }
 
 /** A lead's pending wake and whether a turn of the lead is under way. */
@@ -396,12 +457,12 @@ export class TeamleadProjectionStore extends Context.Service<
     /** The TeamLead session a lead thread runs, if it has one. */
     readonly leadScope: (leadThreadId: ThreadId) => Read<TeamleadScope | null>;
     /**
-     * The lead's decisions it has not been told, from one snapshot. A decision is told once a
-     * provider turn of a wake attempt that named it kept the prompt or that attempt's run
-     * completed, or when the lead reviewed the task itself. One a running wake names is not owed
-     * while it runs.
+     * The lead's decisions it has not been told, from one snapshot, with a person's pause or
+     * release of its pending wake. A decision is told once a provider turn of a wake attempt that
+     * named it kept the prompt or that attempt's run completed, or when the lead reviewed the task
+     * itself. One a running wake names is not owed while it runs.
      */
-    readonly owedDecisions: (scope: TeamleadScope) => Read<LeadOwed>;
+    readonly owedDecisions: (scope: TeamleadScope) => Read<LeadWake>;
     /**
      * As `owedDecisions`, and records the owed tasks for snapshots if they changed. The lead thread's
      * own events change them without a TeamLead write, so the wake pass that follows those events
@@ -646,12 +707,15 @@ const make = Effect.gen(function* () {
     return yield* owedOf(sql, scope);
   });
   // Records the tasks owed to the lead and advances the sequence that orders its snapshots, in the
-  // caller's transaction. A subscriber's read waits on the writer for that transaction.
+  // caller's transaction. A subscriber's read waits on the writer for that transaction. A person's
+  // pause or release is spent once a wake carried what was owed or nothing waits.
   const deliver = Effect.fn("TeamleadProjectionStore.deliver")(function* (
     scope: TeamleadScope,
     result: LeadOwed,
+    carried = false,
   ) {
     yield* sql`UPDATE teamlead_sessions SET owed_json=${yield* encodeOwed(owedTasks(result.owed))},
+      ${carried || settled(result) ? sql`wake_release=NULL,` : sql``}
       delivery_sequence=delivery_sequence+1 WHERE ${owned(scope)}`;
     notify(scope);
   });
@@ -992,7 +1056,16 @@ const make = Effect.gen(function* () {
   const owedDecisions = Effect.fn("TeamleadProjectionStore.owedDecisions")(function* (
     scope: TeamleadScope,
   ) {
-    return yield* sql.withTransaction(owed(scope)).pipe(NodeSqliteClient.readOnly);
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const result = yield* owed(scope);
+          const [row] = yield* sql<{ wake_release: WakeRelease | null }>`
+            SELECT wake_release FROM teamlead_sessions WHERE ${owned(scope)}`;
+          return { ...result, release: row?.wake_release ?? null } satisfies LeadWake;
+        }),
+      )
+      .pipe(NodeSqliteClient.readOnly);
   });
 
   const recordOwed = Effect.fn("TeamleadProjectionStore.recordOwed")(function* (
@@ -1000,10 +1073,11 @@ const make = Effect.gen(function* () {
   ) {
     const current = Effect.gen(function* () {
       const result = yield* owed(scope);
-      const [row] = yield* sql<{ owed_json: string }>`SELECT owed_json FROM teamlead_sessions
-        WHERE ${owned(scope)}`;
+      const [row] = yield* sql<{ owed_json: string; wake_release: WakeRelease | null }>`
+        SELECT owed_json, wake_release FROM teamlead_sessions WHERE ${owned(scope)}`;
       const tasks = yield* encodeOwed(owedTasks(result.owed));
-      return { result, changed: !!row && row.owed_json !== tasks };
+      const spent = row?.wake_release != null && settled(result);
+      return { result, changed: !!row && (row.owed_json !== tasks || spent) };
     });
     const read = yield* sql.withTransaction(current).pipe(NodeSqliteClient.readOnly);
     const result = !read.changed
@@ -1048,8 +1122,9 @@ const make = Effect.gen(function* () {
       for (const key of keys)
         yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id,revision)
           VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId},${session?.revision ?? 0})`;
-      // Once this running write commits, everything the lead was owed is in flight.
-      yield* deliver(scope, none);
+      // Once this running write commits, everything the lead was owed is in flight, and the
+      // release that let this wake start is spent.
+      yield* deliver(scope, none, true);
       return true;
     },
     Effect.catch((error) =>

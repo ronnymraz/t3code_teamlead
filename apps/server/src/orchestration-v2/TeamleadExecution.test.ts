@@ -90,6 +90,7 @@ const recordingLead = () => {
           ...(yield* store.owedDecisions(owner)),
           planMode: false,
           stopped: false,
+          paused: false,
           released: false,
           previous: null,
           resent: [],
@@ -2129,6 +2130,7 @@ it.effect.each(["unannounced", "flagged", "kept"] as const)(
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN hold`;
+      yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN wake_release`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
       if (completion !== "unannounced")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (
@@ -2336,6 +2338,7 @@ it.effect("sends subscribers each change to what the lead is owed, in order", ()
       owed: [],
       withheld: [],
       inFlight: false,
+      release: null,
     });
   }).pipe(
     Effect.scoped,

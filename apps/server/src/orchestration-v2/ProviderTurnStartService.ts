@@ -1187,8 +1187,10 @@ export const layer: Layer.Layer<
         leadThreadId: ThreadId,
       ) {
         const scope = yield* teamleadStore.leadScope(leadThreadId);
-        const { owed, withheld } =
-          scope === null ? { owed: [], withheld: [] } : yield* teamleadStore.owedDecisions(scope);
+        const { owed, withheld, release } =
+          scope === null
+            ? { owed: [], withheld: [], release: null }
+            : yield* teamleadStore.owedDecisions(scope);
         const thread = yield* projectionStore.getThreadShell(leadThreadId);
         const others = projection.runs.filter((candidate) => candidate.id !== runId);
         const previous = latestExecutedRun(others);
@@ -1249,7 +1251,9 @@ export const layer: Layer.Layer<
             withheld,
             planMode: thread?.interactionMode === "plan",
             stopped: lastStop !== undefined && !messagedSince,
-            released: run.queueHeld === false,
+            // A pause or release is the lead's, so it outlives the wake run that showed it.
+            paused: release === "held",
+            released: run.queueHeld === false || release === "released",
             previous:
               previous === null
                 ? null
