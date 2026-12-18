@@ -707,6 +707,25 @@ const restartRows = [
     starts: [0, 1],
     task: "starting",
   },
+  {
+    name: "worker answer evidence",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "person answer",
+      "deliver",
+      "commit result",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    review: true,
+  },
   // t38 B4: a follow-up sent while held is the reviewable result after Release.
   {
     name: "takeover send now",
@@ -5783,6 +5802,13 @@ it.live.each([
           const gate = (yield* store.getSession(owner))!.tasks[0]!.reviewGate;
           assert.equal(gate?.status, "running");
           assert.isDefined(gate?.reviewer?.child);
+          if (restart.question === "answered") {
+            const review = yield* preparedChild(gate!.reviewer!.child!.threadId);
+            const prompt = review.messages[0]!.text;
+            assert.include(prompt, "Which approach?");
+            assert.include(prompt, "Use my approach");
+            assert.include(prompt, "Answered by user");
+          }
           return;
         }
         if (restart.retry === "unavailable") {
