@@ -583,8 +583,9 @@ export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   /** Tasks whose decision the lead has not received yet, as the server last recorded them. */
   owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
   /**
-   * Advances in the transaction of every change to the session or to `owed`, so of two snapshots
-   * the newer has the larger one. Older servers send none; their snapshots order by revision.
+   * Advances in the transaction of every change to the session, to `owed`, or to what of the lead's
+   * own thread holds its decisions (a held queue, plan mode, a Stop), so of two snapshots the newer
+   * has the larger one. Older servers send none; their snapshots order by revision.
    */
   sequence: Schema.optionalKey(NonNegativeInt),
 }).check(

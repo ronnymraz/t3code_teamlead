@@ -419,6 +419,11 @@ export function teamleadLeadHold(
 ): TeamleadLeadHold | undefined {
   if (!progress?.decisions.some((d) => d.kind !== "question" && owed.includes(d.taskId)))
     return undefined;
+  return teamleadThreadHold(lead);
+}
+
+/** What of the lead's own thread holds a decision it has not received (`teamleadLeadHold`). */
+export function teamleadThreadHold(lead: TeamleadLeadThread): TeamleadLeadHold | undefined {
   const wakes = lead.runs.filter(
     (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
   );

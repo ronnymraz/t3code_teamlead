@@ -20,6 +20,8 @@ export default Effect.gen(function* () {
   // of every change to them or to the session. Snapshots carry both; startup records each lead's.
   yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN owed_json TEXT NOT NULL DEFAULT '[]'`;
   yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN delivery_sequence INTEGER NOT NULL DEFAULT 0`;
+  // What of the lead's own thread holds its decisions as last recorded; a change moves the sequence.
+  yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN hold TEXT`;
   // A completion sent before TeamLead wakes is a queued message naming the worker's delegation. Its
   // runs' attempts are recorded as a wake's, so it tells the lead only if its provider kept a turn
   // carrying it, never by the delivery flags. It names no commit: an attempt counts only if its

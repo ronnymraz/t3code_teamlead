@@ -2128,6 +2128,7 @@ it.effect.each(["unannounced", "flagged", "kept"] as const)(
       yield* sql`DROP TABLE teamlead_receipts`;
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
       yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
+      yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN hold`;
       yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
       if (completion !== "unannounced")
         yield* sql`INSERT INTO orchestration_v2_projection_subagents (

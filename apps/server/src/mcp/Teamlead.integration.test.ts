@@ -5086,6 +5086,7 @@ describe("lead wakes, counted at the lead's provider", () => {
           yield* sql`DROP TABLE IF EXISTS teamlead_receipts`;
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN delivery_sequence`;
+          yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN hold`;
           yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
           yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
           // Its flags say delivered whatever the lead's provider did, so they prove nothing.
@@ -5396,12 +5397,14 @@ describe("lead wakes, counted at the lead's provider", () => {
         yield* effects.drain();
         yield* release;
         yield* story.quiet;
+        // It heard the in-flight state, then the correction (and the replacement wake's hold).
         const snapshots = yield* Ref.get(received);
-        assert.deepEqual(
-          snapshots.map((snapshot) => snapshot.owed),
-          [[], [a.taskId]],
-        );
+        assert.deepEqual(snapshots[0]?.owed, []);
         const latest = snapshots.at(-1)!;
+        assert.deepEqual(latest.owed, [a.taskId]);
+        for (const [index, snapshot] of snapshots.entries())
+          if (index > 0)
+            assert.isAbove(snapshot.sequence ?? 0, snapshots[index - 1]!.sequence ?? 0);
         const projection = yield* orchestrator.getThreadProjection(story.team.threadId);
         assert.equal(
           teamleadLeadHold(
@@ -5560,6 +5563,39 @@ describe("lead wakes, counted at the lead's provider", () => {
         }),
       { stopsBeforeWake: state === "free" },
     );
+
+  // t74-3: a change of what holds the lead's decision moves the delivery sequence by itself.
+  wakeRow("orders snapshots after each change of what holds the lead's decision", (story) =>
+    Effect.gen(function* () {
+      const store = yield* Store.TeamleadProjectionStore;
+      const a = yield* story.finish("a");
+      yield* story.setMode("plan");
+      yield* story.endTurn;
+      const read = Effect.all({
+        hold: panelHold(story),
+        snapshot: store.snapshot(story.team.owner),
+      });
+      const planned = yield* read;
+      // The setting is off: the restart holds the lead's queue.
+      yield* story.restart;
+      const restarted = yield* read;
+      // Resume lets the queue go, and the wake waits for plan mode again.
+      yield* story.releaseQueue;
+      const released = yield* read;
+      const states = [planned, restarted, released];
+      assert.deepEqual(
+        states.map(({ hold }) => hold),
+        ["plan", "held", "plan"],
+      );
+      for (const { snapshot } of states) {
+        assert.equal(snapshot.session?.revision, planned.snapshot.session?.revision);
+        assert.deepEqual(snapshot.owed, [a.taskId]);
+      }
+      assert.isAbove(restarted.snapshot.sequence ?? 0, planned.snapshot.sequence ?? 0);
+      assert.isAbove(released.snapshot.sequence ?? 0, restarted.snapshot.sequence ?? 0);
+      assert.deepEqual(yield* story.sent, [plan]);
+    }),
+  );
 
   // t55-5: the turn start of a wake reads earlier messages only after a Stop.
   const readsAtWakeStart: Tracer.AnySpan[] = [];

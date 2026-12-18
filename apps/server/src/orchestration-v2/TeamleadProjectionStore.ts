@@ -1,8 +1,12 @@
 import {
   type EnvironmentId,
   MessageId,
+  type OrchestrationV2Run,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2TurnItem,
   type RunAttemptId,
   type RunId,
+  ScheduledTaskId,
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadActor,
   TeamleadAttempt,
@@ -28,8 +32,10 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   type TeamleadLeadDecision,
+  type TeamleadLeadThread,
   type TeamleadProgress,
   teamleadProgress,
+  teamleadThreadHold,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
@@ -86,6 +92,113 @@ const owedTasks = (decisions: readonly TeamleadLeadDecision[]) => [
 
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${teamleadWakePrefix}${leadThreadId}:${wakeId}`);
+
+// The lead's thread as `teamleadThreadHold` reads it: its mode, its stops, and the runs that can
+// hold or release a wake, those queued and those requested since the last stop, with their messages.
+const leadThread = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, threadId: ThreadId) {
+  const [thread] = yield* sql<{
+    interaction_mode: TeamleadLeadThread["interactionMode"];
+  }>`SELECT interaction_mode FROM orchestration_v2_projection_threads WHERE thread_id=${threadId}`;
+  if (!thread) return undefined;
+  const stops = yield* sql<{
+    status: OrchestrationV2TurnItem["status"];
+    started_at: string | null;
+    updated_at: string;
+  }>`SELECT status, json_extract(payload_json,'$.startedAt') AS started_at, updated_at
+    FROM orchestration_v2_projection_turn_items
+    WHERE thread_id=${threadId} AND type='run_interrupt_request'`;
+  const turnItems = stops.map((stop) => ({
+    type: "run_interrupt_request" as const,
+    status: stop.status,
+    startedAt: stop.started_at === null ? null : DateTime.makeUnsafe(stop.started_at),
+    updatedAt: DateTime.makeUnsafe(stop.updated_at),
+  }));
+  const lastStop = stops
+    .filter((stop) => stop.status !== "cancelled")
+    .map((stop) => stop.started_at ?? stop.updated_at)
+    .toSorted()
+    .at(-1);
+  // To the second, so a run stored at another precision is not missed; the rule compares exactly.
+  const since = lastStop?.slice(0, 19) ?? null;
+  const rows = yield* sql<{
+    status: OrchestrationV2Run["status"];
+    requested_at: string;
+    started_at: string | null;
+    queue_held: number | null;
+    user_message_id: string;
+  }>`SELECT status, requested_at, json_extract(payload_json,'$.startedAt') AS started_at,
+      json_extract(payload_json,'$.queueHeld') AS queue_held,
+      json_extract(payload_json,'$.userMessageId') AS user_message_id
+    FROM orchestration_v2_projection_runs
+    WHERE thread_id=${threadId}
+      AND (status='queued' OR (${since} IS NOT NULL AND requested_at >= ${since}))`;
+  const runs = rows.map((row) => ({
+    status: row.status,
+    ...(row.queue_held === null ? {} : { queueHeld: row.queue_held === 1 }),
+    userMessageId: MessageId.make(row.user_message_id),
+    requestedAt: DateTime.makeUnsafe(row.requested_at),
+    startedAt: row.started_at === null ? null : DateTime.makeUnsafe(row.started_at),
+  }));
+  const senders = rows.length
+    ? yield* sql<{
+        message_id: string;
+        created_by: "user" | "agent" | "system";
+        scheduled_task_id: string | null;
+      }>`SELECT message_id, json_extract(payload_json,'$.createdBy') AS created_by,
+          json_extract(payload_json,'$.scheduledTaskId') AS scheduled_task_id
+        FROM orchestration_v2_projection_messages
+        WHERE message_id IN ${sql.in(rows.map((row) => row.user_message_id))}`
+    : [];
+  const messages = senders.map((message) => ({
+    id: MessageId.make(message.message_id),
+    createdBy: message.created_by,
+    ...(message.scheduled_task_id === null
+      ? {}
+      : { scheduledTaskId: ScheduledTaskId.make(message.scheduled_task_id) }),
+  }));
+  return {
+    interactionMode: thread.interaction_mode,
+    runs,
+    messages,
+    turnItems,
+  } satisfies TeamleadLeadThread;
+});
+
+// Lead thread events that can change what holds the lead's decisions.
+const holdChanges = new Set(["run.created", "run.updated", "thread.interaction-mode-updated"]);
+
+/**
+ * Records what of its own thread holds each TeamLead lead these events touched
+ * (`teamleadThreadHold`), advancing the lead's delivery sequence when it changed. It runs inside
+ * every event write, under its span and in its transaction, so a snapshot read after a change of
+ * hold sorts after one read before it.
+ */
+export const recordLeadHolds = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  events: ReadonlyArray<OrchestrationV2StoredEvent>,
+) {
+  const threads = new Set<ThreadId>();
+  for (const { event } of events)
+    if (
+      holdChanges.has(event.type) ||
+      (event.type === "turn-item.updated" && event.payload.type === "run_interrupt_request")
+    )
+      threads.add(event.threadId);
+  if (!threads.size) return;
+  const leads = yield* sql<{
+    environment_id: EnvironmentId;
+    lead_id: ThreadId;
+    hold: string | null;
+  }>`SELECT environment_id, lead_id, hold FROM teamlead_sessions
+    WHERE lead_id IN ${sql.in([...threads])}`;
+  for (const lead of leads) {
+    const thread = yield* leadThread(sql, lead.lead_id);
+    const hold = (thread && teamleadThreadHold(thread)) ?? null;
+    if (hold === lead.hold) continue;
+    yield* sql`UPDATE teamlead_sessions SET hold=${hold}, delivery_sequence=delivery_sequence+1
+      WHERE environment_id=${lead.environment_id} AND lead_id=${lead.lead_id}`;
+  }
+});
 
 /** What a lead has not been told of its decisions. */
 export interface LeadOwed {
@@ -187,7 +300,7 @@ export class TeamleadProjectionStore extends Context.Service<
     /**
      * As `owedDecisions`, and records the owed tasks for snapshots if they changed. The lead thread's
      * own events change them without a TeamLead write, so the wake pass that follows those events
-     * records them.
+     * records them and has each subscriber compare its sequence.
      */
     readonly recordOwed: (scope: TeamleadScope) => Read<LeadOwed>;
     /**
@@ -859,14 +972,18 @@ const make = Effect.gen(function* () {
       return { result, tasks, changed: !!row && row.owed_json !== (yield* encodeOwed(tasks)) };
     });
     const read = yield* sql.withTransaction(current).pipe(NodeSqliteClient.readOnly);
-    if (!read.changed) return read.result;
-    return yield* sql.withTransaction(
-      Effect.gen(function* () {
-        const { result, tasks, changed } = yield* current;
-        if (changed) yield* deliver(scope, tasks);
-        return result;
-      }),
-    );
+    const result = !read.changed
+      ? read.result
+      : yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const { result, tasks, changed } = yield* current;
+            if (changed) yield* deliver(scope, tasks);
+            return result;
+          }),
+        );
+    // The lead's own events can move the sequence with its hold; each subscriber compares.
+    notify(scope);
+    return result;
   });
 
   const resentActions = Effect.fn("TeamleadProjectionStore.resentActions")(function* (
