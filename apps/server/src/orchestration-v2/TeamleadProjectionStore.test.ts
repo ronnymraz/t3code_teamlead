@@ -295,6 +295,7 @@ it.effect(
           scope,
           session: null,
           owed: [],
+          sequence: 0,
         });
         return Queue.take(queue);
       });

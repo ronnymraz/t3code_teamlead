@@ -78,8 +78,9 @@ const initial: TeamleadState = {
 const ttl = 5 * 60_000;
 const matches = (a: TeamleadScope, b: TeamleadScope) =>
   a.environmentId === b.environmentId && a.leadThreadId === b.leadThreadId;
-const sameTasks = (a: readonly string[] = [], b: readonly string[] = []) =>
-  a.length === b.length && a.every((task, index) => task === b[index]);
+// By session revision, then by the lead thread's events, which move what the lead is owed.
+const snapshotOrder = (a: TeamleadSnapshot, b: TeamleadSnapshot) =>
+  (a.session?.revision ?? 0) - (b.session?.revision ?? 0) || (a.sequence ?? 0) - (b.sequence ?? 0);
 const scopeKey = (scope: TeamleadScope) =>
   threadKey({ environmentId: scope.environmentId, threadId: scope.leadThreadId });
 
@@ -145,14 +146,9 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
       )
         return;
       const previous = state.snapshot;
-      // The server sends the same revision again when only what the lead is owed changed.
-      if (
-        previous &&
-        (previous.session?.revision ?? 0) === revision &&
-        state.status === "live" &&
-        sameTasks(previous.owed, snapshot.owed)
-      )
-        return;
+      // An older reply never replaces newer state, even of the same revision.
+      const order = previous ? snapshotOrder(snapshot, previous) : 1;
+      if (order < 0 || (order === 0 && state.status === "live")) return;
       retries = 0;
       retry?.interruptUnsafe();
       retry = undefined;

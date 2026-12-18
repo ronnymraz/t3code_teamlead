@@ -516,11 +516,18 @@ const make = Effect.gen(function* () {
   ) {
     const session = yield* load(scope);
     const { owed: decisions } = yield* owed(scope, session);
+    // What the lead is owed changes with a session revision or with an event on its thread, so the
+    // two order the snapshots. A thread keeps its latest event when older ones are pruned.
+    const [latest] = yield* sql<{ sequence: number | null }>`SELECT MAX(sequence) AS sequence
+      FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+        AND stream_id = ${scope.leadThreadId}`;
     return {
       _tag: "snapshot",
       scope,
       session,
       owed: [...new Set(decisions.map((d) => d.taskId))],
+      sequence: latest?.sequence ?? 0,
     } satisfies TeamleadSnapshot;
   });
   const snapshot = Effect.fn("TeamleadProjectionStore.snapshot")(function* (scope: TeamleadScope) {

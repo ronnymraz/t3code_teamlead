@@ -289,9 +289,69 @@ describe("Teamlead projection", () => {
       yield* Queue.offer(updates, snapshot(1));
       yield* live(1);
       const owed = [TeamleadTaskId.make("task")];
-      yield* Queue.offer(updates, { ...snapshot(1), owed });
+      yield* Queue.offer(updates, { ...snapshot(1), owed, sequence: 1 });
       yield* until((state) => state.snapshot?.owed?.length === 1);
-      expect(read()).toMatchObject({ status: "live", snapshot: { ...snapshot(1), owed } });
+      expect(read()).toMatchObject({
+        status: "live",
+        snapshot: { ...snapshot(1), owed, sequence: 1 },
+      });
+    }),
+  );
+  // t69-3: a refresh read while a wake was in flight returns after the server sent newer state.
+  it.effect("keeps the newer of two snapshots of one revision in either order", () =>
+    Effect.gen(function* () {
+      const { session } = view({});
+      const inFlight: TeamleadSnapshot = {
+        _tag: "snapshot",
+        scope,
+        session,
+        owed: [],
+        sequence: 10,
+      };
+      const refused: TeamleadSnapshot = {
+        ...inFlight,
+        owed: [TeamleadTaskId.make("task")],
+        sequence: 11,
+      };
+      const held: TeamleadLeadThread = {
+        interactionMode: "default",
+        runs: [
+          {
+            status: "queued",
+            queueHeld: true,
+            userMessageId: MessageId.make(`${teamleadWakePrefix}lead:1`),
+            requestedAt: DateTime.makeUnsafe(Date.UTC(2026, 11, 1)),
+            startedAt: null,
+          },
+        ],
+        messages: [],
+        turnItems: [],
+      };
+      for (const refreshFirst of [false, true]) {
+        yield* Effect.gen(function* () {
+          const { updates, reads, live, read } = yield* fixture();
+          yield* Queue.offer(updates, snapshot(1));
+          yield* live(1);
+          yield* Queue.offer(updates, changed(2));
+          const refresh = yield* Queue.take(reads);
+          if (refreshFirst) {
+            yield* Deferred.succeed(refresh, refused);
+            yield* live(2);
+            yield* Queue.offer(updates, inFlight);
+          } else {
+            yield* Queue.offer(updates, refused);
+            yield* live(2);
+            yield* Deferred.succeed(refresh, inFlight);
+          }
+          // The next refresh starts only after the earlier reply and update were applied.
+          yield* Queue.offer(updates, changed(3));
+          yield* Queue.take(reads);
+          const kept = read().snapshot!;
+          expect(kept).toEqual(refused);
+          const team = selectTeamlead(kept.session!, plan, held, kept.owed);
+          expect(team.needsYou.map(({ kind }) => kind)).toEqual(["lead", "review"]);
+        }).pipe(Effect.scoped);
+      }
     }),
   );
   it.effect("coalesces invalidations without publishing stale or foreign snapshots", () =>

@@ -564,7 +564,7 @@ it.live.each([
           Stream.runForEach((update) => Queue.offer(updates, update)),
           Effect.forkScoped,
         );
-        assert.deepEqual(yield* Queue.take(updates), {
+        assert.deepInclude(yield* Queue.take(updates), {
           _tag: "snapshot",
           scope: owner,
           session: null,

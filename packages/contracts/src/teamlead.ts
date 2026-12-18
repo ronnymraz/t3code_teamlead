@@ -582,6 +582,11 @@ export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   session: Schema.NullOr(TeamleadSession),
   /** Tasks whose decision the lead has not received yet. */
   owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
+  /**
+   * The lead thread's latest event when this was read. Snapshots of one revision are ordered by
+   * it, since what the lead is owed changes with those events.
+   */
+  sequence: Schema.optionalKey(NonNegativeInt),
 }).check(
   Schema.makeFilter(
     ({ scope, session }) =>
