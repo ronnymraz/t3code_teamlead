@@ -6,7 +6,6 @@ import * as Stream from "effect/Stream";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import { TeamleadExecution } from "./TeamleadExecution.ts";
-import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 
 type Change = { readonly threadId: ThreadId } | { readonly committed: TeamleadScope };
 
@@ -15,7 +14,6 @@ export const layer = Layer.effectDiscard(
     const startup = yield* ServerRuntimeStartup;
     const events = yield* EventSinkV2;
     const execution = yield* TeamleadExecution;
-    const store = yield* TeamleadProjectionStore;
     const runner = yield* KeyedLock.makeRunner<ThreadId>();
     const pending = new Set<ThreadId>();
     let retryMs = 1000;
@@ -23,7 +21,8 @@ export const layer = Layer.effectDiscard(
       yield* startup.awaitCommandReady;
       // Include changes committed while the durable reservations are being recovered.
       const afterSequence = yield* events.latestSequence();
-      const commits = yield* store.commits;
+      // From the store the execution writes to, so no commit is followed on another instance.
+      const commits = yield* execution.commits;
       yield* execution.recover;
       const threads = events.stream({ afterSequence }).pipe(
         Stream.map(({ event }) =>

@@ -155,6 +155,8 @@ export class TeamleadExecution extends Context.Service<
     readonly reconcile: (scope: TeamleadScope) => Operation<void>;
     /** Applies `teamleadWakeDue` after a commit to the lead's session. */
     readonly keepWakeLive: (scope: TeamleadScope) => Operation<void>;
+    /** The sessions this service's store commits, as `TeamleadProjectionStore.commits`. */
+    readonly commits: TeamleadProjectionStore["Service"]["commits"];
   }
 >()("t3/orchestration-v2/TeamleadExecution") {}
 
@@ -1314,6 +1316,7 @@ const make = Effect.gen(function* () {
     reconcile,
     observe,
     keepWakeLive,
+    commits: store.commits,
   });
 });
 
