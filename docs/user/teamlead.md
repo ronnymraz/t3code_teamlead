@@ -34,9 +34,9 @@ To remove the requirement for this result, expand the task and choose **Revoke r
 
 ## What the lead is asked to decide
 
-TeamLead starts workers and reviewers, records review verdicts and starts tasks whose dependencies are accepted without a turn from the lead. The lead is sent a message only for a decision: a failed attempt or a rejected result within the correction limits, a reached limit, a result with no reviewer assigned, a held task or a dependency that changed after a task started. Each decision is sent once, and decisions that arrive together are sent in one message. The message waits in the lead's queue behind your own messages, while the team is halted and while the queue is paused after a server restart. Until the lead acts, the decision is also listed under **Needs you**.
+TeamLead starts workers and reviewers, records review verdicts and starts tasks whose dependencies are accepted without a turn from the lead. The lead is sent a message only for a decision: a failed attempt or a rejected result within the correction limits, a reached limit, a result with no reviewer assigned, a held task or a dependency that changed after a task started. Each decision reaches the lead once, and decisions that arrive together are sent in one message. The message waits in the lead's queue behind your own messages and while the queue is paused after a server restart. A decision is not sent while the team is halted, while you control the task or while the lead is in plan mode. If it is still open when that ends, it is sent then. Until the lead acts, the decision is also listed under **Needs you**.
 
-A cancelled attempt, or one that finished without a commit, is listed under **Needs you** as **Stopped** or **Finished without a commit**. The lead is not asked about it. Expand the task and choose **Retry** to start it again.
+A cancelled attempt, or an implementation attempt that finished without a new commit, is listed under **Needs you** as **Stopped** or **Finished without a commit**. The lead is not asked about it. Expand the task and choose **Retry** to start it again.
 
 ## Authorize a Git operation
 
