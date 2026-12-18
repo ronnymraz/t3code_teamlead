@@ -1402,6 +1402,11 @@ it.live.each([
             assert.include(prompt, "large.txt");
             assert.include(prompt, expectedBaseSha);
             assert.include(prompt, "inspect");
+            // The reviewer's own diff reads stored objects and runs no fsmonitor, as TeamLead does.
+            assert.include(
+              prompt,
+              `git --no-replace-objects -c core.fsmonitor=false diff --no-ext-diff --no-textconv ${expectedBaseSha} HEAD --`,
+            );
             assert.isBelow(prompt.length, 96 * 1024);
           }
           if (scenario === "review restart" || scenario === "review control") {

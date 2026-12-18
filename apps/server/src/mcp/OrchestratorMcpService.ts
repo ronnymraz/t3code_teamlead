@@ -3368,7 +3368,7 @@ const make = Effect.gen(function* () {
             ...(files
               ? [
                   "The diff exceeds the prompt budget. Independently inspect the changed files in your pinned checkout.",
-                  `Compare with ${base} using git --no-replace-objects diff --no-ext-diff --no-textconv ${base} HEAD -- if available.`,
+                  `Compare with ${base} using git --no-replace-objects -c core.fsmonitor=false diff --no-ext-diff --no-textconv ${base} HEAD -- if available.`,
                   files.stdoutTruncated ? "Partial list of changed files:" : "Changed files:",
                   files.stdout,
                 ]
