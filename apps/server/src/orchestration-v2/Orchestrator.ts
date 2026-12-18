@@ -18878,6 +18878,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: "A queued user message can only be sent now while the thread is stopped.",
             });
           }
+          // Refused before the queue changes: the dequeue would start nothing for this pick.
+          const hold = yield* teamleadHold(thread);
+          const refusal = hold?.holds(selectedMessage.id, selectedMessage)
+            ? hold.halted
+              ? "Resume the team first."
+              : hold.heldWorker
+                ? "Release worker control first."
+                : "A retry replaced this worker, so its queued messages do not start."
+            : isTeamleadRestartWork(thread, selectedRun) &&
+                restartWorkSuperseded(
+                  (yield* loadProjectionForCommand(command, ["runs"])).runs,
+                  selectedRun,
+                )
+              ? "Newer work replaced this message, so it does not start."
+              : undefined;
+          if (refusal !== undefined) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: refusal,
+            });
+          }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
         const nextInstanceId =
