@@ -1121,13 +1121,22 @@ const make = Effect.gen(function* () {
         if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
         if (branch === null) return yield* fail("The checkout has no branch recorded.");
         const expected = input.expectedBaseSha.toLowerCase();
-        const mismatch = yield* checkoutMismatch(gitDriver, worktreePath, {
+        const checkout = worktreePath;
+        // A checkout that fails the check may hold someone's work: it stays where it is.
+        const kept = (reason: string) => {
+          createdWorktreePath = null;
+          createdBranch = null;
+          return fail(
+            `${reason} TeamLead left the checkout at ${checkout} as it is. Inspect it, then remove it when you no longer need it.`,
+          );
+        };
+        const mismatch = yield* checkoutMismatch(gitDriver, checkout, {
           sha: expected,
           branch,
           untracked: "allowed",
-        }).pipe(Effect.mapError(fail));
+        }).pipe(Effect.mapError((error) => kept(`Could not read the checkout: ${error.message}`)));
         if (mismatch !== undefined)
-          return yield* fail(startMismatchMessage(mismatch, expected, branch));
+          return yield* kept(startMismatchMessage(mismatch, expected, branch));
       }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.

@@ -5556,6 +5556,48 @@ it.live.each([
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
 
+// t84.1: a new checkout that fails its first check keeps the work in it, and the failure names it.
+it.live("keeps a new dependent checkout that fails its first check, and names it", () => {
+  const armed: { edit?: ((path: string) => Effect.Effect<void>) | undefined } = {};
+  const { layer } = teamleadLayer(true, false, {
+    afterCreateWorktree: (path) =>
+      Effect.suspend(() => {
+        const edit = armed.edit;
+        armed.edit = undefined;
+        return edit ? edit(path) : Effect.void;
+      }),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    let kept = "";
+    armed.edit = (path) =>
+      fs
+        .writeFileString(`${path}/a.txt`, "mine\n")
+        .pipe(
+          Effect.andThen(fs.writeFileString(`${path}/scratch.txt`, "scratch\n")),
+          Effect.andThen(Effect.sync(() => void (kept = path))),
+          Effect.orDie,
+        );
+    yield* team.accept(execution, a);
+    // The dependent's preparation fails its first check of the new checkout.
+    const child = (yield* team.task("b")).currentAttempt!.child!.threadId;
+    const prepared = yield* team.preparedChild(child);
+    assert.equal(prepared.runs[0]?.status, "failed");
+    assert.notEqual(kept, "", "b's checkout was never created");
+    assert.equal(yield* team.read(kept, "a.txt"), "mine\n");
+    assert.equal(yield* team.read(kept, "scratch.txt"), "scratch\n");
+    assert.include(
+      JSON.stringify(yield* orchestrator.getThreadProjection(child)),
+      `TeamLead left the checkout at ${kept} as it is.`,
+    );
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
+
 // t60.7: a pending start whose inputs TeamLead already withdrew is retired before delivery.
 it.live.each(["dependent", "reviewer"] as const)(
   "retires a pending %s start whose prerequisites TeamLead withdrew before delivery",
