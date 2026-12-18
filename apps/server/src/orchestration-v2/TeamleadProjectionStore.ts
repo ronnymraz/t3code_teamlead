@@ -116,14 +116,10 @@ export class TeamleadProjectionStore extends Context.Service<
       scope: TeamleadScope,
     ) => Stream.Stream<TeamleadUpdate, SqlError.SqlError | Schema.SchemaError>;
     /**
-     * Each session that committed a new revision, once the commit is visible. It subscribes when
-     * it runs, so what a later recovery pass commits is not missed.
+     * Each session commit, once its transaction has committed. It subscribes when it runs, so
+     * what a later recovery pass commits is not missed.
      */
-    readonly commits: Effect.Effect<
-      Stream.Stream<TeamleadScope, SqlError.SqlError>,
-      never,
-      Scope.Scope
-    >;
+    readonly commits: Effect.Effect<Stream.Stream<TeamleadScope>, never, Scope.Scope>;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
     readonly latestVersion: (scope: TeamleadScope) => Read<number>;
@@ -511,31 +507,11 @@ const make = Effect.gen(function* () {
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
     const group = watchers.get(key(scope));
     if (group) for (const wake of group) Queue.offerUnsafe(wake, undefined);
-    yield* PubSub.publish(saved, scope);
+    yield* sql.afterCommit(PubSub.publish(saved, scope).pipe(Effect.asVoid));
     return revision;
   });
 
-  const commits = Effect.gen(function* () {
-    const subscription = yield* PubSub.subscribe(saved);
-    const seen = new Map<string, number>();
-    return Stream.fromSubscription(subscription).pipe(
-      // A save publishes before its transaction ends. A read on the writer waits for the commit.
-      Stream.mapEffect((scope) =>
-        sql<{
-          revision: number;
-        }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`.pipe(
-          Effect.map(([row]) => ({ scope, revision: row?.revision ?? 0 })),
-        ),
-      ),
-      Stream.filter(({ scope, revision }) => {
-        const id = key(scope);
-        if (revision <= (seen.get(id) ?? 0)) return false;
-        seen.set(id, revision);
-        return true;
-      }),
-      Stream.map(({ scope }) => scope),
-    );
-  });
+  const commits = PubSub.subscribe(saved).pipe(Effect.map(Stream.fromSubscription));
 
   const updateAttempt = Effect.fn("TeamleadProjectionStore.updateAttempt")(function* (
     scope: TeamleadScope,
