@@ -332,6 +332,15 @@ export class GitHubBranchDeletionRefusedError extends Schema.TaggedError<GitHubB
   }
 }
 
+export class GitHubSupervisedMergeQueuedError extends Schema.TaggedError<GitHubSupervisedMergeQueuedError>()(
+  "GitHubSupervisedMergeQueuedError",
+  { number: Schema.Int },
+) {
+  override get message(): string {
+    return `Pull request #${this.number} would join GitHub's merge queue and merge later, so TeamLead does not run it. TeamLead merges a pull request it supervises only when the host merges it at once.`;
+  }
+}
+
 class GitHubMergeMethodUnavailableError extends Schema.TaggedError<GitHubMergeMethodUnavailableError>()(
   "GitHubMergeMethodUnavailableError",
   {
@@ -349,6 +358,7 @@ class GitHubMergeMethodUnavailableError extends Schema.TaggedError<GitHubMergeMe
 export type GitHubPullRequestApiError =
   | GitHubBranchDeletionRefusedError
   | GitHubMergeMethodUnavailableError
+  | GitHubSupervisedMergeQueuedError
   | GitHubStackActionError
   | GitHubStackBranchedError
   | GitHubStackTooTallError
@@ -885,6 +895,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly stackNumber?: number;
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       readonly expectedHeadSha?: string;
+      readonly supervised?: boolean;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
@@ -3264,6 +3275,9 @@ export const make = Effect.gen(function* () {
               graphql(target),
             );
         }
+        // A queued or auto-merged pull request merges later, after TeamLead's last check of it.
+        if (input.supervised === true && action === "merge" && state.isMergeQueueEnabled)
+          return yield* new GitHubSupervisedMergeQueuedError({ number: input.number });
         const ready = IMMEDIATELY_MERGEABLE.has(state.mergeStateStatus);
         if (state.isMergeQueueEnabled && (ready || !repository.autoMergeAllowed)) {
           return yield* client

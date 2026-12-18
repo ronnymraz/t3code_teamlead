@@ -402,14 +402,20 @@ function originPullNumber(reference: string): number | null {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
-/** Origin refuses a merge with `expectedHeadSha` (409) once the head moved past that commit. */
+/**
+ * Origin refuses a merge with `expectedHeadSha` (409) once the head moved past that commit. Only a
+ * merge TeamLead supervises sends it; any other merge sends the method alone, as before.
+ */
 export function originMergeBody(input: {
   readonly mergeMethod?: PullRequestMergeMethod | undefined;
   readonly expectedHeadSha?: string | undefined;
+  readonly supervised?: boolean | undefined;
 }) {
   return {
     mergeMethod: input.mergeMethod === "squash" ? "squash" : "merge",
-    ...(input.expectedHeadSha === undefined ? {} : { expectedHeadSha: input.expectedHeadSha }),
+    ...(input.supervised === true && input.expectedHeadSha !== undefined
+      ? { expectedHeadSha: input.expectedHeadSha }
+      : {}),
   };
 }
 

@@ -38,12 +38,26 @@ describe("pullReference", () => {
 });
 
 describe("originMergeBody", () => {
-  it("asks Origin to merge only while the head is the expected commit", () => {
-    const head = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
-    assert.deepStrictEqual(originMergeBody({ mergeMethod: "squash", expectedHeadSha: head }), {
-      mergeMethod: "squash",
-      expectedHeadSha: head,
-    });
-    assert.deepStrictEqual(originMergeBody({}), { mergeMethod: "merge" });
+  const head = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+  // The body ee37b1e sent for every merge.
+  const baseBody = (input: { readonly mergeMethod?: "merge" | "squash" }) => ({
+    mergeMethod: input.mergeMethod === "squash" ? "squash" : "merge",
+  });
+
+  it("sends an ordinary merge exactly as before, even with the head the client saw", () => {
+    for (const input of [
+      {},
+      { mergeMethod: "merge" as const },
+      { mergeMethod: "squash" as const, expectedHeadSha: head },
+      { mergeMethod: "merge" as const, expectedHeadSha: head, supervised: false },
+    ])
+      assert.deepStrictEqual(originMergeBody(input), baseBody(input));
+  });
+
+  it("asks Origin to merge a supervised pull request only while the head is the reviewed commit", () => {
+    assert.deepStrictEqual(
+      originMergeBody({ mergeMethod: "squash", expectedHeadSha: head, supervised: true }),
+      { mergeMethod: "squash", expectedHeadSha: head },
+    );
   });
 });

@@ -2142,6 +2142,34 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  // A supervised merge runs only while GitHub merges it at once; ordinary queue merges are above.
+  it.effect.each([
+    { route: "joins the merge queue", mergeStateStatus: "CLEAN", autoMergeAllowed: false },
+    { route: "arms auto-merge", mergeStateStatus: "BLOCKED", autoMergeAllowed: true },
+  ])(
+    "refuses a supervised merge that $route instead of merging at once",
+    ({ mergeStateStatus, autoMergeAllowed }) =>
+      Effect.gen(function* () {
+        route([
+          "query PullRequestActionState",
+          actionState({ isMergeQueueEnabled: true, mergeStateStatus }, autoMergeAllowed),
+        ]);
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const refused = yield* cli
+          .runPullRequestAction({
+            ...pullRequestInput,
+            action: "merge",
+            mergeMethod: "squash",
+            expectedHeadSha: "reviewed",
+            supervised: true,
+          })
+          .pipe(Effect.flip);
+        expect(refused.message).toContain("would join GitHub's merge queue and merge later");
+        // Only the action-state read ran; no queue or auto-merge mutation was sent.
+        expect(mockedExecute).toHaveBeenCalledTimes(1);
+      }),
+  );
+
   it.effect.each([
     { isInMergeQueue: true, field: "dequeuePullRequest" },
     { isInMergeQueue: false, field: "disablePullRequestAutoMerge" },

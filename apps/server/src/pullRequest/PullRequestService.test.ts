@@ -1067,14 +1067,15 @@ it.effect(
       const merged: Array<{
         readonly mergeMethod: string | undefined;
         readonly expectedHeadSha: string | undefined;
+        readonly supervised: boolean | undefined;
       }> = [];
       const host = (kind: string, pinnedMergeMethods: ReadonlyArray<PullRequestMergeMethod>) => {
         const provider = fakePullRequestProvider(SourceControlProviderKind.make(kind), {
           pinnedMergeMethods,
           getChangeRequest: () => Effect.succeed({ ...hostedChangeRequest("Body"), headSha: head }),
           getChangeRequestSummary: () => Effect.succeed(changeRequest(1, "2026-09-03T00:00:00Z")),
-          runAction: ({ mergeMethod, expectedHeadSha }) =>
-            Effect.sync(() => void merged.push({ mergeMethod, expectedHeadSha })),
+          runAction: ({ mergeMethod, expectedHeadSha, supervised }) =>
+            Effect.sync(() => void merged.push({ mergeMethod, expectedHeadSha, supervised })),
         });
         const mergeMethods = ["merge", "squash", "rebase"] as const;
         return { ...provider, capabilities: { ...provider.capabilities, mergeMethods } };
@@ -1113,13 +1114,15 @@ it.effect(
         Result.isFailure(unpinned) ? unpinned.failure.message : "",
         "Land the result with an authorized push instead.",
       );
-      // A merge no TeamLead attempt supervises is unchanged.
+      // A merge no TeamLead attempt supervises is unchanged, also with the head a client saw.
       yield* service.runAction({ ...web, action: "merge", mergeMethod: "rebase" });
       yield* service.runAction({ ...api, action: "merge" });
+      yield* service.runAction({ ...web, action: "merge", expectedHeadSha: head });
       assert.deepStrictEqual(merged, [
-        { mergeMethod: "squash", expectedHeadSha: head },
-        { mergeMethod: "rebase", expectedHeadSha: undefined },
-        { mergeMethod: undefined, expectedHeadSha: undefined },
+        { mergeMethod: "squash", expectedHeadSha: head, supervised: true },
+        { mergeMethod: "rebase", expectedHeadSha: undefined, supervised: undefined },
+        { mergeMethod: undefined, expectedHeadSha: undefined, supervised: undefined },
+        { mergeMethod: undefined, expectedHeadSha: head, supervised: undefined },
       ]);
     }),
 );

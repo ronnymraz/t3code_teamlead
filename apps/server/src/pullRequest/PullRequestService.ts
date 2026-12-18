@@ -2670,12 +2670,13 @@ const make = Effect.gen(function* () {
             return mergeSettings.pipe(
               Effect.zipWith(
                 actionHead(project, input),
-                (removeAgentCreditsOnMerge, expectedHeadSha) => ({
+                (removeAgentCreditsOnMerge, { expectedHeadSha, supervised }) => ({
                   expectedHeadSha,
+                  supervised,
                   removeAgentCreditsOnMerge,
                 }),
               ),
-              Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge }) =>
+              Effect.flatMap(({ expectedHeadSha, supervised, removeAgentCreditsOnMerge }) =>
                 project.api
                   .runAction({
                     cwd: project.project.workspaceRoot,
@@ -2689,6 +2690,7 @@ const make = Effect.gen(function* () {
                       ? {}
                       : { expectedStackHeads: input.expectedStackHeads }),
                     ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
+                    ...(supervised ? { supervised: true } : {}),
                     ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
                     ...(input.updateMethod === undefined
                       ? {}
@@ -2746,8 +2748,12 @@ const make = Effect.gen(function* () {
     input: PullRequestActionInput,
   ) {
     const guard = yield* beforeMerge;
+    const ordinary = (expectedHeadSha: string | undefined) => ({
+      expectedHeadSha,
+      supervised: false,
+    });
     if (!guard || (input.action !== "merge" && input.action !== "enable-auto-merge"))
-      return yield* pinnedHead(project, input, "runAction");
+      return ordinary(yield* pinnedHead(project, input, "runAction"));
     const stack =
       input.stackNumber !== undefined ||
       input.expectedStackHeads !== undefined ||
@@ -2798,7 +2804,7 @@ const make = Effect.gen(function* () {
         (e) => new PullRequestOperationError({ operation: "runAction", detail: e.message }),
       ),
     );
-    if (!pin) return yield* pinnedHead(project, input, "runAction", observed);
+    if (!pin) return ordinary(yield* pinnedHead(project, input, "runAction", observed));
     // TeamLead lands only the reviewed commit, so the merge request itself must carry it.
     const pinned = project.api.pinnedMergeMethods ?? [];
     if (!pinned.includes(input.mergeMethod ?? "merge"))
@@ -2811,7 +2817,7 @@ const make = Effect.gen(function* () {
         operation: "runAction",
         detail: "Pull request head changed.",
       });
-    return pin;
+    return { expectedHeadSha: pin, supervised: true };
   });
 
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.

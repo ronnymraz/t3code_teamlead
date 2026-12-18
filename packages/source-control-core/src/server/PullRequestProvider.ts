@@ -596,6 +596,11 @@ export interface PullRequestProviderApi {
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       /** Hosts that can pin a merge to a head commit do; the caller has already checked it. */
       readonly expectedHeadSha?: string;
+      /**
+       * TeamLead verified this merge for exactly `expectedHeadSha`. The host merges that head at
+       * once or refuses; it does not queue the merge or arm auto-merge.
+       */
+      readonly supervised?: boolean;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
