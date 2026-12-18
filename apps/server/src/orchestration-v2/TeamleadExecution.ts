@@ -252,7 +252,7 @@ export const wakeWaits = (
  * idle, such as one that waited on another task's hold, starts as a run end would start it. A
  * held wake waits for a person, which the panel shows (`teamleadLeadHold`).
  */
-export function teamleadWakeDue(owed: boolean, queue: LeadQueue): "dispatch" | "move" | undefined {
+function teamleadWakeDue(owed: boolean, queue: LeadQueue): "dispatch" | "move" | undefined {
   if (!owed) return undefined;
   if (queue.wake === undefined) return "dispatch";
   return queue.wake === "queued" && queue.idle ? "move" : undefined;

@@ -131,7 +131,7 @@ export type TeamleadLeadHold = "held" | "plan";
  * turn or a paused queue until a person messages the lead or resumes it, or it waits while the
  * lead is in plan mode. Decisions withheld by a halt or a person's control are no hold here.
  */
-export function teamleadLeadHold(
+function teamleadLeadHold(
   progress: TeamleadProgress | undefined,
   lead: TeamleadLeadThread,
 ): TeamleadLeadHold | undefined {
