@@ -1,5 +1,4 @@
 import {
-  OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
   teamleadIndependence,
   sameScope,
@@ -12,7 +11,6 @@ import {
   type RunId,
   type TeamleadActor,
   type TeamleadAttempt,
-  type TeamleadAttemptRef,
   type TeamleadCommand,
   type TeamleadLandingCheck,
   TeamleadPlan,
@@ -26,39 +24,37 @@ import {
   type TeamleadTask,
   type TeamleadTaskId,
 } from "@t3tools/contracts";
+import {
+  active,
+  correctionLimitReached,
+  dependencyInputs,
+  eligibleTask,
+  failed,
+  matchesAttempt as matches,
+  occupied,
+  rejected,
+  reviewing,
+  teamleadProgress,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+export {
+  accepted,
+  active,
+  dependencyInputs,
+  eligibleTask,
+  occupied,
+  reviewing,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
+
 const isTeamleadError = Schema.is(TeamleadError);
-
-const terminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
-
-export function active(attempt: TeamleadAttempt) {
-  return (
-    !terminal(attempt.status) ||
-    attempt.hasPendingChildRuns ||
-    attempt.questions.some((q) => q.status === "pending") ||
-    attempt.pendingApproval !== null ||
-    attempt.workState !== "result_available"
-  );
-}
-
-export function reviewing(task: TeamleadTask) {
-  const reviewer = task.reviewGate?.reviewer;
-  return !!reviewer && !task.reviewGate?.stopFailed && active(reviewer);
-}
 
 export function reviewAssignment(gate: TeamleadReviewGate) {
   return Struct.omit(gate, ["status", "independence", "reasonCode", "reason"]);
-}
-
-export function occupied(task: TeamleadTask) {
-  return reviewing(task) || !!(task.currentAttempt && active(task.currentAttempt));
-}
-
-export function userControlled(task: TeamleadTask) {
-  return task.currentAttempt?.control === "user" || task.reviewGate?.reviewer?.control === "user";
 }
 
 export function reviewTarget(attempt: TeamleadAttempt) {
@@ -88,18 +84,6 @@ const inputsChanged = () =>
     code: "stale-result",
     message: "Its prerequisite results changed after this attempt started. Retry the task.",
   });
-
-function matches(
-  attempt: TeamleadAttempt | null,
-  ref: TeamleadAttemptRef,
-): attempt is TeamleadAttempt {
-  return (
-    attempt !== null &&
-    attempt.planVersion === ref.planVersion &&
-    attempt.taskId === ref.taskId &&
-    attempt.attemptId === ref.attemptId
-  );
-}
 
 function sameQuestion(a: TeamleadQuestionRef, b: TeamleadQuestionRef) {
   return a.requestId === b.requestId && a.runId === b.runId && Equal.equals(a.child, b.child);
@@ -188,27 +172,6 @@ export function authorityError(
 }
 
 const isPlan = Schema.is(TeamleadPlan);
-const failed = (attempt: TeamleadAttempt) =>
-  ["failed", "cancelled", "interrupted"].includes(attempt.status);
-
-function rejected(task: TeamleadTask, attempt: TeamleadAttempt) {
-  const review = task.review;
-  return (
-    attempt.status === "completed" &&
-    review?.verdict === "changes-requested" &&
-    matches(attempt, review.result) &&
-    attempt.resultSha === review.result.resultSha
-  );
-}
-
-function correctionLimitReached(task: TeamleadTask, cycles: number) {
-  const attempt = task.currentAttempt;
-  if (!attempt) return false;
-  return (
-    (failed(attempt) && (task.failureCount ?? 0) > cycles) ||
-    (rejected(task, attempt) && (task.rejectionCount ?? 0) > cycles)
-  );
-}
 
 export function applyEdits(
   current: TeamleadStoredPlan,
@@ -696,46 +659,6 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
   );
 }
 
-export function accepted(task: TeamleadTask | undefined) {
-  const result = task?.acceptedResult;
-  const attempt = task?.currentAttempt;
-  return !!(
-    result &&
-    attempt &&
-    matches(attempt, result) &&
-    attempt.status === "completed" &&
-    !active(attempt) &&
-    attempt.resultSha === result.resultSha &&
-    (task.reviewGate?.status === "waived" ||
-      (task.review?.verdict === "approved" && Equal.equals(task.review.result, result)))
-  );
-}
-
-/** The accepted results a dependent starts from, in dependsOn order, once all are accepted. */
-export function dependencyInputs(session: TeamleadSession, spec: TeamleadTaskSpec) {
-  const results: TeamleadResultRef[] = [];
-  for (const id of spec.dependsOn) {
-    const dependency = session.tasks.find((t) => t.taskId === id);
-    if (!dependency?.acceptedResult || userControlled(dependency) || !accepted(dependency))
-      return undefined;
-    results.push(dependency.acceptedResult);
-  }
-  return results;
-}
-
-export function eligibleTask(session: TeamleadSession) {
-  const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
-  return (spec: TeamleadStoredPlan["tasks"][number]) => {
-    const task = tasks.get(spec.taskId);
-    return (
-      !spec.cancelled &&
-      task?.currentAttempt === null &&
-      !task.inputConflict &&
-      !!dependencyInputs(session, spec)
-    );
-  };
-}
-
 /**
  * Keeps derived input state true after every change. A result built on inputs that are no
  * longer the accepted results of exactly its dependencies loses its acceptance and landing
@@ -797,21 +720,13 @@ export function projectHold(
   );
 }
 
+/**
+ * Startup recovery reconciles a session when the server has a step to take or follow, or the
+ * lead has a decision, because no active attempt row surfaces either. Stored as `launchable`.
+ */
 export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
-  return (
-    !session.halted &&
-    session.startApproval !== null &&
-    (session.tasks.some(
-      (t) =>
-        !userControlled(t) &&
-        (reviewing(t) ||
-          (t.reviewGate &&
-            t.currentAttempt?.status === "completed" &&
-            !plan.tasks.find((spec) => spec.taskId === t.taskId)?.cancelled &&
-            t.reviewGate.status === "pending")),
-    ) ||
-      (!session.tasks.some(occupied) && plan.tasks.some(eligibleTask(session))))
-  );
+  const progress = teamleadProgress(session, plan);
+  return progress.serverStep || progress.decisions.some((d) => d.kind !== "question");
 }
 
 // A dependent starts from the commit prepared from exactly its accepted dependencies. A correction

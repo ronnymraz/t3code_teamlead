@@ -901,7 +901,8 @@ it.effect(
         workState: "result_available",
       });
       yield* Effect.flip(store.commitCommand(command(4, { _tag: "cancel", attempt: ref }), actor));
-      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      // The lead decides on a failure, so startup reconciles the session to ask it.
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       yield* store.commitCommand(command(4, { _tag: "retry", attempt: ref }), actor);
       assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       const retry = {
@@ -917,7 +918,7 @@ it.effect(
         attemptId: retry.attemptId,
         delegationId: retry.delegationId,
       });
-      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       const retried = { ...result, attemptId: retry.attemptId };
       yield* store.commitCommand(
         command(7, { _tag: "review", review: { result: retried, verdict: "approved" } }),

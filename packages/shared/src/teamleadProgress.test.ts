@@ -1,0 +1,246 @@
+import {
+  TeamleadAttempt,
+  TeamleadSession,
+  TeamleadStoredPlan,
+  type TeamleadTask,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import { describe, expect, it } from "vite-plus/test";
+
+import { teamleadProgress } from "./teamleadProgress.ts";
+
+const decodeAttempt = Schema.decodeUnknownSync(TeamleadAttempt);
+const decodeSession = Schema.decodeSync(TeamleadSession);
+const baseSha = "a".repeat(40);
+const resultSha = "b".repeat(40);
+const worker = {
+  environmentId: "env",
+  providerInstanceId: "codex",
+  model: "m",
+  role: "implementation",
+};
+const plan = Schema.decodeUnknownSync(TeamleadStoredPlan)({
+  version: 1,
+  brief: "Build",
+  baseSha,
+  maxParallelism: 1,
+  limits: {
+    workers: [{ providerInstanceId: "codex", model: "m" }],
+    reviewers: [],
+    requireReview: false,
+    maxTasks: 6,
+  },
+  tasks: ["first", "second", "dependent"].map((taskId) => ({
+    taskId,
+    title: taskId,
+    brief: taskId,
+    worker,
+    dependsOn: taskId === "dependent" ? ["first"] : [],
+  })),
+});
+const attempt = (taskId: string, fields: Record<string, unknown> = {}) =>
+  decodeAttempt(
+    Object.fromEntries(
+      Object.entries({
+        planVersion: 1,
+        taskId,
+        attemptId: `${taskId}-1`,
+        delegationId: `${taskId}-delegation`,
+        child: null,
+        childRunId: null,
+        providerInstanceId: "codex",
+        model: "m",
+        status: "completed",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        pendingApproval: null,
+        questions: [],
+        resultSha,
+        ...fields,
+      }).filter(([, value]) => value !== undefined),
+    ),
+  );
+const session = (
+  tasks: Record<string, Partial<TeamleadTask>>,
+  fields: Partial<TeamleadSession> = {},
+): TeamleadSession =>
+  decodeSession({
+    scope: { environmentId: "env", leadThreadId: "lead" },
+    revision: 3,
+    planVersion: 1,
+    startApproval: { planVersion: 1, confirmedBaseSha: baseSha },
+    ...fields,
+    tasks: plan.tasks.map(({ taskId }) => ({
+      taskId,
+      currentAttempt: null,
+      review: null,
+      acceptedResult: null,
+      landingCheck: null,
+      landingAuthorization: null,
+      ...tasks[taskId],
+    })),
+  });
+const summary = (value: TeamleadSession, stored = plan) => {
+  const progress = teamleadProgress(value, stored);
+  return {
+    status: progress.status,
+    tasks: Object.fromEntries(progress.tasks),
+    decisions: progress.decisions.map(({ key, kind }) => [kind, key]),
+    serverStep: progress.serverStep,
+  };
+};
+
+describe("teamleadProgress", () => {
+  it("starts eligible work up to the free slots and queues the rest", () => {
+    expect(summary(session({}))).toEqual({
+      status: "working",
+      tasks: {
+        first: { kind: "starting" },
+        second: { kind: "queued" },
+        dependent: { kind: "blocked", on: ["first"] },
+      },
+      decisions: [],
+      serverStep: true,
+    });
+  });
+
+  it("asks the lead once per failed, rejected or unreviewed attempt and keys each occurrence", () => {
+    const rejected = attempt("second");
+    const value = session({
+      first: { currentAttempt: attempt("first", { status: "failed", resultSha: undefined }) },
+      second: {
+        currentAttempt: rejected,
+        review: {
+          verdict: "changes-requested",
+          result: {
+            planVersion: 1,
+            taskId: rejected.taskId,
+            attemptId: rejected.attemptId,
+            resultSha,
+          },
+        },
+        rejectionCount: 1,
+      },
+    });
+    expect(summary(value).decisions).toEqual([
+      ["retry", "first:retry:1:first-1"],
+      ["correct", "second:correct:1:second-1"],
+    ]);
+    expect(summary(value).status).toBe("lead");
+    expect(summary(value).serverStep).toBe(false);
+    const limited = session({
+      first: {
+        currentAttempt: attempt("first", { status: "failed", resultSha: undefined }),
+        failureCount: 2,
+      },
+      second: { currentAttempt: attempt("second") },
+    });
+    expect(summary(limited).decisions).toEqual([
+      ["limit", "first:limit:1:first-1"],
+      ["review", `second:review:1:second-1:${resultSha}`],
+    ]);
+  });
+
+  it("leaves people's decisions, stops and control to people and wakes nobody while halted", () => {
+    const failed = { currentAttempt: attempt("first", { status: "failed", resultSha: undefined }) };
+    expect(summary(session(failed, { halted: true }))).toMatchObject({
+      status: "halted",
+      decisions: [],
+      serverStep: false,
+    });
+    expect(
+      summary(
+        session({
+          first: { currentAttempt: attempt("first", { status: "failed", control: "user" }) },
+          second: { currentAttempt: attempt("second", { status: "cancelled" }) },
+        }),
+      ),
+    ).toMatchObject({
+      status: "user",
+      tasks: { first: { kind: "user" }, second: { kind: "user" } },
+      decisions: [],
+    });
+    const asking = attempt("first", {
+      status: "running",
+      workState: "working",
+      resultSha: undefined,
+      questions: [
+        {
+          child: { environmentId: "env", threadId: "child" },
+          requestId: "request",
+          runId: "run",
+          ownership: "human-reserved",
+          blocking: true,
+          status: "pending",
+        },
+      ],
+    });
+    expect(summary(session({ first: { currentAttempt: asking } })).tasks.first).toEqual({
+      kind: "user",
+    });
+    const { limits: _limits, ...unlimited } = plan;
+    expect(summary(session(failed), unlimited).decisions).toEqual([]);
+  });
+
+  it("holds a conflict for the lead and a dependent whose prerequisites moved behind them", () => {
+    const first = attempt("first");
+    const accepted = {
+      currentAttempt: first,
+      review: {
+        verdict: "approved" as const,
+        result: { planVersion: 1, taskId: first.taskId, attemptId: first.attemptId, resultSha },
+      },
+      acceptedResult: {
+        planVersion: 1,
+        taskId: first.taskId,
+        attemptId: first.attemptId,
+        resultSha,
+      },
+    };
+    const conflict = {
+      inputs: [accepted.acceptedResult],
+      inputTaskId: first.taskId,
+      reason: "conflict" as const,
+      files: ["a.ts"],
+      fileCount: 1,
+    };
+    expect(
+      summary(session({ first: accepted, second: {}, dependent: { inputConflict: conflict } }))
+        .decisions,
+    ).toEqual([["conflict", `dependent:conflict:first:${resultSha}`]]);
+    const moved = attempt("dependent", { inputs: undefined });
+    expect(
+      summary(session({ first: {}, dependent: { currentAttempt: moved, inputsChanged: true } }))
+        .tasks.dependent,
+    ).toEqual({ kind: "blocked", on: ["first"] });
+    expect(
+      summary(
+        session({ first: accepted, dependent: { currentAttempt: moved, inputsChanged: true } }),
+      ).decisions,
+    ).toEqual([["inputs-changed", "dependent:inputs:1:dependent-1"]]);
+  });
+
+  it("reports complete and stranded sessions without a step for anyone", () => {
+    const cancel = (ids: readonly string[]) => ({
+      ...plan,
+      tasks: plan.tasks.map((t) =>
+        ids.includes(t.taskId) ? { ...t, cancelled: true as const } : t,
+      ),
+    });
+    expect(summary(session({}), cancel(["first", "second", "dependent"]))).toMatchObject({
+      status: "complete",
+      serverStep: false,
+    });
+    expect(summary(session({}), cancel(["first", "second"]))).toMatchObject({
+      status: "stranded",
+      tasks: { dependent: { kind: "blocked", on: ["first"] } },
+      decisions: [],
+      serverStep: false,
+    });
+    expect(summary(session({}, { startApproval: null }))).toMatchObject({
+      status: "unapproved",
+      decisions: [],
+      serverStep: false,
+    });
+  });
+});
