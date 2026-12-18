@@ -6,6 +6,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ServerConfig from "../config.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import TeamleadWakes from "../persistence/Migrations/154_TeamleadWakes.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -29,6 +30,7 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import { accepted } from "./TeamleadProjection.ts";
 import * as Execution from "./TeamleadExecution.ts";
 
@@ -54,6 +56,11 @@ const pinnedInputs = {
     } as const),
   verifyResult: () => Effect.void,
 } satisfies Pick<Execution.Workers, "prepare" | "verifyResult">;
+// Tests that do not count lead wakes accept each one.
+const quietLead = {
+  wake: () => Effect.succeed(true),
+  cancelWake: () => Effect.void,
+} satisfies Pick<Execution.Workers, "wake" | "cancelWake">;
 const decodePlan = Schema.decodeUnknownSync(TeamleadPlan);
 const plan = decodePlan({
   version: 1,
@@ -96,6 +103,7 @@ it.effect(
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       ...pinnedInputs,
+      ...quietLead,
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
@@ -321,6 +329,7 @@ it.effect(
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       ...pinnedInputs,
+      ...quietLead,
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
@@ -447,6 +456,7 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       ...pinnedInputs,
+      ...quietLead,
       retire: () => Effect.void,
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
@@ -654,6 +664,7 @@ it.effect.each([
   const workers = Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
     ...pinnedInputs,
+    ...quietLead,
     retire: () => Effect.void,
     resumeQueue: () => Effect.void,
     validate: () => Effect.void,
@@ -1042,6 +1053,7 @@ it.effect(
       const workers = Execution.WorkerRuntime.of({
         environmentId: scope.environmentId,
         ...pinnedInputs,
+        ...quietLead,
         retire: () => Effect.void,
         resumeQueue: (id) =>
           Effect.sync(() => {
@@ -1169,6 +1181,7 @@ const settle = (
   Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
     ...pinnedInputs,
+    ...quietLead,
     retire: () => Effect.void,
     resumeQueue: () => Effect.void,
     validate: () => Effect.void,
@@ -1691,6 +1704,404 @@ it.effect.each(correctionFaults)(
           1,
         );
       }),
+    );
+  },
+);
+
+const wakeScenarios = [
+  "restart",
+  "duplicate observations",
+  "occupied reviewer slot",
+  "changed dependency",
+  "second gated rejection",
+  "human-only decisions",
+  "conflict hold",
+] as const;
+it.effect.each(wakeScenarios)(
+  "wakes the lead once per decision, never to poll, and launches each attempt once across %s",
+  (scenario) => {
+    const id = (taskId: string) => TeamleadTaskId.make(taskId);
+    const worker = { ...plan.tasks[0]!.worker, providerInstanceId: "astra" };
+    const reviewer = { providerInstanceId: "opus", model: "claude-opus-5-5" };
+    const autoAccept = scenario === "changed dependency" || scenario === "conflict hold";
+    const taskIds =
+      scenario === "conflict hold"
+        ? ["first", "second", "dependent"]
+        : scenario === "changed dependency"
+          ? ["first", "dependent"]
+          : scenario === "restart" || scenario === "second gated rejection"
+            ? ["first"]
+            : ["first", "second"];
+    const gated = decodePlan({
+      ...plan,
+      maxParallelism: scenario === "occupied reviewer slot" ? 1 : 3,
+      limits: {
+        workers: [{ providerInstanceId: "astra", model: "model" }],
+        reviewers: [reviewer],
+        requireReview: true,
+        maxTasks: 6,
+        autoAccept,
+      },
+      tasks: taskIds.map((taskId) => ({
+        taskId,
+        title: taskId,
+        brief: taskId,
+        worker,
+        reviewer: { ...reviewer, autoAccept },
+        dependsOn:
+          taskId !== "dependent"
+            ? []
+            : scenario === "conflict hold"
+              ? ["first", "second"]
+              : ["first"],
+      })),
+    });
+    // What each worker and reviewer reports when the server next reads it.
+    const work = new Map<string, "running" | "completed" | "failed">();
+    const verdicts = new Map<string, "running" | "approved" | "changes-requested">();
+    const shas = new Map<string, string>([
+      ["first", "b".repeat(40)],
+      ["second", "c".repeat(40)],
+      ["dependent", "d".repeat(40)],
+    ]);
+    const launches: string[] = [];
+    const wakes: { id: string; text: string }[] = [];
+    let checks = 0;
+    const workers = Execution.WorkerRuntime.of({
+      environmentId: scope.environmentId,
+      ...pinnedInputs,
+      prepare: (owner, stored, spec, results) =>
+        scenario === "conflict hold" && spec.taskId === "dependent"
+          ? Effect.succeed({
+              _tag: "conflict",
+              conflict: {
+                inputs: [...results],
+                inputTaskId: id("second"),
+                reason: "conflict",
+                files: ["shared.ts"],
+                fileCount: 1,
+              },
+            } as const)
+          : pinnedInputs.prepare(owner, stored, spec, results),
+      retire: () => Effect.void,
+      resumeQueue: () => Effect.void,
+      validate: () => Effect.void,
+      wake: (_, __, wake) => Effect.sync(() => wakes.push(wake) > 0),
+      cancelWake: () => Effect.void,
+      reconcile: (_, __, task, attempt, canLaunch, cancel, target) =>
+        Effect.gen(function* () {
+          checks++;
+          if (!attempt.child && (yield* canLaunch)) launches.push(attempt.attemptId);
+          const runId = RunId.make("run:" + attempt.attemptId);
+          const current = {
+            ...attempt,
+            child: {
+              environmentId: scope.environmentId,
+              threadId: IdAllocator.derive.delegatedTaskThread({
+                commandId: Execution.workerCommandId(attempt.attemptId),
+              }),
+            },
+            childRunId: runId,
+            actualBaseSha:
+              target?.resultSha ?? attempt.correction?.resultSha ?? attempt.baseSha ?? baseSha,
+          };
+          if (cancel) return { ...current, status: "cancelled", workState: "result_available" };
+          const outcome = target
+            ? (verdicts.get(task.taskId) ?? "approved")
+            : (work.get(task.taskId) ?? "completed");
+          if (outcome === "running") return { ...current, status: "running" };
+          if (outcome === "failed")
+            return { ...current, status: "failed", workState: "result_available" };
+          const sha = target?.resultSha ?? shas.get(task.taskId)!;
+          return {
+            ...current,
+            status: "completed",
+            workState: "result_available",
+            resultIdentity: {
+              runId,
+              branch: "t3/" + task.taskId,
+              driver: ProviderDriverKind.make(target ? "claudeAgent" : "codex"),
+            },
+            resultSha: sha,
+            executedModel: attempt.model,
+            ...(target &&
+              outcome !== "completed" && {
+                verdict: { resultSha: sha, verdict: outcome, summary: "Checked this commit." },
+              }),
+          } satisfies TeamleadAttempt;
+        }),
+    });
+    const services = Layer.provideMerge(
+      Execution.layer,
+      Layer.mergeAll(
+        Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+        landingSupport,
+        Layer.succeed(Execution.WorkerRuntime, workers),
+      ),
+    );
+    return Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      const task = (taskId: string) =>
+        read.pipe(Effect.map((s) => s.tasks.find((t) => t.taskId === taskId)!));
+      let step = 0;
+      const send = (action: TeamleadCommand["action"], actor: TeamleadActor = human) =>
+        Effect.flatMap(store.getSession(scope), (session) =>
+          execution.command(
+            {
+              scope,
+              commandId: CommandId.make(`wake-${++step}`),
+              expectedRevision: session?.revision ?? 0,
+              action,
+            },
+            actor,
+          ),
+        );
+      const restart = Execution.TeamleadExecution.pipe(
+        Effect.flatMap((restarted) => restarted.recover),
+        Effect.provide(
+          Layer.fresh(Execution.layer).pipe(
+            Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
+          ),
+        ),
+      );
+      // Duplicate events and restarts re-read the same state and must neither launch nor wake.
+      const replay = Effect.gen(function* () {
+        const before = { wakes: wakes.length, launches: [...launches] };
+        for (const t of (yield* read).tasks) {
+          for (const attempt of [t.currentAttempt, t.reviewGate?.reviewer]) {
+            if (!attempt?.child) continue;
+            yield* execution.observe(attempt.child.threadId) ?? Effect.void;
+            yield* execution.observe(attempt.child.threadId) ?? Effect.void;
+          }
+        }
+        yield* execution.reconcile(scope);
+        yield* execution.recover;
+        yield* restart;
+        assert.lengthOf(wakes, before.wakes);
+        assert.deepEqual(launches, before.launches);
+      });
+      // A long idle session takes no lead turns and reads no worker.
+      const idle = Effect.gen(function* () {
+        const before = { wakes: wakes.length, checks };
+        yield* TestClock.adjust("1 day");
+        assert.lengthOf(wakes, before.wakes);
+        assert.equal(checks, before.checks);
+      });
+      const wakesFor = () => wakes.map((wake) => wake.text.split("\n").slice(1));
+      yield* send({ _tag: "propose", plan: gated }, lead);
+      if (scenario === "restart") work.set("first", "running");
+      if (scenario === "duplicate observations") verdicts.set("first", "running");
+      if (scenario === "occupied reviewer slot") verdicts.set("first", "running");
+      if (scenario === "second gated rejection") verdicts.set("first", "changes-requested");
+      if (scenario === "human-only decisions") work.set("second", "running");
+      yield* send({ ...start.action, confirmReviewers: true });
+
+      if (scenario === "restart") {
+        assert.lengthOf(launches, 1);
+        yield* idle;
+        work.set("first", "failed");
+        // The server stops after the worker's last event and reads it on startup.
+        yield* restart;
+        assert.deepEqual(wakesFor(), [
+          [`- first: attempt ${launches[0]} failed. Retry with notes, or revise.`],
+        ]);
+        yield* replay;
+        yield* idle;
+      }
+      if (scenario === "duplicate observations" || scenario === "occupied reviewer slot") {
+        assert.equal((yield* task("first")).reviewGate?.status, "running");
+        if (scenario === "occupied reviewer slot") {
+          // The second result's reviewer waits for the slot the first reviewer holds.
+          assert.equal((yield* task("second")).reviewGate?.status, "pending");
+          assert.deepEqual(teamleadProgress(yield* read, gated).tasks.get(id("second")), {
+            kind: "queued",
+          });
+          assert.lengthOf(launches, 3);
+        }
+        yield* replay;
+        yield* idle;
+        verdicts.set(
+          "first",
+          scenario === "duplicate observations" ? "changes-requested" : "approved",
+        );
+        yield* execution.observe((yield* task("first")).reviewGate!.reviewer!.child!.threadId)!;
+        yield* replay;
+        if (scenario === "duplicate observations") {
+          const rejected = (yield* task("first")).currentAttempt!.attemptId;
+          assert.deepEqual(wakesFor(), [
+            [
+              `- first: changes were requested on attempt ${rejected}. Retry with notes, or revise.`,
+            ],
+          ]);
+        } else {
+          assert.isEmpty(wakes);
+          assert.equal((yield* task("second")).reviewGate?.status, "settled");
+          assert.lengthOf(launches, 4);
+        }
+        yield* idle;
+      }
+      if (scenario === "second gated rejection") {
+        const firstAttempt = (yield* task("first")).currentAttempt!;
+        assert.lengthOf(wakes, 1);
+        yield* replay;
+        yield* send(
+          { _tag: "retry", attempt: ref(firstAttempt), notes: "Address the review." },
+          lead,
+        );
+        const second = (yield* task("first")).currentAttempt!;
+        assert.equal((yield* task("first")).rejectionCount, 2);
+        assert.deepEqual(wakesFor(), [
+          [
+            `- first: changes were requested on attempt ${firstAttempt.attemptId}. Retry with notes, or revise.`,
+          ],
+          [
+            `- first: attempt ${second.attemptId} reached the correction limit. Report it to the user and wait.`,
+          ],
+        ]);
+        assert.lengthOf(new Set(launches), 4);
+        yield* replay;
+        yield* idle;
+      }
+      if (scenario === "human-only decisions") {
+        const first = yield* task("first");
+        assert.equal(first.review?.verdict, "approved");
+        assert.isNull(first.acceptedResult);
+        yield* send({ _tag: "cancel", attempt: ref((yield* task("second")).currentAttempt!) });
+        assert.equal((yield* task("second")).currentAttempt?.status, "cancelled");
+        yield* replay;
+        yield* idle;
+        assert.isEmpty(wakes);
+        assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      }
+      if (scenario === "changed dependency") {
+        assert.isTrue(accepted(yield* task("dependent")));
+        assert.isEmpty(wakes);
+        shas.set("first", "f".repeat(40));
+        yield* execution.reconcile(scope);
+        const moved = yield* task("first");
+        assert.equal(moved.reviewGate?.reasonCode, "result-changed");
+        assert.isTrue((yield* task("dependent")).inputsChanged);
+        assert.isEmpty(wakes);
+        yield* send({
+          _tag: "attachReviewer",
+          result: resultOf(moved.currentAttempt!),
+          policy: moved.reviewGate!.policy,
+        });
+        assert.isTrue(accepted(yield* task("first")));
+        const dependent = (yield* task("dependent")).currentAttempt!;
+        assert.deepEqual(wakesFor(), [
+          [
+            `- dependent: its prerequisite results changed after attempt ${dependent.attemptId} started. Retry it, or revise.`,
+          ],
+        ]);
+        yield* replay;
+        yield* idle;
+      }
+      if (scenario === "conflict hold") {
+        const held = yield* task("dependent");
+        assert.equal(held.inputConflict?.inputTaskId, "second");
+        assert.isNull(held.currentAttempt);
+        assert.lengthOf(launches, 4);
+        assert.deepEqual(wakesFor(), [
+          [
+            "- dependent is held: the accepted result of second conflicts with its other prerequisites in 1 files. Revise to add a task with a reviewer that merges them and add it to dependent's dependsOn, or report it to the user.",
+          ],
+        ]);
+        yield* replay;
+        yield* idle;
+      }
+      const history = (yield* store.history({ scope, limit: 50 })).entries;
+      for (const launched of launches)
+        assert.isTrue(
+          history.some(
+            ({ change }) =>
+              (change._tag === "attempt" && change.attempt.attemptId === launched) ||
+              (change._tag === "reviewGate" && change.gate.reviewer?.attemptId === launched),
+          ),
+          `${launched} lost its evidence`,
+        );
+    }).pipe(Effect.provide(services));
+  },
+);
+
+it.effect.each(["unannounced", "delivered"] as const)(
+  "asks the lead about an upgraded session's %s unreviewed result in one startup reconciliation",
+  (completion) => {
+    const wakes: string[] = [];
+    let checks = 0;
+    const runtime = settle(() => "completed");
+    const workers: Execution.Workers = {
+      ...runtime,
+      reconcile: (...args) => {
+        checks++;
+        return runtime.reconcile(...args);
+      },
+      wake: (_, __, wake) => Effect.sync(() => wakes.push(wake.text) > 0),
+    };
+    const restart = Execution.TeamleadExecution.pipe(
+      Effect.flatMap((restarted) => restarted.recover),
+      Effect.provide(
+        Layer.fresh(Execution.layer).pipe(
+          Layer.provide(Layer.succeed(Execution.WorkerRuntime, workers)),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const sql = yield* SqlClient.SqlClient;
+      yield* execution.command(
+        {
+          ...start,
+          expectedRevision: 0,
+          commandId: CommandId.make("propose"),
+          action: { _tag: "propose", plan: { ...plan, tasks: [plan.tasks[0]!] } },
+        },
+        lead,
+      );
+      yield* execution.command(start, human);
+      const attempt = (yield* store.getSession(scope))!.tasks[0]!.currentAttempt!;
+      assert.equal(attempt.status, "completed");
+      // Before this upgrade nothing recorded a wake, and a settled session was not launchable.
+      yield* sql`DROP TABLE teamlead_wakes`;
+      yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
+      if (completion === "delivered")
+        yield* sql`INSERT INTO orchestration_v2_projection_subagents (
+              subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at,
+              payload_json, completion_delivery_state
+            ) VALUES (
+              ${attempt.delegationId}, ${scope.leadThreadId}, 'node', 'codex', 'delegated',
+              'completed', '2026-12-01T00:00:00.000Z', '{}', 'delivered'
+            )`;
+      yield* TeamleadWakes;
+      wakes.length = 0;
+      const before = checks;
+      yield* restart;
+      assert.deepEqual(
+        wakes,
+        completion === "delivered"
+          ? []
+          : [
+              `TeamLead needs your decision. Check teamlead_status, then act:\n- first: attempt ${attempt.attemptId} settled at ${attempt.resultSha} without a review gate. Review it.`,
+            ],
+      );
+      yield* restart;
+      yield* restart;
+      assert.lengthOf(wakes, completion === "delivered" ? 0 : 1);
+      assert.equal(checks, before);
+    }).pipe(
+      Effect.provide(
+        Layer.provideMerge(
+          Execution.layer,
+          Layer.mergeAll(
+            Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            landingSupport,
+            Layer.succeed(Execution.WorkerRuntime, workers),
+          ),
+        ),
+      ),
     );
   },
 );

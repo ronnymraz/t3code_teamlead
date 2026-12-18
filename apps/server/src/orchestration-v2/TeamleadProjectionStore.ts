@@ -65,6 +65,11 @@ const encodeRequest = Schema.encodeEffect(RequestJson);
 const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
+export interface OpenWake {
+  readonly wakeId: string;
+  readonly state: "pending" | "dispatched";
+  readonly keys: readonly string[];
+}
 type Write<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError | TeamleadError>;
 type AttemptWrite = (
   scope: TeamleadScope,
@@ -120,6 +125,24 @@ export class TeamleadProjectionStore extends Context.Service<
       requestRevision: number,
       check: TeamleadLandingCheck,
     ) => Write<number>;
+    /** Which of these lead decisions already have a wake. */
+    readonly knownWakes: (
+      scope: TeamleadScope,
+      keys: readonly string[],
+    ) => Read<ReadonlySet<string>>;
+    readonly openWakes: (scope: TeamleadScope) => Read<readonly OpenWake[]>;
+    readonly recordWake: (
+      scope: TeamleadScope,
+      wakeId: string,
+      keys: readonly string[],
+      state: "pending" | "done",
+    ) => Read<void>;
+    readonly settleWake: (
+      scope: TeamleadScope,
+      wakeId: string,
+      state: "dispatched" | "done",
+    ) => Read<void>;
+    readonly listWaking: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
@@ -620,7 +643,69 @@ const make = Effect.gen(function* () {
     return yield* save(session, yield* requirePlan(previous), { _tag: "landingCheck", check });
   }, sql.withTransaction);
 
+  const knownWakes = Effect.fn("TeamleadProjectionStore.knownWakes")(function* (
+    scope: TeamleadScope,
+    keys: readonly string[],
+  ) {
+    const known = keys.length
+      ? yield* sql<{ decision_key: string }>`SELECT decision_key FROM teamlead_wakes
+          WHERE ${owned(scope)} AND decision_key IN ${sql.in([...keys])}`
+      : [];
+    return new Set(known.map((row) => row.decision_key));
+  });
+
+  const openWakes = Effect.fn("TeamleadProjectionStore.openWakes")(function* (
+    scope: TeamleadScope,
+  ) {
+    const rows = yield* sql<{
+      wake_id: string;
+      state: OpenWake["state"];
+      decision_key: string;
+    }>`SELECT wake_id,state,decision_key FROM teamlead_wakes
+      WHERE ${owned(scope)} AND state <> 'done' ORDER BY wake_id,decision_key`;
+    const open = new Map<string, { wakeId: string; state: OpenWake["state"]; keys: string[] }>();
+    for (const row of rows) {
+      const wake = open.get(row.wake_id) ?? { wakeId: row.wake_id, state: row.state, keys: [] };
+      wake.keys.push(row.decision_key);
+      open.set(row.wake_id, wake);
+    }
+    return [...open.values()];
+  });
+
+  const recordWake = Effect.fn("TeamleadProjectionStore.recordWake")(function* (
+    scope: TeamleadScope,
+    wakeId: string,
+    keys: readonly string[],
+    state: "pending" | "done",
+  ) {
+    for (const key of keys)
+      yield* sql`INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,wake_id,state)
+        VALUES (${scope.environmentId},${scope.leadThreadId},${key},${wakeId},${state})`;
+  }, sql.withTransaction);
+
+  const settleWake = Effect.fn("TeamleadProjectionStore.settleWake")(function* (
+    scope: TeamleadScope,
+    wakeId: string,
+    state: "dispatched" | "done",
+  ) {
+    yield* sql`UPDATE teamlead_wakes SET state=${state}
+      WHERE ${owned(scope)} AND wake_id=${wakeId} AND state <> 'done'`;
+  });
+
+  const listWaking = Effect.fn("TeamleadProjectionStore.listWaking")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
+      SELECT DISTINCT lead_id FROM teamlead_wakes WHERE environment_id=${environmentId} AND state <> 'done'`;
+    return rows.map(({ lead_id: leadThreadId }) => ({ environmentId, leadThreadId }));
+  });
+
   return TeamleadProjectionStore.of({
+    knownWakes,
+    openWakes,
+    recordWake,
+    settleWake,
+    listWaking,
     subscribe,
     getSession,
     getPlan,

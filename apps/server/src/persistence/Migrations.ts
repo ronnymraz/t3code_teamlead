@@ -443,6 +443,7 @@ const migrationEntries = [
   [151, "TeamleadPublications", () => import("./Migrations/151_TeamleadPublications.ts")],
   [152, "TeamleadControl", () => import("./Migrations/152_TeamleadControl.ts")],
   [153, "TeamleadStableTasks", () => import("./Migrations/153_TeamleadStableTasks.ts")],
+  [154, "TeamleadWakes", () => import("./Migrations/154_TeamleadWakes.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

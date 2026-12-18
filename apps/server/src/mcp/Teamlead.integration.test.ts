@@ -1090,6 +1090,14 @@ it.live.each([
         yield* restore;
         yield* execution.recover;
         const session = store.getSession(owner).pipe(Effect.map((s) => s!));
+        // Each lead turn TeamLead asks for starts from one wake message on the lead thread.
+        const leadWakes = orchestrator
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((lead) =>
+              lead.messages.filter((m) => m.id.startsWith("message:teamlead-wake:")),
+            ),
+          );
         if (scenario === "dependencies") assert.isNull((yield* session).tasks[1]!.currentAttempt);
         const actor = { kind: "agent", id: threadId } as const;
         const ref = { taskId: worker.taskId, planVersion: 1, attemptId: worker.attemptId };
@@ -1507,6 +1515,17 @@ it.live.each([
           });
           yield* finishReview(reviewId);
           const settled = (yield* session).tasks[0]!;
+          yield* execution.recover;
+          // The unreviewed result and the user's rejection each woke the lead once. The reviewer's
+          // verdict, approval, block or rejection of the same attempt, wakes nobody.
+          const asked = [
+            `- ${settled.taskId}: attempt ${ref.attemptId} settled at ${result.resultSha} without a review gate. Review it.`,
+            `- ${settled.taskId}: changes were requested on attempt ${ref.attemptId}. Retry with notes, or revise.`,
+          ];
+          assert.deepEqual(
+            (yield* leadWakes).map((m) => m.text.split("\n")[1]),
+            asked,
+          );
           if (scenario === "review correction") {
             assert.equal(settled.review?.verdict, "changes-requested");
             const sessions = yield* ProviderSessionManagerV2;
@@ -1571,6 +1590,13 @@ it.live.each([
             });
             yield* execution.observe(crashed.threadId)!;
             assert.equal((yield* session).tasks[0]?.failureCount, 1);
+            assert.deepEqual(
+              (yield* leadWakes).map((m) => m.text.split("\n")[1]),
+              [
+                ...asked,
+                `- ${settled.taskId}: attempt ${successor.attemptId} failed. Retry with notes, or revise.`,
+              ],
+            );
             const failedRef = { ...ref, attemptId: successor.attemptId };
             const resumed = yield* correct(failedRef);
             const retried = yield* readAttempt(0);

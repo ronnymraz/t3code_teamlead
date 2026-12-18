@@ -28,6 +28,11 @@ import {
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import {
+  failed,
+  teamleadProgress,
+  type TeamleadLeadDecision,
+} from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -92,6 +97,17 @@ export interface Workers {
   /** Fails with stale-result unless a dependent's result contains its starting commit. */
   readonly verifyResult: (scope: TeamleadScope, attempt: TeamleadAttempt) => Operation<void>;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
+  /**
+   * Queues one message asking the lead for its decisions. False when the lead cannot be woken:
+   * its thread is unavailable or a person stopped it.
+   */
+  readonly wake: (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    wake: { readonly id: string; readonly text: string },
+  ) => Operation<boolean>;
+  /** Cancels a wake that has not started. */
+  readonly cancelWake: (scope: TeamleadScope, id: string) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -176,6 +192,35 @@ export const answeringLead = Context.Reference<TeamleadScope | undefined>(
 export const reservedWorker = Symbol("reserved Teamlead worker");
 
 type Ready = Extract<Prepared, { _tag: "prepared" }> & { readonly restart: boolean };
+
+function wakeLine(decision: TeamleadLeadDecision) {
+  const { taskId } = decision;
+  if (decision.kind === "conflict") {
+    const { inputTaskId, fileCount } = decision.conflict;
+    return `${taskId} is held: the accepted result of ${inputTaskId} conflicts with its other prerequisites in ${fileCount} files. Revise to add a task with a reviewer that merges them and add it to ${taskId}'s dependsOn, or report it to the user.`;
+  }
+  const { attemptId, status, resultSha } = decision.attempt;
+  switch (decision.kind) {
+    case "correct":
+      return `${taskId}: changes were requested on attempt ${attemptId}. Retry with notes, or revise.`;
+    case "retry":
+      return `${taskId}: attempt ${attemptId} ${status}. Retry with notes, or revise.`;
+    case "inputs-changed":
+      return `${taskId}: its prerequisite results changed after attempt ${attemptId} started. Retry it, or revise.`;
+    case "limit":
+      return `${taskId}: attempt ${attemptId} reached the correction limit. Report it to the user and wait.`;
+    case "review":
+      return `${taskId}: attempt ${attemptId} settled at ${resultSha} without a review gate. Review it.`;
+    case "question":
+      return `${taskId}: attempt ${attemptId} has a question.`;
+  }
+}
+
+export const wakeText = (decisions: readonly TeamleadLeadDecision[]) =>
+  [
+    "TeamLead needs your decision. Check teamlead_status, then act:",
+    ...decisions.map((decision) => `- ${wakeLine(decision)}`),
+  ].join("\n");
 
 const make = Effect.gen(function* () {
   const landing = yield* Landing.TeamleadLanding;
@@ -866,8 +911,81 @@ const make = Effect.gen(function* () {
       }
     }
   });
+  // Wakes the lead once per decision it has not been asked for. Questions wake it on their own.
+  // `seen` names a task whose decisions the lead created itself in the command just committed.
+  const notifyLead = Effect.fn("TeamleadExecution.notifyLead")(function* (
+    scope: TeamleadScope,
+    seen?: TeamleadTaskId,
+  ) {
+    const session = yield* store.getSession(scope);
+    // A halted team holds its wakes until the user resumes it.
+    if (session?.halted) return;
+    const plan = session?.startApproval ? yield* store.getPlan(session) : null;
+    const decisions =
+      session && plan
+        ? teamleadProgress(session, plan).decisions.filter((d) => d.kind !== "question")
+        : [];
+    const current = new Map(decisions.map((decision) => [decision.key, decision]));
+    const known = yield* store.knownWakes(scope, [...current.keys()]);
+    const fresh = decisions.filter((decision) => !known.has(decision.key));
+    if (session && fresh.length) {
+      // Before TeamLead woke the lead itself, a worker's completion did. Do not ask twice.
+      const completions = fresh.flatMap((d) =>
+        d.kind === "review" || ((d.kind === "retry" || d.kind === "limit") && failed(d.attempt))
+          ? [d.attempt.delegationId]
+          : [],
+      );
+      const told = new Set(
+        completions.length
+          ? (yield* sql<{ subagent_id: string }>`SELECT subagent_id
+              FROM orchestration_v2_projection_subagents
+              WHERE thread_id=${scope.leadThreadId} AND subagent_id IN ${sql.in(completions)}
+                AND completion_delivery_state IN ('claimed','delivered','acknowledged')`).map(
+              (row) => row.subagent_id,
+            )
+          : [],
+      );
+      const delivered = fresh.filter(
+        (d) => d.taskId === seen || ("attempt" in d && told.has(d.attempt.delegationId)),
+      );
+      if (delivered.length)
+        yield* store.recordWake(
+          scope,
+          "told",
+          delivered.map((d) => d.key),
+          "done",
+        );
+      const asked = fresh.filter((d) => !delivered.includes(d)).map((d) => d.key);
+      if (asked.length) yield* store.recordWake(scope, String(session.revision), asked, "pending");
+    }
+    // Another pass may have recorded the same decisions first. Only rows in the table wake.
+    for (const wake of yield* store.openWakes(scope)) {
+      const live = wake.keys.flatMap((key) => current.get(key) ?? []);
+      if (wake.state === "pending") {
+        const sent =
+          !!plan &&
+          live.length > 0 &&
+          (yield* workers.wake(scope, plan, { id: wake.wakeId, text: wakeText(live) }));
+        yield* store.settleWake(scope, wake.wakeId, sent ? "dispatched" : "done");
+      } else if (!live.length) {
+        yield* workers.cancelWake(scope, wake.wakeId);
+        yield* store.settleWake(scope, wake.wakeId, "done");
+      }
+    }
+  });
+
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
-    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)));
+    lock.withLock(
+      scope.leadThreadId,
+      Effect.gen(function* () {
+        const reconciled = yield* reconcileUnlocked(scope, changedChild, exhausted).pipe(
+          Effect.result,
+        );
+        // A failed pass still committed what it observed, and the lead may need to act on it.
+        yield* notifyLead(scope);
+        if (reconciled._tag === "Failure") return yield* reconciled.failure;
+      }).pipe(boundary),
+    );
 
   // A deferred dependency may be the last event for this lead. Re-read durable state on
   // each retry, never replay the command or hold the lead lock across the delay.
@@ -1108,6 +1226,16 @@ const make = Effect.gen(function* () {
       }
       if (schedules || action._tag === "resume" || action._tag === "releaseControl")
         yield* reconcile(scope).pipe(Effect.ignore);
+      // Outside the lead lock, so a person's command never waits for a pass in flight.
+      else
+        yield* notifyLead(
+          scope,
+          lead && action._tag === "review" ? action.review.result.taskId : undefined,
+        ).pipe(
+          boundary,
+          Effect.tapError((error) => defer(scope, error)),
+          Effect.ignore,
+        );
       if (releases) {
         const latest = yield* store.getSession(scope);
         if (latest && !latest.halted) {
@@ -1139,6 +1267,9 @@ const make = Effect.gen(function* () {
   const recover = Effect.gen(function* () {
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
+    // A wake recorded before a restart is still owed, or may need cancelling.
+    for (const scope of yield* store.listWaking(workers.environmentId))
+      scopes.set(scope.leadThreadId, scope);
     const controlled = yield* sql<{
       lead_id: ThreadId;
     }>`SELECT DISTINCT lead_id FROM teamlead_attempts

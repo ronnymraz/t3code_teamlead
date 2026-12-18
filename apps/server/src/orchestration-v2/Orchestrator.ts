@@ -17166,8 +17166,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
     }
     const cohort = input.parentRun?.delegatedCompletion;
+    // TeamLead reconciles its own workers and reviewers, and wakes the lead only for a decision.
     if (
-      (input.task.childThreadId && isReviewer(input.task.childThreadId)) ||
+      (input.task.childThreadId && isReservedChild(input.task.childThreadId)) ||
       input.parentRun === undefined ||
       input.parentProjection.thread.archivedAt !== null ||
       input.parentProjection.thread.deletedAt !== null ||
