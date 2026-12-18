@@ -4375,14 +4375,18 @@ it.live("does not start a recovered reviewer while a prerequisite's worker is mi
     yield* team.accept(execution, a);
     yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
     const reviewId = (yield* team.task("b")).reviewGate!.reviewer!.child!.threadId;
-    const preparing = yield* team.preparedChild(reviewId).pipe(Effect.timeoutOption("0 millis"));
-    assert.isTrue(preparing._tag === "None");
+    const reviewRun = Effect.map(
+      (yield* Orchestrator.OrchestratorV2).getThreadProjection(reviewId),
+      (child) => child.runs[0]?.status,
+    );
+    assert.equal(yield* reviewRun, "preparing");
     state.stopAtPrepare = false;
     const aCwd = yield* team.worktree("a");
     yield* fs.rename(aCwd, `${aCwd}-moved`);
     state.missing = true;
     yield* execution.recover.pipe(Effect.ignore);
     assert.equal(state.allowedWhileMissing, 0);
+    assert.equal(yield* reviewRun, "preparing");
     yield* fs.rename(`${aCwd}-moved`, aCwd);
     state.missing = false;
     yield* execution.recover;
