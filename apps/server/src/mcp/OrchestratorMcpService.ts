@@ -3363,7 +3363,7 @@ const make = Effect.gen(function* () {
             ...(files
               ? [
                   "The diff exceeds the prompt budget. Independently inspect the changed files in your pinned checkout.",
-                  `Compare with ${base} using git diff --no-ext-diff --no-textconv ${base} HEAD -- if available.`,
+                  `Compare with ${base} using git --no-replace-objects diff --no-ext-diff --no-textconv ${base} HEAD -- if available.`,
                   files.stdoutTruncated ? "Partial list of changed files:" : "Changed files:",
                   files.stdout,
                 ]
@@ -3642,15 +3642,19 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // TeamLead's Git output is evidence about commits, so it is read without replacement refs.
+  const asStored = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.provideService(effect, GitVcsDriver.ObjectsAsStored, true);
   return OrchestratorMcpService.of({
     workers: {
-      validate,
-      reconcile,
-      retire,
-      prepare: prepareInputs,
+      validate: (...args) => asStored(validate(...args)),
+      reconcile: (...args) => asStored(reconcile(...args)),
+      retire: (...args) => asStored(retire(...args)),
+      prepare: (...args) => asStored(prepareInputs(...args)),
       verifyResult: (scope, attempt) =>
         repositoryRoot(scope).pipe(
           Effect.flatMap((cwd) => verifyInputs(scope, cwd, attempt, attempt.resultSha)),
+          asStored,
         ),
       resumeQueue: (threadId) =>
         threadManagement

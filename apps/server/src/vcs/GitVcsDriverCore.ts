@@ -1702,7 +1702,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
         const limits = yield* hookLimits(input);
         // Git reads these from the environment since 2.31, well before it had configured hooks.
-        const env = { ...serverEnv };
+        const env: NodeJS.ProcessEnv = { ...serverEnv };
+        if (yield* GitVcsDriver.ObjectsAsStored) {
+          env.GIT_NO_REPLACE_OBJECTS = "1";
+          Object.assign(env, gitConfigEnv(env, "core.fsmonitor", "false", hostPlatform));
+        }
         for (const name of limits?.off ?? []) {
           Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
         }

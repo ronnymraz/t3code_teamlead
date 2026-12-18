@@ -28,7 +28,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { GitVcsDriver, ObjectsAsStored } from "../vcs/GitVcsDriver.ts";
 import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { accepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
@@ -68,7 +68,11 @@ const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
 
 const make = Effect.gen(function* () {
   const store = yield* Store.TeamleadProjectionStore;
-  const git = yield* GitVcsDriver;
+  const driver = yield* GitVcsDriver;
+  const git: typeof driver = {
+    ...driver,
+    execute: (input) => driver.execute(input).pipe(Effect.provideService(ObjectsAsStored, true)),
+  };
   const runner = yield* ProcessRunner;
   const random = yield* SecureRandom.SecureRandom;
   const sql = yield* SqlClient.SqlClient;

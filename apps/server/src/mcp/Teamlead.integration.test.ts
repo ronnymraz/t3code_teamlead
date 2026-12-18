@@ -3841,39 +3841,88 @@ it.live(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live("does not start a dependent whose checkout a Git replacement changes", () =>
+it.live.each(["commit", "blob"] as const)(
+  "checks out a dependent's stored files when a Git %s replacement exists",
+  (replaced) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b" }, { taskId: "c", dependsOn: ["a", "b"] }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const object = (revision: string) =>
+        Effect.map(team.git(team.workspaceRoot, "rev-parse", "--verify", revision), (r) =>
+          r.stdout.trim(),
+        );
+      const inputs = yield* TeamleadDependencyInputs.TeamleadDependencyInputs.pipe(
+        Effect.provide(TeamleadDependencyInputs.layer),
+      );
+      const { candidateSha } = yield* inputs.prepare({
+        cwd: team.workspaceRoot,
+        scope: team.owner,
+        taskId: TeamleadTaskId.make("c"),
+        planBaseSha: team.plan.baseSha,
+        results: [a, b],
+      });
+      // The user's repository replaces c's starting commit, or b's file, with a's.
+      const [original, replacement] =
+        replaced === "commit"
+          ? [candidateSha, a.resultSha]
+          : [yield* object(`${b.resultSha}:b.txt`), yield* object(`${a.resultSha}:a.txt`)];
+      const replacing = yield* team.git(team.workspaceRoot, "replace", original, replacement);
+      assert.equal(replacing.exitCode, 0);
+      yield* team.accept(execution, b);
+      const attempt = (yield* team.task("c")).currentAttempt!;
+      assert.equal(attempt.baseSha, candidateSha);
+      const child = yield* team.preparedChild(attempt.child!.threadId);
+      assert.equal(child.runs[0]?.status, "starting");
+      const cwd = child.thread.worktreePath!;
+      assert.equal(yield* team.head(cwd), candidateSha);
+      assert.equal(yield* team.read(cwd, "a.txt"), "from a\n");
+      assert.equal(yield* team.read(cwd, "b.txt"), "from b\n");
+      assert.equal(
+        (yield* team.git(team.workspaceRoot, "rev-parse", "--verify", "refs/replace/" + original))
+          .exitCode,
+        0,
+      );
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("checks out the stored files of a result for its reviewer when a blob is replaced", () =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
-    const team = yield* stackedTeam(
-      [{ taskId: "a" }, { taskId: "b" }, { taskId: "c", dependsOn: ["a", "b"] }],
-      1,
-    );
+    const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", reviewed: true }], 1);
     yield* team.start(execution);
     const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
     yield* team.accept(execution, a);
-    const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
-    // The user's repository replaces the starting commit c will get with a's result.
-    const inputs = yield* TeamleadDependencyInputs.TeamleadDependencyInputs.pipe(
-      Effect.provide(TeamleadDependencyInputs.layer),
+    const object = (cwd: string, revision: string) =>
+      Effect.map(team.git(cwd, "rev-parse", "--verify", revision), (r) => r.stdout.trim());
+    // The replacement exists before b's result is observed and its reviewer starts.
+    const b = yield* team.finish(execution, "b", (cwd) =>
+      team
+        .write(
+          "b.txt",
+          "from b\n",
+        )(cwd)
+        .pipe(
+          Effect.andThen(
+            Effect.all([object(cwd, "HEAD:b.txt"), object(cwd, `${a.resultSha}:a.txt`)]),
+          ),
+          Effect.flatMap(([blob, replacement]) => team.git(cwd, "replace", blob, replacement)),
+          Effect.map((replaced) => assert.equal(replaced.exitCode, 0)),
+        ),
     );
-    const { candidateSha } = yield* inputs.prepare({
-      cwd: team.workspaceRoot,
-      scope: team.owner,
-      taskId: TeamleadTaskId.make("c"),
-      planBaseSha: team.plan.baseSha,
-      results: [a, b],
-    });
-    yield* team.git(team.workspaceRoot, "replace", candidateSha, a.resultSha);
-    yield* team.accept(execution, b);
-    const attempt = (yield* team.task("c")).currentAttempt!;
-    assert.equal(attempt.baseSha, candidateSha);
-    const child = yield* team.preparedChild(attempt.child!.threadId);
-    assert.equal(child.runs[0]?.status, "failed");
-    assert.notEqual((yield* team.task("c")).currentAttempt?.status, "running");
-    assert.isTrue(
-      (yield* team.git(team.workspaceRoot, "rev-parse", "--verify", "refs/replace/" + candidateSha))
-        .exitCode === 0,
-    );
+    const gate = (yield* team.task("b")).reviewGate!;
+    assert.equal(gate.status, "running");
+    const reviewerChild = yield* team.preparedChild(gate.reviewer!.child!.threadId);
+    assert.equal(reviewerChild.runs[0]?.status, "starting");
+    const cwd = reviewerChild.thread.worktreePath!;
+    assert.equal(yield* team.head(cwd), b.resultSha);
+    assert.equal(yield* team.read(cwd, "b.txt"), "from b\n");
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
@@ -4003,6 +4052,78 @@ it.live("does not run the worker's repository commands while verifying a prerequ
     yield* team.command(execution, { _tag: "accept", result: b });
     assert.isFalse(yield* fs.exists(marker));
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("refuses to land a result when a replacement hides a prerequisite's staged change", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+    const human = { kind: "user", id: "human" } as const;
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+    yield* team.accept(execution, b);
+    const target = landingTarget(team, b);
+    yield* team.command(execution, { _tag: "checkLanding", target }, human);
+    yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+    // a's commit is replaced with the plan base, and its index and files follow the replacement.
+    const aCwd = yield* team.worktree("a");
+    yield* team.git(team.workspaceRoot, "replace", a.resultSha, team.plan.baseSha);
+    yield* team.git(aCwd, "read-tree", "--reset", "-u", "HEAD");
+    assert.equal(yield* team.head(aCwd), a.resultSha);
+    const standalone = yield* Landing.TeamleadLanding.pipe(Effect.provide(Landing.layer));
+    assert.deepInclude(yield* standalone.verify(team.owner, target).pipe(Effect.flip), {
+      code: "landing-blocked",
+    });
+    assert.deepInclude(yield* execution.landing.verify(team.owner, target).pipe(Effect.flip), {
+      code: "landing-blocked",
+    });
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live(
+  "prepares, checks out and verifies dependents in a repository with clean and smudge filters",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      // Like Git LFS, the repository stores a pointer and the filter checks out the content.
+      yield* team.git(team.workspaceRoot, "config", "filter.pointer.clean", "sed 's/^/pointer:/'");
+      yield* team.git(team.workspaceRoot, "config", "filter.pointer.smudge", "sed 's/^pointer://'");
+      yield* team.git(team.workspaceRoot, "config", "filter.pointer.required", "true");
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", (cwd) =>
+        team
+          .put(cwd, ".gitattributes", "*.bin filter=pointer\n")
+          .pipe(
+            Effect.andThen(team.put(cwd, "data.bin", "content\n")),
+            Effect.andThen(team.git(cwd, "commit", "-m", "add data")),
+          ),
+      );
+      const stored = yield* team.git(
+        team.workspaceRoot,
+        "cat-file",
+        "-p",
+        `${a.resultSha}:data.bin`,
+      );
+      assert.equal(stored.stdout, "pointer:content\n");
+      assert.isDefined((yield* team.task("a")).currentAttempt?.resultIdentity);
+      yield* team.accept(execution, a);
+      const cwd = yield* team.worktree("b");
+      assert.equal(yield* team.head(cwd), a.resultSha);
+      assert.equal(yield* team.read(cwd, "data.bin"), "content\n");
+      assert.equal((yield* team.git(cwd, "status", "--porcelain")).stdout, "");
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      yield* team.accept(execution, b);
+      const target = landingTarget(team, b);
+      yield* team.command(execution, { _tag: "checkLanding", target }, human);
+      assert.equal((yield* team.task("b")).landingCheck?.status, "ready");
+      yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+      const standalone = yield* Landing.TeamleadLanding.pipe(Effect.provide(Landing.layer));
+      yield* standalone.verify(team.owner, target);
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 it.live("gives a freed slot to the first ready task in plan order, dependents included", () =>

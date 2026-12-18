@@ -12,7 +12,7 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 
 Within those limits, the lead can add, split, reorder, reassign, cancel or restore tasks. Cancelled tasks still count toward the task limit. A change to the objective, starting commit, parallelism or limits needs your approval. Work continues under the current plan while you review the proposal. Choose **Decline** to keep the current plan.
 
-Each worker gets a separate Git worktree on the lead's machine. A task without dependencies starts from the commit you confirmed. A task with dependencies starts from that commit with the accepted results of its dependencies merged in, in the order the plan lists them. Uncommitted edits in your checkout stay there. If the starting commit changes, the lead asks you to confirm again. A worker does not start if a Git replacement (`git replace`) in the repository changes the files checked out for its starting commit.
+Each worker gets a separate Git worktree on the lead's machine. A task without dependencies starts from the commit you confirmed. A task with dependencies starts from that commit with the accepted results of its dependencies merged in, in the order the plan lists them. Uncommitted edits in your checkout stay there. If the starting commit changes, the lead asks you to confirm again. Worker and reviewer checkouts and TeamLead's checks read commits as Git stores them, without replacement refs (`git replace`) and without fsmonitor. TeamLead uses the repository's own Git configuration, including filters such as Git LFS, hooks and attributes, and does not detect deliberate changes to Git's internal data.
 
 ## Answer questions and review changes
 

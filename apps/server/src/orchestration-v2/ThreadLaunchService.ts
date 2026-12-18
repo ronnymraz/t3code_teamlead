@@ -1613,7 +1613,10 @@ const make = Effect.gen(function* () {
       ? yield* setupTracker.holdWorkspace(threadId)
       : Effect.void;
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
+      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace).pipe(
+        // A TeamLead worker's checkout is evidence of its pinned commit.
+        Effect.provideService(GitVcsDriver.ObjectsAsStored, input.expectedBaseSha !== undefined),
+      );
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
