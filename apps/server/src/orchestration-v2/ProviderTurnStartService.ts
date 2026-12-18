@@ -1,3 +1,23 @@
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { handoffRefusal, ProviderHandoff } from "./ProviderHandoff.ts";
+import {
+  type DeliveryFence,
+  deliveryGate,
+  fenceOf,
+  fenceRefusal,
+  TeamleadDeliveryFenced,
+} from "./TeamleadDeliveryFence.ts";
+import { type Answer, resolutionEvents } from "./TeamleadAnswers.ts";
+import {
+  answerRequestId as answerMessageRequestId,
+  fencedPutBack,
+  leadAnswerRefusal,
+  personFirstPutBack,
+  questionNotice,
+  sentByPerson,
+  teamleadControlTarget,
+  teamleadDelivery,
+} from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
@@ -27,6 +47,7 @@ import {
   parseGoalCommand,
   RunId,
   RunAttemptId,
+  type RuntimeRequestId,
   NodeId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -60,6 +81,7 @@ import {
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import {
   backgroundCompactionApplyReason,
@@ -422,11 +444,20 @@ const startFailureMessage = (error: Error): string => {
   );
 };
 
+/** How a provider-turn.start was chosen, for the TeamLead queue rules at turn start. */
+export interface TurnStartChoice {
+  /** The creation of the start's effect, as stored. */
+  readonly chosenAt: string;
+  /** The start goes ahead of queued messages on purpose. */
+  readonly aheadOfQueue: boolean;
+}
+
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly choice?: TurnStartChoice | undefined;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -458,6 +489,7 @@ export const layer: Layer.Layer<
   | ProjectStore.ProjectStoreV2
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
   | ProviderAuthService.ProviderAuthService
+  | McpAppModelContext.McpAppModelContext
   | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | RunExecutionService.RunExecutionServiceV2
@@ -469,6 +501,8 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
+    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -938,6 +972,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly choice?: TurnStartChoice | undefined;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -1117,6 +1152,338 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      const manualResume =
+        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+      const resumeSource = manualResume
+        ? unsentManualContinuationSource(run, projection)
+        : undefined;
+      const unsentResumeMessage =
+        resumeSource !== undefined
+          ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
+          : undefined;
+      const providerMessage = unsentResumeMessage ?? message;
+      // A hold can land after the outbox committed a start or while its session opens. The
+      // TeamLead gate decides again before the session opens and at the running write, judging what
+      // is sent (a Resume's unsent source). Its final pass also reads the fence counters the start
+      // is then decided under, which every provider call of the start checks again.
+      const target = teamleadControlTarget(projection.thread);
+      // A TeamLead turn whose message answers a question carries that answer's record.
+      const answerRequestId = target === undefined ? undefined : answerMessageRequestId(message);
+      const sentByAPerson = sentByPerson(message) && sentByPerson(providerMessage);
+      const fenceThreads =
+        target === undefined
+          ? undefined
+          : target.workerId === undefined
+            ? ([threadId] as const)
+            : ([threadId, target.leadId] as const);
+      let fence: DeliveryFence | undefined;
+      // The answer the final gate took on; the prompt's handoff claims it for this attempt.
+      let answer: Answer | undefined;
+      let claimed = false;
+      const answerKey =
+        answerRequestId === undefined ? undefined : { threadId, requestId: answerRequestId };
+      // A notice to the lead about a worker's question, and that worker's hold counter it was
+      // decided under: the handoff checks both again.
+      let notice:
+        | {
+            readonly threadId: ThreadId;
+            readonly requestId: RuntimeRequestId;
+            readonly hold: number;
+          }
+        | undefined;
+      // The revision of the start's own message its final gate read.
+      let boundAt: DateTime.Utc | undefined;
+      const writeRun = Effect.fn("ProviderTurnStartService.writeRun")(function* (
+        expectedStatus: "starting" | "running",
+        payloads: {
+          readonly run: OrchestrationV2Run;
+          readonly attempt?: OrchestrationV2RunAttempt;
+          readonly node?: OrchestrationV2ExecutionNode;
+        },
+        commandId?: CommandId,
+      ) {
+        const now = yield* DateTime.now;
+        const at = {
+          threadId,
+          runId,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+        };
+        const events: Array<OrchestrationV2DomainEvent> = [
+          {
+            ...at,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "run.updated",
+            payload: payloads.run,
+          },
+        ];
+        if (payloads.attempt !== undefined)
+          events.push({
+            ...at,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "run-attempt.updated",
+            payload: payloads.attempt,
+          });
+        if (payloads.node !== undefined)
+          events.push({
+            ...at,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "node.updated",
+            payload: payloads.node,
+          });
+        return yield* eventSink.writeIfRunCurrent({
+          ...(commandId === undefined ? {} : { commandId }),
+          threadId,
+          runId,
+          activeAttemptId: attempt.id,
+          expectedStatus,
+          events,
+        });
+      });
+      // Retired work never started, so it supersedes nothing and is no task's result.
+      const retire = Effect.fn("ProviderTurnStartService.retireStartingRun")(function* (
+        expectedStatus: "starting" | "running",
+        current: {
+          readonly run: OrchestrationV2Run;
+          readonly attempt: OrchestrationV2RunAttempt;
+          readonly node: OrchestrationV2ExecutionNode;
+        } = { run, attempt, node: rootNode },
+      ) {
+        const now = yield* DateTime.now;
+        const {
+          restartContinuationOfRunId: _source,
+          heldBackAt: _heldBackAt,
+          ...retired
+        } = current.run;
+        const { delegatedTaskId: _task, ...unowned } = retired;
+        return yield* writeRun(expectedStatus, {
+          run: {
+            ...(answerRequestId === undefined ? retired : unowned),
+            status: "cancelled",
+            queuePosition: null,
+            startedAt: null,
+            completedAt: now,
+          },
+          attempt: { ...current.attempt, status: "cancelled", completedAt: now },
+          node: { ...current.node, status: "cancelled", completedAt: now },
+        });
+      });
+      // Drops the answer this start carries, if it is still in one of `states`, and tells its
+      // sender: a lead's waiting call, or the lead by a notice once the orchestrator is free.
+      const endAnswer = Effect.fn("ProviderTurnStartService.endAnswer")(function* (
+        reason: string,
+        from: { readonly states: ReadonlyArray<Answer["state"]>; readonly claim?: string },
+      ) {
+        if (answerKey === undefined) return;
+        const dropped = yield* projectionStore.dropAnswer(answerKey, from);
+        if (dropped === undefined) return;
+        if (
+          !(yield* dispatch.settleAnswer(dropped.commandId, { _tag: "refused", reason })) &&
+          dropped.author === "lead" &&
+          dropped.leadId !== undefined
+        )
+          yield* dispatch.tellLeadLater({
+            threadId: dropped.threadId,
+            requestId: dropped.requestId,
+            leadId: dropped.leadId,
+            commandId: dropped.commandId,
+            reason,
+          });
+      });
+      // The provider accepted the prompt that carries the claimed answer, so its question resolves.
+      const acceptAnswer = Effect.gen(function* () {
+        if (answerKey === undefined || answer === undefined) return;
+        const context = yield* projectionStore.getRuntimeResponseContext(
+          threadId,
+          answerKey.requestId,
+        );
+        if (context.request !== undefined)
+          yield* eventSink.write({
+            onlyIf: projectionStore.acceptAnswer(answerKey, attempt.id),
+            events: yield* resolutionEvents({
+              threadId,
+              request: context.request,
+              node: context.node,
+              item: context.item,
+              response: answer.response,
+              now: yield* DateTime.now,
+              eventId: idAllocator.allocate.event({ threadId }),
+            }),
+          });
+        yield* dispatch.settleAnswer(answer.commandId, { _tag: "delivered" });
+      }).pipe(Effect.ignoreCause({ log: true }));
+      const unlessHeld = <A, E>(deliver: () => Effect.Effect<A, E>, final = false) =>
+        !target
+          ? deliver()
+          : dispatch.withLock(
+              threadId,
+              Effect.gen(function* () {
+                // Read before the state this pass decides on: a hold or Stop those reads miss
+                // commits after this read, so the start's provider calls find the counters moved.
+                const epochs =
+                  final && fenceThreads !== undefined
+                    ? yield* projectionStore.getDeliveryEpochs(fenceThreads)
+                    : undefined;
+                // A notice to the lead about a worker's question also depends on that worker.
+                const asked =
+                  final && target.workerId === undefined
+                    ? questionNotice(threadId, message)
+                    : undefined;
+                const [askedEpochs] =
+                  asked === undefined
+                    ? []
+                    : yield* projectionStore.getDeliveryEpochs([asked.threadId]);
+                const control = yield* projectionStore.getTeamleadControl(
+                  target.leadId,
+                  target.workerId,
+                );
+                const now = yield* DateTime.now;
+                // A start runs only its own input: a message another run took since (a person's
+                // reply under a lead's answer's id) is that run's to send.
+                const bound = (yield* projectionStore.getMessagesById(threadId, [message.id])).get(
+                  message.id,
+                );
+                if (final && bound !== undefined) boundAt = bound.updatedAt;
+                if (bound === undefined || (bound.runId !== null && bound.runId !== run.id)) {
+                  yield* retire("starting");
+                  return undefined;
+                }
+                const restartWork =
+                  run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined;
+                const { runs } = yield* projectionStore.getThreadRecords(
+                  threadId,
+                  ["runs"],
+                  restartWork ? undefined : { runStatuses: ["queued"] },
+                );
+                const queuedMessageIds = runs.flatMap((candidate) =>
+                  candidate.status === "queued" ? [candidate.userMessageId] : [],
+                );
+                const messages =
+                  queuedMessageIds.length === 0
+                    ? []
+                    : [
+                        ...(yield* projectionStore.getMessagesById(
+                          threadId,
+                          queuedMessageIds,
+                        )).values(),
+                      ];
+                const chosenAt =
+                  input.choice === undefined
+                    ? undefined
+                    : Option.getOrUndefined(DateTime.make(input.choice.chosenAt));
+                const verdict = teamleadDelivery({
+                  control,
+                  thread: projection.thread,
+                  runs,
+                  messages,
+                  message,
+                  also: providerMessage === message ? [] : [providerMessage],
+                  run,
+                  ...(input.choice === undefined || chosenAt === undefined
+                    ? {}
+                    : { order: { aheadOfQueue: input.choice.aheadOfQueue, chosenAt } }),
+                });
+                if (answerKey !== undefined && (verdict !== undefined || final)) {
+                  const [staged] = yield* projectionStore.getAnswers(answerKey);
+                  // Dropped or withdrawn, and whoever did it told its sender; or another attempt
+                  // is handing it over.
+                  if (staged === undefined || staged.state === "claimed") {
+                    yield* retire("starting");
+                    return undefined;
+                  }
+                  const lead = staged.author === "lead";
+                  // A hold or Stop drops a lead's answer; its question stays open.
+                  if (lead && verdict === "hold") {
+                    yield* endAnswer(leadAnswerRefusal(control, verdict), { states: ["staged"] });
+                    yield* retire("starting");
+                    return undefined;
+                  }
+                  if (verdict === undefined) {
+                    if (
+                      lead &&
+                      target.workerId !== undefined &&
+                      !(yield* projectionStore.leadMayAnswer({
+                        threadId,
+                        requestId: answerKey.requestId,
+                        leadId: target.leadId,
+                      }))
+                    ) {
+                      yield* endAnswer(
+                        "The question was answered or closed before your answer reached the worker.",
+                        { states: ["staged"] },
+                      );
+                      yield* retire("starting");
+                      return undefined;
+                    }
+                    answer = staged;
+                    // Stop can end the start after its provider reported the turn, which delivered
+                    // it; any other end of an attempt that claimed it leaves the question open.
+                    yield* Effect.addFinalizer(() =>
+                      Effect.gen(function* () {
+                        if (!claimed) return;
+                        claimed = false;
+                        const { providerTurns } = yield* projectionStore.getThreadRecords(
+                          threadId,
+                          ["providerTurns"],
+                          { providerTurnAttemptId: attempt.id },
+                        );
+                        yield* providerTurns.some(isDeliveredProviderTurn)
+                          ? acceptAnswer
+                          : endAnswer(
+                              "The worker's turn did not start, so your answer did not reach it. The question stays open.",
+                              { states: ["claimed"], claim: attempt.id },
+                            );
+                      }).pipe(Effect.ignoreCause({ log: true })),
+                    );
+                  }
+                }
+                if (verdict === undefined) {
+                  if (epochs !== undefined && fenceThreads !== undefined) {
+                    if (asked !== undefined && askedEpochs !== undefined)
+                      notice = { ...asked, hold: askedEpochs.hold };
+                    fence = fenceOf(
+                      fenceThreads,
+                      // A lead's answer is refused by any Stop since the lead decided it.
+                      answer?.author === "lead"
+                        ? epochs.map((counters, index) => ({
+                            ...counters,
+                            stop: index === 0 ? answer!.stops.worker : answer!.stops.lead,
+                          }))
+                        : epochs,
+                      answer?.author !== "lead" && sentByAPerson,
+                      target.leadId,
+                    );
+                  }
+                  return yield* deliver();
+                }
+                if (verdict === "hold") {
+                  yield* writeRun("starting", {
+                    run: { ...run, status: "queued", queuePosition: 1, heldBackAt: now },
+                  });
+                  return undefined;
+                }
+                if (verdict === "wait") {
+                  yield* writeRun(
+                    "starting",
+                    { run: { ...run, status: "queued", queuePosition: 1 } },
+                    CommandId.make(`${personFirstPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
+                  );
+                  return undefined;
+                }
+                yield* retire("starting");
+                return undefined;
+              }),
+            );
+      const reviewer = isReviewer(threadId);
+      const authorized = yield* unlessHeld(() =>
+        reviewer
+          ? projectionStore
+              .reviewerAuthorized(projection.thread, run, providerThread.driver)
+              .pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(true),
+      );
+      if (authorized === undefined) return;
       if (
         activeSideChatHandoffs.length > 0 &&
         run.freshContext === true &&
@@ -1142,16 +1509,6 @@ export const layer: Layer.Layer<
         });
         if (!retired.committed) return;
       }
-      const manualResume =
-        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
-      const resumeSource = manualResume
-        ? unsentManualContinuationSource(run, projection)
-        : undefined;
-      const unsentResumeMessage =
-        resumeSource !== undefined
-          ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
-          : undefined;
-      const providerMessage = unsentResumeMessage ?? message;
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -1309,16 +1666,13 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const reviewer = isReviewer(projection.thread.id);
       if (
         reviewer &&
         (run.ordinal !== 1 ||
           !run.outputSchema ||
           projection.thread.runtimeMode !== "approval-required" ||
           (providerThread.driver !== "codex" && providerThread.driver !== "claudeAgent") ||
-          !(yield* projectionStore
-            .reviewerAuthorized(projection.thread, run, providerThread.driver)
-            .pipe(Effect.orElseSucceed(() => false))))
+          !authorized)
       ) {
         yield* settleStartFailure({
           signal: "reviewer-identity",
@@ -2040,8 +2394,10 @@ export const layer: Layer.Layer<
           ...loadedProviderThread,
           contextUsage: handoffUsage,
         };
+        // A TeamLead thread's history holds only what a provider accepted; a missed run never was.
         const missedRuns = projection.runs.filter(
           (source) =>
+            target === undefined &&
             source.ordinal < run.ordinal &&
             source.providerThreadId === providerThread.id &&
             (source.status === "failed" ||
@@ -2145,6 +2501,17 @@ export const layer: Layer.Layer<
           });
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
+          // On a TeamLead thread a message inside a run counts only once its provider confirmed
+          // it; a run's own prompt counts with the run's delivered turn.
+          const accepted =
+            target === undefined ? undefined : yield* projectionStore.getAcceptedInputs(threadId);
+          const isAcceptedInput = (item: OrchestrationV2TurnItem) =>
+            accepted === undefined ||
+            item.type !== "user_message" ||
+            projection.runs.some(
+              (source) => source.id === item.runId && source.userMessageId === item.messageId,
+            ) ||
+            accepted.has(`${item.messageId} ${item.runId}`);
           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
           const from = Math.max(1, boundary);
           // One kept-run predicate feeds both the stored range and the item filter below, so
@@ -2153,7 +2520,8 @@ export const layer: Layer.Layer<
           const isIncludedRun = (source: OrchestrationV2Run) =>
             source.ordinal >= boundary &&
             source.ordinal < run.ordinal &&
-            source.status !== "rolled_back";
+            source.status !== "rolled_back" &&
+            (target === undefined || deliveredRunIds().has(source.id));
           const includedRunIds = new Set<OrchestrationV2Run["id"]>();
           let to = from;
           for (const source of projection.runs) {
@@ -2179,8 +2547,10 @@ export const layer: Layer.Layer<
                     projection.thread,
                   )
                 : []),
-              ...history.filter((item) =>
-                item.runId === null ? boundary === 0 : includedRunIds.has(item.runId),
+              ...history.filter(
+                (item) =>
+                  (item.runId === null ? boundary === 0 : includedRunIds.has(item.runId)) &&
+                  isAcceptedInput(item),
               ),
             ],
             createdAt,
@@ -3093,16 +3463,222 @@ export const layer: Layer.Layer<
           }
         }
       }
-      const runningWrite = yield* eventSink.writeIfRunCurrent({
-        threadId: projection.thread.id,
-        runId: run.id,
-        activeAttemptId: attempt.id,
-        expectedStatus: "starting",
-        events,
-      });
-      if (!runningWrite.committed) {
+      // Read before the final gate, so a TeamLead start's decision and its provider calls sit
+      // close together.
+      const appContext =
+        target === undefined
+          ? undefined
+          : yield* McpAppModelContext.forProvider(mcpAppModelContext, threadId);
+      const runningWrite = yield* unlessHeld(
+        () =>
+          eventSink.writeIfRunCurrent({
+            threadId: projection.thread.id,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "starting",
+            events,
+            // A person's message starting on the lead lifts a Stop of the lead.
+            ...(target?.leadId === threadId && sentByAPerson ? { liftsStop: threadId } : {}),
+          }),
+        true,
+      );
+      if (!runningWrite?.committed) {
         return;
       }
+      // Nothing reached the provider. After a hold the work goes back to the queue to be decided
+      // again, a person's answer with it; after a Stop it waits there as Stop leaves a queue. A
+      // start whose answer another state took is retired: whoever took it (a hold or Stop of a
+      // lead's answer, a person's answer, another attempt) settles it.
+      const refuseHandoff = Effect.fn("ProviderTurnStartService.refuseHandoff")(function* (
+        why: { readonly stopped: boolean } | "answer changed",
+      ) {
+        const now = yield* DateTime.now;
+        const records = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+          runIds: [runId],
+        });
+        const current = records.runs.find((candidate) => candidate.id === runId);
+        if (current === undefined || target === undefined) return;
+        const stopped = why !== "answer changed" && why.stopped;
+        if (
+          answer !== undefined &&
+          (why === "answer changed" || stopped || answer.author === "lead")
+        ) {
+          yield* retire("running", {
+            run: current,
+            attempt: runningAttempt,
+            node: runningRootNode,
+          });
+          return;
+        }
+        yield* writeRun(
+          "running",
+          {
+            run: {
+              ...current,
+              status: "queued",
+              queuePosition: 1,
+              startedAt: null,
+              ...(sentByAPerson ? {} : { heldBackAt: now }),
+              ...(stopped ? { queueHeld: true } : {}),
+            },
+            attempt: { ...runningAttempt, status: "pending", startedAt: null },
+            node: { ...runningRootNode, status: "pending", startedAt: null },
+          },
+          stopped
+            ? undefined
+            : CommandId.make(`${fencedPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
+        );
+      });
+      // Right before the prompt's adapter call, under the fence's locks: the message is still this
+      // start's as the final gate read it, a lead's answer is still the lead's to give, and this
+      // attempt takes the answer, which no other delivery then can.
+      const answerStillOpen =
+        answerKey === undefined || target === undefined
+          ? undefined
+          : Effect.gen(function* () {
+              const changed = new TeamleadDeliveryFenced({
+                threadId,
+                stopped: false,
+                changed: true,
+              });
+              const bound = (yield* projectionStore.getMessagesById(threadId, [message.id])).get(
+                message.id,
+              );
+              if (
+                answer === undefined ||
+                bound === undefined ||
+                bound.runId !== run.id ||
+                boundAt === undefined ||
+                DateTime.toEpochMillis(bound.updatedAt) !== DateTime.toEpochMillis(boundAt)
+              )
+                return yield* changed;
+              if (
+                answer.author === "lead" &&
+                target.workerId !== undefined &&
+                !(yield* projectionStore.leadMayAnswer({ ...answerKey, leadId: target.leadId }))
+              ) {
+                yield* endAnswer(
+                  "The question was answered or closed before your answer reached the worker.",
+                  { states: ["staged"] },
+                );
+                return yield* changed;
+              }
+              if (
+                (yield* projectionStore.claimAnswer(answerKey, {
+                  claim: attempt.id,
+                  commandId: answer.commandId,
+                  author: answer.author,
+                })) === undefined
+              )
+                return yield* changed;
+              claimed = true;
+            });
+      // Right before the adapter call, under the lead's lock: a notice about a worker's question
+      // still has what it was decided on. That worker's hold counter, its control and the
+      // question's reservation and state move without the lead's counters.
+      const noticeStillDue =
+        target === undefined
+          ? undefined
+          : Effect.gen(function* () {
+              if (notice === undefined) return;
+              const [worker] = yield* projectionStore.getDeliveryEpochs([notice.threadId]);
+              const control = yield* projectionStore.getTeamleadControl(target.leadId);
+              const request = yield* projectionStore.getRuntimeRequest(
+                notice.threadId,
+                notice.requestId,
+              );
+              if (
+                worker?.hold !== notice.hold ||
+                control.holds(message.id, message) ||
+                request?.status !== "pending"
+              )
+                return yield* new TeamleadDeliveryFenced({ threadId, stopped: false });
+            });
+      // Every provider call of a TeamLead start passes the fence its final gate read, which the
+      // session manager checks right before the adapter call. The prompt's call carries the
+      // answer this start took on, recorded once the provider accepts it.
+      const fenced = <A>(
+        call: Effect.Effect<A, ProviderAdapter.ProviderAdapterError>,
+        prompt: boolean,
+      ): Effect.Effect<A, ProviderAdapter.ProviderAdapterError> => {
+        if (fence === undefined) return call;
+        const carriesAnswer = prompt && answer !== undefined;
+        return call.pipe(
+          Effect.provideService(
+            ProviderHandoff,
+            deliveryGate({
+              dispatch,
+              read: projectionStore.getDeliveryEpochs,
+              fence,
+              before: carriesAnswer ? answerStillOpen : prompt ? noticeStillDue : undefined,
+            }),
+          ),
+          Effect.tap(() =>
+            carriesAnswer && claimed
+              ? Effect.sync(() => (claimed = false)).pipe(Effect.andThen(acceptAnswer))
+              : Effect.void,
+          ),
+          // Refused before its prompt, so the provider never read the answer: the next attempt,
+          // on a replacement native session, takes it again.
+          Effect.tapError((error) =>
+            carriesAnswer && claimed && answerKey !== undefined && refusedBeforePrompt(error)
+              ? projectionStore.unclaimAnswer(answerKey, attempt.id).pipe(
+                  Effect.tap(() => Effect.sync(() => (claimed = false))),
+                  Effect.ignoreCause({ log: true }),
+                )
+              : Effect.void,
+          ),
+          Effect.catchIf(
+            (error) => handoffRefusal(error) !== undefined,
+            (error) => {
+              const refusal = fenceRefusal(handoffRefusal(error));
+              return refuseHandoff(
+                refusal?.changed === true
+                  ? "answer changed"
+                  : { stopped: refusal?.stopped === true },
+              ).pipe(
+                Effect.ignoreCause({ log: true }),
+                Effect.andThen(
+                  Effect.fail(
+                    error._tag === "ProviderAdapterTurnStartError"
+                      ? error
+                      : new ProviderAdapter.ProviderAdapterTurnStartError({
+                          driver: session.driver,
+                          threadId,
+                          providerThreadId: providerThread.id,
+                          runId,
+                          cause: handoffRefusal(error),
+                          refusedBeforePrompt: true,
+                        }),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      };
+      const providerSession: typeof session =
+        fence === undefined
+          ? session
+          : {
+              ...session,
+              startTurn: (turnInput) => fenced(session.startTurn(turnInput), true),
+              ...(session.resumeTurn === undefined
+                ? {}
+                : {
+                    resumeTurn: (turnInput) => fenced(session.resumeTurn!(turnInput), true),
+                  }),
+              ...(session.compactThread === undefined
+                ? {}
+                : {
+                    compactThread: (turnInput) => fenced(session.compactThread!(turnInput), true),
+                  }),
+              ...(session.injectHistory === undefined
+                ? {}
+                : {
+                    injectHistory: (history) => fenced(session.injectHistory!(history), false),
+                  }),
+            };
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.
       const { routableSubagents } = projection;
       const persistHandoff = Effect.fn("ProviderTurnStartService.persist")(function* (
@@ -3146,11 +3722,11 @@ export const layer: Layer.Layer<
             runId: run.id,
             budget: deliveryTarget.budget,
             alreadyDeliveredItemIds: deliveryTarget.deliveredItemIds,
-            ...(session.injectHistory === undefined
+            ...(providerSession.injectHistory === undefined
               ? {}
               : {
                   inject: (history: ProviderAdapter.ProviderAdapterHistoricalContext) =>
-                    session.injectHistory!({
+                    providerSession.injectHistory!({
                       providerThread: targetThread,
                       ...history,
                     }),
@@ -3158,7 +3734,7 @@ export const layer: Layer.Layer<
             persist: persistHandoff,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
-          const start = compact ? session.compactThread! : session.startTurn;
+          const start = compact ? providerSession.compactThread! : providerSession.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
           const pendingSideChatHandoff =
             activeSideChatHandoff === undefined
@@ -3209,7 +3785,10 @@ export const layer: Layer.Layer<
           const text = slashCommand ? userText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
-              ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
+              ? (providerSession.resumeTurn?.({
+                  ...resumeInput,
+                  messageId: resumeMessage.messageId,
+                }) ??
                 Effect.fail(
                   new ProviderAdapter.ProviderResumeUnsupportedError({
                     driver: session.driver,
@@ -3425,8 +4004,8 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+        ? makeDeliverySession(providerSession, startWithHandoffs)
+        : providerSession;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -3464,6 +4043,7 @@ export const layer: Layer.Layer<
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        ...(appContext === undefined ? {} : { appContext }),
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,
@@ -3503,56 +4083,59 @@ export const layer: Layer.Layer<
         const captureStartingRun = (run: OrchestrationV2Run) => {
           startingRun = run;
         };
-        return yield* Effect.gen(function* () {
-          // Storage cleanup removes worktrees under the same lease. Only startup
-          // holds it; the provider turn runs after it is released.
-          const { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
-          const cwd =
-            thread.worktreePath ??
-            (yield* projects
-              .get(thread.projectId, { includeDeleted: true })
-              .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
-          // Settling a turn a restart cut off, or moving to a compacted session, changes what a
-          // start reads, so it starts again; each can happen once.
-          const startSettled = start(input, captureStartingRun).pipe(
-            Effect.filterOrElse(
-              (started) => started !== CUT_TURN_SETTLED,
-              () => start(input, captureStartingRun),
-            ),
-            Effect.filterOrElse(
-              (started) => started !== CUT_TURN_SETTLED,
-              () => start(input, captureStartingRun),
-            ),
-            Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
-          );
-          const providerTurn = yield* cwd === undefined
-            ? startSettled
-            : withTurnStartReservation(
-                fileSystem,
-                path,
-                path.resolve(cwd),
-                thread.worktreePath === null
-                  ? startSettled
-                  : withTurnStartLease(path.resolve(thread.worktreePath), startSettled),
-              );
-          if (providerTurn !== undefined && "worktreeSetup" in providerTurn) {
-            yield* providerTurn.worktreeSetup;
-          } else if (providerTurn !== undefined) {
-            // Run execution owns finalization after the running write. A later
-            // failure must not settle a replacement attempt committed by steering.
-            yield* providerTurn.pipe(
-              Effect.catchCauseIf(
-                (cause) => !Cause.hasInterruptsOnly(cause),
-                (cause) =>
-                  Effect.logWarning(
-                    "Run execution failed after starting",
-                    { runId: input.runId },
-                    cause,
-                  ),
+        // The scope ends after the provider turn below was submitted.
+        return yield* Effect.scoped(
+          Effect.gen(function* () {
+            // Storage cleanup removes worktrees under the same lease. Only startup
+            // holds it; the provider turn runs after it is released.
+            const { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
+            const cwd =
+              thread.worktreePath ??
+              (yield* projects
+                .get(thread.projectId, { includeDeleted: true })
+                .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
+            // Settling a turn a restart cut off, or moving to a compacted session, changes what a
+            // start reads, so it starts again; each can happen once.
+            const startSettled = start(input, captureStartingRun).pipe(
+              Effect.filterOrElse(
+                (started) => started !== CUT_TURN_SETTLED,
+                () => start(input, captureStartingRun),
               ),
+              Effect.filterOrElse(
+                (started) => started !== CUT_TURN_SETTLED,
+                () => start(input, captureStartingRun),
+              ),
+              Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
             );
-          }
-        }).pipe(
+            const providerTurn = yield* cwd === undefined
+              ? startSettled
+              : withTurnStartReservation(
+                  fileSystem,
+                  path,
+                  path.resolve(cwd),
+                  thread.worktreePath === null
+                    ? startSettled
+                    : withTurnStartLease(path.resolve(thread.worktreePath), startSettled),
+                );
+            if (providerTurn !== undefined && "worktreeSetup" in providerTurn) {
+              yield* providerTurn.worktreeSetup;
+            } else if (providerTurn !== undefined) {
+              // Run execution owns finalization after the running write. A later
+              // failure must not settle a replacement attempt committed by steering.
+              yield* providerTurn.pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "Run execution failed after starting",
+                      { runId: input.runId },
+                      cause,
+                    ),
+                ),
+              );
+            }
+          }),
+        ).pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -3628,4 +4211,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(ThreadCommandExecutor.layer));

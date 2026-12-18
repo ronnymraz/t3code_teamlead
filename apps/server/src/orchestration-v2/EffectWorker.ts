@@ -128,8 +128,9 @@ export const layerExecutor: Layer.Layer<
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
       willRetry: boolean,
+      choice?: ProviderTurnStartService.TurnStartChoice,
     ) =>
-      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry }).pipe(
+      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry, choice }).pipe(
         Effect.catchCauseIf(
           (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
           (cause) =>
@@ -276,7 +277,10 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "provider-turn.start":
-            return startRun(effect, effect.request.runId, willRetry).pipe(
+            return startRun(effect, effect.request.runId, willRetry, {
+              chosenAt: effect.createdAt,
+              aheadOfQueue: effect.request.aheadOfQueue === true,
+            }).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
@@ -530,8 +534,24 @@ export const layerExecutor: Layer.Layer<
               );
           case "runtime-request.respond": {
             const requestId = effect.request.requestId;
+            const deliveryFailed = threads
+              .dispatch({
+                type: "runtime-request.delivery.fail",
+                commandId: CommandId.make(`${effect.commandId}:delivery-failed`),
+                threadId: effect.threadId,
+                requestId,
+              })
+              .pipe(
+                Effect.catchCause((recordCause) =>
+                  Effect.logWarning("Failed to record answer delivery failure", {
+                    effectId: effect.id,
+                    cause: recordCause,
+                  }),
+                ),
+              );
             return runtimeRequests
               .respond({
+                commandId: effect.commandId,
                 threadId: effect.threadId,
                 providerSessionId: effect.request.providerSessionId,
                 requestId: effect.request.requestId,
@@ -546,24 +566,14 @@ export const layerExecutor: Layer.Layer<
                   : { answers: effect.request.answers }),
               })
               .pipe(
+                // A TeamLead answer its provider did not take was dropped, and its question is open
+                // for another answer: nothing is left to retry.
+                Effect.catchIf(
+                  (error) => error.reason === "answer-dropped",
+                  () => deliveryFailed,
+                ),
                 Effect.tapCause((cause) =>
-                  willRetry || Cause.hasInterruptsOnly(cause)
-                    ? Effect.void
-                    : threads
-                        .dispatch({
-                          type: "runtime-request.delivery.fail",
-                          commandId: CommandId.make(`${effect.commandId}:delivery-failed`),
-                          threadId: effect.threadId,
-                          requestId,
-                        })
-                        .pipe(
-                          Effect.catchCause((recordCause) =>
-                            Effect.logWarning("Failed to record answer delivery failure", {
-                              effectId: effect.id,
-                              cause: recordCause,
-                            }),
-                          ),
-                        ),
+                  willRetry || Cause.hasInterruptsOnly(cause) ? Effect.void : deliveryFailed,
                 ),
                 Effect.mapError(
                   (cause) =>

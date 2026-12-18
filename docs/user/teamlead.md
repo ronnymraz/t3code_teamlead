@@ -30,4 +30,12 @@ TeamLead cannot authorize an operation if it cannot verify a self-hosted SSH ori
 
 Choose **Stop** in the lead thread to stop that team. Other teams keep running.
 
+**Halt** holds the whole team, and **Take control** holds one worker so a person can work in its thread directly. While a hold is in force, the lead's messages, scheduled prompts and other agent work wait in the queue, and a person's own messages and answers still go through. **Resume** and **Release control** let the held work continue in the order it was queued. Held work that newer work replaced does not start.
+
+If the lead answered a worker's question and the answer has not reached the worker when **Halt** or **Take control** holds that worker, the answer is not sent and the lead is told. The question stays open for the person during the hold, and the lead's new answers to it are refused until **Resume** or **Release control**. After that, the lead or a person can answer it again. The lead's answer to a question always starts the worker's next turn and cannot be promoted to steer a running turn.
+
+A question counts as answered only once the worker's provider accepts an answer, whether the lead or a person gave it. While an answer is on its way to the worker, the question stays open and another answer to it is refused. If the provider does not accept the answer, the question stays open and can be answered again.
+
+A hold or Stop takes effect when it is recorded, and nothing new is handed to an agent's provider after that. A message, answer or turn start that the provider was already receiving at that moment can still arrive, and then it is recorded as delivered. After a Stop of the lead, its answers and new instructions to its workers are refused and server notices to the lead wait in its queue, until a person sends the lead a message or resumes a halted team.
+
 If the lead crashes, workers running separately keep going and notify the lead when they finish. If a worker shared the provider process that crashed, its current turn fails. Its worktree, commits and conversation stay available. For a task in an approved plan, expand the failed task under **Team** and choose **Retry**. A new worker starts in a separate thread and worktree from the approved starting commit. Use **History** to inspect the previous attempt. For older delegations without an approved plan, the lead can resume work in the original worker thread.

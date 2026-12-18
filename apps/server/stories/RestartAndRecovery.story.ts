@@ -29,6 +29,46 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     },
   );
 
+  // Codex reports a turn's start in whole seconds, so a turn accepted in the second its run started
+  // reports a time before the run's millisecond start.
+  it.effect.each(
+    (["an ordinary thread", "a lead"] as const).flatMap((thread) =>
+      (["person", "MCP"] as const).flatMap((sender) =>
+        (["crash", "graceful shutdown"] as const).flatMap((stop) =>
+          (["same", "next"] as const).map((second) => [thread, sender, stop, second] as const),
+        ),
+      ),
+    ),
+  )(
+    "continues %s's cut %s message once after a %s when Codex reports the %s second",
+    ([thread, sender, stop, second]) => {
+      const t1 = Thread.ref(
+        `restart-codex-${thread === "a lead" ? "lead" : "ordinary"}-${sender}-${stop}-${second}`,
+      );
+      return autoContinueStory(
+        Story.advance("588 millis"),
+        Story.when(
+          thread === "a lead" ? Thread.create(t1, { teamleadRole: "lead" }) : Thread.create(t1),
+        ),
+        Story.when(
+          Thread.send(
+            t1,
+            "refactor parser",
+            sender === "MCP" ? { createdBy: "agent", creationSource: "mcp" } : {},
+          ),
+        ),
+        Story.call(Provider.startTurn, { threadId: t1, text: /refactor parser$/ }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.codexTurnRunning(t1, second)),
+        stop === "crash" ? [] : Story.shutdown(),
+        Story.reconcile("startup"),
+        Story.turnStarts(t1, /^Continue where you left off\./),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["cancelled", "completed"]),
+      );
+    },
+  );
+
   it.effect(
     "keeps a lead's role through a rename and a restart, but not on its child or fork",
     () => {
@@ -367,6 +407,64 @@ describe("Regressions: Restart Continuation", () => {
         Story.advance("1 second"),
         Story.reconcile("startup"),
         Story.runs(t1, ["cancelled", "cancelled", "completed"]),
+      );
+    },
+  );
+  // TeamLead threads order restart work against a person's message; ordinary threads keep this order.
+  it.effect.each(
+    (["crash", "graceful shutdown"] as const).flatMap((stop) =>
+      (["person", "MCP"] as const).map((sender) => [stop, sender] as const),
+    ),
+  )(
+    "continues an ordinary thread's cut turn after a %s with a %s message queued",
+    ([stop, sender]) => {
+      const t1 = Thread.ref(
+        `restart-ordinary-queued-${stop === "crash" ? "crash" : "graceful"}-${sender}`,
+      );
+      return autoContinueStory(
+        Story.runningTurn(t1, "first"),
+        Story.when(
+          Thread.queue(
+            t1,
+            "second",
+            sender === "MCP" ? { createdBy: "agent", creationSource: "mcp" } : {},
+          ),
+        ),
+        stop === "crash" ? [] : Story.shutdown(),
+        Story.reconcile("startup"),
+        Story.turnStarts(t1, /^Continue where you left off\./),
+        Story.emit(Provider.turnCompleted(t1)),
+        ...(sender === "MCP"
+          ? [
+              ...Story.turnStarts(t1, /second$/),
+              Story.emit(Provider.turnCompleted(t1)),
+              Story.runs(t1, ["cancelled", "completed", "completed"]),
+            ]
+          : [Story.runs(t1, ["cancelled", "queued:held", "completed"])]),
+      );
+    },
+  );
+
+  it.effect.each(["crash", "graceful shutdown"] as const)(
+    "returns an ordinary thread's unaccepted start to its held queue after a %s",
+    (stop) => {
+      const t1 = Thread.ref(
+        `restart-ordinary-unaccepted-${stop === "crash" ? "crash" : "graceful"}`,
+      );
+      return autoContinueStory(
+        Story.when(Thread.create(t1)),
+        Story.when(Thread.send(t1, "first")),
+        Story.call(Provider.startTurn, { threadId: t1, text: "first" }),
+        Story.when(Thread.queue(t1, "second")),
+        stop === "crash" ? [] : Story.shutdown(),
+        Story.reconcile("startup", { abortInFlightCalls: true }),
+        Story.runs(t1, ["queued:held", "queued:held"]),
+        Story.when(Thread.resumeQueue(t1)),
+        Story.turnStarts(t1, "first"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "second"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["completed", "completed"]),
       );
     },
   );

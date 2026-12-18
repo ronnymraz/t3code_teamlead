@@ -252,10 +252,13 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (sourcePath:
       const schema = yield* sql<{ type: string; name: string; sql: string }>`
         SELECT type, name, sql FROM src.sqlite_master
         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`;
-      const threadColumns = yield* sql<{ name: string; notnull: number }>`
-        SELECT m.name, c."notnull" FROM src.sqlite_master m, pragma_table_info(m.name, 'src') c
-        WHERE m.type = 'table' AND c.name = 'thread_id'`;
-      const threadIdNullable = new Map(threadColumns.map((row) => [row.name, row.notnull === 0]));
+      // SELECT * includes generated columns, which SQLite won't let us insert.
+      // pragma_table_info lists only the writable columns.
+      const writable = yield* sql<{ table_name: string; name: string; notnull: number }>`
+        SELECT m.name AS table_name, c.name, c."notnull"
+        FROM src.sqlite_master m, pragma_table_info(m.name, 'src') c
+        WHERE m.type = 'table' ORDER BY m.name, c.cid`;
+      const columnsByTable = Map.groupBy(writable, (column) => column.table_name);
       // FTS5 makes its own shadow tables and contentless rows cannot be copied:
       // create the virtual table, skip its shadow tables and rows, and rebuild the
       // index once the messages and triggers are in.
@@ -319,18 +322,20 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (sourcePath:
       }
       for (const { name } of tables) {
         if (cleared.has(name) || virtualTables.includes(name)) continue;
-        const nullable = threadIdNullable.get(name);
+        const columns = columnsByTable.get(name)!;
+        const names = sql.csv(columns.map((column) => sql`${sql(column.name)}`));
+        const threadId = columns.find((column) => column.name === "thread_id");
         const filter = !filtered
           ? ""
           : name === "orchestration_events"
             ? // Two ranges let SQLite seek the (aggregate_kind, stream_id) index instead of scanning.
               `WHERE (aggregate_kind = 'thread' AND stream_id IN (SELECT thread_id FROM copied_threads))
                 OR aggregate_kind < 'thread' OR aggregate_kind > 'thread'`
-            : nullable === undefined || name === PROVIDER_SESSIONS_TABLE
+            : !threadId || name === PROVIDER_SESSIONS_TABLE
               ? ""
-              : `WHERE thread_id IN (SELECT thread_id FROM copied_threads)${nullable ? " OR thread_id IS NULL" : ""}`;
-        yield* sql.unsafe(`INSERT INTO main."${name}" SELECT * FROM src."${name}" ${filter}`)
-          .unprepared;
+              : `WHERE thread_id IN (SELECT thread_id FROM copied_threads)${threadId.notnull === 0 ? " OR thread_id IS NULL" : ""}`;
+        yield* sql`INSERT INTO main.${sql(name)} (${names})
+          SELECT ${names} FROM src.${sql(name)} ${sql.literal(filter)}`.unprepared;
       }
       yield* sql`DELETE FROM main.sqlite_sequence`;
       yield* sql`INSERT INTO main.sqlite_sequence SELECT name, seq FROM src.sqlite_sequence`;

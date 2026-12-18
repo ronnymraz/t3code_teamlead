@@ -93,6 +93,7 @@ import {
   endRunlessRootTurns,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { handoffRefusal, ProviderHandoff, type ProviderHandoffRefused } from "./ProviderHandoff.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
@@ -2859,6 +2860,37 @@ export const layerWithOptions = (
               modelFamily: normalizeModelMetricLabel(model),
             },
           });
+        // The caller's gate (TeamLead's delivery fence) runs after the preparation above each call,
+        // so nothing between its check and the adapter call can wait. Untraced: it runs inside the
+        // caller's delivery span on every turn.
+        const handedOff = Effect.fnUntraced(function* <A>(
+          call: Effect.Effect<A, ProviderAdapter.ProviderAdapterError>,
+          refused: (refusal: ProviderHandoffRefused) => ProviderAdapter.ProviderAdapterError,
+        ) {
+          const gate = yield* ProviderHandoff;
+          if (gate === undefined) return yield* call;
+          return yield* gate(call).pipe(
+            Effect.catchTags({
+              ProviderHandoffRefused: (refusal) => Effect.fail(refused(refusal)),
+            }),
+          );
+        });
+        const refusedStart =
+          (
+            input: Pick<
+              ProviderAdapter.ProviderAdapterTurnInput,
+              "threadId" | "providerThread" | "runId"
+            >,
+          ) =>
+          (refusal: ProviderHandoffRefused) =>
+            new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: runtime.driver,
+              threadId: input.threadId,
+              providerThreadId: input.providerThread.id,
+              runId: input.runId,
+              cause: refusal,
+              refusedBeforePrompt: true,
+            });
         // A start, continuation or compaction keeps the session busy until its turn.terminal.
         const busyTurn = <E>(
           input: Pick<
@@ -2920,13 +2952,19 @@ export const layerWithOptions = (
                         markIdle(providerSessionId, input.providerThread.id, input.runOrdinal),
                       ).pipe(
                         // A failed start can leave its native thread gone (Claude rejecting a
-                        // resume), so the next start must ask the adapter to resume it again.
+                        // resume), so the next start must ask the adapter to resume it again. A
+                        // refused handoff never reached the adapter.
                         Effect.andThen(
-                          forgetProviderThreadLoaded({
-                            providerSessionId,
-                            threadId: input.threadId,
-                            runtime,
-                          }),
+                          Option.exists(
+                            Cause.findErrorOption(exit.cause),
+                            (error) => handoffRefusal(error) !== undefined,
+                          )
+                            ? Effect.void
+                            : forgetProviderThreadLoaded({
+                                providerSessionId,
+                                threadId: input.threadId,
+                                runtime,
+                              }),
                         ),
                       )
                     : Effect.void,
@@ -3045,11 +3083,31 @@ export const layerWithOptions = (
                 }),
               ),
             ),
+          ...(runtime.injectHistory === undefined
+            ? {}
+            : {
+                injectHistory: (
+                  input: Parameters<
+                    NonNullable<ProviderAdapter.ProviderAdapterSessionRuntime["injectHistory"]>
+                  >[0],
+                ) =>
+                  handedOff(
+                    runtime.injectHistory!(input),
+                    (refusal) =>
+                      new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver: runtime.driver,
+                        detail: "The history was not sent.",
+                        cause: refusal,
+                      }),
+                  ),
+              }),
           startTurn: (input) =>
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
                 Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.flatMap((agentFeedback) =>
+                  handedOff(runtime.startTurn({ ...input, agentFeedback }), refusedStart(input)),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
@@ -3058,7 +3116,7 @@ export const layerWithOptions = (
             : {
                 resumeTurn: (input: ProviderAdapter.ProviderAdapterResumeTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.resumeTurn!(input).pipe(
+                    handedOff(runtime.resumeTurn!(input), refusedStart(input)).pipe(
                       turnMetrics("resume", input.modelSelection.model),
                     ),
                   ),
@@ -3068,7 +3126,7 @@ export const layerWithOptions = (
             : {
                 compactThread: (input: ProviderAdapter.ProviderAdapterTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.compactThread!(input).pipe(
+                    handedOff(runtime.compactThread!(input), refusedStart(input)).pipe(
                       turnMetrics("compact", input.modelSelection.model),
                     ),
                   ),
@@ -3112,7 +3170,18 @@ export const layerWithOptions = (
           steerTurn: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
               Effect.andThen(prepareTextCache(input.message.attachments)),
-              Effect.andThen(runtime.steerTurn(input).pipe(turnMetrics("steer"))),
+              Effect.andThen(
+                handedOff(
+                  runtime.steerTurn(input),
+                  (refusal) =>
+                    new ProviderAdapter.ProviderAdapterSteerRunError({
+                      driver: runtime.driver,
+                      providerThreadId: input.providerThread.id,
+                      providerTurnId: input.providerTurnId,
+                      cause: refusal,
+                    }),
+                ).pipe(turnMetrics("steer")),
+              ),
             ),
           // A provider starved of memory can stop answering, so no caller may wait on it unbounded.
           interruptTurn: (input) =>
@@ -3138,9 +3207,15 @@ export const layerWithOptions = (
           respondToRuntimeRequest: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
               Effect.andThen(
-                runtime
-                  .respondToRuntimeRequest(input)
-                  .pipe(turnMetrics("runtime-request-response")),
+                handedOff(
+                  runtime.respondToRuntimeRequest(input),
+                  (refusal) =>
+                    new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                      driver: runtime.driver,
+                      requestId: input.requestId,
+                      cause: refusal,
+                    }),
+                ).pipe(turnMetrics("runtime-request-response")),
               ),
             ),
         };
