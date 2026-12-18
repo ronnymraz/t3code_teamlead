@@ -16728,6 +16728,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? Effect.void
         : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
     const latestRun = projection.runs.findLast((run) => run.status !== "queued");
+    const executed = latestExecutedRun(projection.runs);
+    // Record that Stop reached a run it did not interrupt. A run that ended with nothing left to
+    // continue loses no work to Stop, so the thread's activity time stays.
+    const markReached = Effect.fnUntraced(function* (
+      run: OrchestrationV2Run,
+      targetId: RunId | undefined,
+      now: DateTime.Utc,
+    ) {
+      const ended =
+        run.id !== targetId &&
+        !(yield* awaitsRestartContinuation(run).pipe(mapDispatchError(command)));
+      yield* markStoppedRun({
+        command,
+        events,
+        thread: projection.thread,
+        run,
+        now,
+        ...(ended ? { cleanup: true as const } : {}),
+      });
+    });
     const target =
       projection.runs.findLast(
         (run) =>
@@ -16777,6 +16797,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         yield* Ref.update(events, (existing) => [...existing, ...written]);
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
+        // TeamLead admission reads the last executed run. A continuation that never started
+        // holds Stop alone, so the cut turn it continues records it too.
+        if (
+          teamleadControlTarget(projection.thread) !== undefined &&
+          executed !== null &&
+          executed.id !== target.id &&
+          !hasLiveRun({ runs: [executed] })
+        )
+          yield* markReached(executed, target.id, yield* DateTime.now);
         yield* cancelIdleOrphans({ command, events, projection });
         yield* stopDelegatedTasks;
         return interrupted.value;
@@ -16788,27 +16817,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const now = yield* DateTime.now;
-    // Record that Stop reached the turn it could not interrupt and the thread's last executed
-    // run, so a late tool call from their agent starts nothing.
-    const executed = latestExecutedRun(projection.runs);
+    // Stop reaches the turn it could not interrupt and the thread's last executed run, so a late
+    // tool call from their agent starts nothing.
     const reached = new Map<RunId, OrchestrationV2Run>();
     if (target !== undefined) reached.set(target.id, target);
     if (executed !== null && !hasLiveRun({ runs: [executed] })) reached.set(executed.id, executed);
-    for (const run of reached.values()) {
-      // The record still stops a late tool call, but a run that ended with nothing left to
-      // continue loses no work to Stop, so the thread's activity time stays.
-      const ended =
-        run.id !== target?.id &&
-        !(yield* awaitsRestartContinuation(run).pipe(mapDispatchError(command)));
-      yield* markStoppedRun({
-        command,
-        events,
-        thread: projection.thread,
-        run,
-        now,
-        ...(ended ? { cleanup: true as const } : {}),
-      });
-    }
+    for (const run of reached.values()) yield* markReached(run, target?.id, now);
     // Record and item are written together, so an active record without a live item lost its end.
     const staleNative = (target === undefined ? projection.subagents : []).filter(
       (subagent) =>
