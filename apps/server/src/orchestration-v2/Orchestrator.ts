@@ -2,6 +2,7 @@ import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
 import {
   agentQueueRequest,
   answerInFlightRefusal,
+  answerRequestId,
   answeringLead,
   heldRefusal,
   isReservedChild,
@@ -13522,6 +13523,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         target === undefined
           ? []
           : yield* projectionStore.getAnswers(answerKey).pipe(mapDispatchError(command));
+      if (dismissal && inFlight?.state === "claimed")
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause:
+            "An answer to this question is being delivered to the worker, so it cannot be dismissed now.",
+        });
       let leadAnswerStops:
         | { readonly lead: ThreadId; readonly stops: [number, number] }
         | undefined;
@@ -14820,6 +14828,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: "Only a person can edit a person's queued message on a TeamLead thread.",
+      });
+    }
+    // The question resolves with the answer as staged, so the text the provider reads must match.
+    if (
+      teamleadControlTarget(projection.thread) !== undefined &&
+      answerRequestId(queuedMessage) !== undefined
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A queued answer to a question cannot be edited. Cancel it and answer again.",
       });
     }
     // The agent text and the shown text of a guest message must stay the guest's words.
@@ -20287,7 +20306,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           return yield* changed;
         }
-        if ((yield* projectionStore.claimAnswer(key, claim)) === undefined) return yield* changed;
+        if (
+          (yield* projectionStore.claimAnswer(key, {
+            claim,
+            commandId: answer.commandId,
+            author: "lead",
+          })) === undefined
+        )
+          return yield* changed;
       }),
     });
     const sent = yield* threadDispatch

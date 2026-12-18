@@ -3563,7 +3563,13 @@ export const layer: Layer.Layer<
                 );
                 return yield* changed;
               }
-              if ((yield* projectionStore.claimAnswer(answerKey, attempt.id)) === undefined)
+              if (
+                (yield* projectionStore.claimAnswer(answerKey, {
+                  claim: attempt.id,
+                  commandId: answer.commandId,
+                  author: answer.author,
+                })) === undefined
+              )
                 return yield* changed;
               claimed = true;
             });

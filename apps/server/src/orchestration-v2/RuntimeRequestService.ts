@@ -213,7 +213,13 @@ export const layer: Layer.Layer<
                 read: projections.getDeliveryEpochs,
                 fence,
                 before: Effect.gen(function* () {
-                  if ((yield* projections.claimAnswer(key, claim)) === undefined)
+                  if (
+                    (yield* projections.claimAnswer(key, {
+                      claim,
+                      commandId: input.commandId,
+                      author: "person",
+                    })) === undefined
+                  )
                     return yield* new TeamleadDeliveryFenced({
                       threadId: input.threadId,
                       stopped: false,

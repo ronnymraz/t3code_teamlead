@@ -1174,10 +1174,10 @@ export interface ProjectionStoreV2Shape {
     readonly requestId: RuntimeRequestId;
     readonly leadId: ThreadId;
   }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** One delivery attempt claims a staged answer; undefined when another state has it. */
+  /** One delivery attempt claims the staged answer it carries; undefined when it is gone. */
   readonly claimAnswer: (
     key: TeamleadAnswers.AnswerKey,
-    claim: string,
+    expected: Parameters<typeof TeamleadAnswers.claimAnswer>[2],
   ) => Effect.Effect<TeamleadAnswers.Answer | undefined, ProjectionStoreV2Error>;
   /** The claiming attempt hands it back, staged, for the next attempt. */
   readonly unclaimAnswer: (
@@ -8961,8 +8961,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(input.threadId)),
       );
 
-    const claimAnswer: ProjectionStoreV2Shape["claimAnswer"] = (key, claim) =>
-      TeamleadAnswers.claimAnswer(sql, key, claim).pipe(
+    const claimAnswer: ProjectionStoreV2Shape["claimAnswer"] = (key, expected) =>
+      TeamleadAnswers.claimAnswer(sql, key, expected).pipe(
         Effect.mapError(controlReadError(key.threadId)),
       );
 

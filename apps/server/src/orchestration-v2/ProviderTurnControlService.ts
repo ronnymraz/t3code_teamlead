@@ -551,6 +551,40 @@ export const layer: Layer.Layer<
           const [answer] = answerKey === undefined ? [] : yield* projections.getAnswers(answerKey);
           const claim = answer?.author === "person" ? `steer:${answer.commandId}` : undefined;
           let claimed = false;
+          // The answer this steer was for was dismissed or replaced: its text is never sent as
+          // a plain steer, and no follow-up turn takes it on.
+          let answerGone = answerKey !== undefined && answer === undefined;
+          const retire = Effect.gen(function* () {
+            const { turnItems } = yield* projections.getThreadRecords(
+              input.threadId,
+              ["turnItems"],
+              {
+                turnItemTypes: ["user_message"],
+                turnItemStatuses: ["pending"],
+                turnItemRunIds: [run.id],
+              },
+            );
+            const item = turnItems.find(
+              (candidate) =>
+                candidate.type === "user_message" && candidate.messageId === message.id,
+            );
+            if (item === undefined) return;
+            const now = yield* DateTime.now;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                  type: "turn-item.updated",
+                  threadId: input.threadId,
+                  runId: run.id,
+                  ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                  occurredAt: now,
+                  payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+                },
+              ],
+            });
+          });
+          if (answerGone) return yield* retire;
           yield* dispatch
             .deliver(
               input.threadId,
@@ -616,13 +650,21 @@ export const layer: Layer.Layer<
                         stopped: false,
                       });
                   }
-                  if (answerKey !== undefined && claim !== undefined) {
-                    if ((yield* projections.claimAnswer(answerKey, claim)) === undefined)
+                  if (answerKey !== undefined && answer !== undefined && claim !== undefined) {
+                    if (
+                      (yield* projections.claimAnswer(answerKey, {
+                        claim,
+                        commandId: answer.commandId,
+                        author: answer.author,
+                      })) === undefined
+                    ) {
+                      answerGone = true;
                       return yield* new TeamleadDeliveryFenced({
                         threadId: input.threadId,
                         stopped: false,
                         changed: true,
                       });
+                    }
                     claimed = true;
                   }
                 });
@@ -648,7 +690,12 @@ export const layer: Layer.Layer<
                       .pipe(Effect.ignoreCause({ log: true }))
                   : Effect.void,
               ),
+              Effect.catchIf(
+                () => answerGone,
+                () => retire,
+              ),
             );
+          if (answerGone) return;
           // The provider confirmed it: the answer's question resolves, and rebuilt history may
           // show it.
           if (answerKey !== undefined && claim !== undefined && claimed && answer !== undefined) {

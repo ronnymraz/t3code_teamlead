@@ -287,7 +287,17 @@ type RestartStep =
   | "lead answer in background"
   /** Every lead answer call so far has returned. */
   | "await lead answers"
-  /** The user cancels the worker's queued turn that carries the lead's answer. */
+  /**
+   * The next live lead answer holds in its delivery, after it read its staged answer and before
+   * its session lookup, until "release lead delivery".
+   */
+  | "hold lead delivery"
+  | "await lead delivery held"
+  | "release lead delivery"
+  /** The user dismisses the worker's question, as the client's Dismiss does. */
+  | "dismiss question"
+  /** The user edits the text of the worker's queued answer turn. */
+  | "edit answer"
   /** The lead promotes the worker's queued answer turn to steer its running turn, over MCP. */
   | "lead promote answer"
   /** The user promotes the worker's queued answer turn to steer its running turn. */
@@ -334,6 +344,8 @@ interface RestartRow {
   readonly notSent?: ReadonlyArray<string>;
   /** Each promotion of the answer turn to steer: "steered", or the refusal it returned. */
   readonly promotions?: ReadonlyArray<string>;
+  /** Each edit of the queued answer turn: "edited", or the refusal it returned. */
+  readonly edits?: ReadonlyArray<string>;
 }
 
 // t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
@@ -2844,6 +2856,78 @@ const restartRows = [
     ],
     notSent: ["Use the second approach"],
   },
+  // t86 B1: a lead's live answer the hold dropped while its delivery was on its way does not
+  // claim the person's answer that replaced it; only the person's answer reaches the worker.
+  {
+    name: "lead delivery after its answer was replaced",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "hold lead delivery",
+      "lead answer in background",
+      "await lead delivery held",
+      "take control",
+      "person answer",
+      "release lead delivery",
+      "await lead answers",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: [
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
+    ],
+    notSent: ["Use the second approach"],
+  },
+  // t86 B2: a person's answer that would steer the running worker is not sent once the question
+  // is dismissed, as a steer or as a later turn.
+  {
+    name: "dismissed person answer steer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "person answer",
+      "dismiss question",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment"],
+    question: "answered",
+    notSent: ["Use my approach"],
+  },
+  // t86 B3: the text of a queued answer cannot be edited, so the question resolves with what the
+  // provider read.
+  {
+    name: "edited person answer after crash",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "person answer",
+      "crash",
+      "edit answer",
+      "resume worker queue",
+      "deliver",
+    ],
+    lead: ["lead 1 cancelled", "continue lead 2 running"],
+    worker: ["assignment 1 completed", "answer 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer", "lead: continue lead"],
+    question: "answered",
+    edits: ["A queued answer to a question cannot be edited. Cancel it and answer again."],
+    notSent: ["Use only the NEW answer"],
+  },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
 it.live.each([
@@ -2917,6 +3001,12 @@ it.live.each([
             readonly release: Deferred.Deferred<void>;
             passes: number;
           }
+        | undefined;
+    } = {};
+    // Holds a lead's live answer delivery at its first read after it took its staged answer.
+    const leadDeliveries: {
+      hold?:
+        | { readonly held: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
         | undefined;
     } = {};
     // Holds a steer into the lead right after its TeamLead control read, so the steer is decided
@@ -2995,6 +3085,22 @@ it.live.each([
               return Deferred.succeed(hold.held, undefined).pipe(
                 Effect.andThen(Deferred.await(hold.release)),
                 Effect.andThen(store.getAnswers(where)),
+              );
+            },
+            getRuntimeResponseContext: (threadId, requestId) => {
+              const hold = leadDeliveries.hold;
+              if (hold === undefined) return store.getRuntimeResponseContext(threadId, requestId);
+              return Effect.currentSpan.pipe(
+                Effect.option,
+                Effect.flatMap((span) => {
+                  if (Option.isNone(span) || span.value.name !== "Orchestrator.deliverLeadAnswer")
+                    return store.getRuntimeResponseContext(threadId, requestId);
+                  leadDeliveries.hold = undefined;
+                  return Deferred.succeed(hold.held, undefined).pipe(
+                    Effect.andThen(Deferred.await(hold.release)),
+                    Effect.andThen(store.getRuntimeResponseContext(threadId, requestId)),
+                  );
+                }),
               );
             },
             getTeamleadControl: (leadId, workerId) => {
@@ -3883,9 +3989,12 @@ it.live.each([
         const feedbackRelease = Deferred.makeUnsafe<void>();
         const answerReadHeld = Deferred.makeUnsafe<void>();
         const answerReadRelease = Deferred.makeUnsafe<void>();
+        const leadDeliveryHeld = Deferred.makeUnsafe<void>();
+        const leadDeliveryRelease = Deferred.makeUnsafe<void>();
         const steerDecisionHeld = Deferred.makeUnsafe<void>();
         const steerDecisionRelease = Deferred.makeUnsafe<void>();
         const promotions: Array<string> = [];
+        const edits: Array<string> = [];
         // The message of a failed MCP tool call.
         const toolRefusal = (result: { readonly content: ReadonlyArray<unknown> }) =>
           (
@@ -4691,6 +4800,47 @@ it.live.each([
             case "lead answer in background":
               answerCalls.push(yield* Effect.forkChild(answerLead()));
               break;
+            case "hold lead delivery":
+              leadDeliveries.hold = { held: leadDeliveryHeld, release: leadDeliveryRelease };
+              break;
+            case "await lead delivery held":
+              yield* Deferred.await(leadDeliveryHeld).pipe(Effect.timeout("10 seconds"));
+              break;
+            case "release lead delivery":
+              yield* Deferred.succeed(leadDeliveryRelease, undefined);
+              break;
+            case "dismiss question":
+              yield* orchestrator.dispatch({
+                type: "thread.user-input.dismiss",
+                commandId: CommandId.make("dismiss-question"),
+                threadId: childThreadId,
+                requestId: RuntimeRequestId.make("worker-question"),
+              });
+              break;
+            case "edit answer": {
+              const queued = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+                (candidate) =>
+                  candidate.status === "queued" &&
+                  candidate.userMessageId === "async-answer:worker-question",
+              )!;
+              const edited = yield* orchestrator
+                .dispatch({
+                  type: "queued-run.edit",
+                  commandId: CommandId.make("edit-answer"),
+                  threadId: childThreadId,
+                  runId: queued.id,
+                  text: "Which approach?\nUse only the NEW answer",
+                })
+                .pipe(Effect.result);
+              edits.push(
+                Result.isSuccess(edited)
+                  ? "edited"
+                  : edited.failure._tag === "OrchestratorCommandRejectedError"
+                    ? String(edited.failure.cause)
+                    : String(dispatchRefusal(edited)),
+              );
+              break;
+            }
             case "await answer read held":
               yield* Deferred.await(answerReadHeld).pipe(Effect.timeout("10 seconds"));
               break;
@@ -5026,6 +5176,7 @@ it.live.each([
         );
         assert.deepEqual(answered, [...(restart.answers ?? [])]);
         assert.deepEqual(promotions, [...(restart.promotions ?? [])]);
+        assert.deepEqual(edits, [...(restart.edits ?? [])]);
         for (const text of restart.notSent ?? []) {
           for (const turn of yield* Ref.get(capturedTurns)) assert.notInclude(turn.text, text);
         }

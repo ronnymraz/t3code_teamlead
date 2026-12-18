@@ -142,10 +142,22 @@ export const dropHeldAnswers = (sql: SqlClient.SqlClient, threadIds: ReadonlyArr
         WHERE author = 'lead' AND state = 'staged' AND thread_id IN ${sql.in(threadIds)}
         RETURNING *`.pipe(Effect.flatMap(fromRows));
 
-/** One delivery attempt takes a staged answer; any other attempt finds it gone. */
-export const claimAnswer = (sql: SqlClient.SqlClient, key: AnswerKey, claim: string) =>
-  sql<AnswerRow>`UPDATE teamlead_answers SET state = 'claimed', claim = ${claim}
+/**
+ * One delivery attempt takes the staged answer it carries, named by the command that staged it;
+ * any other attempt, or one for an answer another command has since replaced, finds it gone.
+ */
+export const claimAnswer = (
+  sql: SqlClient.SqlClient,
+  key: AnswerKey,
+  expected: {
+    readonly claim: string;
+    readonly commandId: CommandId;
+    readonly author: Answer["author"];
+  },
+) =>
+  sql<AnswerRow>`UPDATE teamlead_answers SET state = 'claimed', claim = ${expected.claim}
     WHERE thread_id = ${key.threadId} AND request_id = ${key.requestId} AND state = 'staged'
+      AND command_id = ${expected.commandId} AND author = ${expected.author}
     RETURNING *`.pipe(Effect.flatMap(first));
 
 /** The attempt gives its claim back: its provider never read the prompt. */
