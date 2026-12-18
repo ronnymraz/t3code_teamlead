@@ -3,6 +3,7 @@ import {
   answeringLead,
   isReservedChild,
   isTeamleadRestartWork,
+  personFirstPutBack,
   reservedWorker,
   restartWorkSuperseded,
   teamleadControlTarget,
@@ -3562,9 +3563,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
-      const { heldBackAt: _heldBackAt, ...unheld } = queuedRun;
       const startingRun: OrchestrationV2Run = {
-        ...unheld,
+        ...queuedRun,
         providerThreadId: queuedProviderThread.id,
         ordinal,
         status: "starting",
@@ -3884,7 +3884,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${yield* idAllocator.allocate.event({ threadId, commandId })}`,
             commandId,
             threadId,
-            request: { type: "provider-turn.start", runId: queuedRun.id },
+            request: {
+              type: "provider-turn.start",
+              runId: queuedRun.id,
+              ...(options?.queuedRunId === queuedRun.id &&
+              teamleadControlTarget(projection.thread) !== undefined
+                ? { aheadOfQueue: true }
+                : {}),
+            },
           },
         ],
       );
@@ -19878,6 +19885,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
       }
+      // A TeamLead turn start put the run back behind a person's message, which starts now.
+      if (run.status === "queued" && String(stored.commandId).startsWith(personFirstPutBack)) {
+        yield* threadDispatch
+          .withLock(threadId, startNextQueuedRun(threadId))
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to start the next queued V2 run", { threadId, cause }),
+            ),
+          );
+      }
       yield* parentUpdates.run(threadId, updateDelegatedParentTask(threadId, run.id));
     },
     (effect, stored, _afterCaptureFailure?: boolean) =>
@@ -19939,6 +19956,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (stored.event.payload.status === "queued" ||
               stored.event.payload.status === "starting" ||
               stored.event.payload.status === "waiting")) ||
+            (stored.event.payload.status === "queued" &&
+              String(stored.commandId).startsWith(personFirstPutBack)) ||
             stored.event.payload.status === "completed" ||
             stored.event.payload.status === "interrupted" ||
             stored.event.payload.status === "failed" ||

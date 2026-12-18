@@ -4340,7 +4340,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           );
           assert.deepEqual(
             starts.filter((effect) => effect.status === "pending").map((effect) => effect.request),
-            [{ type: "provider-turn.start", runId: run.id }],
+            [
+              {
+                type: "provider-turn.start",
+                runId: run.id,
+                ...(kind === "supervised" ? { aheadOfQueue: true } : {}),
+              },
+            ],
           );
         });
         yield* recovery.reconcile("startup");

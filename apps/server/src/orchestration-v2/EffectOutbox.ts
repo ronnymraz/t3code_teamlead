@@ -62,6 +62,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-turn.start"),
     runId: RunId,
+    /** On a TeamLead thread: a user's Send now pick, or the resend of an unaccepted start. */
+    aheadOfQueue: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.interrupt"),

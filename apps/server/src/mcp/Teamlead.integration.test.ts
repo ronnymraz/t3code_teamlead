@@ -138,6 +138,10 @@ type RestartStep =
   | "pick step two"
   /** The client sends that Send now again with the same command, as after a lost reply. */
   | "replay pick step two"
+  /** A path that skips the queue's rules starts the lead's follow-up and enqueues its turn start. */
+  | "force start step two"
+  /** The put-back start's reaction starts the person's queued note on the lead. */
+  | "await queue move"
   /** The worker's follow-up commits a result and ends. */
   | "complete later"
   | "snooze worker"
@@ -877,6 +881,47 @@ const restartRows = [
       "deliver",
     ],
     lead: ["lead 1 interrupted", "step two 2 queued", "redirect 3 queued held"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
+  },
+  // A start that skipped the queue's rules still meets them at the turn start.
+  {
+    name: "forced start behind note",
+    steps: [
+      "turns",
+      "follow-up",
+      "message lead",
+      "complete lead",
+      "force start step two",
+      "deliver",
+      "await queue move",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "step two 2 queued", "note 3 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: note"],
+  },
+  {
+    name: "forced start superseded",
+    continueAfterRestart: false,
+    steps: [
+      "turns",
+      "follow-up",
+      "crash",
+      "pick step two",
+      "halt",
+      "deliver",
+      "redirect",
+      "complete redirect",
+      "release cut",
+      "force start step two",
+      "deliver",
+    ],
+    lead: ["lead 1 interrupted", "step two 2 cancelled", "redirect 3 completed"],
     worker: ["assignment 1 interrupted"],
     starts: [0, 0],
     task: "interrupted",
@@ -1894,6 +1939,61 @@ it.live.each([
               );
               break;
             }
+            case "force start step two": {
+              const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (run) => labels.get(run.userMessageId) === "step two",
+              )!;
+              assert.equal(queued.status, "queued");
+              const now = yield* DateTime.now;
+              const commandId = CommandId.make("forced-step-two");
+              yield* events.writeWithEffects({
+                commandId,
+                events: [
+                  {
+                    type: "run.updated",
+                    id: EventId.make("forced-step-two"),
+                    threadId,
+                    runId: queued.id,
+                    occurredAt: now,
+                    payload: {
+                      ...queued,
+                      status: "starting",
+                      queuePosition: null,
+                      queueHeld: false,
+                    },
+                  },
+                ],
+                effects: [
+                  {
+                    id: "effect:forced-step-two",
+                    commandId,
+                    threadId,
+                    request: { type: "provider-turn.start", runId: queued.id },
+                  },
+                ],
+              });
+              break;
+            }
+            case "await queue move":
+              // No lead turn reached the provider ahead of the person's note.
+              assert.deepEqual(
+                (yield* Ref.get(capturedTurns))
+                  .filter((turn) => turn.threadId === threadId)
+                  .map((turn) => turn.text),
+                [],
+              );
+              yield* events.stream({ threadId, afterSequence: 0, eventType: "run.updated" }).pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.userMessageId === "lead-note" &&
+                    event.payload.status === "starting",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.timeout("10 seconds"),
+              );
+              break;
             case "complete later": {
               yield* run("-C", cwd, "commit", "--allow-empty", "-m", "follow-up result");
               const later = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(

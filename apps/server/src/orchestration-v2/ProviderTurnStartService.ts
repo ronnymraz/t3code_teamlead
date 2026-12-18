@@ -1,5 +1,9 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { teamleadControlTarget } from "./TeamleadExecution.ts";
+import {
+  personFirstPutBack,
+  teamleadControlTarget,
+  teamleadTurnStartOrder,
+} from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
@@ -424,11 +428,20 @@ const startFailureMessage = (error: Error): string => {
   );
 };
 
+/** How a provider-turn.start was chosen, for the TeamLead queue rules at turn start. */
+export interface TurnStartChoice {
+  /** The creation of the start's effect, as stored. */
+  readonly chosenAt: string;
+  /** The start goes ahead of queued messages on purpose. */
+  readonly aheadOfQueue: boolean;
+}
+
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly choice?: TurnStartChoice | undefined;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -941,6 +954,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly choice?: TurnStartChoice | undefined;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -1122,6 +1136,7 @@ export const layer: Layer.Layer<
       }
       // A hold can land after the outbox committed a start or while its session opens.
       // Put the same unstarted run back under queue control before releasing the dispatch lock.
+      // Every start crosses this gate, so the queue's ordering and supersession rules hold here too.
       const target = teamleadControlTarget(projection.thread);
       const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
         !target
@@ -1133,26 +1148,108 @@ export const layer: Layer.Layer<
                   target.leadId,
                   target.workerId,
                 );
-                if (!control.holds(message.id, message)) return yield* effect;
                 const now = yield* DateTime.now;
-                yield* eventSink.writeIfRunCurrent({
+                const update = Effect.fn("ProviderTurnStartService.updateStartingRun")(function* (
+                  payload: OrchestrationV2Run,
+                  extra: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+                  commandId?: CommandId,
+                ) {
+                  yield* eventSink.writeIfRunCurrent({
+                    ...(commandId === undefined ? {} : { commandId }),
+                    threadId,
+                    runId,
+                    activeAttemptId: attempt.id,
+                    expectedStatus: "starting",
+                    events: [
+                      {
+                        id: yield* idAllocator.allocate.event({ threadId }),
+                        type: "run.updated",
+                        threadId,
+                        runId,
+                        nodeId: rootNode.id,
+                        providerInstanceId: run.providerInstanceId,
+                        occurredAt: now,
+                        payload,
+                      },
+                      ...extra,
+                    ],
+                  });
+                });
+                if (control.holds(message.id, message)) {
+                  yield* update({ ...run, status: "queued", queuePosition: 1, heldBackAt: now });
+                  return;
+                }
+                const restartWork =
+                  run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined;
+                const { runs } = yield* projectionStore.getThreadRecords(
                   threadId,
-                  runId,
-                  activeAttemptId: attempt.id,
-                  expectedStatus: "starting",
-                  events: [
+                  ["runs"],
+                  restartWork ? undefined : { runStatuses: ["queued"] },
+                );
+                const queuedMessageIds = runs.flatMap((candidate) =>
+                  candidate.status === "queued" ? [candidate.userMessageId] : [],
+                );
+                const messages =
+                  queuedMessageIds.length === 0
+                    ? []
+                    : [
+                        ...(yield* projectionStore.getMessagesById(
+                          threadId,
+                          queuedMessageIds,
+                        )).values(),
+                      ];
+                const order = teamleadTurnStartOrder({
+                  thread: projection.thread,
+                  runs,
+                  messages,
+                  run,
+                  message,
+                  chosenAt:
+                    input.choice === undefined
+                      ? undefined
+                      : Option.getOrUndefined(DateTime.make(input.choice.chosenAt)),
+                  aheadOfQueue: input.choice?.aheadOfQueue === true,
+                });
+                if (order === undefined) return yield* effect;
+                if (order === "wait") {
+                  yield* update(
+                    { ...run, status: "queued", queuePosition: 1 },
+                    [],
+                    CommandId.make(`${personFirstPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
+                  );
+                  return;
+                }
+                // Retired work never started, so it supersedes nothing and is no task's result.
+                const {
+                  restartContinuationOfRunId: _source,
+                  heldBackAt: _heldBackAt,
+                  ...retired
+                } = run;
+                yield* update(
+                  { ...retired, status: "cancelled", queuePosition: null, completedAt: now },
+                  [
                     {
                       id: yield* idAllocator.allocate.event({ threadId }),
-                      type: "run.updated",
+                      type: "run-attempt.updated",
                       threadId,
                       runId,
                       nodeId: rootNode.id,
                       providerInstanceId: run.providerInstanceId,
                       occurredAt: now,
-                      payload: { ...run, status: "queued", queuePosition: 1, heldBackAt: now },
+                      payload: { ...attempt, status: "cancelled", completedAt: now },
+                    },
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId }),
+                      type: "node.updated",
+                      threadId,
+                      runId,
+                      nodeId: rootNode.id,
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: now,
+                      payload: { ...rootNode, status: "cancelled", completedAt: now },
                     },
                   ],
-                });
+                );
               }),
             );
       const reviewer = isReviewer(threadId);

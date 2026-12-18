@@ -186,9 +186,11 @@ export const sentByPerson = (message: QueueMessage | undefined) =>
  * On a TeamLead thread, work a person did not send waits while a person's message is queued,
  * held or not. A buffered provider wake does not: it carries output the provider already produced.
  * The continuation of a cut turn waits only for a person's message sent after the cut.
+ * `queuedBefore` counts only the person's messages queued before that time.
  */
 export function waitsForPerson(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  queuedBefore?: DateTime.Utc,
 ): (message: QueueMessage | undefined, restartContinuationOfRunId?: RunId) => boolean {
   const queuedByPerson =
     teamleadControlTarget(projection.thread) === undefined
@@ -196,6 +198,7 @@ export function waitsForPerson(
       : projection.runs.filter(
           (run) =>
             run.status === "queued" &&
+            (queuedBefore === undefined || DateTime.isLessThan(run.requestedAt, queuedBefore)) &&
             sentByPerson(projection.messages.find((message) => message.id === run.userMessageId)),
         );
   return (message, restartContinuationOfRunId) => {
@@ -211,6 +214,39 @@ export function waitsForPerson(
       cutAt != null && queuedByPerson.some((run) => DateTime.isGreaterThan(run.requestedAt, cutAt))
     );
   };
+}
+
+/** Commands of the run updates that put a TeamLead turn start back behind a person's message. */
+export const personFirstPutBack = "command:teamlead-person-first:";
+
+/**
+ * What a TeamLead turn start does instead of starting the run. It retires restart work that newer
+ * work superseded, and puts work back when a person's message queued before the start was chosen
+ * goes first. A user's Send now pick and the resend of an unaccepted start are never put back.
+ */
+export function teamleadTurnStartOrder(input: {
+  readonly thread: OrchestrationV2ThreadProjection["thread"];
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly messages: OrchestrationV2ThreadProjection["messages"];
+  readonly run: OrchestrationV2Run;
+  readonly message: QueueMessage;
+  readonly chosenAt: DateTime.Utc | undefined;
+  readonly aheadOfQueue: boolean;
+}): "retire" | "wait" | undefined {
+  const { run } = input;
+  const others = input.runs.filter((candidate) => candidate.id !== run.id);
+  if (
+    (run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined) &&
+    restartWorkSuperseded(others, run)
+  )
+    return "retire";
+  if (input.aheadOfQueue || input.chosenAt === undefined) return undefined;
+  return waitsForPerson(
+    { thread: input.thread, runs: others, messages: input.messages },
+    input.chosenAt,
+  )(input.message, run.restartContinuationOfRunId)
+    ? "wait"
+    : undefined;
 }
 
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(
