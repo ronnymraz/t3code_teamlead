@@ -16,6 +16,7 @@ import {
   TeamleadAttemptId,
   type TeamleadAttemptInputs,
   type TeamleadCommand,
+  type TeamleadHistoryEntry,
   type TeamleadInputConflict,
   TeamleadError,
   type TeamleadStoredPlan,
@@ -219,9 +220,66 @@ function wakeLine(decision: TeamleadLeadDecision) {
   }
 }
 
+const clip = (text: string) => {
+  const line = text.replace(/\s+/g, " ");
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+};
+
+function actionLine({ change }: TeamleadHistoryEntry) {
+  if (change._tag !== "command") return change._tag;
+  const { action } = change;
+  const result = (ref: TeamleadResultRef) =>
+    `${ref.taskId} attempt ${ref.attemptId} at ${ref.resultSha}`;
+  switch (action._tag) {
+    case "review": {
+      const { verdict, summary } = action.review;
+      return `review ${result(action.review.result)}: ${verdict}${summary ? `. ${clip(summary)}` : ""}`;
+    }
+    case "revise": {
+      const edits = action.edits.map(
+        (edit) => `${edit._tag} ${edit._tag === "add" ? edit.task.taskId : edit.taskId}`,
+      );
+      return `revise to plan version ${action.planVersion}: ${edits.join(", ")}`;
+    }
+    case "retry":
+    case "cancel": {
+      const { taskId, attemptId } = action.attempt;
+      const notes = action._tag === "retry" && action.notes ? `. Notes: ${clip(action.notes)}` : "";
+      return `${action._tag} ${taskId} attempt ${attemptId}${notes}`;
+    }
+    case "accept":
+    case "attachReviewer":
+      return `${action._tag} ${result(action.result)}`;
+    case "checkLanding":
+      return `checkLanding ${result(action.target.result)}`;
+    case "decide": {
+      const { taskId, summary } = action.decision;
+      return `decide${taskId ? ` ${taskId}` : ""}: ${clip(summary)}`;
+    }
+    case "propose":
+      return `propose plan version ${action.planVersion}`;
+    default:
+      return action._tag;
+  }
+}
+
 const wakeHeader = "TeamLead needs your decision. Check teamlead_status, then act:";
-const wakeText = (decisions: readonly TeamleadLeadDecision[]) =>
-  [wakeHeader, ...decisions.map((decision) => `- ${wakeLine(decision)}`)].join("\n");
+const resentHeader =
+  "This repeats a message that may not have reached you. Since it was first sent, you recorded:";
+const listedActions = 20;
+const wakeText = (
+  decisions: readonly TeamleadLeadDecision[],
+  resent: readonly TeamleadHistoryEntry[],
+) =>
+  [
+    wakeHeader,
+    ...decisions.map((decision) => `- ${wakeLine(decision)}`),
+    ...(resent.length ? [resentHeader] : []),
+    ...(resent.length > listedActions
+      ? [`- ${resent.length - listedActions} earlier actions, not listed`]
+      : []),
+    ...resent.slice(-listedActions).map((entry) => `- ${actionLine(entry)}`),
+  ].join("\n");
 
 type QueueMessage = Pick<
   OrchestrationV2ConversationMessage,
@@ -283,6 +341,8 @@ export function teamleadWakeAtStart(input: {
     /** A restart cancelled the run and queued its continuation. */
     readonly continued: boolean;
   } | null;
+  /** The lead's own actions recorded since an earlier wake carried one of the owed decisions. */
+  readonly resent: readonly TeamleadHistoryEntry[];
 }): WakeAtStart {
   if (!input.owed.length) return { _tag: input.withheld.length ? "wait" : "retire" };
   if (input.planMode) return { _tag: "wait" };
@@ -296,7 +356,11 @@ export function teamleadWakeAtStart(input: {
         (previous.status === "cancelled" && !previous.continued)))
   )
     return { _tag: "hold" };
-  return { _tag: "start", keys: input.owed.map((d) => d.key), text: wakeText(input.owed) };
+  return {
+    _tag: "start",
+    keys: input.owed.map((d) => d.key),
+    text: wakeText(input.owed, input.resent),
+  };
 }
 
 const make = Effect.gen(function* () {

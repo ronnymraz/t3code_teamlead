@@ -178,6 +178,14 @@ export class TeamleadProjectionStore extends Context.Service<
      * write that commits only if it holds names nothing a newer commit took away.
      */
     readonly stillOwed: (scope: TeamleadScope, keys: readonly string[]) => Effect.Effect<boolean>;
+    /**
+     * The lead's own commands recorded since a wake first carried one of these decisions, oldest
+     * first. Empty unless an earlier wake carried one, so a first delivery lists none.
+     */
+    readonly resentActions: (
+      scope: TeamleadScope,
+      keys: readonly string[],
+    ) => Read<readonly TeamleadHistoryEntry[]>;
     /** Records the decisions a wake attempt's prompt names, in place of any earlier record. */
     readonly carryWake: (
       scope: TeamleadScope,
@@ -861,6 +869,27 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const resentActions = Effect.fn("TeamleadProjectionStore.resentActions")(function* (
+    scope: TeamleadScope,
+    keys: readonly string[],
+  ) {
+    if (!keys.length) return [];
+    // A cut run loses its start time, so the first delivery counts from when its wake was queued.
+    const [first] = yield* sql<{ since: string | null }>`SELECT min(r.requested_at) AS since
+      FROM teamlead_wakes w
+      JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=w.run_attempt_id
+      JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+      WHERE ${owned(scope)} AND w.decision_key IN ${sql.in(keys)}`;
+    if (!first?.since) return [];
+    const rows = yield* sql<{ entry_json: string }>`SELECT entry_json FROM teamlead_history
+      WHERE ${owned(scope)} AND command_id IS NOT NULL
+        AND julianday(json_extract(entry_json,'$.at')) >= julianday(${first.since})
+        AND json_extract(entry_json,'$.change.actor.kind')='agent'
+        AND json_extract(entry_json,'$.change.actor.id')=${scope.leadThreadId}
+      ORDER BY revision`;
+    return yield* Effect.forEach(rows, (row) => decodeEntry(row.entry_json));
+  });
+
   const carryWake = Effect.fn("TeamleadProjectionStore.carryWake")(function* (
     scope: TeamleadScope,
     runAttemptId: RunAttemptId,
@@ -915,6 +944,7 @@ const make = Effect.gen(function* () {
     leadScope,
     owedDecisions,
     stillOwed,
+    resentActions,
     carryWake,
     leadQueue,
     leadsWithQueuedWakes,

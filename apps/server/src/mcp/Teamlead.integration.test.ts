@@ -1199,6 +1199,7 @@ it.live.each([
             stopped: false,
             released: true,
             previous: null,
+            resent: [],
           });
           return next._tag === "start" ? next.text.split("\n").slice(1) : [];
         });
@@ -4707,6 +4708,11 @@ describe("lead wakes, counted at the lead's provider", () => {
     );
 
   // t59-1, t59-3: a resent wake makes the lead repeat what it did for the first delivery.
+  // A resent wake lists what the lead recorded since the wake was first sent.
+  const resentHeader =
+    "This repeats a message that may not have reached you. Since it was first sent, you recorded:";
+  const resent = (decisions: string, ...actions: readonly string[]) =>
+    [decisions, resentHeader, ...actions.map((action) => `- ${action}`)].join("\n");
   const lead = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
     ({ kind: "agent", id: story.team.threadId }) as const;
   const commandAs = (
@@ -4725,6 +4731,7 @@ describe("lead wakes, counted at the lead's provider", () => {
   const resentReview = Effect.fn("Story.resentReview")(function* (
     story: Effect.Success<ReturnType<typeof wakeStory>>,
     first: (a: TeamleadResultRef) => Effect.Effect<void>,
+    listed: string,
   ) {
     yield* story.endTurn;
     story.held.hooks.lose = (event) =>
@@ -4734,7 +4741,7 @@ describe("lead wakes, counted at the lead's provider", () => {
     yield* first(a);
     yield* story.restart;
     yield* story.releaseQueue;
-    assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+    assert.deepEqual(yield* story.sent, [plan, story.review(a), resent(story.review(a), listed)]);
     return a;
   });
   wakeRow("records an edit the lead repeats for a resent wake once", (story) =>
@@ -4754,7 +4761,11 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.command(revise, lead(story));
       yield* story.restart;
       yield* story.releaseQueue;
-      assert.deepEqual(yield* story.sent, [plan, correction, correction]);
+      assert.deepEqual(yield* story.sent, [
+        plan,
+        correction,
+        resent(correction, "revise to plan version 2: update a"),
+      ]);
       yield* story.command(revise, lead(story));
       assert.equal((yield* story.team.session).planVersion, 2);
       // A different edit for the same delivery is the lead's own change.
@@ -4775,7 +4786,11 @@ describe("lead wakes, counted at the lead's provider", () => {
           rationale: "Required.",
         },
       } as const;
-      const a = yield* resentReview(story, () => story.command(decide, lead(story)));
+      const a = yield* resentReview(
+        story,
+        () => story.command(decide, lead(story)),
+        "decide a: Repair the tests",
+      );
       const revision = (yield* story.team.session).revision;
       const repeat = yield* commandAs(story, "dup", revision, decide);
       assert.equal(repeat.revision, revision);

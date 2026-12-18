@@ -1234,6 +1234,14 @@ export const layer: Layer.Layer<
                 runId: previous.id,
                 signal: "server-recovery",
               });
+        // Only the first check fixes the text; the second compares what is owed.
+        const resent =
+          scope === null || pinned.wake !== undefined || !owed.length
+            ? []
+            : yield* teamleadStore.resentActions(
+                scope,
+                owed.map((d) => d.key),
+              );
         return {
           scope,
           decision: teamleadWakeAtStart({
@@ -1249,6 +1257,7 @@ export const layer: Layer.Layer<
                     status: previous.status,
                     continued: turnItems.some((item) => item.id === recovery),
                   },
+            resent,
           }),
         };
       });

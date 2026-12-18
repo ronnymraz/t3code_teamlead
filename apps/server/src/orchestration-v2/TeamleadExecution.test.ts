@@ -88,6 +88,7 @@ const recordingLead = () => {
           stopped: false,
           released: false,
           previous: null,
+          resent: [],
         });
         if (decision._tag !== "start") return;
         wakes.push({ id, text: decision.text });
