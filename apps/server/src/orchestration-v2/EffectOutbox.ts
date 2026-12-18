@@ -107,6 +107,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     answers: Schema.optional(ProviderUserInputAnswers),
     /** A TeamLead lead's answer to its worker, which TeamLead control can still hold. */
     fromLead: Schema.optional(Schema.Literal(true)),
+    /** When that answer resolved the request; a later resolution is another answer. */
+    answeredAt: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-thread.rollback"),

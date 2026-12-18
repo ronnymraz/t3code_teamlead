@@ -549,6 +549,9 @@ export const layerExecutor: Layer.Layer<
                   ? {}
                   : { answers: effect.request.answers }),
                 ...(effect.request.fromLead === true ? { fromLead: true } : {}),
+                ...(effect.request.answeredAt === undefined
+                  ? {}
+                  : { answeredAt: effect.request.answeredAt }),
               })
               .pipe(
                 // A held answer was not sent: its question opens again.

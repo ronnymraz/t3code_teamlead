@@ -8,6 +8,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -53,7 +54,10 @@ export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<Run
 const isRuntimeRequestResponseExecutionError = Schema.is(RuntimeRequestResponseExecutionError);
 
 export interface RuntimeRequestServiceV2Shape {
-  /** Returns `withheld` when TeamLead control holds the lead's answer, which then was not sent. */
+  /**
+   * Returns `withheld` when TeamLead control holds the lead's answer, and `stale` when a
+   * withdrawal or a later answer replaced it; neither was sent.
+   */
   readonly respond: (input: {
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -63,7 +67,9 @@ export interface RuntimeRequestServiceV2Shape {
     readonly answers?: ProviderUserInputAnswers;
     /** A TeamLead lead's answer to its worker. */
     readonly fromLead?: boolean;
-  }) => Effect.Effect<void | "withheld", RuntimeRequestResponseExecutionError>;
+    /** When the lead's answer resolved the request. */
+    readonly answeredAt?: string;
+  }) => Effect.Effect<void | "withheld" | "stale", RuntimeRequestResponseExecutionError>;
 }
 
 export class RuntimeRequestServiceV2 extends Context.Service<
@@ -96,7 +102,7 @@ export const layer: Layer.Layer<
           }
           // Dispatch persists resolution before this effect runs; pending requests are not executable.
           // A lead's answer that TeamLead withdrew reopened its request; nothing is sent.
-          if (request.status !== "resolved" && input.fromLead === true) return "withheld" as const;
+          if (request.status !== "resolved" && input.fromLead === true) return "stale" as const;
           if (request.status !== "resolved") {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "request-not-ready",
@@ -145,21 +151,25 @@ export const layer: Layer.Layer<
             ]).pipe(
               Effect.flatMap(([control, current]) =>
                 // Only the answer the request still holds is sent; a withdrawal reopened it.
-                current?.status === "resolved" &&
-                NodeUtil.isDeepStrictEqual(current.answers, input.answers) &&
-                teamleadDelivery({
-                  control,
-                  thread,
-                  runs: [],
-                  messages: [],
-                  message: {
-                    id: MessageId.make(`async-answer:${input.requestId}`),
-                    createdBy: "agent",
-                    creationSource: "mcp",
-                  },
-                }) === undefined
-                  ? respond
-                  : Effect.succeed("withheld" as const),
+                current?.status !== "resolved" ||
+                (input.answeredAt === undefined
+                  ? !NodeUtil.isDeepStrictEqual(current.answers, input.answers)
+                  : current.resolvedAt === null ||
+                    DateTime.formatIso(current.resolvedAt) !== input.answeredAt)
+                  ? Effect.succeed("stale" as const)
+                  : teamleadDelivery({
+                        control,
+                        thread,
+                        runs: [],
+                        messages: [],
+                        message: {
+                          id: MessageId.make(`async-answer:${input.requestId}`),
+                          createdBy: "agent",
+                          creationSource: "mcp",
+                        },
+                      }) === undefined
+                    ? respond
+                    : Effect.succeed("withheld" as const),
               ),
             ),
           );

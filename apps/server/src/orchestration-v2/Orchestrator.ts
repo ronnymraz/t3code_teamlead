@@ -13923,7 +13923,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(answers === undefined ? {} : { answers }),
             // Accepted as the lead's answer, which the delivery gate checks again at delivery.
             ...(isReservedChild(command.threadId) && command.createdBy !== "user"
-              ? { fromLead: true as const }
+              ? { fromLead: true as const, answeredAt: DateTime.formatIso(now) }
               : {}),
           },
         } satisfies PendingOrchestrationEffectV2,
