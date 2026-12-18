@@ -1,4 +1,5 @@
 import {
+  MessageId,
   ProviderApprovalDecision,
   ProviderSessionId,
   ProviderUserInputAnswers,
@@ -13,6 +14,8 @@ import * as Schema from "effect/Schema";
 
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { teamleadControlTarget, teamleadDelivery } from "./TeamleadExecution.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<RuntimeRequestResponseExecutionError>()(
   "RuntimeRequestResponseExecutionError",
@@ -49,6 +52,7 @@ export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<Run
 const isRuntimeRequestResponseExecutionError = Schema.is(RuntimeRequestResponseExecutionError);
 
 export interface RuntimeRequestServiceV2Shape {
+  /** Returns `withheld` when TeamLead control holds the lead's answer, which then was not sent. */
   readonly respond: (input: {
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -56,7 +60,9 @@ export interface RuntimeRequestServiceV2Shape {
     readonly decision?: ProviderApprovalDecision;
     readonly feedback?: string;
     readonly answers?: ProviderUserInputAnswers;
-  }) => Effect.Effect<void, RuntimeRequestResponseExecutionError>;
+    /** A TeamLead lead's answer to its worker. */
+    readonly fromLead?: boolean;
+  }) => Effect.Effect<void | "withheld", RuntimeRequestResponseExecutionError>;
 }
 
 export class RuntimeRequestServiceV2 extends Context.Service<
@@ -73,6 +79,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
@@ -105,6 +112,32 @@ export const layer: Layer.Layer<
               providerSessionId: input.providerSessionId,
               requestId: input.requestId,
             });
+          }
+          // The TeamLead delivery gate: control can hold the lead's answer after it was accepted.
+          if (input.fromLead === true) {
+            const thread = yield* projections.getThreadShell(input.threadId);
+            const target = thread === null ? undefined : teamleadControlTarget(thread);
+            if (thread !== null && target !== undefined) {
+              const verdict = yield* dispatch.withLock(
+                input.threadId,
+                projections.getTeamleadControl(target.leadId, target.workerId).pipe(
+                  Effect.map((control) =>
+                    teamleadDelivery({
+                      control,
+                      thread,
+                      runs: [],
+                      messages: [],
+                      message: {
+                        id: MessageId.make(`async-answer:${input.requestId}`),
+                        createdBy: "agent",
+                        creationSource: "mcp",
+                      },
+                    }),
+                  ),
+                ),
+              );
+              if (verdict !== undefined) return "withheld" as const;
+            }
           }
           const session = yield* sessions.get(input.providerSessionId);
           if (Option.isNone(session)) {
@@ -139,4 +172,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(ThreadCommandExecutor.layer));

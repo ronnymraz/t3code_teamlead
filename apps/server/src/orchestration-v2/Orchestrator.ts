@@ -833,6 +833,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "queued-run.edit":
     case "runtime-request.respond":
     case "runtime-request.delivery.fail":
+    case "runtime-request.delivery.withhold":
     case "thread.user-input.dismiss":
     case "checkpoint.rollback":
     case "checkpoint.rollback.fail":
@@ -13857,6 +13858,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.decision === undefined ? {} : { decision: command.decision }),
             ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
             ...(answers === undefined ? {} : { answers }),
+            // Accepted as the lead's answer, which the delivery gate checks again at delivery.
+            ...(isReservedChild(command.threadId) && command.createdBy !== "user"
+              ? { fromLead: true as const }
+              : {}),
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);
@@ -13918,6 +13923,105 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           code: null,
           retryable: null,
         },
+      },
+    });
+  });
+
+  /**
+   * TeamLead control held the lead's answer before it reached the worker. The question opens
+   * again as the provider left it, so the person in control or, after release, the lead answers
+   * it, as when the hold lands before the answer. The lead's answer stays in the history.
+   */
+  const dispatchRuntimeRequestDeliveryWithhold = Effect.fn(
+    "Orchestrator.dispatchRuntimeRequestDeliveryWithhold",
+  )(function* (
+    command: Extract<
+      OrchestrationV2InternalCommand,
+      { readonly type: "runtime-request.delivery.withhold" }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const thread = yield* projectionStore
+      .getThread(command.threadId)
+      .pipe(mapDispatchError(command));
+    if (thread.deletedAt !== null) return;
+    const { request, node, item } = yield* projectionStore
+      .getRuntimeResponseContext(command.threadId, command.requestId)
+      .pipe(mapDispatchError(command));
+    if (request?.status !== "resolved" || request.responseCapability.type !== "live") return;
+    const control = yield* teamleadHold(thread);
+    const answer = (yield* projectionStore
+      .getMessagesById(command.threadId, [MessageId.make(`async-answer:${command.requestId}`)])
+      .pipe(mapDispatchError(command)))
+      .values()
+      .next().value;
+    const now = yield* DateTime.now;
+    const emitEvent = emit(events, command);
+    const { decision: _decision, feedback: _feedback, answers: _answers, ...unanswered } = request;
+    yield* emitEvent({
+      type: "runtime-request.updated",
+      threadId: command.threadId,
+      ...(node?.runId == null ? {} : { runId: node.runId }),
+      nodeId: request.nodeId,
+      occurredAt: now,
+      payload: { ...unanswered, status: "pending", resolvedAt: null },
+    });
+    // Adapters open a question with its node and card waiting on the user.
+    if (node !== undefined) {
+      yield* emitEvent({
+        type: "node.updated",
+        threadId: command.threadId,
+        ...(node.runId === null ? {} : { runId: node.runId }),
+        nodeId: node.id,
+        occurredAt: now,
+        payload: { ...node, status: "waiting", completedAt: null },
+      });
+    }
+    if (item?.type === "user_input_request") {
+      const { questionAnswer: _questionAnswer, ...card } = item;
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        ...(item.runId === null ? {} : { runId: item.runId }),
+        ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+        occurredAt: now,
+        payload: { ...card, status: "waiting", completedAt: null, updatedAt: now },
+      });
+    }
+    const reason = control?.halted
+      ? "The team was halted before the lead's answer reached this worker"
+      : control?.heldWorker
+        ? "A person took control of this worker before the lead's answer reached it"
+        : control?.retired
+          ? "A retry replaced this worker before the lead's answer reached it"
+          : "TeamLead control held the lead's answer before it reached this worker";
+    yield* emitEvent({
+      type: "turn-item.updated",
+      threadId: command.threadId,
+      ...(node?.runId == null ? {} : { runId: node.runId }),
+      nodeId: request.nodeId,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`turn-item:runtime-request-withheld:${command.commandId}`),
+        threadId: command.threadId,
+        runId: node?.runId ?? null,
+        nodeId: request.nodeId,
+        providerThreadId: node?.providerThreadId ?? null,
+        providerTurnId: request.providerTurnId,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal({ thread }),
+        status: "completed",
+        title: "Answer not sent",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "system_notice",
+        message:
+          answer === undefined
+            ? `${reason}, so the question is open again.`
+            : `${reason}, so the question is open again. The lead answered:\n\n${answer.text}`,
       },
     });
   });
@@ -19164,6 +19268,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "runtime-request.delivery.fail":
         yield* dispatchRuntimeRequestDeliveryFail(command, events);
+        break;
+      case "runtime-request.delivery.withhold":
+        yield* dispatchRuntimeRequestDeliveryWithhold(command, events);
         break;
       case "thread.background-work.settle":
         cancelUnsettledEffects = yield* dispatchBackgroundWorkSettle(command, events, effects);
