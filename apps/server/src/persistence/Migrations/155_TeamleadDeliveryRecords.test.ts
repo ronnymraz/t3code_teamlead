@@ -26,9 +26,10 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDelivery
             (subagent_id,thread_id,parent_node_id,provider,child_thread_id,origin,status,updated_at,payload_json,completion_delivery_state)
             VALUES (${`delegation-${id}`},'lead','parent','codex',${`child-${id}`},'app_owned','completed',
               '2026-12-16T00:00:00Z','{}',${state})`;
-        // The completion it queued on the lead naming these delegations, and the run that carried it.
+        // The completion it queued on the lead naming these delegations, and the run that carried it,
+        // or that still waits to.
         let runs = 0;
-        const sent = (...ids: readonly string[]) =>
+        const sentAs = (status: string, ...ids: readonly string[]) =>
           Effect.gen(function* () {
             const run = ++runs;
             yield* sql`INSERT INTO orchestration_v2_projection_messages
@@ -44,13 +45,14 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDelivery
                 })})`;
             yield* sql`INSERT INTO orchestration_v2_projection_runs
               (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
-              VALUES (${`run-${run}`},'lead',${run},'codex','completed','2026-12-16T00:00:00Z',
+              VALUES (${`run-${run}`},'lead',${run},'codex',${status},'2026-12-16T00:00:00Z',
                 ${JSON.stringify({ userMessageId: `completion-${run}` })})`;
             yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id,thread_id,
                 run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
               VALUES (${`carried-${run}`},'lead',${`run-${run}`},1,'node','codex','provider-thread',
-                'completed','{}')`;
+                ${status === "queued" ? "pending" : status},'{}')`;
           });
+        const sent = (...ids: readonly string[]) => sentAs("completed", ...ids);
         let revision = 0;
         // What the attempt's history recorded, as its result was observed.
         const recorded = (id: string, status: string, resultSha?: string) =>
@@ -88,6 +90,11 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDelivery
         yield* recorded("lost", "completed", x);
         yield* recorded("lost", "failed");
         yield* sent("replaced", "refreshed", "unrecorded", "lost");
+        // Not recorded: a completion still queued, which startup withdraws before it can start.
+        yield* attempt("queued", "q", 1, { status: "completed", resultSha: x });
+        yield* recorded("queued", "completed", x);
+        yield* flagged("queued", "claimed");
+        yield* sentAs("queued", "queued");
         yield* sql`INSERT INTO teamlead_wakes VALUES ('env','lead',${`e:review:1:e-1:${x}`},'attempt-1')`;
         assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 155 }), [
           [155, "TeamleadDeliveryRecords"],

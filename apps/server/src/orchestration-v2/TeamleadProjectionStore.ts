@@ -456,6 +456,8 @@ export class TeamleadProjectionStore extends Context.Service<
     ) => Write<number>;
     /** The TeamLead session a lead thread runs, if it has one. */
     readonly leadScope: (leadThreadId: ThreadId) => Read<TeamleadScope | null>;
+    /** Every lead thread that runs a TeamLead session. */
+    readonly leadThreads: Read<readonly ThreadId[]>;
     /**
      * The lead's decisions it has not been told, from one snapshot, with a person's pause or
      * release of its pending wake. A decision is told once a provider turn of a wake attempt that
@@ -1053,6 +1055,13 @@ const make = Effect.gen(function* () {
     return row ? { environmentId: row.environment_id, leadThreadId } : null;
   });
 
+  const leadThreads = sql<{
+    lead_id: ThreadId;
+  }>`SELECT DISTINCT lead_id FROM teamlead_sessions`.pipe(
+    Effect.map((rows) => rows.map((row) => row.lead_id)),
+    Effect.withSpan("TeamleadProjectionStore.leadThreads"),
+  );
+
   const owedDecisions = Effect.fn("TeamleadProjectionStore.owedDecisions")(function* (
     scope: TeamleadScope,
   ) {
@@ -1183,6 +1192,7 @@ const make = Effect.gen(function* () {
 
   return TeamleadProjectionStore.of({
     leadScope,
+    leadThreads,
     owedDecisions,
     recordOwed,
     carryWake,

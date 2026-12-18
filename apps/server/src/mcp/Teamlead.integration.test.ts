@@ -3878,6 +3878,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
       yield* held.stop;
       yield* upgrade;
       yield* recovery.reconcile("startup");
+      yield* orchestrator.recoverDelegatedTasks;
       server = yield* serve;
       yield* server.execution.recover;
       yield* quiet;
@@ -3895,18 +3896,21 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   let step = 0;
   const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]) =>
     orchestrator.dispatch(command).pipe(Effect.andThen(quiet));
-  const personSays = (text: string) =>
-    dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make(`person-${++step}`),
-      threadId: team.threadId,
-      messageId: MessageId.make(`person-${step}`),
-      text,
-      attachments: [],
-      createdBy: "user",
-      creationSource: "web",
-      dispatchMode: { type: "queue_after_active" },
-    });
+  const personSaysNow = (text: string) =>
+    Effect.suspend(() =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`person-${++step}`),
+        threadId: team.threadId,
+        messageId: MessageId.make(`person-${step}`),
+        text,
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "queue_after_active" },
+      }),
+    ).pipe(Effect.orDie, Effect.asVoid);
+  const personSays = (text: string) => personSaysNow(text).pipe(Effect.andThen(quiet));
   const releaseQueueNow = Effect.suspend(() =>
     orchestrator.dispatch({
       type: "queue.resume",
@@ -4024,6 +4028,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     delayLeadEvents,
     endTurn,
     personSays,
+    personSaysNow,
     releaseQueue,
     setMode,
     setModeNow,
@@ -5084,8 +5089,14 @@ describe("lead wakes, counted at the lead's provider", () => {
       });
       return text;
     });
-  // The database as a server before TeamLead wakes left it, with a's completion sent to the lead.
-  const upgradedFromBeforeWakes = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
+  // The database as a server before TeamLead wakes left it, with a's completion sent to the lead,
+  // or still queued for it: then a's delivery is claimed and the plan run's cohort holds the message,
+  // which can also name an ordinary task of the lead.
+  const ordinaryTask = "ordinary-task";
+  const upgradedFromBeforeWakes = (
+    story: Effect.Success<ReturnType<typeof wakeStory>>,
+    completion: "sent" | "queued" | "queued with an ordinary task" = "sent",
+  ) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
@@ -5104,15 +5115,40 @@ describe("lead wakes, counted at the lead's provider", () => {
           yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 154`;
           yield* sql`UPDATE teamlead_sessions SET launchable = 0`;
           // Its flags say delivered whatever the lead's provider did, so they prove nothing.
+          const state = completion === "sent" ? "delivered" : "claimed";
           yield* sql`UPDATE orchestration_v2_projection_subagents
-            SET completion_delivery_state = 'delivered',
+            SET completion_delivery_state = ${state},
               payload_json = json_set(payload_json, '$.completionDelivery',
-                json_object('state', 'delivered', 'observedByRunId', NULL))
+                json_object('state', ${state}, 'observedByRunId', NULL))
             WHERE subagent_id = ${delegationId}`;
+          const taskIds = JSON.stringify(
+            completion === "queued with an ordinary task"
+              ? [delegationId, ordinaryTask]
+              : [delegationId],
+          );
+          // A finished ordinary delegation of the lead, as a's but in a thread of its own.
+          if (completion === "queued with an ordinary task")
+            yield* sql`INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id, thread_id, run_id, parent_node_id, provider, provider_thread_id,
+                child_thread_id, origin, status, started_at, completed_at, updated_at, payload_json,
+                completion_delivery_state)
+              SELECT ${ordinaryTask}, thread_id, run_id, parent_node_id, provider,
+                provider_thread_id, 'ordinary-child', origin, status, started_at, completed_at,
+                updated_at, json_set(payload_json, '$.id', ${ordinaryTask},
+                  '$.childThreadId', 'ordinary-child', '$.title', 'Ordinary work'),
+                completion_delivery_state
+              FROM orchestration_v2_projection_subagents WHERE subagent_id = ${delegationId}`;
+          if (completion !== "sent")
+            yield* sql`UPDATE orchestration_v2_projection_runs
+              SET payload_json = json_set(payload_json, '$.delegatedCompletion',
+                json_object('disposition', 'open', 'nextGeneration', 2, 'delivery',
+                  json_object('generation', 1, 'messageId', ${legacyMessage},
+                    'taskIds', json(${taskIds}))))
+              WHERE run_id = ${planRun!.id}`;
           yield* sql`UPDATE orchestration_v2_projection_messages
             SET payload_json = json_set(payload_json, '$.delegatedCompletion',
               json_object('parentRunId', ${planRun!.id}, 'generation', 1,
-                'taskIds', json_array(${delegationId})))
+                'taskIds', json(${taskIds})))
             WHERE message_id = ${legacyMessage}`;
           assert.deepEqual((yield* runMigrations())[0], [154, "TeamleadWakes"]);
         }),
@@ -5217,6 +5253,78 @@ describe("lead wakes, counted at the lead's provider", () => {
         }),
       { stopsBeforeWake: true },
     );
+
+  // t76-1: a completion a server before TeamLead wakes queued for the lead and never started is
+  // withdrawn as the upgraded server starts. The lead is woken once for what is still owed.
+  for (const result of ["accepted", "without a commit", "open in plan mode", "open"] as const)
+    wakeRow(
+      `withdraws a completion queued before an upgrade for a result ${result}`,
+      (story) =>
+        Effect.gen(function* () {
+          yield* story.endTurn;
+          const a = yield* story.finish("a", result !== "without a commit");
+          if (result === "open in plan mode") yield* story.setMode("plan");
+          // A person's message starts, and the completion queues behind it.
+          yield* story.personSaysNow("Continue with this");
+          const legacy = yield* sendLegacyCompletion(story);
+          yield* story.quiet;
+          if (result === "accepted") {
+            yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
+            yield* story.command({ _tag: "accept", result: a });
+          }
+          assert.lengthOf(yield* story.rawSent, 2);
+          yield* upgradedFromBeforeWakes(story, "queued");
+          assert.lengthOf(yield* story.rawSent, 2);
+          if (result === "open in plan mode") yield* story.setMode("default");
+          // The restart cut the person's turn, so a message releases what waits.
+          yield* story.personSays("Check the tests");
+          yield* story.endTurn;
+          if (result.startsWith("open")) yield* story.endTurn;
+          const raw = yield* story.rawSent;
+          assert.isFalse(raw.some((text) => text.includes(legacy)));
+          assert.lengthOf(
+            raw.filter((text) => text.includes(story.review(a))),
+            result.startsWith("open") ? 1 : 0,
+          );
+          assert.lengthOf(raw, result.startsWith("open") ? 4 : 3);
+          const { runs } = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+            story.team.threadId,
+          );
+          assert.equal(
+            runs.find((run) => run.userMessageId === legacyMessage)?.status,
+            "cancelled",
+          );
+        }),
+      { stopsBeforeWake: true },
+    );
+
+  // t76-1: a queued completion that also named an ordinary task of the lead keeps naming that one.
+  wakeRow(
+    "keeps the ordinary task of a completion queued before an upgrade",
+    (story) =>
+      Effect.gen(function* () {
+        yield* story.endTurn;
+        const a = yield* story.finish("a");
+        const { delegationId } = (yield* story.team.task("a")).currentAttempt!;
+        yield* story.personSaysNow("Continue with this");
+        yield* sendLegacyCompletion(story);
+        yield* story.quiet;
+        yield* upgradedFromBeforeWakes(story, "queued with an ordinary task");
+        // The completion goes on as the lead's queue moves, naming only the ordinary task.
+        const raw = yield* story.rawSent;
+        assert.lengthOf(raw, 3);
+        assert.include(raw[2], `Delegated task ${ordinaryTask} (Ordinary work)`);
+        assert.notInclude(raw[2], delegationId);
+        // a's result is owed once, through a wake.
+        yield* story.endTurn;
+        const next = yield* story.rawSent;
+        assert.lengthOf(next, 4);
+        assert.include(next[3], story.review(a));
+        yield* story.endTurn;
+        assert.lengthOf(yield* story.rawSent, 4);
+      }),
+    { stopsBeforeWake: true },
+  );
 
   // t61-1: an edit the lead makes on a decision's first delivery is its own.
   wakeRow("applies an edit the lead makes on a decision's first delivery", (story) =>

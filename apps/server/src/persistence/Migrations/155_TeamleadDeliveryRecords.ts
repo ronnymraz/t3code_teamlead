@@ -25,10 +25,10 @@ export default Effect.gen(function* () {
   // A person's pause (`held`) or release (`released`) of the lead's pending wake, kept when a wake
   // run is cancelled or replaced, until a wake carries what is owed or nothing waits.
   yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN wake_release TEXT`;
-  // A completion sent before TeamLead wakes is a queued message naming the worker's delegation. Its
-  // runs' attempts are recorded as a wake's, so it tells the lead only if its provider kept a turn
-  // carrying it, never by the delivery flags. It names no commit: an attempt counts only if its
-  // history records its current commit and no other (none for a failure).
+  // A completion sent before TeamLead wakes names the worker's delegation. The attempts of its runs
+  // that left the queue are recorded as a wake's, so it tells the lead only if a provider turn kept
+  // it (startup withdraws a queued one). It names no commit: an attempt counts only if its history
+  // records its current commit and no other (none for a failure).
   yield* sql`WITH results AS (
       SELECT environment_id, lead_id,
         json_extract(entry_json, '$.change.attempt.attemptId') AS attempt_id,
@@ -44,7 +44,7 @@ export default Effect.gen(function* () {
       JOIN json_each(m.payload_json, '$.delegatedCompletion.taskIds') task
         ON task.value = a.delegation_id
       JOIN orchestration_v2_projection_runs r ON r.thread_id = m.thread_id
-        AND json_extract(r.payload_json, '$.userMessageId') = m.message_id
+        AND json_extract(r.payload_json, '$.userMessageId') = m.message_id AND r.status <> 'queued'
       JOIN orchestration_v2_projection_run_attempts carried ON carried.run_id = r.run_id
       WHERE a.is_current = 1
     )

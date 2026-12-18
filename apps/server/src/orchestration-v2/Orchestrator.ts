@@ -19920,7 +19920,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.forkScoped,
   );
 
+  // A server before TeamLead wakes queued its workers' and reviewers' completions for their lead.
+  // TeamLead wakes the lead only for what such a result leaves to decide, so an undelivered one is
+  // withdrawn before anything can start it: its queued message is cancelled, or keeps only the
+  // ordinary tasks it also named. A message a provider turn already carried stays as it is.
+  const retireTeamleadCompletions = Effect.gen(function* () {
+    for (const leadThreadId of yield* teamleadStore.leadThreads) {
+      const { subagents } = yield* projectionStore.getThreadRecords(leadThreadId, ["subagents"], {
+        omitSettledSubagents: true,
+      });
+      for (const task of subagents) {
+        const state = task.completionDelivery?.state;
+        if (
+          task.origin !== "app_owned" ||
+          !task.childThreadId ||
+          !isReservedChild(task.childThreadId) ||
+          !(
+            state === "claimed" ||
+            (state === "pending" && isTerminalDelegatedTaskStatus(task.status))
+          )
+        )
+          continue;
+        yield* dispatchWithReceipt({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make(`server:teamlead-completion-retire:${task.id}`),
+          parentThreadId: leadThreadId,
+          taskId: task.id,
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to withdraw a TeamLead completion", {
+              threadId: leadThreadId,
+              taskId: task.id,
+              cause,
+            }),
+          ),
+        );
+      }
+    }
+  });
+
   const recoverDelegatedTasks = Effect.gen(function* () {
+    yield* retireTeamleadCompletions.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to withdraw TeamLead completions during recovery", { cause }),
+      ),
+    );
     // Settle unread steers first. Stop can discard one without another run update to notify the parent.
     yield* projectionStore.getRecoveryThreadIds("unread-steers").pipe(
       Effect.flatMap((threadIds) =>
