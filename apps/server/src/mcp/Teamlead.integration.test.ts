@@ -5424,6 +5424,41 @@ describe("lead wakes, counted at the lead's provider", () => {
       }),
     ),
   );
+  // t76-3: the event that ends a wake without delivery makes its decision owed in its own commit,
+  // so a snapshot read after it, before the runtime follows the event, already shows it.
+  wakeRow("shows a dropped wake's decision as owed in the commit that ends it", (story) =>
+    Effect.gen(function* () {
+      const store = yield* Store.TeamleadProjectionStore;
+      yield* story.endTurn;
+      const a = yield* story.finish("a");
+      assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      const taken = yield* store.snapshot(story.team.owner);
+      assert.deepEqual(taken.owed, []);
+      const [wake] = yield* story.wakeRuns;
+      const release = yield* story.delayLeadEvents;
+      const afterSequence = yield* story.events.latestSequence();
+      yield* story.held.endTurn(story.team.threadId, "dropped");
+      yield* story.events
+        .stream({ threadId: story.team.threadId, afterSequence, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === wake!.id &&
+              event.payload.status === "interrupted",
+          ),
+          Stream.runHead,
+        );
+      const dropped = yield* store.snapshot(story.team.owner);
+      assert.deepEqual(dropped.owed, [a.taskId]);
+      assert.isAbove(dropped.sequence ?? 0, taken.sequence ?? 0);
+      yield* release;
+      yield* story.quiet;
+      // The provider dropped it before keeping it, so a release sends it once more.
+      yield* story.releaseQueue;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), story.review(a)]);
+    }),
+  );
   wakeRow("names a message as the release of a lead's decisions held after a Stop", (story) =>
     Effect.gen(function* () {
       yield* story.endTurn;
