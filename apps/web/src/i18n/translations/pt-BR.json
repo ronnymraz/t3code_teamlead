@@ -10491,10 +10491,20 @@
   "a520d2aeb4737f3f": "Lead do TeamLead: planeja o trabalho com você e executa tarefas em threads de workers.",
   "7bde58ccb12946d1": "Lead do TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "O resultado aceito de ",
+  "7e4b7f5f69052b00": [
+    "O Git não consegue combinar de forma limpa o resultado aceito de ",
     ["inputTaskId"],
-    " entra em conflito com os outros pré-requisitos."
+    " com o commit base do plano."
+  ],
+  "8cd1982104d1a955": [
+    "O Git não consegue combinar de forma limpa o resultado aceito de ",
+    ["inputTaskId"],
+    " com o commit base e os pré-requisitos anteriores."
+  ],
+  "6b350564d0907b43": [
+    "O repositório é um clone raso, então o histórico do resultado aceito de ",
+    ["inputTaskId"],
+    " está incompleto."
   ],
   "f06c825571ae597c": [
     "O resultado aceito de ",
@@ -11006,6 +11016,13 @@
   "3c7763243445b28d": "Parar servidor",
   "98221e86b713e652": "Verificando…",
   "82bae19370780d87": "Verificar novamente",
+  "a84e6ff8315c2153": [
+    "A tarefa começa quando seus pré-requisitos ou o commit base mudam. Aprove um plano com um commit base ao qual o resultado de ",
+    ["inputTaskId"],
+    " se aplique, ou peça ao líder para adicionar uma tarefa com revisor que refaça esse trabalho a partir do commit base atual e para fazer esta tarefa depender dela no lugar."
+  ],
+  "21d81398336c8cd8": "A tarefa começa quando seus pré-requisitos mudam. Peça ao líder para adicionar uma tarefa com revisor que dependa de uma das tarefas em conflito e mescle o resultado da outra, e para incluir essa tarefa nas dependências desta tarefa.",
+  "2247085486ab3a01": "A tarefa começa quando seus pré-requisitos mudam.",
   "16a8dea865f34121": "Projeto de destino",
   "0ee67c40e79362f8": "Pasta de trabalho ausente",
   "32cfc1bf9dd250a7": "Alterar pasta do projeto",
@@ -14662,7 +14679,11 @@
   "76182af1ca82e194": "Aprovado",
   "b2278352631abb42": "Alterações solicitadas",
   "83dbb679081fe73d": "Aguardando o líder",
-  "e192af6f29d5c85c": "A tarefa começa quando seus pré-requisitos mudam. Peça ao líder para adicionar uma tarefa com revisor que mescle os resultados em conflito e incluí-la nas dependências desta tarefa.",
+  "c759d6fecc42d78f": [
+    "Busque o histórico completo do repositório, por exemplo com ",
+    ["command"],
+    ", e verifique novamente."
+  ],
   "5480e665c4158035": "Os resultados dos pré-requisitos mudaram depois que esta tentativa começou. Tente novamente para começar dos resultados atuais.",
   "a25e7c6111a27da9": ["Falhas ", ["count"], " de ", ["limit"]],
   "0f9576e6fe330b00": ["Rejeições ", ["count"], " de ", ["limit"]],
@@ -18988,6 +19009,9 @@
   "e2409a74e480d0c1": "Bloqueado",
   "77b78b43a10e62cd": "Pronto para autorização",
   "58d7fc72258b9450": "Autorizado",
+  "8893d950f8b6058b": "Integrando",
+  "02276755d7c21fe6": "Mesclagem enviada",
+  "643ecec974827744": "Integrado",
   "9476db5469d9ddd1": "A autorização vale para uma tentativa, mesmo se ela falhar. Nenhuma operação do Git é executada aqui.",
   "75d168df24cdd1d6": "A autorização não executa a operação do Git.",
   "0e7b8376e5541450": "Autorizar uma vez",
@@ -18995,6 +19019,7 @@
   "9c7925256c2a1faf": "Revogar autorização",
   "dce5da85ae6bf08a": "A implementação mudou. Confirme uma nova revisão.",
   "7af993be4f5334cf": "A cópia de trabalho da implementação está ausente ou contém alterações locais.",
+  "25da78d32419d8db": "O resultado não se baseia nos resultados aceitos atuais dos pré-requisitos.",
   "346a76588a978632": "O plano aprovado não permite que o mesmo modelo revise o próprio trabalho.",
   "5e07e83975b04ba1": "O plano aprovado exige revisão por um modelo de outro provedor.",
   "00cf5b0cbc39b81f": "O provedor ou modelo necessário para a revisão não está disponível.",

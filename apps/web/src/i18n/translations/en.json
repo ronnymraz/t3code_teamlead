@@ -10294,10 +10294,20 @@
   "a520d2aeb4737f3f": "TeamLead lead: plans the work with you and runs tasks in worker threads.",
   "7bde58ccb12946d1": "TeamLead lead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "The accepted result of ",
+  "7e4b7f5f69052b00": [
+    "Git cannot combine the accepted result of ",
     ["inputTaskId"],
-    " conflicts with the other prerequisites."
+    " cleanly with the plan's starting commit."
+  ],
+  "8cd1982104d1a955": [
+    "Git cannot combine the accepted result of ",
+    ["inputTaskId"],
+    " cleanly with the starting commit and the prerequisites before it."
+  ],
+  "6b350564d0907b43": [
+    "The repository is a shallow clone, so the history of the accepted result of ",
+    ["inputTaskId"],
+    " is incomplete."
   ],
   "f06c825571ae597c": [
     "The accepted result of ",
@@ -10806,6 +10816,13 @@
   "3c7763243445b28d": "Stop server",
   "98221e86b713e652": "Checking…",
   "82bae19370780d87": "Check again",
+  "a84e6ff8315c2153": [
+    "The task starts when its prerequisites or the starting commit change. Approve a plan with a starting commit that the result of ",
+    ["inputTaskId"],
+    " applies to, or ask the lead to add a task with a reviewer that redoes that work from the current starting commit, and to make this task depend on it instead."
+  ],
+  "21d81398336c8cd8": "The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to this task's dependencies.",
+  "2247085486ab3a01": "The task starts when its prerequisites change.",
   "16a8dea865f34121": "Destination project",
   "0ee67c40e79362f8": "Workspace folder missing",
   "32cfc1bf9dd250a7": "Change project folder",
@@ -14432,7 +14449,11 @@
   "76182af1ca82e194": "Approved",
   "b2278352631abb42": "Changes requested",
   "83dbb679081fe73d": "Waiting for the lead",
-  "e192af6f29d5c85c": "The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that merges the conflicting results and add it to this task's dependencies.",
+  "c759d6fecc42d78f": [
+    "Fetch the full history of the repository, for example with ",
+    ["command"],
+    ", then check again."
+  ],
   "5480e665c4158035": "Its prerequisite results changed after this attempt started. Retry it to start from the current results.",
   "a25e7c6111a27da9": ["Failures ", ["count"], " of ", ["limit"]],
   "0f9576e6fe330b00": ["Rejections ", ["count"], " of ", ["limit"]],
@@ -18741,6 +18762,9 @@
   "e2409a74e480d0c1": "Blocked",
   "77b78b43a10e62cd": "Ready for authorization",
   "58d7fc72258b9450": "Authorized",
+  "8893d950f8b6058b": "Landing",
+  "02276755d7c21fe6": "Merge submitted",
+  "643ecec974827744": "Landed",
   "9476db5469d9ddd1": "This allows one attempt, even if it fails. No Git operation runs here.",
   "75d168df24cdd1d6": "Authorization does not run the Git operation.",
   "0e7b8376e5541450": "Authorize once",
@@ -18748,6 +18772,7 @@
   "9c7925256c2a1faf": "Revoke authorization",
   "dce5da85ae6bf08a": "The implementation changed. Confirm a new review.",
   "7af993be4f5334cf": "The implementation checkout is missing or not clean.",
+  "25da78d32419d8db": "The result is not built on the current accepted results of its prerequisites.",
   "346a76588a978632": "The approved plan does not allow the same model to review its own work.",
   "5e07e83975b04ba1": "The approved plan requires a reviewer from a different provider.",
   "00cf5b0cbc39b81f": "The required reviewer provider or model is unavailable.",

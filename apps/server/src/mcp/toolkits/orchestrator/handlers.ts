@@ -88,6 +88,14 @@ const handlers = {
           code: "invalid_request",
           message: "Plan mode is read-only.",
         });
+      // TeamLead performs a local merge or cherry-pick itself; a push or pull request merge
+      // only needs the check before its own tool runs.
+      if (target.operation !== "push" && target.repositoryId.startsWith("local:")) {
+        const landedSha = yield* execution.landing
+          .land(scope, target)
+          .pipe(Effect.mapError(leadFailure));
+        return { authorized: true, landedSha } as const;
+      }
       yield* execution.landing.verify(scope, target).pipe(Effect.mapError(leadFailure));
       return { authorized: true } as const;
     }),

@@ -69,6 +69,11 @@ function taskView(task: TeamleadTask) {
   const accepted = !!(result && task.acceptedResult && sameResult(result, task.acceptedResult));
   function signoffStatus() {
     if (!check) return authorization ? "stale" : null;
+    // TeamLead's own landing: claimed while its write runs, then done or left with the host.
+    if (check.landing)
+      return ({ claimed: "landing", submitted: "submitted", landed: "landed" } as const)[
+        check.landing.state
+      ];
     if (!result || !sameResult(result, check.target.result) || check.status === "stale")
       return "stale";
     if (check.status === "blocked" || !settled || !accepted) return "blocked";
@@ -207,7 +212,14 @@ export function selectTeamlead(
       }
     }
     const target = task.landingCheck?.target ?? task.landingAuthorization;
-    if (target && signoff && signoff !== "authorized") {
+    if (
+      target &&
+      signoff &&
+      signoff !== "authorized" &&
+      signoff !== "landed" &&
+      signoff !== "landing" &&
+      signoff !== "submitted"
+    ) {
       const { result: r, operation, repositoryId, destinationRef, destinationTipSha } = target;
       add(
         { kind: signoff, target },

@@ -1,4 +1,8 @@
-import { beforeMerge } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import {
+  beforeMerge,
+  type LandingConfirmation,
+  type LandingWrite,
+} from "../orchestration-v2/TeamleadLandingHooks.ts";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -53,6 +57,7 @@ import {
   type PullRequestReferenceCandidate,
   type PullRequestLabel,
   type PullRequestListStatsResult,
+  type PullRequestMergeMethod,
   type PullRequestProviderSummary,
   type PullRequestReactionInput,
   type PullRequestRef,
@@ -107,7 +112,9 @@ import {
   type ProviderChangeRequestStack,
   type ProviderChangeRequestSummary,
   type ProviderChangeRequestWatchFingerprint,
+  type ProviderSupervisedMergeReply,
   type PullRequestProviderApi,
+  isSupervisedMergeReply,
   PullRequestProviderError,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as PullRequestReadCache from "./PullRequestReadCache.ts";
@@ -649,6 +656,7 @@ function withRateLimitBackoff(
   const wrapped = {
     kind: api.kind,
     capabilities: api.capabilities,
+    ...(api.pinnedMergeMethods === undefined ? {} : { pinnedMergeMethods: api.pinnedMergeMethods }),
     ...(api.mergeMessageRewrite === undefined
       ? {}
       : { mergeMessageRewrite: api.mergeMessageRewrite }),
@@ -791,6 +799,20 @@ function withRateLimitBackoff(
   return wrapped satisfies PullRequestProviderApi &
     Record<Exclude<keyof PullRequestProviderApi, keyof typeof wrapped>, never>;
 }
+
+const MERGE_METHOD_NAMES: Record<PullRequestMergeMethod, string> = {
+  merge: "merge commit",
+  squash: "squash merge",
+  rebase: "rebase merge",
+  "fast-forward": "fast-forward merge",
+};
+const unpinnedMerge = (
+  method: PullRequestMergeMethod,
+  pinned: ReadonlyArray<PullRequestMergeMethod>,
+) =>
+  pinned.length === 0
+    ? "This host cannot tie a merge to the reviewed commit, so TeamLead does not run it. Land the result with an authorized push instead."
+    : `This host cannot tie a ${MERGE_METHOD_NAMES[method]} to the reviewed commit, so TeamLead does not run it. Use a ${new Intl.ListFormat("en", { type: "disjunction" }).format(pinned.map((m) => MERGE_METHOD_NAMES[m]))} instead, or land the result with an authorized push.`;
 
 const FILTER_OPTIONS_LIMIT = 100;
 let filterOptionKeyComparator: ((left: string, right: string) => number) | undefined;
@@ -2654,55 +2676,67 @@ const make = Effect.gen(function* () {
             return mergeSettings.pipe(
               Effect.zipWith(
                 actionHead(project, input),
-                (removeAgentCreditsOnMerge, expectedHeadSha) => ({
+                (removeAgentCreditsOnMerge, { expectedHeadSha, supervised, land }) => ({
                   expectedHeadSha,
+                  supervised,
+                  land,
                   removeAgentCreditsOnMerge,
                 }),
               ),
-              Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge }) =>
-                project.api
-                  .runAction({
-                    cwd: project.project.workspaceRoot,
-                    repository: project.repository,
-                    host: project.host,
-                    number: input.number,
-                    action: input.action,
-                    ...(removeAgentCreditsOnMerge ? { removeAgentCreditsOnMerge: true } : {}),
-                    ...(input.stackNumber === undefined ? {} : { stackNumber: input.stackNumber }),
-                    ...(input.expectedStackHeads === undefined
-                      ? {}
-                      : { expectedStackHeads: input.expectedStackHeads }),
-                    ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
-                    ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
-                    ...(input.updateMethod === undefined
-                      ? {}
-                      : { updateMethod: input.updateMethod }),
-                  })
-                  .pipe(
-                    Effect.ensuring(
-                      input.stackNumber === undefined
-                        ? Effect.void
-                        : refreshProjectState(project.project.id, {
-                            knownRepository: {
-                              host: project.host,
-                              repository: project.repository,
-                              canonicalKey: project.repositoryKey,
-                            },
-                          }),
-                    ),
-                    Effect.mapError(toPullRequestError("runAction")),
-                    observeRead,
-                    Effect.map(({ value, observedAt }) => ({
-                      repository:
-                        project.repositoryKey !== null
-                          ? input.repository.trim()
-                          : project.repository,
-                      summary:
-                        value === undefined || input.stackNumber !== undefined
-                          ? undefined
-                          : toSummary(project, value, observedAt, true),
-                    })),
+              Effect.flatMap(({ expectedHeadSha, supervised, land, removeAgentCreditsOnMerge }) =>
+                supervisedWrite(
+                  project,
+                  input.number,
+                  expectedHeadSha,
+                  land,
+                  project.api
+                    .runAction({
+                      cwd: project.project.workspaceRoot,
+                      repository: project.repository,
+                      host: project.host,
+                      number: input.number,
+                      action: input.action,
+                      ...(removeAgentCreditsOnMerge ? { removeAgentCreditsOnMerge: true } : {}),
+                      ...(input.stackNumber === undefined
+                        ? {}
+                        : { stackNumber: input.stackNumber }),
+                      ...(input.expectedStackHeads === undefined
+                        ? {}
+                        : { expectedStackHeads: input.expectedStackHeads }),
+                      ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
+                      ...(supervised ? { supervised: true } : {}),
+                      ...(input.mergeMethod === undefined
+                        ? {}
+                        : { mergeMethod: input.mergeMethod }),
+                      ...(input.updateMethod === undefined
+                        ? {}
+                        : { updateMethod: input.updateMethod }),
+                    })
+                    .pipe(Effect.mapError(toPullRequestError("runAction"))),
+                ).pipe(
+                  Effect.ensuring(
+                    input.stackNumber === undefined
+                      ? Effect.void
+                      : refreshProjectState(project.project.id, {
+                          knownRepository: {
+                            host: project.host,
+                            repository: project.repository,
+                            canonicalKey: project.repositoryKey,
+                          },
+                        }),
                   ),
+                  observeRead,
+                  Effect.map(({ value, observedAt }) => ({
+                    repository:
+                      project.repositoryKey !== null ? input.repository.trim() : project.repository,
+                    summary:
+                      value === undefined ||
+                      isSupervisedMergeReply(value) ||
+                      input.stackNumber !== undefined
+                        ? undefined
+                        : toSummary(project, value, observedAt, true),
+                  })),
+                ),
               ),
             );
           }),
@@ -2730,8 +2764,14 @@ const make = Effect.gen(function* () {
     input: PullRequestActionInput,
   ) {
     const guard = yield* beforeMerge;
+    const ordinary = (
+      expectedHeadSha: string | undefined,
+    ): { expectedHeadSha: string | undefined; supervised: boolean; land?: LandingWrite } => ({
+      expectedHeadSha,
+      supervised: false,
+    });
     if (!guard || (input.action !== "merge" && input.action !== "enable-auto-merge"))
-      return yield* pinnedHead(project, input, "runAction");
+      return ordinary(yield* pinnedHead(project, input, "runAction"));
     const stack =
       input.stackNumber !== undefined ||
       input.expectedStackHeads !== undefined ||
@@ -2755,26 +2795,29 @@ const make = Effect.gen(function* () {
         ),
       );
     const observed = yield* Effect.cached(Effect.suspend(() => read(input.number)));
+    // A host can identify the source as this repository without naming it.
+    const source = (pr: ProviderChangeRequestDetail) =>
+      pr.headRepositoryNameWithOwner ?? (pr.sourceIsRepository ? project.repository : undefined);
+    // TeamLead lands only the reviewed commit, so the merge request itself must carry it.
+    const pinned = project.api.pinnedMergeMethods ?? [];
+    const method = input.mergeMethod ?? "merge";
     const pin = yield* guard({
       projectId: project.project.id,
       host: project.host,
       repository: project.repository,
       number: input.number,
       unattended: input.action === "enable-auto-merge" || stack,
+      ...(pinned.includes(method) ? {} : { unpinned: unpinnedMerge(method, pinned) }),
       read: Effect.gen(function* () {
         const pr = yield* observed;
         const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
         return {
           headSha: pr.headSha,
           headBranch: pr.headBranch,
-          headRepositoryNameWithOwner: pr.headRepositoryNameWithOwner,
+          headRepositoryNameWithOwner: source(pr),
           baseBranch: pr.baseBranch,
           layers,
-          layerSource: (number: number) =>
-            read(number).pipe(
-              Effect.map((layer) => layer.headRepositoryNameWithOwner),
-              verifiedRead,
-            ),
+          layerSource: (number: number) => read(number).pipe(Effect.map(source), verifiedRead),
         };
       }).pipe(verifiedRead),
     }).pipe(
@@ -2782,13 +2825,117 @@ const make = Effect.gen(function* () {
         (e) => new PullRequestOperationError({ operation: "runAction", detail: e.message }),
       ),
     );
-    if (!pin) return yield* pinnedHead(project, input, "runAction", observed);
-    if (input.expectedHeadSha !== undefined && !isHeadSha(pin, input.expectedHeadSha))
+    if (!pin) return ordinary(yield* pinnedHead(project, input, "runAction", observed));
+    if (input.expectedHeadSha !== undefined && !isHeadSha(pin.sha, input.expectedHeadSha))
       return yield* new PullRequestOperationError({
         operation: "runAction",
         detail: "Pull request head changed.",
       });
-    return pin;
+    return {
+      expectedHeadSha: pin.sha,
+      supervised: true,
+      ...(pin.land === undefined ? {} : { land: pin.land }),
+    };
+  });
+  // TeamLead claims a supervised merge right before the host is asked to merge, records what the
+  // host's reply shows as soon as it returns, and then reads the pull request for more.
+  const supervisedWrite = (
+    project: SupportedProject,
+    number: number,
+    head: string | undefined,
+    land: LandingWrite | undefined,
+    write: Effect.Effect<
+      ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+      PullRequestError
+    >,
+  ): Effect.Effect<
+    ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+    PullRequestError
+  > =>
+    land === undefined || head === undefined
+      ? write
+      : land(write, {
+          replied: (reply) => replyShows(reply, head),
+          refresh: (reply) => mergeShown(project, number, head, reply),
+        }).pipe(
+          Effect.catchTags({
+            TeamleadError: (error) =>
+              Effect.fail(
+                new PullRequestOperationError({ operation: "runAction", detail: error.message }),
+              ),
+          }),
+        );
+  // A supervised merge's reply by itself: the host's own completed or accepted, or a merged pull
+  // request with the reviewed head.
+  const replyShows = (
+    reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+    head: string,
+  ): LandingConfirmation =>
+    isSupervisedMergeReply(reply)
+      ? { state: reply.supervisedMerge === "completed" ? "landed" : "submitted" }
+      : reply !== undefined &&
+          reply.state === "merged" &&
+          reply.headSha !== undefined &&
+          isHeadSha(reply.headSha, head)
+        ? { state: "landed" }
+        : {
+            state: "unconfirmed",
+            detail: "TeamLead did not finish reading the pull request after the merge.",
+          };
+  // What a read after the reply shows. Only a merged head that differs from the reviewed one
+  // refuses; a merged read without a head keeps what the reply showed and never lands.
+  const mergeShown = Effect.fn("PullRequestService.mergeShown")(function* (
+    project: SupportedProject,
+    number: number,
+    head: string,
+    reply: ProviderChangeRequestSummary | ProviderSupervisedMergeReply | void,
+  ) {
+    const shows = replyShows(reply, head);
+    const refused = (merged: string) =>
+      new PullRequestOperationError({
+        operation: "runAction",
+        detail: `Pull request #${number} was merged with head ${merged}, not the reviewed head ${head}.`,
+      });
+    if (shows.state === "landed") return shows;
+    if (!isSupervisedMergeReply(reply) && reply?.state === "merged" && reply.headSha !== undefined)
+      return yield* refused(reply.headSha);
+    const read = yield* project.api
+      .getChangeRequest({
+        cwd: project.project.workspaceRoot,
+        host: project.host,
+        repository: project.repository,
+        number,
+      })
+      .pipe(Effect.exit);
+    if (Exit.isFailure(read)) {
+      if (Cause.hasInterruptsOnly(read.cause)) return yield* Effect.interrupt;
+      if (shows.state === "submitted") return shows;
+      const error = Cause.squash(read.cause);
+      return {
+        state: "unconfirmed",
+        detail: `TeamLead could not read the pull request again: ${error instanceof Error ? error.message : String(error)}`,
+      } satisfies LandingConfirmation;
+    }
+    const shown = read.value;
+    if (shown.state === "merged") {
+      if (shown.headSha && isHeadSha(shown.headSha, head))
+        return { state: "landed" } satisfies LandingConfirmation;
+      if (shown.headSha) return yield* refused(shown.headSha);
+      return shows.state === "submitted"
+        ? shows
+        : ({
+            state: "unconfirmed",
+            detail: "the host shows the pull request merged without naming its head.",
+          } satisfies LandingConfirmation);
+    }
+    if (shows.state === "submitted") return shows;
+    // Without an acknowledgement, only the reviewed head in progress counts as submitted.
+    return shown.autoMergeEnabled === true && shown.headSha && isHeadSha(shown.headSha, head)
+      ? ({ state: "submitted" } satisfies LandingConfirmation)
+      : ({
+          state: "unconfirmed",
+          detail: `the pull request is still ${shown.state}.`,
+        } satisfies LandingConfirmation);
   });
 
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.

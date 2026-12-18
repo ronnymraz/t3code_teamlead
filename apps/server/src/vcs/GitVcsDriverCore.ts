@@ -1702,7 +1702,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
         const limits = yield* hookLimits(input);
         // Git reads these from the environment since 2.31, well before it had configured hooks.
-        const env = { ...serverEnv };
+        const env: NodeJS.ProcessEnv = { ...serverEnv };
+        if (yield* GitVcsDriver.ObjectsAsStored) {
+          env.GIT_NO_REPLACE_OBJECTS = "1";
+          Object.assign(env, gitConfigEnv(env, "core.fsmonitor", "false", hostPlatform));
+        }
         for (const name of limits?.off ?? []) {
           Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
         }
@@ -5862,33 +5866,44 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const args = remote && ref ? ["push", "--", remote, source + ":" + ref] : ["push"];
         return yield* executeGitWithStableDiagnostics(operation, cwd, args, options);
       }
-      const result = yield* executeGitWithStableDiagnostics(
-        operation,
-        cwd,
-        [
-          "push",
-          "--porcelain",
-          "--no-follow-tags",
-          "--recurse-submodules=no",
-          "--force-with-lease=" + ref + ":" + (pin.tip ?? ""),
-          "--",
-          pin.url,
-          pin.sha + ":" + ref,
-        ],
-        options,
-      );
-      // Git reports success without checking the lease if a competing writer pushed the same SHA.
-      if (
-        pin.tip === null &&
-        !result.stdout
+      const pushed = Effect.gen(function* () {
+        const result = yield* executeGitWithStableDiagnostics(
+          operation,
+          cwd,
+          [
+            "push",
+            "--porcelain",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--force-with-lease=" + ref + ":" + (pin.tip ?? ""),
+            "--",
+            pin.url,
+            pin.sha + ":" + ref,
+          ],
+          options,
+        );
+        // Git reports success without checking the lease if a competing writer pushed the same SHA,
+        // so only a ref this push created or moved counts.
+        const flag = result.stdout
           .split("\n")
-          .some((line) => line.startsWith("*\t" + pin.sha + ":" + ref + "\t"))
-      )
-        return yield* new GitCommandError({
-          ...gitCommandContext({ operation, cwd, args: ["push"] }),
-          detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
-        });
-      if (pin.onPushed) yield* pin.onPushed.pipe(guardError);
+          .find((line) => line.split("\t")[1] === pin.sha + ":" + ref)?.[0];
+        if (pin.tip === null ? flag !== "*" : flag !== " " && flag !== "+")
+          return yield* new GitCommandError({
+            ...gitCommandContext({ operation, cwd, args: ["push"] }),
+            detail:
+              flag === "="
+                ? `The remote ${ref} was already at ${pin.sha}, so this push did not move it. Check the remote ref before retrying.`
+                : pin.tip === null
+                  ? "Git did not confirm branch creation. Check the remote ref before retrying."
+                  : `Git did not confirm that it moved ${ref}. Check the remote ref before retrying.`,
+          });
+        return result;
+      });
+      const result = pin.land
+        ? yield* pin
+            .land(pushed)
+            .pipe(Effect.catchTags({ TeamleadError: (error) => guardError(Effect.fail(error)) }))
+        : yield* pushed;
       // Pushing a pinned URL bypasses Git's automatic remote-tracking update. Refresh it
       // before the PR step checks for unpublished commits.
       if (remote && name && (yield* pushesOnlyToFetchUrl(cwd, remote))) {

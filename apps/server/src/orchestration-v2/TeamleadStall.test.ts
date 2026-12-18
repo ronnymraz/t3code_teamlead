@@ -199,6 +199,7 @@ describe("classifyTask", () => {
                 resultSha: baseSha,
               },
             ],
+            planBaseSha: baseSha,
             inputTaskId: second,
             reason: "conflict",
             files: [],

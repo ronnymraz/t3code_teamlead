@@ -10415,10 +10415,20 @@
   "a520d2aeb4737f3f": "TeamLead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
   "7bde58ccb12946d1": "TeamLead-lead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Det godkända resultatet från ",
+  "7e4b7f5f69052b00": [
+    "Git kan inte kombinera det godkända resultatet från ",
     ["inputTaskId"],
-    " är i konflikt med de andra förutsättningarna."
+    " rent med planens bascommit."
+  ],
+  "8cd1982104d1a955": [
+    "Git kan inte kombinera det godkända resultatet från ",
+    ["inputTaskId"],
+    " rent med bascommiten och förutsättningarna före det."
+  ],
+  "6b350564d0907b43": [
+    "Repositoriet är en grund klon, så historiken för det godkända resultatet från ",
+    ["inputTaskId"],
+    " är ofullständig."
   ],
   "f06c825571ae597c": [
     "Det godkända resultatet från ",
@@ -10931,6 +10941,13 @@
   "3c7763243445b28d": "Stoppa server",
   "98221e86b713e652": "Kontrollerar…",
   "82bae19370780d87": "Kontrollera igen",
+  "a84e6ff8315c2153": [
+    "Uppgiften startar när dess förutsättningar eller bascommiten ändras. Godkänn en plan med en bascommit som resultatet från ",
+    ["inputTaskId"],
+    " går att tillämpa på, eller be ledaren lägga till en uppgift med granskare som gör om det arbetet från den aktuella bascommiten och låta den här uppgiften bero på den i stället."
+  ],
+  "21d81398336c8cd8": "Uppgiften startar när dess förutsättningar ändras. Be ledaren lägga till en uppgift med granskare som är beroende av en av de motstridiga uppgifterna och sammanfogar den andras resultat, och lägga till den uppgiften bland den här uppgiftens beroenden.",
+  "2247085486ab3a01": "Uppgiften startar när dess förutsättningar ändras.",
   "16a8dea865f34121": "Målprojekt",
   "0ee67c40e79362f8": "Arbetsmappen saknas",
   "32cfc1bf9dd250a7": "Byt projektmapp",
@@ -14556,7 +14573,11 @@
   "76182af1ca82e194": "Godkänd",
   "b2278352631abb42": "Ändringar begärda",
   "83dbb679081fe73d": "Väntar på ledaren",
-  "e192af6f29d5c85c": "Uppgiften startar när dess förutsättningar ändras. Be ledaren lägga till en uppgift med granskare som sammanfogar de motstridiga resultaten och lägga till den bland uppgiftens beroenden.",
+  "c759d6fecc42d78f": [
+    "Hämta repositoriets fullständiga historik, till exempel med ",
+    ["command"],
+    ", och kontrollera sedan igen."
+  ],
   "5480e665c4158035": "Resultaten från dess förutsättningar ändrades efter att det här försöket startade. Försök igen för att starta från de aktuella resultaten.",
   "a25e7c6111a27da9": ["Misslyckanden ", ["count"], " av ", ["limit"]],
   "0f9576e6fe330b00": ["Avslag ", ["count"], " av ", ["limit"]],
@@ -18852,6 +18873,9 @@
   "e2409a74e480d0c1": "Blockerad",
   "77b78b43a10e62cd": "Redo för tillstånd",
   "58d7fc72258b9450": "Tillåtet",
+  "8893d950f8b6058b": "Förs in",
+  "02276755d7c21fe6": "Merge skickad",
+  "643ecec974827744": "Införd",
   "9476db5469d9ddd1": "Tillståndet gäller ett försök även om det misslyckas. Ingen Git-åtgärd körs här.",
   "75d168df24cdd1d6": "Tillståndet kör inte Git-åtgärden.",
   "0e7b8376e5541450": "Tillåt en gång",
@@ -18859,6 +18883,7 @@
   "9c7925256c2a1faf": "Återkalla tillstånd",
   "dce5da85ae6bf08a": "Implementeringen har ändrats. Bekräfta en ny granskning.",
   "7af993be4f5334cf": "Implementeringens arbetskopia saknas eller innehåller lokala ändringar.",
+  "25da78d32419d8db": "Resultatet bygger inte på de aktuella godkända resultaten från dess förutsättningar.",
   "346a76588a978632": "Den godkända planen tillåter inte att modellen granskar sitt eget arbete.",
   "5e07e83975b04ba1": "Den godkända planen kräver att en modell från en annan leverantör granskar arbetet.",
   "00cf5b0cbc39b81f": "Leverantören eller modellen som krävs för granskningen är inte tillgänglig.",

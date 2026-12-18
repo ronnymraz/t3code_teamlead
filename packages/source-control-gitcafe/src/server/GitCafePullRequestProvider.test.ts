@@ -533,6 +533,34 @@ describe("GitCafePullRequestProvider", () => {
     }).pipe(Effect.provide(server.layer));
   });
 
+  // TeamLead records a merge GitCafe accepted to finish later as submitted, so a supervised merge
+  // returns GitCafe's own acknowledgement of the pinned head. An ordinary merge returns nothing.
+  it.effect.each([
+    ["accepted", true],
+    ["completed", true],
+    ["accepted", false],
+  ] as const)(
+    "returns GitCafe's %s acknowledgement of a merge only when TeamLead supervises it (%s)",
+    ([state, supervised]) => {
+      const server = fakeGitCafe({
+        "GET /repos/owner/repo/pulls/7": pull,
+        "POST /repos/owner/repo/pulls/7/merge": { id: "merge-1", state },
+      });
+      return Effect.gen(function* () {
+        const provider = yield* GitCafePullRequestProvider.make;
+        const reply = yield* provider.runAction({
+          ...target,
+          action: "merge",
+          mergeMethod: "squash",
+          expectedHeadSha: headOid,
+          ...(supervised ? { supervised: true } : {}),
+        });
+        assert.deepStrictEqual(reply, supervised ? { supervisedMerge: state } : undefined);
+        assert.deepInclude(server.sent.at(-1)?.body as object, { headOid, strategy: "squash" });
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
   it.effect.each([
     ["completed", true],
     ["failed", false],

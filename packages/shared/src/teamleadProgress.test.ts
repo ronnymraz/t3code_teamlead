@@ -224,6 +224,7 @@ describe("teamleadProgress", () => {
       },
     };
     const conflict = {
+      planBaseSha: baseSha,
       inputs: [accepted.acceptedResult],
       inputTaskId: first.taskId,
       reason: "conflict" as const,

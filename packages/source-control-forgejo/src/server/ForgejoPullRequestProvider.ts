@@ -323,6 +323,7 @@ export const make = Effect.gen(function* () {
       readonly number: number;
       readonly mergeMethod?: PullRequestMergeMethod | undefined;
       readonly expectedHeadSha?: string | undefined;
+      readonly supervised?: boolean | undefined;
     },
     whenChecksSucceed: boolean,
   ) {
@@ -342,12 +343,17 @@ export const make = Effect.gen(function* () {
       },
     }).pipe(
       Effect.catchTags({
-        // Forgejo merges before deleting the branch, so a refused deletion still merged.
+        // Forgejo merges before deleting the branch, so a refused deletion still merged. A merge
+        // TeamLead supervises merged only if the pull request merged with the reviewed head.
         PullRequestProviderError: (error) =>
           deleteBranch
             ? getPull(input).pipe(
                 Effect.mapError(() => error),
-                Effect.flatMap((pr) => (pr.merged ? Effect.void : Effect.fail(error))),
+                Effect.flatMap((pr) =>
+                  pr.merged && (input.supervised !== true || pr.head.sha === input.expectedHeadSha)
+                    ? Effect.void
+                    : Effect.fail(error),
+                ),
               )
             : Effect.fail(error),
       }),
@@ -374,6 +380,7 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("forgejo"),
     capabilities: CAPABILITIES,
+    pinnedMergeMethods: ["merge", "squash", "rebase", "fast-forward"],
     unavailableRequirement: UNAVAILABLE_REQUIREMENT,
     readsPublicHostWithoutCheckout: true,
     getViewer,

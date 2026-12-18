@@ -1550,6 +1550,8 @@ layer("GitLabPullRequestCli.layer", (it) => {
 
         expect(detail.viewerCanMerge).toBe(false);
         expect(detail.maintainerCanModify).toBeUndefined();
+        // The same project id on both sides identifies the source as this repository.
+        expect(detail.sourceIsRepository).toBe(true);
         expect(detail.viewerCanEditLabels).toBe(expected);
         expect(mockedExecute).toHaveBeenCalledTimes(2);
       }),
@@ -1849,6 +1851,7 @@ layer("GitLabPullRequestCli.layer", (it) => {
       });
 
       expect(detail.maintainerCanModify).toBe(allowCollaboration);
+      expect(detail.sourceIsRepository).toBeUndefined();
       expect(detail.viewerCanEditMaintainerEdits).toBe(row.allowed);
     }),
   );

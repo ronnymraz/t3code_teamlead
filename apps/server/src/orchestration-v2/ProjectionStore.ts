@@ -1201,6 +1201,15 @@ export interface ProjectionStoreV2Shape {
    * question is pending. The claim ends either way, since the provider accepted the answer.
    */
   readonly acceptAnswer: (key: TeamleadAnswers.AnswerKey, claim: string) => Effect.Effect<boolean>;
+  /**
+   * Whether TeamLead still assigns the delegation `workerId` on the inputs it recorded: the task's
+   * current attempt, not cancelled, or the reviewer of a running review gate, and the task's
+   * prerequisites unchanged.
+   */
+  readonly teamleadAssignmentCurrent: (
+    leadId: ThreadId,
+    workerId: NodeId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -9014,6 +9023,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
+    const teamleadAssignmentCurrent: ProjectionStoreV2Shape["teamleadAssignmentCurrent"] = (
+      leadId,
+      workerId,
+    ) =>
+      sql<{ readonly current: number }>`
+        SELECT 1 AS current FROM teamlead_sessions s
+        JOIN teamlead_attempts a ON a.environment_id=s.environment_id AND a.lead_id=s.lead_id
+          AND a.is_current=1 AND a.cancel_requested=0 AND a.delegation_id=${workerId}
+        JOIN json_each(s.state_json, '$.tasks') t
+          ON json_extract(t.value, '$.taskId')=json_extract(a.attempt_json, '$.taskId')
+        WHERE s.lead_id=${leadId} AND coalesce(json_extract(t.value, '$.inputsChanged'), 0)=0
+        UNION ALL
+        SELECT 1 FROM teamlead_sessions s, json_each(s.state_json, '$.tasks') t
+        WHERE s.lead_id=${leadId}
+          AND json_extract(t.value, '$.reviewGate.reviewer.delegationId')=${workerId}
+          AND json_extract(t.value, '$.reviewGate.status')='running'
+          AND coalesce(json_extract(t.value, '$.inputsChanged'), 0)=0`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(controlReadError(leadId)),
+      );
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -13486,6 +13516,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       dropAnswer,
       dropStoppedAnswers,
       acceptAnswer,
+      teamleadAssignmentCurrent: readOnReader(teamleadAssignmentCurrent),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeRequests: readOnReader(getPendingNativeRequests),

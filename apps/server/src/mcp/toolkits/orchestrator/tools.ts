@@ -4,6 +4,7 @@ import {
   TeamleadSession,
   TeamleadLeadAction,
   TeamleadLandingTarget,
+  TeamleadSha,
   TeamleadPlan,
   TeamleadCommand,
   TeamleadReceipt,
@@ -132,9 +133,12 @@ const TeamleadStatusTool = Tool.make("teamlead_status", {
 
 const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
   description:
-    "Lead only. Required immediately before each direct landing. Supply the exact human-authorized target from teamlead_status. Never proceed on failure. Does not grant authorization or land work.",
+    "Lead only. Required for each direct landing. Supply the exact human-authorized target from teamlead_status. For a local merge or cherry-pick TeamLead lands it itself, moving the destination from the authorized tip, and returns landedSha; never run git merge or cherry-pick yourself. For a push or a pull request merge it only checks, then use that tool. Never proceed on failure. Does not grant authorization.",
   parameters: Schema.Struct({ target: TeamleadLandingTarget }),
-  success: Schema.Struct({ authorized: Schema.Literal(true) }),
+  success: Schema.Struct({
+    authorized: Schema.Literal(true),
+    landedSha: Schema.optional(TeamleadSha),
+  }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
@@ -145,7 +149,7 @@ const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
 
 const TeamleadActionTool = Tool.make("teamlead_action", {
   description:
-    "Lead only. Read teamlead_status first. If halted, wait for the user to resume (“Resume the team first.”). For control=user wait for the user to release the worker (“Release worker control first.”). decide records a decision and rationale. Within approved limits, revise tasks with edits (add, update unstarted, failed or rejected tasks, cancel, restore, reorder with before). retry a failed, interrupted, cancelled or rejected attempt, or one with inputsChanged, with optional notes. Rejections continue from the rejected commit with findings. The previous worker stops after launch. Failures and rejections each allow correctionCycles lead retries per task. cancel stops an active attempt. attachReviewer adds an allowed reviewer to a settled result without a gate. Without limits only decide, review, accept and checkLanding are allowed. Never approve or supply reviewerDelegationId. For settled results without reviewGate use review pending or changes-requested with a summary, or accept the exact result the user approved. Dependents start from their accepted prerequisites merged in dependsOn order. On inputConflict, add a task with a reviewer that merges the conflicting results and list it in the held task's dependsOn. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
+    "Lead only. Read teamlead_status first. If halted, wait for the user to resume (“Resume the team first.”). For control=user wait for the user to release the worker (“Release worker control first.”). decide records a decision and rationale. Within approved limits, revise tasks with edits (add, update unstarted, failed or rejected tasks, cancel, restore, reorder with before). retry a failed, interrupted, cancelled or rejected attempt, or one with inputsChanged, with optional notes. Rejections continue from the rejected commit with findings while its prerequisite results still apply, else restart from current prerequisites. The previous worker stops after launch. Failures and rejections each allow correctionCycles lead retries per task. cancel stops an active attempt. attachReviewer adds an allowed reviewer to a settled result without a gate. Without limits only decide, review, accept and checkLanding are allowed. Never approve or supply reviewerDelegationId. For settled results without reviewGate use review pending or changes-requested with a summary, or accept the exact result the user approved. Dependents start from their accepted prerequisites merged in dependsOn order. On inputConflict (Git cannot combine them cleanly), add a reviewed task that depends on one conflicting task, merges the other's result and goes in the held task's dependsOn. If inputTaskId is the held task's first dependency, its result conflicts with the plan base: propose a base it applies to, or add a reviewed task that redoes that work from the base and replace the dependency with it. On incomplete-history, ask the user to fetch full history and choose Check again. checkLanding requests readiness for an accepted result, operation, repositoryId (origin host/path in lowercase or local: plus absolute Git common directory for local merge/cherry-pick), full destinationRef and required destinationTipSha (current full SHA, or null only for a new branch push). A changed request clears authorization. Wait for separate human signoff.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,

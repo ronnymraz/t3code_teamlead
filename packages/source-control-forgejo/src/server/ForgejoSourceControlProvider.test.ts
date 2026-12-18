@@ -5,6 +5,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
@@ -271,6 +272,72 @@ it.effect("follows the Forgejo repository's delete-branch-after-merge setting", 
       head_commit_id: "0a1b2c3d4",
     });
   }),
+);
+
+// A refused merge on a repository that deletes merged branches counts as merged only for a merged
+// pull request, and for a merge TeamLead supervises only when it merged with the reviewed head.
+it.effect.each([
+  ["an ordinary merge", undefined, "f".repeat(40), "merged"],
+  ["a supervised merge of another head", "a".repeat(40), "f".repeat(40), "refused"],
+  ["a supervised merge of the reviewed head", "a".repeat(40), "a".repeat(40), "merged"],
+] as const)(
+  "counts a refused Forgejo merge that deleted no branch as %s only when it merged",
+  ([, reviewed, mergedHead, expected]) =>
+    Effect.gen(function* () {
+      const provider = yield* ForgejoPullRequestProvider.make.pipe(
+        Effect.provide(
+          Layer.mock(ForgejoCli.ForgejoCli)({
+            api: (input) => {
+              if (input.method === "POST")
+                return Effect.fail(
+                  new ForgejoCli.ForgejoCliError({
+                    command: "fj",
+                    cwd: input.cwd,
+                    detail: "head changed",
+                  }),
+                );
+              const stdout =
+                input.path === "repos/reviewer/project"
+                  ? JSON.stringify({
+                      full_name: "reviewer/project",
+                      default_delete_branch_after_merge: true,
+                    })
+                  : JSON.stringify({
+                      number: 1,
+                      title: "Work",
+                      body: "",
+                      html_url: "https://forge.example/reviewer/project/pulls/1",
+                      user: { login: "maria" },
+                      state: "closed",
+                      merged: true,
+                      head: { ref: "feature", sha: mergedHead, repo: null },
+                      base: { ref: "main", sha: "b".repeat(40), repo: null },
+                      created_at: "2026-09-16T00:00:00Z",
+                      updated_at: "2026-09-16T00:00:00Z",
+                      closed_at: "2026-09-16T00:00:00Z",
+                      merged_at: "2026-09-16T00:00:00Z",
+                      labels: [],
+                    });
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout,
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            },
+          }),
+        ),
+      );
+      const merged = yield* provider
+        .runAction({
+          ...forgejoMergeInput,
+          ...(reviewed === undefined ? {} : { expectedHeadSha: reviewed, supervised: true }),
+        })
+        .pipe(Effect.result);
+      assert.strictEqual(Result.isSuccess(merged) ? "merged" : "refused", expected);
+      if (Result.isFailure(merged)) assert.include(merged.failure.message, "head changed");
+    }),
 );
 
 it.effect.each([
