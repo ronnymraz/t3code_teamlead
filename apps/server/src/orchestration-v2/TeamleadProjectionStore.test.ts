@@ -37,7 +37,7 @@ import * as Queue from "effect/Queue";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as TeamleadSync from "./TeamleadSync.ts";
-import { applyEdits, projectCommand, settleInputs } from "./TeamleadProjection.ts";
+import { applyEdits, permits, projectCommand, settleInputs } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 
 const actor = { kind: "user", id: "owner" } as const;
@@ -1392,5 +1392,32 @@ it.effect("withdraws a settled approval once the result's prerequisites change",
     assert.isNull(task.review);
     assert.deepInclude(task.reviewGate, { status: "blocked", reasonCode: "prerequisites" });
     assert.equal(task.reviewGate?.reviewer?.verdict?.summary, "Good.");
+  }).pipe(Effect.provide(memory)),
+);
+
+it.effect("rechecks a dependent held on incomplete history once the user asks", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const lead = { kind: "agent", id: scope.leadThreadId } as const;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, done);
+    yield* store.commitCommand(
+      command(4, { _tag: "review", review: { result, verdict: "approved" } }),
+      actor,
+    );
+    yield* store.commitCommand(command(5, { _tag: "accept", result }), actor);
+    const taskId = TeamleadTaskId.make("second");
+    const held = { inputs: [result], inputTaskId: result.taskId, files: [], fileCount: 0 };
+    yield* store.holdTask(scope, taskId, { ...held, reason: "conflict" });
+    const recheck = (revision: number) => command(revision, { _tag: "recheckInputs", taskId });
+    assert.include(
+      (yield* store.commitCommand(recheck(7), actor).pipe(Effect.flip)).message,
+      "incomplete history",
+    );
+    yield* store.holdTask(scope, taskId, { ...held, reason: "incomplete-history" });
+    const session = (yield* store.getSession(scope))!;
+    assert.isFalse(permits(recheck(session.revision).action, lead, scope));
+    yield* store.commitCommand(recheck(session.revision), actor);
+    assert.notProperty((yield* store.getSession(scope))!.tasks[1], "inputConflict");
   }).pipe(Effect.provide(memory)),
 );

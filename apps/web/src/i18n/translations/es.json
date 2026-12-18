@@ -10450,10 +10450,15 @@
   "a520d2aeb4737f3f": "Lead de TeamLead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
   "7bde58ccb12946d1": "Lead de TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "El resultado aceptado de ",
+  "c1aab076bd3682cd": [
+    "Git no puede combinar limpiamente el resultado aceptado de ",
     ["inputTaskId"],
-    " entra en conflicto con los demás requisitos previos."
+    " con los demás requisitos previos."
+  ],
+  "6b350564d0907b43": [
+    "El repositorio es un clon superficial, por lo que el historial del resultado aceptado de ",
+    ["inputTaskId"],
+    " está incompleto."
   ],
   "f06c825571ae597c": [
     "El resultado aceptado de ",
@@ -10962,6 +10967,8 @@
   "3c7763243445b28d": "Detener servidor",
   "98221e86b713e652": "Comprobando…",
   "82bae19370780d87": "Volver a comprobar",
+  "21d81398336c8cd8": "La tarea empieza cuando cambian sus requisitos previos. Pide al líder que añada una tarea con revisor que dependa de una de las tareas en conflicto y combine el resultado de la otra, y que añada esa tarea a las dependencias de esta tarea.",
+  "2247085486ab3a01": "La tarea empieza cuando cambian sus requisitos previos.",
   "16a8dea865f34121": "Proyecto de destino",
   "0ee67c40e79362f8": "Falta la carpeta de trabajo",
   "32cfc1bf9dd250a7": "Cambiar la carpeta del proyecto",
@@ -14613,7 +14620,11 @@
   "2d1a5f9429b12bf0": "Ocultar borradores",
   "76182af1ca82e194": "Aprobada",
   "b2278352631abb42": "Cambios solicitados",
-  "e192af6f29d5c85c": "La tarea empieza cuando cambian sus requisitos previos. Pide al líder que añada una tarea con revisor que combine los resultados en conflicto y que la añada a las dependencias de esta tarea.",
+  "c759d6fecc42d78f": [
+    "Obtén el historial completo del repositorio, por ejemplo con ",
+    ["command"],
+    ", y vuelve a comprobarlo."
+  ],
   "5480e665c4158035": "Los resultados de sus requisitos previos cambiaron después de que empezara este intento. Reinténtalo para empezar desde los resultados actuales.",
   "a25e7c6111a27da9": ["Fallos ", ["count"], " de ", ["limit"]],
   "0f9576e6fe330b00": ["Rechazos ", ["count"], " de ", ["limit"]],

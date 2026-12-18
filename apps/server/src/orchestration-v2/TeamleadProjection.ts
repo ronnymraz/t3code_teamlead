@@ -518,6 +518,12 @@ export function projectCommand(
         reviewGate: { ...reviewAssignment(task.reviewGate), status: "revoked" },
       });
     }
+    case "recheckInputs": {
+      const task = session.tasks.find((t) => t.taskId === action.taskId);
+      if (task?.inputConflict?.reason !== "incomplete-history")
+        return invalid("Only a task held on incomplete history can be rechecked.");
+      return replace(session, Struct.omit(task, ["inputConflict"]));
+    }
     case "decide":
       return action.decision.taskId &&
         !session.tasks.some((t) => t.taskId === action.decision.taskId)

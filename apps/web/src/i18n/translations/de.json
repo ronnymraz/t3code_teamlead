@@ -10558,10 +10558,15 @@
   "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
   "7bde58ccb12946d1": "TeamLead-Lead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Das angenommene Ergebnis von ",
+  "c1aab076bd3682cd": [
+    "Git kann das angenommene Ergebnis von ",
     ["inputTaskId"],
-    " steht im Konflikt mit den anderen Voraussetzungen."
+    " nicht sauber mit den anderen Voraussetzungen kombinieren."
+  ],
+  "6b350564d0907b43": [
+    "Das Repository ist ein flacher Klon, daher ist der Verlauf des angenommenen Ergebnisses von ",
+    ["inputTaskId"],
+    " unvollständig."
   ],
   "f06c825571ae597c": [
     "Das angenommene Ergebnis von ",
@@ -11097,6 +11102,8 @@
   "3c7763243445b28d": "Server stoppen",
   "98221e86b713e652": "Wird geprüft…",
   "82bae19370780d87": "Erneut prüfen",
+  "21d81398336c8cd8": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern. Bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die von einer der widersprüchlichen Aufgaben abhängt und das Ergebnis der anderen zusammenführt, und diese Aufgabe zu den Abhängigkeiten dieser Aufgabe hinzuzufügen.",
+  "2247085486ab3a01": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern.",
   "16a8dea865f34121": "Zielprojekt",
   "0ee67c40e79362f8": "Arbeitsordner fehlt",
   "32cfc1bf9dd250a7": "Projektordner ändern",
@@ -14695,7 +14702,11 @@
   "2d1a5f9429b12bf0": "Entwürfe ausblenden",
   "76182af1ca82e194": "Genehmigt",
   "b2278352631abb42": "Änderungen angefordert",
-  "e192af6f29d5c85c": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern. Bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die die widersprüchlichen Ergebnisse zusammenführt, und sie zu den Abhängigkeiten dieser Aufgabe hinzuzufügen.",
+  "c759d6fecc42d78f": [
+    "Hole den vollständigen Verlauf des Repositorys, zum Beispiel mit ",
+    ["command"],
+    ", und prüfe dann erneut."
+  ],
   "5480e665c4158035": "Die Ergebnisse ihrer Voraussetzungen haben sich nach dem Start dieses Versuchs geändert. Wiederhole ihn, um mit den aktuellen Ergebnissen zu starten.",
   "a25e7c6111a27da9": ["Fehlschläge: ", ["count"], " von ", ["limit"]],
   "0f9576e6fe330b00": ["Ablehnungen: ", ["count"], " von ", ["limit"]],

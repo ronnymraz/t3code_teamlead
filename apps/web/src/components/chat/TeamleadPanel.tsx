@@ -152,8 +152,10 @@ function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
     <div className="space-y-1">
       <p className="text-warning-foreground">
         {reason === "conflict"
-          ? gt`The accepted result of ${{ inputTaskId }} conflicts with the other prerequisites.`
-          : gt`The accepted result of ${{ inputTaskId }} shares no history with the plan base.`}
+          ? gt`Git cannot combine the accepted result of ${{ inputTaskId }} cleanly with the other prerequisites.`
+          : reason === "incomplete-history"
+            ? gt`The repository is a shallow clone, so the history of the accepted result of ${{ inputTaskId }} is incomplete.`
+            : gt`The accepted result of ${{ inputTaskId }} shares no history with the plan base.`}
       </p>
       {files.length > 0 && (
         <ul className="list-inside list-disc">
@@ -963,7 +965,18 @@ function TeamTask({
           {task.inputConflict && (
             <>
               <InputConflict conflict={task.inputConflict} />
-              <p>{gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that merges the conflicting results and add it to this task's dependencies.`}</p>
+              {task.inputConflict.reason === "incomplete-history" ? (
+                <>
+                  <p>{gt`Fetch the full history of the repository, for example with ${{ command: "git fetch --unshallow" }}, then check again.`}</p>
+                  <Command
+                    action={{ _tag: "recheckInputs", taskId: task.taskId }}
+                  >{gt`Check again`}</Command>
+                </>
+              ) : task.inputConflict.reason === "conflict" ? (
+                <p>{gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that depends on one of the conflicting tasks and merges the result of the other, and to add that task to this task's dependencies.`}</p>
+              ) : (
+                <p>{gt`The task starts when its prerequisites change.`}</p>
+              )}
             </>
           )}
           {task.inputsChanged && (
@@ -1206,6 +1219,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
     checkLanding: gt`Check target`,
     authorizeLanding: gt`Authorize target`,
     revokeLanding: gt`Revoke authorization`,
+    recheckInputs: gt`Check again`,
     releaseQuestion: gt`Release to lead`,
     reserveQuestion: gt`Reserve for me`,
   }[action._tag];

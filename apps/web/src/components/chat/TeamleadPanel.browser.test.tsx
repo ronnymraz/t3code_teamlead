@@ -622,6 +622,7 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
       spec("right", "Right", []),
       spec("web", "Build UI", ["left", "right"]),
       spec("docs", "Write docs", ["left"]),
+      spec("site", "Build site", ["left"]),
     ],
   });
   const ref = (taskId: string, sha: string) => ({
@@ -690,40 +691,58 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
       landingAuthorization: null,
       inputsChanged: true,
     }),
+    decodeTask({
+      taskId: "site",
+      currentAttempt: null,
+      review: null,
+      acceptedResult: null,
+      landingCheck: null,
+      landingAuthorization: null,
+      inputConflict: {
+        inputs: [left],
+        inputTaskId: "left",
+        reason: "incomplete-history",
+        files: [],
+        fileCount: 0,
+      },
+    }),
   ];
-  registry.set(readerAtom, {
-    snapshot: () => Effect.never,
-    plan: () => Effect.succeed(stacked),
-    history: () =>
-      Effect.succeed(
-        decodeHistory({
-          scope,
-          entries: [
-            {
-              revision: 8,
-              at: "2026-06-17T00:00:00.000Z",
-              change: { _tag: "inputConflict", taskId: "web", conflict },
-            },
-          ],
-          nextBeforeRevision: null,
-        }),
-      ),
-    subscribe: () =>
-      Stream.concat(
-        Stream.succeed<TeamleadUpdate>({
-          _tag: "snapshot",
-          scope,
-          session: {
+  const publish = (revision: number) =>
+    registry.set(readerAtom, {
+      snapshot: () => Effect.never,
+      plan: () => Effect.succeed(stacked),
+      history: () =>
+        Effect.succeed(
+          decodeHistory({
             scope,
-            revision: 9,
-            planVersion: 3,
-            startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
-            tasks,
-          },
-        }),
-        Stream.never,
-      ),
-  });
+            entries: [
+              {
+                revision: 8,
+                at: "2026-06-17T00:00:00.000Z",
+                change: { _tag: "inputConflict", taskId: "web", conflict },
+              },
+            ],
+            nextBeforeRevision: null,
+          }),
+        ),
+      subscribe: () =>
+        Stream.concat(
+          Stream.succeed<TeamleadUpdate>({
+            _tag: "snapshot",
+            scope,
+            session: {
+              scope,
+              revision,
+              planVersion: 3,
+              startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+              tasks,
+            },
+          }),
+          Stream.never,
+        ),
+    });
+  publish(9);
+
   const container = document.createElement("div");
   container.style.width = "260px";
   await using screen = await render(
@@ -740,15 +759,18 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
   await expect.element(needsYou).toBeVisible();
   await expect
     .element(
-      needsYou.getByText("The accepted result of right conflicts with the other prerequisites."),
+      needsYou.getByText(
+        "Git cannot combine the accepted result of right cleanly with the other prerequisites.",
+      ),
     )
     .toBeVisible();
   await expect.element(needsYou.getByText("README.md")).toBeVisible();
   await expect.element(needsYou.getByText("23 more files")).toBeVisible();
   await button("Build UI · Prerequisites conflict").click();
   await expect
-    .element(screen.getByText(/^The task starts when its prerequisites change\./))
+    .element(screen.getByText(/depends on one of the conflicting tasks and merges the result/))
     .toBeVisible();
+  await expect.element(button("Check again")).not.toBeInTheDocument();
   await button("Write docs · Prerequisites changed").click();
   await expect
     .element(screen.getByText(/^Its prerequisite results changed after this attempt started\./))
@@ -761,11 +783,28 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
   await expect.element(screen.getByText("web · Prerequisites conflict")).toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   await button("Retry").click();
+  publish(10);
+  const shallow = screen
+    .getByRole("listitem")
+    .filter({ hasText: "Build site · Prerequisites conflict" });
+  await expect
+    .element(
+      shallow.getByText(
+        "The repository is a shallow clone, so the history of the accepted result of left is incomplete.",
+      ),
+    )
+    .toBeVisible();
+  await button("Build site · Prerequisites conflict").click();
+  await expect
+    .element(screen.getByText(/with git fetch --unshallow, then check again\./))
+    .toBeVisible();
+  await button("Check again").click();
   expect(calls).toMatchObject([
     {
       expectedRevision: 9,
       action: { _tag: "retry", attempt: { planVersion: 3, taskId: "docs", attemptId: "docs-1" } },
     },
+    { expectedRevision: 10, action: { _tag: "recheckInputs", taskId: "site" } },
   ]);
   await screen.unmount();
   registry.dispose();

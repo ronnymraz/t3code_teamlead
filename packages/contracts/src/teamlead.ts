@@ -502,6 +502,7 @@ const sharedActions = [
   Schema.TaggedStruct("releaseQuestion", questionTarget),
   Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
+  Schema.TaggedStruct("recheckInputs", { taskId: TeamleadTaskId }),
 ] as const;
 
 // Authentication and eligibility checks belong to the owner. No command supplies its actor.

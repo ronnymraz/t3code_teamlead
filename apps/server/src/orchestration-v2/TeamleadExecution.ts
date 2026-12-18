@@ -1002,7 +1002,8 @@ const make = Effect.gen(function* () {
         action._tag === "acceptWithoutReview" ||
         action._tag === "cancel" ||
         action._tag === "attachReviewer" ||
-        action._tag === "revokeReviewer";
+        action._tag === "revokeReviewer" ||
+        action._tag === "recheckInputs";
       const previous = yield* store.getReceipt(input, actor);
       if (previous) {
         if (schedules) yield* reconcile(scope).pipe(Effect.ignore);

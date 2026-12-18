@@ -10527,10 +10527,15 @@
   "a520d2aeb4737f3f": "Lead TeamLead : planifie le travail avec vous et exécute les tâches dans des fils de workers.",
   "7bde58ccb12946d1": "Lead TeamLead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Le résultat accepté de ",
+  "c1aab076bd3682cd": [
+    "Git ne peut pas combiner proprement le résultat accepté de ",
     ["inputTaskId"],
-    " est en conflit avec les autres prérequis."
+    " avec les autres prérequis."
+  ],
+  "6b350564d0907b43": [
+    "Le dépôt est un clone superficiel : l'historique du résultat accepté de ",
+    ["inputTaskId"],
+    " est donc incomplet."
   ],
   "f06c825571ae597c": [
     "Le résultat accepté de ",
@@ -11043,6 +11048,8 @@
   "3c7763243445b28d": "Arrêter le serveur",
   "98221e86b713e652": "Vérification…",
   "82bae19370780d87": "Vérifier à nouveau",
+  "21d81398336c8cd8": "La tâche démarre quand ses prérequis changent. Demandez au responsable d'ajouter une tâche avec un relecteur qui dépend de l'une des tâches en conflit et fusionne le résultat de l'autre, puis d'ajouter cette tâche aux dépendances de cette tâche.",
+  "2247085486ab3a01": "La tâche démarre quand ses prérequis changent.",
   "16a8dea865f34121": "Projet de destination",
   "0ee67c40e79362f8": "Dossier de travail introuvable",
   "32cfc1bf9dd250a7": "Changer le dossier du projet",
@@ -14688,7 +14695,11 @@
   "2d1a5f9429b12bf0": "Masquer les brouillons",
   "76182af1ca82e194": "Approuvée",
   "b2278352631abb42": "Modifications demandées",
-  "e192af6f29d5c85c": "La tâche démarre quand ses prérequis changent. Demandez au responsable d'ajouter une tâche avec un relecteur qui fusionne les résultats en conflit, puis de l'ajouter aux dépendances de cette tâche.",
+  "c759d6fecc42d78f": [
+    "Récupérez l'historique complet du dépôt, par exemple avec ",
+    ["command"],
+    ", puis vérifiez à nouveau."
+  ],
   "5480e665c4158035": "Les résultats de ses prérequis ont changé après le début de cette tentative. Réessayez-la pour partir des résultats actuels.",
   "a25e7c6111a27da9": ["Échecs : ", ["count"], " sur ", ["limit"]],
   "0f9576e6fe330b00": ["Refus : ", ["count"], " sur ", ["limit"]],

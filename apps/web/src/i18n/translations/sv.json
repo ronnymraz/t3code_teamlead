@@ -10415,10 +10415,15 @@
   "a520d2aeb4737f3f": "TeamLead-lead: planerar arbetet med dig och kör uppgifter i worker-trådar.",
   "7bde58ccb12946d1": "TeamLead-lead",
   "f24edee7f15d476e": "TeamLead",
-  "69eb616b753308a9": [
-    "Det godkända resultatet från ",
+  "c1aab076bd3682cd": [
+    "Git kan inte kombinera det godkända resultatet från ",
     ["inputTaskId"],
-    " är i konflikt med de andra förutsättningarna."
+    " rent med de andra förutsättningarna."
+  ],
+  "6b350564d0907b43": [
+    "Repositoriet är en grund klon, så historiken för det godkända resultatet från ",
+    ["inputTaskId"],
+    " är ofullständig."
   ],
   "f06c825571ae597c": [
     "Det godkända resultatet från ",
@@ -10931,6 +10936,8 @@
   "3c7763243445b28d": "Stoppa server",
   "98221e86b713e652": "Kontrollerar…",
   "82bae19370780d87": "Kontrollera igen",
+  "21d81398336c8cd8": "Uppgiften startar när dess förutsättningar ändras. Be ledaren lägga till en uppgift med granskare som är beroende av en av de motstridiga uppgifterna och sammanfogar den andras resultat, och lägga till den uppgiften bland den här uppgiftens beroenden.",
+  "2247085486ab3a01": "Uppgiften startar när dess förutsättningar ändras.",
   "16a8dea865f34121": "Målprojekt",
   "0ee67c40e79362f8": "Arbetsmappen saknas",
   "32cfc1bf9dd250a7": "Byt projektmapp",
@@ -14550,7 +14557,11 @@
   "2d1a5f9429b12bf0": "Dölj utkast",
   "76182af1ca82e194": "Godkänd",
   "b2278352631abb42": "Ändringar begärda",
-  "e192af6f29d5c85c": "Uppgiften startar när dess förutsättningar ändras. Be ledaren lägga till en uppgift med granskare som sammanfogar de motstridiga resultaten och lägga till den bland uppgiftens beroenden.",
+  "c759d6fecc42d78f": [
+    "Hämta repositoriets fullständiga historik, till exempel med ",
+    ["command"],
+    ", och kontrollera sedan igen."
+  ],
   "5480e665c4158035": "Resultaten från dess förutsättningar ändrades efter att det här försöket startade. Försök igen för att starta från de aktuella resultaten.",
   "a25e7c6111a27da9": ["Misslyckanden ", ["count"], " av ", ["limit"]],
   "0f9576e6fe330b00": ["Avslag ", ["count"], " av ", ["limit"]],
