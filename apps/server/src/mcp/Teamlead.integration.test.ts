@@ -139,6 +139,8 @@ type RestartStep =
   | "stop"
   /** The user stops the held lead, as the client's Stop does. */
   | "stop lead"
+  /** The user stops the worker, as the client's Stop does. */
+  | "stop worker"
   | "crash"
   /** The shutdown finalizer prepares continuations and releases sessions, then the server starts. */
   | "graceful"
@@ -159,6 +161,8 @@ interface RestartRow {
   readonly name: string;
   readonly steps: ReadonlyArray<RestartStep>;
   readonly continueAfterRestart?: false;
+  /** The user takes control of the worker between its checkout permission read and release. */
+  readonly takenDuringCheckout?: true;
   /** Runs by ordinal as `label ordinal status`; a held queue entry ends with `held`. */
   readonly lead: ReadonlyArray<string>;
   readonly worker: ReadonlyArray<string>;
@@ -663,6 +667,56 @@ const restartRows = [
     starts: [0, 0],
     task: "running",
     provider: ["lead: continue lead", "worker: redirect"],
+  },
+  // t43 B2: a takeover during checkout puts the assignment back as a hold at turn start does.
+  {
+    name: "checkout takeover redirect",
+    takenDuringCheckout: true,
+    steps: ["lead turn", "redirect", "complete redirect", "release", "deliver"],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 cancelled", "redirect 2 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: [],
+  },
+  {
+    name: "checkout takeover restart",
+    takenDuringCheckout: true,
+    steps: ["lead turn", "crash", "release", "deliver"],
+    lead: ["lead 1 cancelled", "continue lead 2 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "lead: continue lead"],
+  },
+  {
+    name: "checkout takeover stop",
+    takenDuringCheckout: true,
+    steps: ["lead turn", "stop worker", "release", "resume worker queue", "deliver"],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 cancelled"],
+    starts: [0, 0],
+    task: "cancelled",
+    provider: [],
+  },
+  {
+    name: "checkout takeover redirect restart",
+    takenDuringCheckout: true,
+    continueAfterRestart: false,
+    steps: [
+      "lead turn",
+      "redirect",
+      "run redirect",
+      "crash",
+      "release",
+      "resume worker queue",
+      "deliver",
+    ],
+    lead: ["lead 1 interrupted"],
+    worker: ["assignment 1 cancelled", "redirect 2 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: [],
   },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
@@ -1222,6 +1276,49 @@ it.live.each([
           "cancelled",
         );
       }
+      if (restart?.takenDuringCheckout === true) {
+        let checks = 0;
+        const taking = WorkerRuntime.of({
+          ...service.workers,
+          environmentId: owner.environmentId,
+          reconcile: (scope, approved, task, attempt, canLaunch, cancelRequested) =>
+            service.workers.reconcile(
+              scope,
+              approved,
+              task,
+              attempt,
+              canLaunch.pipe(
+                Effect.tap(() =>
+                  Effect.gen(function* () {
+                    // Take over between the preparation permission read and the workspace release.
+                    if (++checks !== 2) return;
+                    const { taskId, attemptId, planVersion } = attempt;
+                    yield* execution.command(
+                      {
+                        ...approval,
+                        commandId: CommandId.make("take-preparing"),
+                        expectedRevision: (yield* store.getSession(owner).pipe(Effect.orDie))!
+                          .revision,
+                        action: {
+                          _tag: "takeControl",
+                          attempt: { taskId, attemptId, planVersion },
+                        },
+                      },
+                      { kind: "user", id: "human" },
+                    );
+                  }),
+                ),
+              ),
+              cancelRequested,
+            ),
+        });
+        yield* TeamleadExecution.pipe(
+          Effect.flatMap((first) => first.command(approval, { kind: "user", id: "human" })),
+          Effect.provide(
+            Layer.fresh(executionLayer).pipe(Layer.provide(Layer.succeed(WorkerRuntime, taking))),
+          ),
+        );
+      }
       const start = approve("administrative-bootstrap");
       const receipt =
         scenario === "review"
@@ -1260,7 +1357,10 @@ it.live.each([
       );
       assert.equal(setupStage?.status, "skipped");
       assert.isNull(setupStage?.detail);
-      assert.equal(child.runs[0]?.status, "starting");
+      assert.equal(
+        child.runs[0]?.status,
+        restart?.takenDuringCheckout === true ? "queued" : "starting",
+      );
       assert.deepEqual(child.runs[0]?.workspacePreparation, {
         type: "worktree",
         baseRef: expectedBaseSha,
@@ -1657,6 +1757,13 @@ it.live.each([
               yield* succeeded([effectId]);
               break;
             }
+            case "stop worker":
+              yield* orchestrator.dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make("stop-worker"),
+                threadId: childThreadId,
+              });
+              break;
             case "crash":
               yield* startup;
               break;
@@ -1769,7 +1876,10 @@ it.live.each([
           const received = yield* Effect.forEach(yield* Ref.get(capturedTurns), (turn) =>
             orchestrator.getThreadProjection(turn.threadId).pipe(
               Effect.map(({ runs, messages }) => {
-                const sent = messages.find((message) => message.text === turn.text);
+                // An agent's message reaches the provider after a line naming its sender.
+                const sent =
+                  messages.find((message) => message.text === turn.text) ??
+                  messages.find((message) => turn.text.endsWith("\n" + message.text));
                 const run = runs.find((candidate) => candidate.userMessageId === sent?.id);
                 const thread = turn.threadId === threadId ? "lead" : "worker";
                 return `${thread}: ${run === undefined ? turn.text : label(runs, run)}`;

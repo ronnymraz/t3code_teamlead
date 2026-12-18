@@ -14781,7 +14781,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
         },
       });
-      // A hold can arrive during checkout. Keep the verified workspace and queue the original run.
+      // A hold can arrive during checkout. Keep the verified workspace and put the original run
+      // back, marked as a hold at turn start marks it.
       const held =
         isReservedChild(command.threadId) &&
         (yield* teamleadHold(projection.thread))?.holds(state.run.userMessageId, {
@@ -14795,7 +14796,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
         payload: held
-          ? { ...state.run, status: "queued", queuePosition: 1 }
+          ? { ...state.run, status: "queued", queuePosition: 1, heldBackAt: now }
           : { ...state.run, status: "starting" },
       });
       if (held) return;
