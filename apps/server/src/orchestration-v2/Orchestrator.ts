@@ -9151,8 +9151,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         dispatchMode = { type: "queue_after_active" };
       }
     }
-    const held = control?.holds(command.messageId, { ...command, delegatedCompletion });
-    if (held) dispatchMode = { type: "queue_after_active" };
+    // The delivery gate's rules, decided for this send: content that the gate would hold, or that
+    // waits behind a person's queued message, queues instead of steering, restarting or starting,
+    // and does not stop the turn it would have joined.
+    const teamleadVerdict =
+      control &&
+      teamleadDelivery({
+        control,
+        thread: projection.thread,
+        runs: projection.runs,
+        messages: projection.messages,
+        message: { ...command, id: command.messageId, delegatedCompletion },
+        ...(command.restartContinuationOfRunId === undefined
+          ? {}
+          : { continues: command.restartContinuationOfRunId }),
+        order: { aheadOfQueue: false },
+      });
+    const held = teamleadVerdict === "hold";
+    // Held content queues behind a person's queued message too, which can be the lead's only run.
+    const waitsBehindPerson =
+      teamleadVerdict === "wait" ||
+      (held &&
+        waitsForPerson(projection)(
+          { ...command, delegatedCompletion },
+          command.restartContinuationOfRunId,
+        ));
+    if (held || teamleadVerdict === "wait") {
+      if (held || dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
+        dispatchMode = { type: "queue_after_active" };
+      queuedRunStop = undefined;
+    }
     // Deliver background results to a running goal under the thread lock so it
     // can act on them before it ends. Never interrupt or restart a turn for one.
     const noticeKind = command.notification?.source.kind;
@@ -9163,6 +9191,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.notification.source.pullRequest !== undefined));
     if (
       !held &&
+      !waitsBehindPerson &&
       !freshContext &&
       // A steer follow-up was declined by the active turn; steering it again loses it.
       command.steerFollowUpOfRunId === undefined &&
@@ -9376,10 +9405,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
     // On a TeamLead thread, work a person did not send queues behind a person's queued message,
     // which can be a lead's first message with no executed run before it.
-    const waitsBehindPerson = waitsForPerson(projection)(
-      { ...command, delegatedCompletion },
-      command.restartContinuationOfRunId,
-    );
     const queueBehindRun =
       activeRun ??
       worktreeMissingRun ??
@@ -13988,13 +14013,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       queuedMessage.delegatedCompletion !== undefined ||
-      queuedMessage.notification !== undefined ||
-      (yield* teamleadHold(projection.thread))?.holds(queuedMessage.id, queuedMessage)
+      queuedMessage.notification !== undefined
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
         cause: "Automatic completion deliveries cannot be promoted to Steer.",
+      });
+    }
+    // Decided before the queued run is cancelled: a steer is delivered as it is accepted here.
+    const teamleadRefusal = yield* teamleadPickRefusal(
+      projection.thread,
+      queuedRun,
+      queuedMessage,
+      command.unattended === true ? "unattended" : "person",
+    );
+    if (teamleadRefusal !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: teamleadRefusal,
       });
     }
 
