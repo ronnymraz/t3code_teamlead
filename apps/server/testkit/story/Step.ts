@@ -72,7 +72,8 @@ export type Step =
       readonly _tag: "Reconcile";
       readonly trigger: "startup" | "shutdown";
       readonly abortInFlightCalls: boolean;
-    };
+    }
+  | { readonly _tag: "Shutdown" };
 
 /** Story steps may be grouped; the runner flattens groups so reports point at the inner step. */
 export type Steps = Step | ReadonlyArray<Step>;
@@ -174,6 +175,13 @@ export const reconcile = (
   trigger,
   abortInFlightCalls: options.abortInFlightCalls === true,
 });
+
+/**
+ * The server's shutdown finalizer: continuations are prepared while sessions are live, sessions
+ * are released, then recovery runs. The effect worker has stopped, so nothing prepared runs until
+ * the next startup.
+ */
+export const shutdown = (): Step => ({ _tag: "Shutdown" });
 
 /** The provider receives a turn on `threadId`, accepts it, and reports it running. */
 export const turnStarts = (

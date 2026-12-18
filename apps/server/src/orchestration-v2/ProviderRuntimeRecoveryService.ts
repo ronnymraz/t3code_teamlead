@@ -226,25 +226,11 @@ export const make = Effect.gen(function* () {
       );
       if (runIdByAttempt.size === 0) return projection;
       const unaccepted = new Set(runIdByAttempt.values());
-      const deliveredAt = new Map(
-        projection.attempts.map((attempt) => [attempt.id, attempt.startedAt]),
-      );
-      const accept = (
-        turns: ReadonlyArray<{
-          readonly runAttemptId: RunAttemptId | null;
-          readonly startedAt: DateTime.Utc | null;
-        }>,
-      ) => {
+      const accept = (turns: ReadonlyArray<{ readonly runAttemptId: RunAttemptId | null }>) => {
         for (const turn of turns) {
           const runId =
             turn.runAttemptId === null ? undefined : runIdByAttempt.get(turn.runAttemptId);
-          // A reviewer resend reuses its attempt; a turn from an earlier delivery proves nothing.
-          const delivery = turn.runAttemptId === null ? null : deliveredAt.get(turn.runAttemptId);
-          if (
-            runId !== undefined &&
-            !(delivery && turn.startedAt && DateTime.isLessThan(turn.startedAt, delivery))
-          )
-            unaccepted.delete(runId);
+          if (runId !== undefined) unaccepted.delete(runId);
         }
       };
       accept(projection.providerTurns);
@@ -252,25 +238,28 @@ export const make = Effect.gen(function* () {
       for (const attempt of projection.attempts) {
         if (unaccepted.has(attempt.runId)) runIdByAttempt.set(attempt.id, attempt.runId);
       }
-      // The recovery projection omits ended provider turns, such as one a steer replaced.
-      accept(
-        (yield* projections
-          .getThreadRecords(projection.thread.id, ["providerTurns"], {
-            providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
-              unaccepted.has(runId) ? [attemptId] : [],
-            ),
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          )).providerTurns,
-      );
+      // The recovery projection omits ended provider turns, such as one a steer replaced. Recovery
+      // resends a cut reviewer on the attempt whose live turn it ended, so there an ended turn can
+      // be an earlier delivery's and only a live turn proves the resend arrived.
+      if (!isReviewer(projection.thread.id))
+        accept(
+          (yield* projections
+            .getThreadRecords(projection.thread.id, ["providerTurns"], {
+              providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
+                unaccepted.has(runId) ? [attemptId] : [],
+              ),
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            )).providerTurns,
+        );
       return {
         ...projection,
         runs: projection.runs.map((run) =>

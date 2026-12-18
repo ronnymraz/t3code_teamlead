@@ -29,6 +29,46 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     },
   );
 
+  // Codex reports a turn's start in whole seconds, so a turn accepted in the second its run started
+  // reports a time before the run's millisecond start.
+  it.effect.each(
+    (["an ordinary thread", "a lead"] as const).flatMap((thread) =>
+      (["person", "MCP"] as const).flatMap((sender) =>
+        (["crash", "graceful shutdown"] as const).flatMap((stop) =>
+          (["same", "next"] as const).map((second) => [thread, sender, stop, second] as const),
+        ),
+      ),
+    ),
+  )(
+    "continues %s's cut %s message once after a %s when Codex reports the %s second",
+    ([thread, sender, stop, second]) => {
+      const t1 = Thread.ref(
+        `restart-codex-${thread === "a lead" ? "lead" : "ordinary"}-${sender}-${stop}-${second}`,
+      );
+      return autoContinueStory(
+        Story.advance("588 millis"),
+        Story.when(
+          thread === "a lead" ? Thread.create(t1, { teamleadRole: "lead" }) : Thread.create(t1),
+        ),
+        Story.when(
+          Thread.send(
+            t1,
+            "refactor parser",
+            sender === "MCP" ? { createdBy: "agent", creationSource: "mcp" } : {},
+          ),
+        ),
+        Story.call(Provider.startTurn, { threadId: t1, text: /refactor parser$/ }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.codexTurnRunning(t1, second)),
+        stop === "crash" ? [] : Story.shutdown(),
+        Story.reconcile("startup"),
+        Story.turnStarts(t1, /^Continue where you left off\./),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["cancelled", "completed"]),
+      );
+    },
+  );
+
   it.effect(
     "keeps a lead's role through a rename and a restart, but not on its child or fork",
     () => {
