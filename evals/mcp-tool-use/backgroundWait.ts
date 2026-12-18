@@ -106,6 +106,7 @@ export const makeBackgroundWait = Effect.fn("evaluateMcpToolUse.makeBackgroundWa
           landing: {
             request: () => Effect.die("Unexpected landing request"),
             verify: () => Effect.die("Unexpected landing check"),
+            land: () => Effect.die("Unexpected landing"),
             push: () => () => Effect.die("Unexpected push"),
             merge: () => () => Effect.die("Unexpected merge"),
           },
