@@ -54,6 +54,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import { TeamleadDeliveryFenced } from "./TeamleadDeliveryFence.ts";
 import { readMessageMediaSizes } from "../assets/MessageMediaSizes.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -697,6 +698,10 @@ export const RunExecutionServiceV2Error = Schema.Union([
   RunExecutionIngestError,
 ]);
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
+
+const isFenced = Schema.is(TeamleadDeliveryFenced);
+const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+const isFencedStart = (error: unknown) => isTurnStartError(error) && isFenced(error.cause);
 
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
@@ -2670,10 +2675,16 @@ export const layer: Layer.Layer<
             ),
           ),
           Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
-              runId: input.run.id,
-              cause,
-            }).pipe(
+            // A TeamLead hold or Stop that came after the start was decided is no failure.
+            (isFencedStart(Cause.squash(cause))
+              ? Effect.logDebug("orchestration V2 provider turn start fenced", {
+                  runId: input.run.id,
+                })
+              : Effect.logError("orchestration V2 provider turn start failed", {
+                  runId: input.run.id,
+                  cause,
+                })
+            ).pipe(
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
               Effect.flatMap((providerThread) =>

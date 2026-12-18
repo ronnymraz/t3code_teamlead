@@ -1,4 +1,5 @@
 import {
+  MessageId,
   ProviderApprovalDecision,
   ProviderSessionId,
   ProviderUserInputAnswers,
@@ -13,6 +14,9 @@ import * as Schema from "effect/Schema";
 
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { fenceOf, handOff } from "./TeamleadDeliveryFence.ts";
+import { teamleadControlTarget } from "./TeamleadExecution.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<RuntimeRequestResponseExecutionError>()(
   "RuntimeRequestResponseExecutionError",
@@ -22,6 +26,7 @@ export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<Run
       "request-not-ready",
       "request-not-resumable",
       "provider-session-not-active",
+      "stopped",
       "unexpected-failure",
     ]),
     threadId: ThreadId,
@@ -40,6 +45,8 @@ export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<Run
         return `Runtime request ${this.requestId} on thread ${this.threadId} is not resumable on provider session ${this.providerSessionId}.`;
       case "provider-session-not-active":
         return `Provider session ${this.providerSessionId} is not active for runtime request ${this.requestId} on thread ${this.threadId}.`;
+      case "stopped":
+        return `Stop reached the run that asked runtime request ${this.requestId} on thread ${this.threadId} before the answer was sent.`;
       case "unexpected-failure":
         return `Failed to respond to runtime request ${this.requestId} on thread ${this.threadId} via provider session ${this.providerSessionId}.`;
     }
@@ -73,6 +80,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
@@ -115,12 +123,53 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          yield* session.value.respondToRuntimeRequest({
+          const respond = session.value.respondToRuntimeRequest({
             requestId: input.requestId,
             ...(input.decision === undefined ? {} : { decision: input.decision }),
             ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
             ...(input.answers === undefined ? {} : { answers: input.answers }),
           });
+          const shell = yield* projections.getThreadShell(input.threadId);
+          const target = shell === null ? undefined : teamleadControlTarget(shell);
+          if (target === undefined) return yield* respond;
+          // A person's answer on a TeamLead thread is never held, so only a Stop fences it: one
+          // that reached the asking run before this read, or one the handoff finds after it.
+          const fenceThreads =
+            target.workerId === undefined
+              ? ([input.threadId] as const)
+              : ([input.threadId, target.leadId] as const);
+          const fence = fenceOf(
+            fenceThreads,
+            yield* projections.getDeliveryEpochs(fenceThreads),
+            true,
+          );
+          const asking = (yield* projections.getRuntimeResponseContext(
+            input.threadId,
+            input.requestId,
+          )).node?.runId;
+          const stopped = new RuntimeRequestResponseExecutionError({
+            reason: "stopped",
+            threadId: input.threadId,
+            providerSessionId: input.providerSessionId,
+            requestId: input.requestId,
+          });
+          if (asking != null && (yield* projections.hasRunInterruptRequest(input.threadId, asking)))
+            return yield* stopped;
+          yield* handOff({
+            dispatch,
+            read: projections.getDeliveryEpochs,
+            fence,
+            submit: respond,
+          }).pipe(Effect.catchTags({ TeamleadDeliveryFenced: () => Effect.fail(stopped) }));
+          // The provider confirmed it, so rebuilt history may show the answer.
+          if (asking != null)
+            yield* projections
+              .recordAcceptedInput({
+                threadId: input.threadId,
+                messageId: MessageId.make(`async-answer:${input.requestId}`),
+                runId: asking,
+              })
+              .pipe(Effect.catchCause((cause) => Effect.logWarning(cause)));
         },
         (effect, input) =>
           effect.pipe(
@@ -139,4 +188,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(ThreadCommandExecutor.layer));

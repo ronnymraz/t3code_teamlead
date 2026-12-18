@@ -1,9 +1,17 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
+  type DeliveryFence,
+  fenceOf,
+  handOff,
+  TeamleadDeliveryFenced,
+} from "./TeamleadDeliveryFence.ts";
+import {
+  fencedPutBack,
   leadAnswerRefusal,
   leadAnswerRequestId,
   leadAnswerResolution,
   personFirstPutBack,
+  sentByPerson,
   teamleadControlTarget,
   teamleadDelivery,
 } from "./TeamleadExecution.ts";
@@ -44,10 +52,10 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -463,11 +471,7 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
-/** A steer the provider never read: still pending, or dropped by Stop. */
-const isUnreadSteer = (item: OrchestrationV2TurnItem) =>
-  item.type === "user_message" &&
-  (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") &&
-  item.status !== "completed";
+const isProviderAdapterError = Schema.is(ProviderAdapter.ProviderAdapterError);
 
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
@@ -1160,91 +1164,140 @@ export const layer: Layer.Layer<
       const providerMessage = unsentResumeMessage ?? message;
       // A hold can land after the outbox committed a start or while its session opens. The
       // TeamLead gate decides again before the session opens and at the running write, judging what
-      // is sent (a Resume's unsent source). A held run goes back to the queue, but a lead's answer
-      // is refused: the running write records it, and only while the lead's call waits.
+      // is sent (a Resume's unsent source). Its final pass also reads the fence counters the start
+      // is then decided under, which every provider call of the start checks again.
       const target = teamleadControlTarget(projection.thread);
       const answerRequestId = leadAnswerRequestId(threadId, message);
-      const unlessHeld = <A, E>(
-        deliver: (answer: ReadonlyArray<OrchestrationV2DomainEvent>) => Effect.Effect<A, E>,
-        final = false,
-      ) =>
+      const sentByAPerson = sentByPerson(message) && sentByPerson(providerMessage);
+      const fenceThreads =
+        target === undefined
+          ? undefined
+          : target.workerId === undefined
+            ? ([threadId] as const)
+            : ([threadId, target.leadId] as const);
+      let fence: DeliveryFence | undefined;
+      // A lead's answer the final gate took, recorded as its prompt reaches the provider.
+      let answerOffer: ThreadCommandExecutor.LeadAnswerOffer | undefined;
+      let answerRecorded = false;
+      // The revision of the start's own message its final gate read.
+      let boundAt: DateTime.Utc | undefined;
+      const providerAccepted = yield* Ref.make(false);
+      const writeRun = Effect.fn("ProviderTurnStartService.writeRun")(function* (
+        expectedStatus: "starting" | "running",
+        payloads: {
+          readonly run: OrchestrationV2Run;
+          readonly attempt?: OrchestrationV2RunAttempt;
+          readonly node?: OrchestrationV2ExecutionNode;
+        },
+        commandId?: CommandId,
+      ) {
+        const now = yield* DateTime.now;
+        const at = {
+          threadId,
+          runId,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+        };
+        const events: Array<OrchestrationV2DomainEvent> = [
+          {
+            ...at,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "run.updated",
+            payload: payloads.run,
+          },
+        ];
+        if (payloads.attempt !== undefined)
+          events.push({
+            ...at,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "run-attempt.updated",
+            payload: payloads.attempt,
+          });
+        if (payloads.node !== undefined)
+          events.push({
+            ...at,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "node.updated",
+            payload: payloads.node,
+          });
+        return yield* eventSink.writeIfRunCurrent({
+          ...(commandId === undefined ? {} : { commandId }),
+          threadId,
+          runId,
+          activeAttemptId: attempt.id,
+          expectedStatus,
+          events,
+        });
+      });
+      // Retired work never started, so it supersedes nothing and is no task's result.
+      const retire = Effect.fn("ProviderTurnStartService.retireStartingRun")(function* (
+        expectedStatus: "starting" | "running",
+        current: {
+          readonly run: OrchestrationV2Run;
+          readonly attempt: OrchestrationV2RunAttempt;
+          readonly node: OrchestrationV2ExecutionNode;
+        } = { run, attempt, node: rootNode },
+      ) {
+        const now = yield* DateTime.now;
+        const {
+          restartContinuationOfRunId: _source,
+          heldBackAt: _heldBackAt,
+          ...retired
+        } = current.run;
+        const { delegatedTaskId: _task, ...unowned } = retired;
+        return yield* writeRun(expectedStatus, {
+          run: {
+            ...(answerRequestId === undefined ? retired : unowned),
+            status: "cancelled",
+            queuePosition: null,
+            startedAt: null,
+            completedAt: now,
+          },
+          attempt: { ...current.attempt, status: "cancelled", completedAt: now },
+          node: { ...current.node, status: "cancelled", completedAt: now },
+        });
+      });
+      const refuseAnswer = (offer: ThreadCommandExecutor.LeadAnswerOffer, reason: string) =>
+        Deferred.succeed(offer.outcome, {
+          _tag: "refused",
+          reason,
+          ...(answerRecorded ? { recorded: true as const } : {}),
+        });
+      const unlessHeld = <A, E>(deliver: () => Effect.Effect<A, E>, final = false) =>
         !target
-          ? deliver([])
+          ? deliver()
           : dispatch.withLock(
               threadId,
               Effect.gen(function* () {
+                // Read before the state this pass decides on: a hold or Stop those reads miss
+                // commits after this read, so the start's provider calls find the counters moved.
+                const epochs =
+                  final && fenceThreads !== undefined
+                    ? yield* projectionStore.getDeliveryEpochs(fenceThreads)
+                    : undefined;
                 const control = yield* projectionStore.getTeamleadControl(
                   target.leadId,
                   target.workerId,
                 );
                 const now = yield* DateTime.now;
-                const update = Effect.fn("ProviderTurnStartService.updateStartingRun")(function* (
-                  payload: OrchestrationV2Run,
-                  extra: ReadonlyArray<OrchestrationV2DomainEvent> = [],
-                  commandId?: CommandId,
-                ) {
-                  yield* eventSink.writeIfRunCurrent({
-                    ...(commandId === undefined ? {} : { commandId }),
-                    threadId,
-                    runId,
-                    activeAttemptId: attempt.id,
-                    expectedStatus: "starting",
-                    events: [
-                      {
-                        id: yield* idAllocator.allocate.event({ threadId }),
-                        type: "run.updated",
-                        threadId,
-                        runId,
-                        nodeId: rootNode.id,
-                        providerInstanceId: run.providerInstanceId,
-                        occurredAt: now,
-                        payload,
-                      },
-                      ...extra,
-                    ],
-                  });
-                });
-                // Retired work never started, so it supersedes nothing and is no task's result.
-                const retire = Effect.fn("ProviderTurnStartService.retireStartingRun")(
-                  function* () {
-                    const {
-                      restartContinuationOfRunId: _source,
-                      heldBackAt: _heldBackAt,
-                      ...retired
-                    } = run;
-                    const { delegatedTaskId: _task, ...unowned } = retired;
-                    yield* update(
-                      {
-                        ...(answerRequestId === undefined ? retired : unowned),
-                        status: "cancelled",
-                        queuePosition: null,
-                        completedAt: now,
-                      },
-                      [
-                        {
-                          id: yield* idAllocator.allocate.event({ threadId }),
-                          type: "run-attempt.updated",
-                          threadId,
-                          runId,
-                          nodeId: rootNode.id,
-                          providerInstanceId: run.providerInstanceId,
-                          occurredAt: now,
-                          payload: { ...attempt, status: "cancelled", completedAt: now },
-                        },
-                        {
-                          id: yield* idAllocator.allocate.event({ threadId }),
-                          type: "node.updated",
-                          threadId,
-                          runId,
-                          nodeId: rootNode.id,
-                          providerInstanceId: run.providerInstanceId,
-                          occurredAt: now,
-                          payload: { ...rootNode, status: "cancelled", completedAt: now },
-                        },
-                      ],
-                    );
-                  },
+                // A start runs only its own input: a message another run took since (a person's
+                // reply under a lead's answer's id) is that run's to send.
+                const bound = (yield* projectionStore.getMessagesById(threadId, [message.id])).get(
+                  message.id,
                 );
+                if (final && bound !== undefined) boundAt = bound.updatedAt;
+                if (bound === undefined || (bound.runId !== null && bound.runId !== run.id)) {
+                  // A lead's answer this start was for no longer has a run to reach the worker.
+                  const offer = yield* dispatch.takeLeadAnswer(message.id);
+                  if (offer !== undefined)
+                    yield* refuseAnswer(
+                      offer,
+                      "The question was answered before the lead's answer reached the worker.",
+                    );
+                  yield* retire("starting");
+                  return undefined;
+                }
                 const restartWork =
                   run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined;
                 const { runs } = yield* projectionStore.getThreadRecords(
@@ -1293,89 +1346,67 @@ export const layer: Layer.Layer<
                         ? "The question was answered or closed before the answer reached the worker."
                         : undefined;
                   if (offer === undefined || context?.request === undefined || refusal) {
-                    yield* retire();
+                    yield* retire("starting");
                     if (offer !== undefined)
-                      yield* Deferred.succeed(offer.outcome, {
-                        _tag: "refused",
-                        reason: refusal ?? "The answer did not reach the worker.",
-                      });
-                    return;
+                      yield* refuseAnswer(offer, refusal ?? "The answer did not reach the worker.");
+                    return undefined;
                   }
-                  const resolved = leadAnswerResolution({
-                    request: context.request,
-                    node: context.node,
-                    item: context.item,
-                    answers: offer.answers,
-                    now,
-                  });
-                  // The answer reached the provider once the turn it starts did.
-                  yield* Effect.addFinalizer((exit) =>
-                    projectionStore.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
-                      Effect.map(({ runs: [started] }) =>
-                        Exit.isSuccess(exit) &&
-                        started !== undefined &&
-                        started.status !== "starting" &&
-                        started.status !== "failed" &&
-                        started.status !== "interrupted" &&
-                        started.status !== "cancelled"
-                          ? ({ _tag: "delivered" } as const)
-                          : ({
-                              _tag: "refused",
-                              reason:
-                                "The worker's turn did not start, so the answer did not reach it.",
-                            } as const),
-                      ),
-                      Effect.orElseSucceed(
-                        () =>
-                          ({
-                            _tag: "refused",
-                            reason:
-                              "The worker's turn did not start, so the answer did not reach it.",
-                          }) as const,
-                      ),
-                      Effect.flatMap((outcome) => Deferred.succeed(offer.outcome, outcome)),
-                    ),
-                  );
-                  return yield* deliver(
-                    yield* Effect.forEach(
-                      [
-                        { type: "runtime-request.updated" as const, payload: resolved.request },
-                        ...(resolved.node === undefined
-                          ? []
-                          : [{ type: "node.updated" as const, payload: resolved.node }]),
-                        ...(resolved.item === undefined
-                          ? []
-                          : [{ type: "turn-item.updated" as const, payload: resolved.item }]),
-                      ],
-                      (event) =>
-                        Effect.map(
-                          idAllocator.allocate.event({ threadId }),
-                          (id): OrchestrationV2DomainEvent => ({
-                            id,
-                            threadId,
-                            ...(context.node?.runId == null ? {} : { runId: context.node.runId }),
-                            nodeId: context.request!.nodeId,
-                            occurredAt: now,
-                            ...event,
-                          }),
+                  answerOffer = offer;
+                  // Reached the worker once its provider took the prompt, whatever the run's end.
+                  yield* Effect.addFinalizer(() =>
+                    Effect.gen(function* () {
+                      const { providerTurns } = yield* projectionStore.getThreadRecords(
+                        threadId,
+                        ["providerTurns"],
+                        { providerTurnAttemptId: attempt.id },
+                      );
+                      return (
+                        (yield* Ref.get(providerAccepted)) ||
+                        providerTurns.some(isDeliveredProviderTurn)
+                      );
+                    }).pipe(
+                      Effect.orElseSucceed(() => false),
+                      Effect.flatMap((delivered) =>
+                        Deferred.succeed(
+                          offer.outcome,
+                          delivered
+                            ? ({ _tag: "delivered" } as const)
+                            : ({
+                                _tag: "refused",
+                                reason:
+                                  "The worker's turn did not start, so the answer did not reach it.",
+                                ...(answerRecorded ? { recorded: true as const } : {}),
+                              } as const),
                         ),
+                      ),
                     ),
                   );
                 }
-                if (verdict === undefined) return yield* deliver([]);
+                if (verdict === undefined) {
+                  if (epochs !== undefined && fenceThreads !== undefined)
+                    fence = fenceOf(
+                      fenceThreads,
+                      epochs,
+                      answerRequestId === undefined && sentByAPerson,
+                    );
+                  return yield* deliver();
+                }
                 if (verdict === "hold") {
-                  yield* update({ ...run, status: "queued", queuePosition: 1, heldBackAt: now });
-                  return;
+                  yield* writeRun("starting", {
+                    run: { ...run, status: "queued", queuePosition: 1, heldBackAt: now },
+                  });
+                  return undefined;
                 }
                 if (verdict === "wait") {
-                  yield* update(
-                    { ...run, status: "queued", queuePosition: 1 },
-                    [],
+                  yield* writeRun(
+                    "starting",
+                    { run: { ...run, status: "queued", queuePosition: 1 } },
                     CommandId.make(`${personFirstPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
                   );
-                  return;
+                  return undefined;
                 }
-                yield* retire();
+                yield* retire("starting");
+                return undefined;
               }),
             );
       const reviewer = isReviewer(threadId);
@@ -2404,6 +2435,17 @@ export const layer: Layer.Layer<
           });
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
+          // On a TeamLead thread a message inside a run counts only once its provider confirmed
+          // it; a run's own prompt counts with the run's delivered turn.
+          const accepted =
+            target === undefined ? undefined : yield* projectionStore.getAcceptedInputs(threadId);
+          const isAcceptedInput = (item: OrchestrationV2TurnItem) =>
+            accepted === undefined ||
+            item.type !== "user_message" ||
+            projection.runs.some(
+              (source) => source.id === item.runId && source.userMessageId === item.messageId,
+            ) ||
+            accepted.has(`${item.messageId} ${item.runId}`);
           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
           const from = Math.max(1, boundary);
           // One kept-run predicate feeds both the stored range and the item filter below, so
@@ -2442,7 +2484,7 @@ export const layer: Layer.Layer<
               ...history.filter(
                 (item) =>
                   (item.runId === null ? boundary === 0 : includedRunIds.has(item.runId)) &&
-                  (target === undefined || !isUnreadSteer(item)),
+                  isAcceptedInput(item),
               ),
             ],
             createdAt,
@@ -3355,28 +3397,203 @@ export const layer: Layer.Layer<
           }
         }
       }
-      // From the final gate through the provider's acceptance in startRootRun, Halt and Take
-      // control wait, so the delivery happens before the hold or the gate refuses it. The app
-      // context is read first, so the delivery holds no preparation.
+      // Read before the final gate, so a TeamLead start's decision and its provider calls sit
+      // close together.
       const appContext =
         target === undefined
           ? undefined
           : yield* McpAppModelContext.forProvider(mcpAppModelContext, threadId);
-      if (target) yield* dispatch.holdDelivery(threadId);
       const runningWrite = yield* unlessHeld(
-        (answer) =>
+        () =>
           eventSink.writeIfRunCurrent({
             threadId: projection.thread.id,
             runId: run.id,
             activeAttemptId: attempt.id,
             expectedStatus: "starting",
-            events: [...events, ...answer],
+            events,
           }),
         true,
       );
       if (!runningWrite?.committed) {
         return;
       }
+      // Nothing reached the provider. A lead's answer retires and its call is refused, so the lead
+      // answers again; other work goes back to the queue to be decided again, held there after a
+      // Stop as Stop leaves a queue.
+      const refuseHandoff = Effect.fn("ProviderTurnStartService.refuseHandoff")(function* (
+        why: { readonly stopped: boolean } | "answer changed",
+      ) {
+        const now = yield* DateTime.now;
+        const records = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+          runIds: [runId],
+        });
+        const current = records.runs.find((candidate) => candidate.id === runId);
+        if (current === undefined || target === undefined) return;
+        if (answerOffer !== undefined) {
+          const control = yield* projectionStore.getTeamleadControl(target.leadId, target.workerId);
+          yield* retire("running", {
+            run: current,
+            attempt: runningAttempt,
+            node: runningRootNode,
+          });
+          yield* refuseAnswer(
+            answerOffer,
+            why === "answer changed"
+              ? "The question was reserved, answered or closed before the lead's answer reached the worker, so it was not sent."
+              : why.stopped
+                ? "The worker was stopped, so the answer was not sent."
+                : leadAnswerRefusal(control, "hold"),
+          );
+          return;
+        }
+        const stopped = why !== "answer changed" && why.stopped;
+        yield* writeRun(
+          "running",
+          {
+            run: {
+              ...current,
+              status: "queued",
+              queuePosition: 1,
+              startedAt: null,
+              ...(sentByAPerson ? {} : { heldBackAt: now }),
+              ...(stopped ? { queueHeld: true } : {}),
+            },
+            attempt: { ...runningAttempt, status: "pending", startedAt: null },
+            node: { ...runningRootNode, status: "pending", startedAt: null },
+          },
+          stopped
+            ? undefined
+            : CommandId.make(`${fencedPutBack}${run.id}:${DateTime.toEpochMillis(now)}`),
+        );
+      });
+      // The lead's answer is recorded with its prompt's handoff, while its question is still the
+      // lead's and its message is still the one this start took (TeamLead B4, B5).
+      const recordAnswer = Effect.gen(function* () {
+        if (answerOffer === undefined || answerRequestId === undefined || target === undefined)
+          return;
+        const context = yield* projectionStore.getRuntimeResponseContext(threadId, answerRequestId);
+        const now = yield* DateTime.now;
+        const request = context.request;
+        if (request === undefined || boundAt === undefined)
+          return yield* new TeamleadDeliveryFenced({ threadId, stopped: false, changed: true });
+        const resolved = leadAnswerResolution({
+          request,
+          node: context.node,
+          item: context.item,
+          answers: answerOffer.answers,
+          now,
+        });
+        const written = yield* eventSink.writeIfRunCurrent({
+          threadId,
+          runId,
+          activeAttemptId: attempt.id,
+          expectedStatus: "running",
+          leadAnswer: {
+            leadThreadId: target.leadId,
+            requestId: answerRequestId,
+            messageId: message.id,
+            messageUpdatedAt: boundAt,
+          },
+          events: yield* Effect.forEach(
+            [
+              { type: "runtime-request.updated" as const, payload: resolved.request },
+              ...(resolved.node === undefined
+                ? []
+                : [{ type: "node.updated" as const, payload: resolved.node }]),
+              ...(resolved.item === undefined
+                ? []
+                : [{ type: "turn-item.updated" as const, payload: resolved.item }]),
+            ],
+            (event) =>
+              Effect.map(
+                idAllocator.allocate.event({ threadId }),
+                (id): OrchestrationV2DomainEvent => ({
+                  id,
+                  threadId,
+                  ...(context.node?.runId == null ? {} : { runId: context.node.runId }),
+                  nodeId: request.nodeId,
+                  occurredAt: now,
+                  ...event,
+                }),
+              ),
+          ),
+        });
+        if (!written.committed)
+          return yield* new TeamleadDeliveryFenced({ threadId, stopped: false, changed: true });
+        answerRecorded = true;
+      });
+      // Every provider call of a TeamLead start checks the fence its final gate read; the prompt's
+      // call records a lead's answer first.
+      const fenced = <A>(
+        call: Effect.Effect<A, ProviderAdapter.ProviderAdapterError>,
+        prompt: boolean,
+      ): Effect.Effect<A, ProviderAdapter.ProviderAdapterError> =>
+        fence === undefined
+          ? call
+          : handOff({
+              dispatch,
+              read: projectionStore.getDeliveryEpochs,
+              fence,
+              submit: call,
+              before:
+                prompt && answerOffer !== undefined && !answerRecorded ? recordAnswer : undefined,
+            }).pipe(
+              Effect.tap(() => (prompt ? Ref.set(providerAccepted, true) : Effect.void)),
+              Effect.catchTags({
+                TeamleadDeliveryFenced: (refusal) =>
+                  refuseHandoff(refusal.changed === true ? "answer changed" : refusal).pipe(
+                    Effect.ignoreCause({ log: true }),
+                    Effect.andThen(
+                      Effect.fail(
+                        new ProviderAdapter.ProviderAdapterTurnStartError({
+                          driver: session.driver,
+                          threadId,
+                          providerThreadId: providerThread.id,
+                          runId,
+                          cause: refusal,
+                          refusedBeforePrompt: true,
+                        }),
+                      ),
+                    ),
+                  ),
+              }),
+              Effect.catchIf(
+                (error) => !isProviderAdapterError(error),
+                (cause) =>
+                  Effect.fail(
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: session.driver,
+                      threadId,
+                      providerThreadId: providerThread.id,
+                      runId,
+                      cause,
+                      refusedBeforePrompt: true,
+                    }),
+                  ),
+              ),
+            );
+      const providerSession: typeof session =
+        fence === undefined
+          ? session
+          : {
+              ...session,
+              startTurn: (turnInput) => fenced(session.startTurn(turnInput), true),
+              ...(session.resumeTurn === undefined
+                ? {}
+                : {
+                    resumeTurn: (turnInput) => fenced(session.resumeTurn!(turnInput), true),
+                  }),
+              ...(session.compactThread === undefined
+                ? {}
+                : {
+                    compactThread: (turnInput) => fenced(session.compactThread!(turnInput), true),
+                  }),
+              ...(session.injectHistory === undefined
+                ? {}
+                : {
+                    injectHistory: (history) => fenced(session.injectHistory!(history), false),
+                  }),
+            };
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.
       const { routableSubagents } = projection;
       const persistHandoff = Effect.fn("ProviderTurnStartService.persist")(function* (
@@ -3420,11 +3637,11 @@ export const layer: Layer.Layer<
             runId: run.id,
             budget: deliveryTarget.budget,
             alreadyDeliveredItemIds: deliveryTarget.deliveredItemIds,
-            ...(session.injectHistory === undefined
+            ...(providerSession.injectHistory === undefined
               ? {}
               : {
                   inject: (history: ProviderAdapter.ProviderAdapterHistoricalContext) =>
-                    session.injectHistory!({
+                    providerSession.injectHistory!({
                       providerThread: targetThread,
                       ...history,
                     }),
@@ -3432,7 +3649,7 @@ export const layer: Layer.Layer<
             persist: persistHandoff,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
-          const start = compact ? session.compactThread! : session.startTurn;
+          const start = compact ? providerSession.compactThread! : providerSession.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
           const pendingSideChatHandoff =
             activeSideChatHandoff === undefined
@@ -3483,7 +3700,10 @@ export const layer: Layer.Layer<
           const text = slashCommand ? userText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
-              ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
+              ? (providerSession.resumeTurn?.({
+                  ...resumeInput,
+                  messageId: resumeMessage.messageId,
+                }) ??
                 Effect.fail(
                   new ProviderAdapter.ProviderResumeUnsupportedError({
                     driver: session.driver,
@@ -3699,8 +3919,8 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+        ? makeDeliverySession(providerSession, startWithHandoffs)
+        : providerSession;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,

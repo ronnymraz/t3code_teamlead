@@ -24,7 +24,8 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { teamleadControlTarget, teamleadDelivery } from "./TeamleadExecution.ts";
+import { fenceOf, handOff } from "./TeamleadDeliveryFence.ts";
+import { sentByPerson, teamleadControlTarget, teamleadDelivery } from "./TeamleadExecution.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const INTERRUPT_CONFIRMATION_TIMEOUT = "2 seconds";
@@ -437,9 +438,9 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          // The TeamLead gate: the decision and the submission are one delivery, which Halt and
-          // Take control wait for. A held steer is declined back to the queue; one into a run Stop
-          // reached, or that Stop ends in flight, is declined too, and its follow-up drops it.
+          // The TeamLead gate: a held steer is declined back to the queue; one into a run Stop
+          // reached, or that Stop ends in flight, is declined too, and its follow-up drops it. A
+          // hold or Stop after this decision finds the fence's counters moved at the handoff.
           const thread = yield* projections.getThreadShell(input.threadId);
           const target = thread === null ? undefined : teamleadControlTarget(thread);
           const submit = loaded.session.value
@@ -504,10 +505,28 @@ export const layer: Layer.Layer<
               ),
             );
           if (thread === null || target === undefined) return yield* submit;
+          const declined = (cause: string) =>
+            new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "steer",
+              providerTurnId: input.providerTurnId,
+              steerDeclined: true,
+              cause,
+            });
           yield* dispatch
             .deliver(
               input.threadId,
               Effect.gen(function* () {
+                // Read before the decision's reads, as at a turn start's final gate.
+                const fenceThreads =
+                  target.workerId === undefined
+                    ? ([input.threadId] as const)
+                    : ([input.threadId, target.leadId] as const);
+                const fence = fenceOf(
+                  fenceThreads,
+                  yield* projections.getDeliveryEpochs(fenceThreads),
+                  sentByPerson(message),
+                );
                 const control = yield* projections.getTeamleadControl(
                   target.leadId,
                   target.workerId,
@@ -524,30 +543,26 @@ export const layer: Layer.Layer<
                     cause: "TeamLead control holds this message until release.",
                   });
                 if (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
-                  return yield* new ProviderTurnControlError({
-                    threadId: input.threadId,
-                    operation: "steer",
-                    providerTurnId: input.providerTurnId,
-                    steerDeclined: true,
-                    cause: "Stop reached this run before the steer was sent.",
-                  });
-                yield* submit;
+                  return yield* declined("Stop reached this run before the steer was sent.");
+                yield* handOff({
+                  dispatch,
+                  read: projections.getDeliveryEpochs,
+                  fence,
+                  submit,
+                });
               }),
             )
             .pipe(
               Effect.catchTags({
                 TeamleadDeliveryStopped: () =>
-                  Effect.fail(
-                    new ProviderTurnControlError({
-                      threadId: input.threadId,
-                      operation: "steer",
-                      providerTurnId: input.providerTurnId,
-                      steerDeclined: true,
-                      cause: "Stop ended this steer before the provider confirmed it.",
-                    }),
-                  ),
+                  Effect.fail(declined("Stop ended this steer before the provider confirmed it.")),
+                TeamleadDeliveryFenced: (fenced) => Effect.fail(declined(fenced.message)),
               }),
             );
+          // The provider confirmed it, so rebuilt history may show it.
+          yield* projections
+            .recordAcceptedInput({ threadId: input.threadId, messageId: message.id, runId: run.id })
+            .pipe(Effect.catchCause((cause) => Effect.logWarning(cause)));
         },
         (effect, input) =>
           effect.pipe(

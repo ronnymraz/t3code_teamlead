@@ -1,14 +1,11 @@
 import { type MessageId, type ProviderUserInputAnswers, ThreadId } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 /** Stop ended a TeamLead delivery before its provider call returned. */
@@ -21,20 +18,15 @@ export class TeamleadDeliveryStopped extends Schema.TaggedError<TeamleadDelivery
   }
 }
 
-/**
- * How long Halt and Take control wait for a TeamLead delivery already in flight. A delivery's
- * decision is local and short, so only a provider call that hangs runs past it; that delivery was
- * decided before the hold, and Stop is how a person ends it.
- */
-export const DeliverySettleBound = Context.Reference<Duration.Duration>(
-  "t3/orchestration-v2/ThreadCommandExecutor/DeliverySettleBound",
-  { defaultValue: () => Duration.seconds(10) },
-);
-
 /** Why a lead's answer did not reach its worker, or that it did. */
 export type LeadAnswerOutcome =
   | { readonly _tag: "delivered" }
-  | { readonly _tag: "refused"; readonly reason: string };
+  | {
+      readonly _tag: "refused";
+      readonly reason: string;
+      /** The answer was recorded before its turn's provider call, which did not confirm it. */
+      readonly recorded?: true;
+    };
 
 /**
  * A lead's answer to a question its idle worker can take only as a new turn. The answer's turn
@@ -55,28 +47,13 @@ export class ThreadCommandExecutor extends Context.Service<
      */
     readonly withDeletionLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
     /**
-     * One TeamLead delivery: its final decision and its provider call. A thread's deliveries run
-     * one at a time; Halt and Take control wait for the one in flight, and Stop ends it with
-     * TeamleadDeliveryStopped. Take it before the thread's lock. Nothing inside may wait for a
-     * control command.
+     * A TeamLead steer or live answer, which a Stop of its thread ends with TeamleadDeliveryStopped
+     * even inside its provider call. A turn start ends when Stop cancels its effect instead.
      */
     readonly deliver: <A, E, R>(
       threadId: ThreadId,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | TeamleadDeliveryStopped, R>;
-    /**
-     * A turn start's delivery, held until the current scope closes. Stop ends it by cancelling
-     * the start's effect.
-     */
-    readonly holdDelivery: (threadId: ThreadId) => Effect.Effect<void, never, Scope.Scope>;
-    /**
-     * Runs Halt or Take control once the deliveries in flight on these threads are done, waiting
-     * at most DeliverySettleBound in all. Deliveries that start meanwhile wait for it.
-     */
-    readonly afterDeliveries: <A, E, R>(
-      threadIds: ReadonlyArray<ThreadId>,
-      effect: Effect.Effect<A, E, R>,
-    ) => Effect.Effect<A, E, R>;
     /** Ends the thread's delivery in flight and refuses a lead's answer waiting to start, as Stop does. */
     readonly stopDeliveries: (threadId: ThreadId) => Effect.Effect<void>;
     /** False when another answer to the same question already waits. */
@@ -96,96 +73,35 @@ export class ThreadCommandExecutor extends Context.Service<
 
 export const make = Effect.gen(function* () {
   const deletion = yield* Semaphore.make(1);
-  const sections = new Map<ThreadId, { readonly lock: Semaphore.Semaphore; users: number }>();
   const stops = new Map<ThreadId, Set<Deferred.Deferred<void>>>();
   const offers = yield* Ref.make<ReadonlyMap<MessageId, LeadAnswerOffer>>(new Map());
 
-  // A thread's section lock lives while anyone holds or waits for it.
-  const section = <A, E, R>(
+  const deliver = Effect.fn("ThreadCommandExecutor.deliver")(function* <A, E, R>(
     threadId: ThreadId,
-    use: (lock: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
-  ) =>
-    Effect.acquireUseRelease(
-      Effect.flatMap(Semaphore.make(1), (candidate) =>
-        Effect.sync(() => {
-          const entry = sections.get(threadId) ?? { lock: candidate, users: 0 };
-          entry.users += 1;
-          sections.set(threadId, entry);
-          return entry.lock;
-        }),
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    const stopped = yield* Deferred.make<void>();
+    const registered = stops.get(threadId) ?? new Set();
+    registered.add(stopped);
+    stops.set(threadId, registered);
+    return yield* Effect.raceFirst(
+      effect,
+      Deferred.await(stopped).pipe(
+        Effect.andThen(Effect.fail(new TeamleadDeliveryStopped({ threadId }))),
       ),
-      use,
-      () =>
+    ).pipe(
+      Effect.ensuring(
         Effect.sync(() => {
-          const entry = sections.get(threadId);
-          if (entry === undefined) return;
-          entry.users -= 1;
-          if (entry.users === 0) sections.delete(threadId);
-        }),
-    );
-
-  const deliver: ThreadCommandExecutor["Service"]["deliver"] = (threadId, effect) =>
-    section(threadId, (lock) =>
-      lock.withPermit(
-        Effect.gen(function* () {
-          const stopped = yield* Deferred.make<void>();
-          const registered = stops.get(threadId) ?? new Set();
-          registered.add(stopped);
-          stops.set(threadId, registered);
-          return yield* Effect.raceFirst(
-            effect,
-            Deferred.await(stopped).pipe(
-              Effect.andThen(Effect.fail(new TeamleadDeliveryStopped({ threadId }))),
-            ),
-          ).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                registered.delete(stopped);
-                if (registered.size === 0 && stops.get(threadId) === registered)
-                  stops.delete(threadId);
-              }),
-            ),
-          );
+          registered.delete(stopped);
+          if (registered.size === 0 && stops.get(threadId) === registered) stops.delete(threadId);
         }),
       ),
     );
+  });
 
   return ThreadCommandExecutor.of({
     ...(yield* KeyedLock.make<ThreadId>()),
     deliver,
-    // A fiber in the caller's scope holds the section; closing the scope interrupts it, which
-    // releases the section or cancels the wait for it.
-    holdDelivery: Effect.fn("ThreadCommandExecutor.holdDelivery")(function* (threadId: ThreadId) {
-      const held = yield* Deferred.make<void>();
-      yield* Effect.forkIn(
-        section(threadId, (lock) =>
-          lock.withPermit(Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.never))),
-        ),
-        yield* Effect.scope,
-      );
-      yield* Deferred.await(held);
-    }),
-    afterDeliveries: Effect.fn("ThreadCommandExecutor.afterDeliveries")(function* <A, E, R>(
-      threadIds: ReadonlyArray<ThreadId>,
-      effect: Effect.Effect<A, E, R>,
-    ) {
-      const deadline =
-        (yield* Clock.currentTimeMillis) + Duration.toMillis(yield* DeliverySettleBound);
-      // In the given order, so two holds over the same threads never wait on each other. Each
-      // section stays held until the hold commits; one still busy at the deadline is passed over.
-      const settled = (index: number): Effect.Effect<A, E, R | Scope.Scope> => {
-        const threadId = threadIds[index];
-        if (threadId === undefined) return effect;
-        return section(threadId, (lock) =>
-          Effect.gen(function* () {
-            const remaining = Math.max(0, deadline - (yield* Clock.currentTimeMillis));
-            yield* lock.takeScoped(1).pipe(Effect.timeoutOption(Duration.millis(remaining)));
-            return yield* settled(index + 1);
-          }),
-        );
-      };
-      return yield* Effect.scoped(settled(0));
-    }),
     stopDeliveries: Effect.fn("ThreadCommandExecutor.stopDeliveries")(function* (
       threadId: ThreadId,
     ) {

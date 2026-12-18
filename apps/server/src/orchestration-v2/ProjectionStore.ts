@@ -13,6 +13,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
+import * as TeamleadDeliveryFence from "./TeamleadDeliveryFence.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -720,6 +721,7 @@ function teamleadControl(
   reserved: ReadonlySet<MessageId>,
   workerId?: NodeId,
   recorded = false,
+  leadStopped = false,
 ) {
   const heldWorker = workerId !== undefined && controlled.has(workerId);
   // A retried or replanned attempt keeps its child thread, but none of its agent work may start again.
@@ -732,14 +734,14 @@ function teamleadControl(
     >,
   ) => {
     if (message.createdBy === "user" && !message.scheduledTaskId) return false;
-    if (halted || heldWorker || retired || reserved.has(messageId)) return true;
+    if (halted || heldWorker || retired || leadStopped || reserved.has(messageId)) return true;
     const source = message.notification?.source;
     const tasks =
       message.delegatedCompletion?.taskIds ??
       (source?.kind === "delegated_task" ? source.taskIds : []);
     return tasks.some((id) => controlled.has(id));
   };
-  return { halted, controlled, heldWorker, retired, holds };
+  return { halted, controlled, heldWorker, retired, leadStopped, holds };
 }
 
 export interface ProjectionStoreV2Shape {
@@ -1135,10 +1137,28 @@ export interface ProjectionStoreV2Shape {
     },
     ProjectionStoreV2Error
   >;
+  /**
+   * A worker's control also holds its agent work while a Stop reached its lead's latest run, as
+   * the lead's Stop reaches the team: until a person's message starts the lead again.
+   */
   readonly getTeamleadControl: (
     leadId: ThreadId,
     workerId?: NodeId,
   ) => Effect.Effect<ReturnType<typeof teamleadControl>, ProjectionStoreV2Error>;
+  /** The TeamLead delivery fence counters of each thread, in order. */
+  readonly getDeliveryEpochs: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<TeamleadDeliveryFence.DeliveryEpochs>, ProjectionStoreV2Error>;
+  /** Records that a provider confirmed a message inside a TeamLead run. */
+  readonly recordAcceptedInput: (input: {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly runId: RunId;
+  }) => Effect.Effect<void, ProjectionStoreV2Error>;
+  /** Each confirmed message of a TeamLead thread as `messageId runId`. */
+  readonly getAcceptedInputs: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlySet<string>, ProjectionStoreV2Error>;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -8824,27 +8844,74 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND a.plan_version=s.plan_version AND a.is_current=1
           AND a.attempt_id=json_extract(t.value, '$.reviewGate.target.attemptId')
         WHERE s.lead_id=${leadId} AND json_extract(t.value, '$.reviewGate.reviewer') IS NOT NULL`.pipe(
-        Effect.map((rows) =>
-          teamleadControl(
-            rows.some((row) => row.halted === 1),
-            new Set(
-              rows.flatMap((row) =>
-                row.user_controlled && row.delegation_id ? [row.delegation_id] : [],
+        Effect.flatMap((rows) =>
+          (workerId === undefined ? Effect.succeed(false) : leadStoppedNow(leadId)).pipe(
+            Effect.map((leadStopped) =>
+              teamleadControl(
+                rows.some((row) => row.halted === 1),
+                new Set(
+                  rows.flatMap((row) =>
+                    row.user_controlled && row.delegation_id ? [row.delegation_id] : [],
+                  ),
+                ),
+                new Set(rows.flatMap((row) => (row.delegation_id ? [row.delegation_id] : []))),
+                new Set(
+                  rows.flatMap((row) =>
+                    row.reserved
+                      ? [
+                          MessageId.make(
+                            `message:delegated-task-question:${leadId}:${row.reserved}`,
+                          ),
+                        ]
+                      : [],
+                  ),
+                ),
+                workerId,
+                rows.some((row) => row.recorded === 1),
+                leadStopped,
               ),
             ),
-            new Set(rows.flatMap((row) => (row.delegation_id ? [row.delegation_id] : []))),
-            new Set(
-              rows.flatMap((row) =>
-                row.reserved
-                  ? [MessageId.make(`message:delegated-task-question:${leadId}:${row.reserved}`)]
-                  : [],
-              ),
-            ),
-            workerId,
-            rows.some((row) => row.recorded === 1),
           ),
         ),
         Effect.mapError(controlReadError(leadId)),
+      );
+
+    // Stop reached the lead's latest executed run (latestExecutedRun) and no later run started.
+    const leadStoppedNow = (leadId: ThreadId) =>
+      sql<{ readonly stopped: number }>`
+        SELECT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
+          WHERE thread_id = ${leadId} AND type = 'run_interrupt_request' AND status <> 'cancelled'
+            AND run_id = (
+              SELECT run_id FROM orchestration_v2_projection_runs
+              WHERE thread_id = ${leadId} AND status <> 'queued'
+                AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+              ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC
+              LIMIT 1)
+        ) AS stopped`.pipe(Effect.map((rows) => rows[0]?.stopped === 1));
+
+    const getDeliveryEpochs: ProjectionStoreV2Shape["getDeliveryEpochs"] = (threadIds) =>
+      TeamleadDeliveryFence.readEpochs(sql, threadIds).pipe(
+        Effect.mapError(controlReadError(threadIds[0] ?? ThreadId.make("unknown"))),
+      );
+
+    const recordAcceptedInput: ProjectionStoreV2Shape["recordAcceptedInput"] = (input) =>
+      sql`INSERT INTO teamlead_accepted_inputs (thread_id, message_id, run_id)
+        VALUES (${input.threadId}, ${input.messageId}, ${input.runId})
+        ON CONFLICT DO NOTHING`.pipe(
+        Effect.asVoid,
+        Effect.mapError(controlReadError(input.threadId)),
+      );
+
+    const getAcceptedInputs: ProjectionStoreV2Shape["getAcceptedInputs"] = (threadId) =>
+      sql<{ readonly message_id: string; readonly run_id: string }>`
+        SELECT message_id, run_id FROM teamlead_accepted_inputs WHERE thread_id = ${threadId}`.pipe(
+        Effect.map(
+          (rows): ReadonlySet<string> =>
+            new Set(rows.map((row) => `${row.message_id} ${row.run_id}`)),
+        ),
+        Effect.mapError(controlReadError(threadId)),
       );
 
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
@@ -13309,6 +13376,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
       getTeamleadControl: readOnReader(getTeamleadControl),
+      getDeliveryEpochs: readOnReader(getDeliveryEpochs),
+      recordAcceptedInput,
+      getAcceptedInputs: readOnReader(getAcceptedInputs),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeRequests: readOnReader(getPendingNativeRequests),

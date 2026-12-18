@@ -44,6 +44,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Schema from "effect/Schema";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import {
   active,
   accepted,
@@ -230,6 +231,9 @@ export function waitsForPerson(
 /** Commands of the run updates that put a TeamLead turn start back behind a person's message. */
 export const personFirstPutBack = "command:teamlead-person-first:";
 
+/** Commands of the run updates that put back a TeamLead turn start a hold came after. */
+export const fencedPutBack = "command:teamlead-fenced:";
+
 /**
  * Whether TeamLead content may reach its provider now (`undefined` delivers). Every start, steer
  * and answer asks under the thread's dispatch lock just before the provider call; the points that
@@ -288,7 +292,13 @@ export const leadAnswerRequestId = (
 
 /** Why a lead's answer did not reach its worker, and when the lead may answer again. */
 export const leadAnswerRefusal = (
-  control: { readonly halted: boolean; readonly heldWorker: boolean } | undefined,
+  control:
+    | {
+        readonly halted: boolean;
+        readonly heldWorker: boolean;
+        readonly leadStopped?: boolean;
+      }
+    | undefined,
   verdict: "hold" | "retire" | "wait",
 ) =>
   verdict === "wait"
@@ -297,7 +307,9 @@ export const leadAnswerRefusal = (
       ? "The team is halted, so the question stays open for the person in control. Answer again after Resume."
       : control?.heldWorker
         ? "A person took control of this worker, so the question stays open for them. Answer again after Release."
-        : "A retry replaced this worker, so its question no longer takes the lead's answer.";
+        : control?.leadStopped === true
+          ? "The lead was stopped, so its answer was not sent. A person must message the lead first."
+          : "A retry replaced this worker, so its question no longer takes the lead's answer.";
 
 /** The records of a question that a lead's answer resolves, as the answer reaches the worker. */
 export const leadAnswerResolution = (input: {
@@ -337,12 +349,18 @@ export const leadAnswerResolution = (input: {
 });
 
 /** Why Send now or Steer refuses held work. */
-export const heldRefusal = (control: { readonly halted: boolean; readonly heldWorker: boolean }) =>
+export const heldRefusal = (control: {
+  readonly halted: boolean;
+  readonly heldWorker: boolean;
+  readonly leadStopped?: boolean;
+}) =>
   control.halted
     ? "Resume the team first."
     : control.heldWorker
       ? "Release worker control first."
-      : "A retry replaced this worker, so its queued messages do not start.";
+      : control.leadStopped === true
+        ? "The lead was stopped. Message the lead first."
+        : "A retry replaced this worker, so its queued messages do not start.";
 
 export const supersededRefusal = "Newer work replaced this message, so it does not start.";
 
@@ -1117,6 +1135,27 @@ const make = Effect.gen(function* () {
             ? "accept"
             : undefined,
         );
+      // Halt holds the lead and every worker, Take control that task's workers. Their counters
+      // rise in the commit, so a delivery decided before it finds them changed at its handoff.
+      const workerThreads = (session?.tasks ?? []).flatMap((task) =>
+        "attempt" in action && action.attempt.taskId !== task.taskId
+          ? []
+          : [task.currentAttempt, task.reviewGate?.reviewer].flatMap((attempt) =>
+              attempt
+                ? [
+                    IdAllocator.derive.delegatedTaskThread({
+                      commandId: workerCommandId(attempt.attemptId),
+                    }),
+                  ]
+                : [],
+            ),
+      );
+      const heldThreads =
+        action._tag === "halt"
+          ? [scope.leadThreadId, ...workerThreads]
+          : action._tag === "takeControl"
+            ? workerThreads
+            : [];
       let commit = sql.withTransaction(
         Effect.gen(function* () {
           if (action._tag === "reserveQuestion" || action._tag === "releaseQuestion") {
@@ -1137,6 +1176,7 @@ const make = Effect.gen(function* () {
           )
             return yield* denied("The lead was stopped. Message the lead first.");
           const accepted = yield* store.commitCommand(input, actor);
+          yield* raiseEpochs(sql, heldThreads, "hold");
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
           return accepted;
         }),
@@ -1149,39 +1189,9 @@ const make = Effect.gen(function* () {
         action._tag === "takeControl" ||
         action._tag === "releaseControl"
       ) {
-        for (const task of session?.tasks ?? []) {
-          if ("attempt" in action && action.attempt.taskId !== task.taskId) continue;
-          for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer]) {
-            if (!attempt) continue;
-            const id = IdAllocator.derive.delegatedTaskThread({
-              commandId: workerCommandId(attempt.attemptId),
-            });
-            commit = dispatch.withLock(id, commit);
-          }
-        }
+        for (const id of workerThreads) commit = dispatch.withLock(id, commit);
       }
       commit = dispatch.withLock(scope.leadThreadId, commit);
-      // Halt and Take control wait for a delivery in flight on the threads they hold, so each
-      // delivery is either decided before the hold or refused by its gate. Stop does not wait.
-      if (action._tag === "halt" || action._tag === "takeControl") {
-        const held = [
-          scope.leadThreadId,
-          ...(session?.tasks ?? []).flatMap((task) =>
-            "attempt" in action && action.attempt.taskId !== task.taskId
-              ? []
-              : [task.currentAttempt, task.reviewGate?.reviewer].flatMap((attempt) =>
-                  attempt
-                    ? [
-                        IdAllocator.derive.delegatedTaskThread({
-                          commandId: workerCommandId(attempt.attemptId),
-                        }),
-                      ]
-                    : [],
-                ),
-          ),
-        ];
-        commit = dispatch.afterDeliveries(held, commit);
-      }
       const changesAssignment =
         action._tag === "acceptWithoutReview" ||
         action._tag === "revokeReviewer" ||

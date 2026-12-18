@@ -45,7 +45,6 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
-import { DeliverySettleBound } from "../orchestration-v2/ThreadCommandExecutor.ts";
 
 import { assert, it } from "@effect/vitest";
 import {
@@ -76,7 +75,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -238,8 +236,8 @@ type RestartStep =
   | "hang next lead start"
   | "await start hung"
   | "release start"
-  /** Halt while a delivery is in flight; it must finish once the wait bound passes. */
-  | "halt within bound";
+  /** Halt while a delivery is in flight; it commits at once, without waiting for the delivery. */
+  | "halt during delivery";
 
 interface RestartRow {
   readonly name: string;
@@ -1611,8 +1609,8 @@ const restartRows = [
     provider: ["worker: assignment", "worker: redirect"],
     notSent: ["Check progress"],
   },
-  // Lead decision 4 (t57 S1): a control command awaited inside a delivery's own provider call
-  // goes ahead once the wait bound passes, so the two never wait on each other.
+  // t57 S1: a control command awaited inside a delivery's own provider call commits at once; the
+  // delivery was already in the adapter, so it completes and counts as delivered.
   {
     name: "take control inside start",
     steps: ["lead turn", "take control inside start", "deliver"],
@@ -1622,8 +1620,8 @@ const restartRows = [
     task: "running",
     provider: ["worker: assignment"],
   },
-  // Halt waits for a turn start in flight only until the bound passes; the start, decided
-  // before the hold, still reaches the provider.
+  // Halt does not wait for a turn start in flight; the start was already in the adapter when the
+  // hold committed, so it completes and counts as delivered.
   {
     name: "halt during hung start",
     steps: [
@@ -1633,7 +1631,7 @@ const restartRows = [
       "message lead",
       "deliver in background",
       "await start hung",
-      "halt within bound",
+      "halt during delivery",
       "release start",
       "deliver",
     ],
@@ -2595,8 +2593,6 @@ it.live.each([
             );
           };
         };
-        // A hold that must finish while a delivery is still in flight.
-        const settleBound = Duration.millis(200);
         for (const step of restart.steps) {
           switch (step) {
             case "turns":
@@ -3361,7 +3357,6 @@ it.live.each([
                 if (turnInput.threadId !== childThreadId) return Effect.void;
                 providerHooks.beforeStart = undefined;
                 return control({ _tag: "takeControl", attempt }).pipe(
-                  Effect.provideService(DeliverySettleBound, settleBound),
                   Effect.timeout("5 seconds"),
                   Effect.orDie,
                   Effect.asVoid,
@@ -3383,11 +3378,8 @@ it.live.each([
             case "release start":
               yield* Deferred.succeed(startRelease, undefined);
               break;
-            case "halt within bound":
-              yield* control({ _tag: "halt", planVersion: 1 }).pipe(
-                Effect.provideService(DeliverySettleBound, settleBound),
-                Effect.timeout("5 seconds"),
-              );
+            case "halt during delivery":
+              yield* control({ _tag: "halt", planVersion: 1 }).pipe(Effect.timeout("5 seconds"));
               break;
           }
         }
