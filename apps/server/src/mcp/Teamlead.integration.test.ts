@@ -17,6 +17,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
 import * as GitManager from "../git/GitManager.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as Exit from "effect/Exit";
 import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
@@ -77,6 +78,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -1013,6 +1015,14 @@ it.live.each([
           Layer.updateService(TextGeneration.TextGeneration, (service) => ({
             ...service,
             generateBranchName: () => Effect.succeed({ branch: `t3/worker-${++branchNumber}` }),
+          })),
+          // A new worktree can swap in a refreshed index about a second later under index.lock,
+          // failing a fixture's commit. At test-clock time zero the driver cannot time that second,
+          // so it schedules no swap.
+          Layer.updateService(GitWorkflow.GitWorkflowService, (git) => ({
+            ...git,
+            createWorktree: (input, options) =>
+              git.createWorktree(input, options).pipe(Effect.provide(TestClock.layer())),
           })),
         ),
       ),
