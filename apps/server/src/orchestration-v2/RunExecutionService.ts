@@ -723,6 +723,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
   readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterTurnInput["readLatestProviderTurnOrdinal"];
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** MCP app context read before a TeamLead start's delivery, which then reads none. */
+  readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
@@ -2563,10 +2565,9 @@ export const layer: Layer.Layer<
           (providerEventFiber) =>
             Effect.gen(function* () {
               yield* touchMcpCredential;
-              const appContext = yield* McpAppModelContext.forProvider(
-                mcpAppModelContext,
-                input.run.threadId,
-              );
+              const appContext =
+                input.appContext ??
+                (yield* McpAppModelContext.forProvider(mcpAppModelContext, input.run.threadId));
               // Ingestion can settle the run during the context read. A failed
               // ownership read fails the start below.
               const shouldStart =

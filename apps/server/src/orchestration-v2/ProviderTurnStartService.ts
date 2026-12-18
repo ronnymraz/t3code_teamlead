@@ -71,6 +71,7 @@ import {
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import {
   backgroundCompactionApplyReason,
@@ -478,6 +479,7 @@ export const layer: Layer.Layer<
   | ProjectStore.ProjectStoreV2
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
   | ProviderAuthService.ProviderAuthService
+  | McpAppModelContext.McpAppModelContext
   | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | RunExecutionService.RunExecutionServiceV2
@@ -490,6 +492,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
     const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -3342,7 +3345,12 @@ export const layer: Layer.Layer<
         }
       }
       // From the final gate through the provider's acceptance in startRootRun, Halt and Take
-      // control wait, so the delivery happens before the hold or the gate refuses it.
+      // control wait, so the delivery happens before the hold or the gate refuses it. The app
+      // context is read first, so the delivery holds no preparation.
+      const appContext =
+        target === undefined
+          ? undefined
+          : yield* McpAppModelContext.forProvider(mcpAppModelContext, threadId);
       if (target) yield* dispatch.holdDelivery(threadId);
       const runningWrite = yield* unlessHeld(
         (answer) =>
@@ -3719,6 +3727,7 @@ export const layer: Layer.Layer<
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        ...(appContext === undefined ? {} : { appContext }),
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,
