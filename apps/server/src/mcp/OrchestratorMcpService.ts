@@ -2831,6 +2831,37 @@ const make = Effect.gen(function* () {
     });
     if (run.status === "cancelled" && !turnItems.some((item) => item.id === recovery))
       return yield* TeamleadExecution.denied("TeamLead thread is unavailable.");
+    // A Stop holds until a person messages the lead: the lead's latest turn is a person's
+    // message, or one was sent after every Stop. A later wake or agent turn does not lift it.
+    const { turnItems: stops } = yield* loadThreadRecords(scope.leadThreadId, ["turnItems"], {
+      turnItemTypes: ["run_interrupt_request"],
+    }).pipe(Effect.mapError(workerFailure));
+    const stoppedAt = stops.flatMap((item) =>
+      item.status === "cancelled" ? [] : [item.startedAt ?? item.updatedAt],
+    );
+    if (stoppedAt.length > 0) {
+      const latest = yield* loadThreadRecords(scope.leadThreadId, ["messages"], {
+        messageIds: [run.userMessageId],
+      }).pipe(Effect.mapError(workerFailure));
+      if (!latest.messages.some(TeamleadExecution.sentByPerson)) {
+        const { runs } = yield* loadThreadRecords(scope.leadThreadId, ["runs"]).pipe(
+          Effect.mapError(workerFailure),
+        );
+        const since = runs.filter(
+          (candidate) =>
+            !cancelledBeforeStart(candidate) &&
+            stoppedAt.every((at) => !DateTime.isLessThan(candidate.requestedAt, at)),
+        );
+        const { messages } =
+          since.length === 0
+            ? { messages: [] }
+            : yield* loadThreadRecords(scope.leadThreadId, ["messages"], {
+                messageIds: since.map((candidate) => candidate.userMessageId),
+              }).pipe(Effect.mapError(workerFailure));
+        if (!messages.some(TeamleadExecution.sentByPerson))
+          return yield* TeamleadExecution.denied("The lead was stopped. Message the lead first.");
+      }
+    }
     const project = yield* requireProject(parent.thread.projectId).pipe(
       Effect.mapError(workerFailure),
     );

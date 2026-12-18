@@ -927,6 +927,39 @@ const restartRows = [
     task: "interrupted",
     provider: [],
   },
+  // t43 S1: a server wake that runs after the user's Stop does not lift it.
+  {
+    name: "stop wake retry",
+    steps: ["turns", "stop", "crash", "wake lead", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted", "wake 2 running"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["lead: wake"],
+    retry: "refused",
+  },
+  {
+    name: "stop lead wake retry",
+    steps: ["turns", "stop lead", "crash", "crash", "wake lead", "deliver"],
+    lead: ["lead 1 cancelled", "wake 2 running"],
+    worker: ["assignment 1 cancelled"],
+    starts: [0, 0],
+    task: "cancelled",
+    provider: ["lead: wake"],
+    retry: "refused",
+  },
+  {
+    name: "stop lead wake retry disabled",
+    steps: ["turns", "stop lead", "crash", "crash", "wake lead", "deliver"],
+    continueAfterRestart: false,
+    lead: ["lead 1 interrupted", "wake 2 running"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["lead: wake"],
+    retry: "refused",
+  },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
 it.live.each([
