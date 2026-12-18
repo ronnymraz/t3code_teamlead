@@ -694,8 +694,6 @@ describe("Teamlead attention", () => {
       const team = select(changes, lead);
       return [team.hold, team.needsYou.map(({ kind }) => kind)];
     };
-    expect(shown({}, {})).toEqual(["held", ["lead", "review"]]);
-    expect(select({}, {}).tasks.map(({ leadHeld }) => leadHeld)).toEqual([true]);
     // t61-6: a queued wake does not hold a decision the lead already received.
     const received = select({}, {}, true);
     expect([received.hold, received.needsYou.map(({ kind }) => kind)]).toEqual([
@@ -703,6 +701,8 @@ describe("Teamlead attention", () => {
       ["review"],
     ]);
     expect(received.tasks.map(({ leadHeld }) => leadHeld)).toEqual([false]);
+    expect(shown({}, {})).toEqual(["held", ["lead", "review"]]);
+    expect(select({}, {}).tasks.map(({ leadHeld }) => leadHeld)).toEqual([true]);
     // After a Stop only a person's message releases the lead, until one is sent.
     expect(shown({}, { turnItems: [stop] })).toEqual(["stopped", ["lead", "review"]]);
     const person = { id: message.userMessageId, createdBy: "user" } as const;
