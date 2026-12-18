@@ -1,4 +1,4 @@
-import { beforeMerge } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import { beforeMerge, type LandingWrite } from "../orchestration-v2/TeamleadLandingHooks.ts";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -2670,57 +2670,62 @@ const make = Effect.gen(function* () {
             return mergeSettings.pipe(
               Effect.zipWith(
                 actionHead(project, input),
-                (removeAgentCreditsOnMerge, { expectedHeadSha, supervised }) => ({
+                (removeAgentCreditsOnMerge, { expectedHeadSha, supervised, land }) => ({
                   expectedHeadSha,
                   supervised,
+                  land,
                   removeAgentCreditsOnMerge,
                 }),
               ),
-              Effect.flatMap(({ expectedHeadSha, supervised, removeAgentCreditsOnMerge }) =>
-                project.api
-                  .runAction({
-                    cwd: project.project.workspaceRoot,
-                    repository: project.repository,
-                    host: project.host,
-                    number: input.number,
-                    action: input.action,
-                    ...(removeAgentCreditsOnMerge ? { removeAgentCreditsOnMerge: true } : {}),
-                    ...(input.stackNumber === undefined ? {} : { stackNumber: input.stackNumber }),
-                    ...(input.expectedStackHeads === undefined
-                      ? {}
-                      : { expectedStackHeads: input.expectedStackHeads }),
-                    ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
-                    ...(supervised ? { supervised: true } : {}),
-                    ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
-                    ...(input.updateMethod === undefined
-                      ? {}
-                      : { updateMethod: input.updateMethod }),
-                  })
-                  .pipe(
-                    Effect.ensuring(
-                      input.stackNumber === undefined
-                        ? Effect.void
-                        : refreshProjectState(project.project.id, {
-                            knownRepository: {
-                              host: project.host,
-                              repository: project.repository,
-                              canonicalKey: project.repositoryKey,
-                            },
-                          }),
-                    ),
-                    Effect.mapError(toPullRequestError("runAction")),
-                    observeRead,
-                    Effect.map(({ value, observedAt }) => ({
-                      repository:
-                        project.repositoryKey !== null
-                          ? input.repository.trim()
-                          : project.repository,
-                      summary:
-                        value === undefined || input.stackNumber !== undefined
-                          ? undefined
-                          : toSummary(project, value, observedAt, true),
-                    })),
+              Effect.flatMap(({ expectedHeadSha, supervised, land, removeAgentCreditsOnMerge }) =>
+                supervisedWrite(
+                  land,
+                  project.api
+                    .runAction({
+                      cwd: project.project.workspaceRoot,
+                      repository: project.repository,
+                      host: project.host,
+                      number: input.number,
+                      action: input.action,
+                      ...(removeAgentCreditsOnMerge ? { removeAgentCreditsOnMerge: true } : {}),
+                      ...(input.stackNumber === undefined
+                        ? {}
+                        : { stackNumber: input.stackNumber }),
+                      ...(input.expectedStackHeads === undefined
+                        ? {}
+                        : { expectedStackHeads: input.expectedStackHeads }),
+                      ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
+                      ...(supervised ? { supervised: true } : {}),
+                      ...(input.mergeMethod === undefined
+                        ? {}
+                        : { mergeMethod: input.mergeMethod }),
+                      ...(input.updateMethod === undefined
+                        ? {}
+                        : { updateMethod: input.updateMethod }),
+                    })
+                    .pipe(Effect.mapError(toPullRequestError("runAction"))),
+                ).pipe(
+                  Effect.ensuring(
+                    input.stackNumber === undefined
+                      ? Effect.void
+                      : refreshProjectState(project.project.id, {
+                          knownRepository: {
+                            host: project.host,
+                            repository: project.repository,
+                            canonicalKey: project.repositoryKey,
+                          },
+                        }),
                   ),
+                  observeRead,
+                  Effect.map(({ value, observedAt }) => ({
+                    repository:
+                      project.repositoryKey !== null ? input.repository.trim() : project.repository,
+                    summary:
+                      value === undefined || input.stackNumber !== undefined
+                        ? undefined
+                        : toSummary(project, value, observedAt, true),
+                  })),
+                ),
               ),
             );
           }),
@@ -2748,7 +2753,9 @@ const make = Effect.gen(function* () {
     input: PullRequestActionInput,
   ) {
     const guard = yield* beforeMerge;
-    const ordinary = (expectedHeadSha: string | undefined) => ({
+    const ordinary = (
+      expectedHeadSha: string | undefined,
+    ): { expectedHeadSha: string | undefined; supervised: boolean; land?: LandingWrite } => ({
       expectedHeadSha,
       supervised: false,
     });
@@ -2808,13 +2815,32 @@ const make = Effect.gen(function* () {
       ),
     );
     if (!pin) return ordinary(yield* pinnedHead(project, input, "runAction", observed));
-    if (input.expectedHeadSha !== undefined && !isHeadSha(pin, input.expectedHeadSha))
+    if (input.expectedHeadSha !== undefined && !isHeadSha(pin.sha, input.expectedHeadSha))
       return yield* new PullRequestOperationError({
         operation: "runAction",
         detail: "Pull request head changed.",
       });
-    return { expectedHeadSha: pin, supervised: true };
+    return {
+      expectedHeadSha: pin.sha,
+      supervised: true,
+      ...(pin.land === undefined ? {} : { land: pin.land }),
+    };
   });
+  // TeamLead claims a supervised merge right before the host is asked to merge.
+  const supervisedWrite = <A>(
+    land: LandingWrite | undefined,
+    write: Effect.Effect<A, PullRequestError>,
+  ): Effect.Effect<A, PullRequestError> =>
+    land === undefined
+      ? write
+      : land(write).pipe(
+          Effect.catchTags({
+            TeamleadError: (error) =>
+              Effect.fail(
+                new PullRequestOperationError({ operation: "runAction", detail: error.message }),
+              ),
+          }),
+        );
 
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.
   const pinnedHead = (

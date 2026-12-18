@@ -2,6 +2,14 @@ import type { PullRequestStack, ProjectId, TeamleadError } from "@t3tools/contra
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
+/**
+ * Runs the write of a supervised landing. TeamLead claims the landing right before the write and
+ * records its outcome from how the write ended.
+ */
+export type LandingWrite = <A, E, R>(
+  write: Effect.Effect<A, E, R>,
+) => Effect.Effect<A, E | TeamleadError, R>;
+
 export type PushGuard = (
   cwd: string,
   remote: string | undefined,
@@ -11,7 +19,7 @@ export type PushGuard = (
       url: string;
       sha: string;
       tip: string | null;
-      onPushed?: Effect.Effect<void, TeamleadError>;
+      land?: LandingWrite;
     }
   | undefined,
   TeamleadError
@@ -36,7 +44,7 @@ export type MergeGuard = (input: {
     },
     TeamleadError
   >;
-}) => Effect.Effect<string | undefined, TeamleadError>;
+}) => Effect.Effect<{ sha: string; land?: LandingWrite } | undefined, TeamleadError>;
 
 export const beforePush = Context.Reference<PushGuard | undefined>("t3/teamlead/beforePush", {
   defaultValue: () => undefined,

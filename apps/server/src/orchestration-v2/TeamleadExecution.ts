@@ -488,9 +488,10 @@ const make = Effect.gen(function* () {
   // thread's dispatch lock, which halts, control changes and revocations take.
   const exclusive = <A, E>(scope: TeamleadScope, effect: Effect.Effect<A, E>) =>
     lock.withLock(scope.leadThreadId, dispatch.withLock(scope.leadThreadId, effect));
-  // A landing claimed without a recorded outcome is read from Git, never while one is running.
-  const resolveLandings = (scope: TeamleadScope) =>
-    exclusive(scope, landing.resolveLandings(scope));
+  // A local landing claimed without a recorded outcome is read from Git, never while one runs.
+  // After a restart no push or pull request merge can still run, so those are recorded too.
+  const resolveLandings = (scope: TeamleadScope, restarted?: boolean) =>
+    exclusive(scope, landing.resolveLandings(scope, restarted));
 
   // A worker's provider has not started while its first run is missing, preparing, or queued by a
   // hold at release. TeamLead's record of the checkout can lag behind that run.
@@ -1418,7 +1419,8 @@ const make = Effect.gen(function* () {
     );
     yield* Effect.forEach(
       claimed.values(),
-      (scope) => resolveLandings(scope).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
+      (scope) =>
+        resolveLandings(scope, true).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
       { discard: true },
     );
     const rows = yield* store.listActive(workers.environmentId);

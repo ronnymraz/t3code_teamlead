@@ -5866,33 +5866,40 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const args = remote && ref ? ["push", "--", remote, source + ":" + ref] : ["push"];
         return yield* executeGitWithStableDiagnostics(operation, cwd, args, options);
       }
-      const result = yield* executeGitWithStableDiagnostics(
-        operation,
-        cwd,
-        [
-          "push",
-          "--porcelain",
-          "--no-follow-tags",
-          "--recurse-submodules=no",
-          "--force-with-lease=" + ref + ":" + (pin.tip ?? ""),
-          "--",
-          pin.url,
-          pin.sha + ":" + ref,
-        ],
-        options,
-      );
-      // Git reports success without checking the lease if a competing writer pushed the same SHA.
-      if (
-        pin.tip === null &&
-        !result.stdout
-          .split("\n")
-          .some((line) => line.startsWith("*\t" + pin.sha + ":" + ref + "\t"))
-      )
-        return yield* new GitCommandError({
-          ...gitCommandContext({ operation, cwd, args: ["push"] }),
-          detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
-        });
-      if (pin.onPushed) yield* pin.onPushed.pipe(guardError);
+      const pushed = Effect.gen(function* () {
+        const result = yield* executeGitWithStableDiagnostics(
+          operation,
+          cwd,
+          [
+            "push",
+            "--porcelain",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--force-with-lease=" + ref + ":" + (pin.tip ?? ""),
+            "--",
+            pin.url,
+            pin.sha + ":" + ref,
+          ],
+          options,
+        );
+        // Git reports success without checking the lease if a competing writer pushed the same SHA.
+        if (
+          pin.tip === null &&
+          !result.stdout
+            .split("\n")
+            .some((line) => line.startsWith("*\t" + pin.sha + ":" + ref + "\t"))
+        )
+          return yield* new GitCommandError({
+            ...gitCommandContext({ operation, cwd, args: ["push"] }),
+            detail: "Git did not confirm branch creation. Check the remote ref before retrying.",
+          });
+        return result;
+      });
+      const result = pin.land
+        ? yield* pin
+            .land(pushed)
+            .pipe(Effect.catchTags({ TeamleadError: (error) => guardError(Effect.fail(error)) }))
+        : yield* pushed;
       // Pushing a pinned URL bypasses Git's automatic remote-tracking update. Refresh it
       // before the PR step checks for unpublished commits.
       if (remote && name && (yield* pushesOnlyToFetchUrl(cwd, remote))) {

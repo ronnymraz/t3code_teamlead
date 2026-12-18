@@ -6,7 +6,11 @@ import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
 import * as TeamleadDependencyInputs from "../orchestration-v2/TeamleadDependencyInputs.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ChildProcessSpawner } from "effect/process";
-import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import {
+  beforeMerge,
+  beforePush,
+  type PushGuard,
+} from "../orchestration-v2/TeamleadLandingHooks.ts";
 import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.ts";
 import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
 import {
@@ -1959,9 +1963,16 @@ it.live.each([
           yield* approveFirst;
           yield* execution.landing.verify(owner, firstPush);
           assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, firstPush);
-          const claim = guard(cwd, "origin", firstPush.destinationRef).pipe(Effect.result);
+          // Two pushes under one authorization: the first claim uses it, and the other write never
+          // runs.
+          let creations = 0;
+          const claim = guard(cwd, "origin", firstPush.destinationRef).pipe(
+            Effect.flatMap((pin) => pin!.land!(Effect.sync(() => void creations++))),
+            Effect.result,
+          );
           const claims = yield* Effect.all([claim, claim], { concurrency: 2 });
           assert.lengthOf(claims.filter(Result.isSuccess), 1);
+          assert.equal(creations, 1);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           yield* approveFirst;
           const race = run(
@@ -2125,7 +2136,7 @@ it.live.each([
           });
           yield* signMerge;
           const enforce = fake.landing.merge();
-          assert.equal(yield* enforce(forge), result.resultSha);
+          assert.equal((yield* enforce(forge))?.sha, result.resultSha);
           let headBranch = child.thread.branch!;
           let headSha = proposed;
           let baseBranch = "main";
@@ -2301,6 +2312,86 @@ it.live.each([
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           headBranch = child.thread.branch!;
           yield* signMerge;
+          // t70.4: a stopped team merges nothing, from the lead or from the user, and its
+          // authorization waits for the team to resume.
+          const steer = Effect.fn("Story.steer")(function* (action: TeamleadCommand["action"]) {
+            const expectedRevision = (yield* session).revision;
+            return yield* human({
+              ...approval,
+              commandId: CommandId.make(`${action._tag}-${expectedRevision}`),
+              expectedRevision,
+              action,
+            });
+          });
+          yield* steer({ _tag: "halt", planVersion: 3 });
+          assert.isTrue((yield* session).halted);
+          const merged = writes.length;
+          const stoppedLead = yield* leadMerge(42);
+          const stoppedWs = yield* wsMerge(42).pipe(Effect.result);
+          assert.equal(writes.length, merged, "a stopped team's merge reached the forge");
+          assert.include(JSON.stringify(stoppedLead), "Resume the team first.");
+          assert.include(
+            Result.isFailure(stoppedWs) ? stoppedWs.failure.message : "",
+            "Resume the team first.",
+          );
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          yield* steer({ _tag: "resume", planVersion: 3 });
+          // A revocation after the guard, before the host is asked, stops the merge at its claim.
+          const revokedFirst = yield* command("revokeLanding", destination);
+          const revokedAfterGuard = yield* prs
+            .runAction({ projectId, number: 42, repository: "acme/app", action: "merge" })
+            .pipe(
+              Effect.provideService(beforeMerge, (input) =>
+                fake.landing
+                  .merge()(input)
+                  .pipe(Effect.tap(() => human(revokedFirst).pipe(Effect.orDie))),
+              ),
+              Effect.result,
+            );
+          assert.isTrue(Result.isFailure(revokedAfterGuard));
+          assert.equal(writes.length, merged, "a revoked merge reached the forge");
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          // A stop committed after the claim does not stop the merge under way, and its outcome
+          // is recorded.
+          yield* fake.command(yield* command("authorizeLanding", destination), fakeHuman);
+          yield* prs
+            .runAction({ projectId, number: 42, repository: "acme/app", action: "merge" })
+            .pipe(
+              Effect.provideService(beforeMerge, (input) =>
+                fake.landing
+                  .merge()(input)
+                  .pipe(
+                    Effect.map(
+                      (pin) =>
+                        pin && {
+                          ...pin,
+                          land: <A, E, R>(write: Effect.Effect<A, E, R>) =>
+                            pin.land!(
+                              steer({ _tag: "halt", planVersion: 3 }).pipe(
+                                Effect.orDie,
+                                Effect.andThen(write),
+                              ),
+                            ),
+                        },
+                    ),
+                  ),
+              ),
+            );
+          assert.equal(writes.length, merged + 1);
+          assert.equal(writes.at(-1), 42);
+          assert.isTrue((yield* session).halted);
+          assert.deepEqual((yield* session).tasks[0]!.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "landed",
+          });
+          assert.equal(
+            (yield* session).tasks[0]!.landingCheck?.reason,
+            `Merged pull request #42 with head ${result.resultSha}.`,
+          );
+          yield* steer({ _tag: "resume", planVersion: 3 });
+          // Later steps count only their own merges.
+          writes.splice(0);
+          yield* signMerge;
           const followUp = (status: "running" | "failed" | "completed") => {
             const ordinal = status === "completed" ? 3 : 2;
             const runId = RunId.make("follow-up-" + ordinal);
@@ -2363,6 +2454,13 @@ it.live.each([
           yield* wsMerge(42).pipe(Effect.flip);
           sshHost = "github.com";
           yield* wsMerge(42);
+          // The merge used the authorization.
+          assert.isNull((yield* session).tasks[0]!.landingAuthorization);
+          assert.deepEqual((yield* session).tasks[0]!.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "landed",
+          });
+          yield* signMerge;
           const authorizedAlias = yield* leadMerge(47);
           assert.isNotTrue(authorizedAlias.isError, JSON.stringify(authorizedAlias));
           assert.deepEqual(writes.splice(0), [42, 47]);
@@ -2560,6 +2658,7 @@ it.live.each([
           headBranch = "feature";
           yield* wsMerge(46);
           assert.equal(writes.at(-1), 46);
+          yield* signMerge;
           headBranch = local;
           yield* wsMerge(47).pipe(Effect.flip);
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
@@ -6055,6 +6154,103 @@ it.live.each(["could not record the outcome", "stopped before the write"] as con
       assert.equal(yield* main, tip);
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
+);
+
+// t70.4: a push takes the same revision-checked claim as a local landing, right before Git pushes.
+// A stopped team or an authorization revoked after the guard pushes nothing; a stop committed after
+// the claim does not stop the push under way, and its outcome is recorded.
+it.live.each([
+  "a stopped team",
+  "an authorization revoked after the guard",
+  "a stop after the claim",
+] as const)("pushes a supervised result only under its claim: %s", (situation) =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam([{ taskId: "a" }], 1);
+    const human = { kind: "user", id: "human" } as const;
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    // origin is a bare repository whose copy of the worker's branch is at the base.
+    const bare = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-origin-" }),
+    );
+    yield* team.git(team.workspaceRoot, "init", "--bare", bare);
+    const aCwd = yield* team.worktree("a");
+    const ref = (yield* team.git(aCwd, "symbolic-ref", "HEAD")).stdout.trim();
+    yield* team.git(team.workspaceRoot, "remote", "add", "origin", bare);
+    yield* team.git(team.workspaceRoot, "push", bare, `${team.plan.baseSha}:${ref}`);
+    const target = {
+      result: a,
+      operation: "push",
+      repositoryId: "file:" + bare,
+      destinationRef: ref,
+      destinationTipSha: team.plan.baseSha,
+    } as const;
+    yield* team.command(execution, { _tag: "checkLanding", target }, human);
+    assert.equal((yield* team.task("a")).landingCheck?.status, "ready");
+    yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+    const guard = execution.landing.push();
+    const halt = team.command(execution, { _tag: "halt", planVersion: 1 }, human);
+    let pushGuard: PushGuard = guard;
+    if (situation === "a stopped team") yield* halt;
+    if (situation === "an authorization revoked after the guard")
+      pushGuard = (...args) =>
+        guard(...args).pipe(
+          Effect.tap(() =>
+            team.command(execution, { _tag: "revokeLanding", target }, human).pipe(Effect.orDie),
+          ),
+        );
+    if (situation === "a stop after the claim")
+      pushGuard = (...args) =>
+        guard(...args).pipe(
+          Effect.map(
+            (pin) =>
+              pin && {
+                ...pin,
+                land: <A, E, R>(write: Effect.Effect<A, E, R>) =>
+                  pin.land!(halt.pipe(Effect.orDie, Effect.andThen(write))),
+              },
+          ),
+        );
+    const pushed = yield* git
+      .pushCurrentBranch(aCwd, null, { remoteName: "origin" })
+      .pipe(Effect.provideService(beforePush, pushGuard), Effect.result);
+    const remote = (yield* team.git(
+      team.workspaceRoot,
+      "--git-dir=" + bare,
+      "rev-parse",
+      ref,
+    )).stdout.trim();
+    const task = yield* team.task("a");
+    if (situation === "a stop after the claim") {
+      assert.isTrue(Result.isSuccess(pushed), JSON.stringify(pushed));
+      assert.equal(remote, a.resultSha);
+      assert.isTrue((yield* team.session).halted);
+      assert.deepEqual(task.landingCheck?.landing, { sha: a.resultSha, state: "landed" });
+      assert.equal(task.landingCheck?.reason, `Pushed ${a.resultSha} to ${ref} on origin.`);
+      assert.isNull(task.landingAuthorization);
+      return;
+    }
+    assert.isTrue(Result.isFailure(pushed));
+    assert.equal(remote, team.plan.baseSha, "the push reached origin");
+    assert.isUndefined(task.landingCheck?.landing);
+    if (situation === "a stopped team") {
+      assert.include(
+        Result.isFailure(pushed) ? pushed.failure.message : "",
+        "Resume the team first.",
+      );
+      assert.deepEqual(task.landingAuthorization, target);
+      return;
+    }
+    assert.include(
+      Result.isFailure(pushed) ? pushed.failure.message : "",
+      "TeamLead changed while it checked this landing, so nothing was landed.",
+    );
+    assert.isNull(task.landingAuthorization);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 // t53.2: a landing authorization reads origin's destination after it takes the lead's lock.

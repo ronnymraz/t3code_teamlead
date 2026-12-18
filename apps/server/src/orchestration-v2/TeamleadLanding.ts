@@ -25,9 +25,11 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -102,8 +104,15 @@ export class TeamleadLanding extends Context.Service<
       scope: TeamleadScope,
       target: Target,
     ) => Effect.Effect<{ readonly land: Effect.Effect<TeamleadSha, TeamleadError> }, TeamleadError>;
-    /** Records what Git shows for each landing the team claimed without recording its outcome. */
-    readonly resolveLandings: (scope: TeamleadScope) => Effect.Effect<void, TeamleadError>;
+    /**
+     * Records what Git shows for each local landing the team claimed without recording its outcome.
+     * A push or pull request merge is claimed while its write runs, so only `restarted`, when no
+     * write can still be running, records those, as not known.
+     */
+    readonly resolveLandings: (
+      scope: TeamleadScope,
+      restarted?: boolean,
+    ) => Effect.Effect<void, TeamleadError>;
     readonly push: (caller?: ThreadId) => PushGuard;
     readonly merge: (caller?: ThreadId) => MergeGuard;
     /**
@@ -133,6 +142,11 @@ const firstLine = (text: string) =>
 const gitFailure = (stderr: string) => {
   const said = stderr.split("\n").filter((line) => line.trim() && !line.startsWith("hint:"));
   return firstLine(said.find((line) => /^(?:fatal|error): /u.test(line)) ?? said[0] ?? "");
+};
+const failureDetail = (cause: Cause.Cause<unknown>) => {
+  const error = Cause.squash(cause);
+  const text = firstLine(error instanceof Error ? error.message : String(error));
+  return /[.!?]$/u.test(text) ? text : text + ".";
 };
 
 const make = Effect.gen(function* () {
@@ -733,6 +747,57 @@ const make = Effect.gen(function* () {
     if (isTeamleadError(ready)) return yield* ready;
     return latest;
   });
+  // A push or a pull request merge is claimed right before its write, and its outcome is recorded
+  // from how the write ended. A halt or revocation committed after the claim does not stop it.
+  const remoteLanding = Effect.fn("TeamleadLanding.remoteLanding")(function* (
+    scope: TeamleadScope,
+    target: Target,
+    words: {
+      readonly claimed: string;
+      readonly landed: string;
+      readonly failed: (detail: string) => string;
+      readonly stopped: string;
+    },
+    landed: Effect.Effect<void, TeamleadError> = Effect.void,
+  ) {
+    const claim: TeamleadLandingCheck = {
+      target,
+      status: "stale",
+      reason: words.claimed,
+      checkedAt: DateTime.formatIso(yield* DateTime.now),
+      landing: { sha: target.result.resultSha, state: "claimed" },
+    };
+    const latest = yield* claimable(scope, claim);
+    return <A, E, R>(write: Effect.Effect<A, E, R>): Effect.Effect<A, E | TeamleadError, R> =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          yield* claimAt(scope, latest.revision, claim);
+          const exit = yield* Effect.exit(restore(write));
+          const result = Exit.isSuccess(exit)
+            ? ({ state: "landed", reason: words.landed } as const)
+            : ({
+                state: "unchanged",
+                reason: Cause.hasInterruptsOnly(exit.cause)
+                  ? words.stopped
+                  : words.failed(failureDetail(exit.cause)),
+              } as const);
+          const checkedAt = DateTime.formatIso(yield* DateTime.now);
+          const recorded = yield* Effect.exit(
+            (Exit.isSuccess(exit) ? landed : Effect.void).pipe(
+              Effect.andThen(
+                store.recordLandingOutcome(scope, claim, outcomeCheck(claim, result, checkedAt)),
+              ),
+              sql.withTransaction,
+            ),
+          );
+          if (Exit.isSuccess(exit) && Exit.isFailure(recorded))
+            return yield* blocked(
+              `${words.landed} TeamLead could not record the landing, so it stays claimed until the server restarts. Do not land it again.`,
+            );
+          return yield* exit;
+        }),
+      );
+  });
   const prepareLanding = Effect.fn("TeamleadLanding.prepareLanding")(function* (
     scope: TeamleadScope,
     target: Target,
@@ -838,23 +903,39 @@ const make = Effect.gen(function* () {
   }, boundary);
   const resolveLandings = Effect.fn("TeamleadLanding.resolveLandings")(function* (
     scope: TeamleadScope,
+    restarted = false,
   ) {
     for (const task of (yield* store.getSession(scope))?.tasks ?? []) {
       const claim = pendingLanding(task);
       const sha = claim?.landing?.sha;
       if (!claim || !sha) continue;
       const { target } = claim;
-      if (target.operation === "push" || !target.repositoryId.startsWith("local:")) continue;
-      const read = yield* outcome(
-        target.repositoryId.slice("local:".length),
-        target,
-        sha,
-        undefined,
-      );
-      const result =
-        read.state === "landed"
-          ? read
-          : { ...read, reason: `TeamLead stopped before it recorded this landing. ${read.reason}` };
+      let result: { readonly state: "landed" | "unchanged"; readonly reason: string };
+      if (target.operation === "push" || !target.repositoryId.startsWith("local:")) {
+        // The write may still run until the server restarts; after that, its outcome is unknown.
+        if (!restarted) continue;
+        result = {
+          state: "unchanged",
+          reason:
+            target.operation === "push"
+              ? `TeamLead stopped before it recorded the push to ${target.destinationRef}, so it does not know whether origin has the result. Check ${target.destinationRef} on origin, then check the target again.`
+              : "TeamLead stopped before it recorded the pull request merge, so it does not know whether the host merged it. Check the pull request, then check the target again.",
+        };
+      } else {
+        const read = yield* outcome(
+          target.repositoryId.slice("local:".length),
+          target,
+          sha,
+          undefined,
+        );
+        result =
+          read.state === "landed"
+            ? read
+            : {
+                ...read,
+                reason: `TeamLead stopped before it recorded this landing. ${read.reason}`,
+              };
+      }
       yield* store.recordLandingOutcome(
         scope,
         claim,
@@ -910,27 +991,28 @@ const make = Effect.gen(function* () {
         );
       const { pushUrl: url } = yield* verify(session.scope, target);
       if (!url) return yield* blocked();
-      // Absence can recur after deletion. Claim the single creation attempt before handing Git its lease.
-      if (target.destinationTipSha === null)
-        yield* markStale(
-          session,
-          target,
-          "First-push approval used. Check the branch before requesting another push.",
-        );
-      // A check or a consumed first-push approval alone does not prove that Git succeeded.
       const sha = target.result.resultSha;
-      const onPushed = sql`INSERT INTO teamlead_publications
+      // Only a push Git completed publishes the branch.
+      const published = sql`INSERT INTO teamlead_publications
         (environment_id,lead_id,attempt_id,result_sha,repository_id,published_branch)
         VALUES (${environmentId},${row.lead},${row.attempt},${sha},${target.repositoryId},${ref.slice("refs/heads/".length)})
         ON CONFLICT DO UPDATE SET published_branch=excluded.published_branch`.pipe(
         Effect.asVoid,
-        Effect.mapError(() =>
-          blocked(
-            "Push succeeded but TeamLead could not record the published branch. Check the remote ref before retrying.",
-          ),
-        ),
+        Effect.mapError(() => blocked()),
       );
-      return { url, sha, tip: target.destinationTipSha, onPushed };
+      const land = yield* remoteLanding(
+        session.scope,
+        target,
+        {
+          claimed: `TeamLead is pushing this result to ${ref}.`,
+          landed: `Pushed ${sha} to ${ref} on origin.`,
+          failed: (detail) =>
+            `The push to ${ref} failed: ${detail} Check ${ref} on origin, then check the target again.`,
+          stopped: `TeamLead stopped while it pushed to ${ref}, so it does not know whether origin has the result. Check ${ref} on origin, then check the target again.`,
+        },
+        published,
+      );
+      return { url, sha, tip: target.destinationTipSha, land };
     }, boundary);
 
   const merge = (caller?: ThreadId): MergeGuard =>
@@ -1042,7 +1124,16 @@ const make = Effect.gen(function* () {
           target,
           "Merge a pull request from branch " + sourceBranch + ".",
         );
-      return target.result.resultSha;
+      const sha = target.result.resultSha;
+      const pull = `pull request #${input.number}`;
+      const land = yield* remoteLanding(session.scope, target, {
+        claimed: `TeamLead is merging ${pull}.`,
+        landed: `Merged ${pull} with head ${sha}.`,
+        failed: (detail) =>
+          `The host did not merge ${pull}: ${detail} Check the pull request, then check the target again.`,
+        stopped: `TeamLead stopped while it merged ${pull}, so it does not know whether the host merged it. Check the pull request, then check the target again.`,
+      });
+      return { sha, land };
     }, boundary);
   return TeamleadLanding.of({
     request,

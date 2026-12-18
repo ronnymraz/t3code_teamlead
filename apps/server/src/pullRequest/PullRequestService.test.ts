@@ -1052,7 +1052,7 @@ it.effect("refuses a merge or review whose head moved past expectedHeadSha and p
       .runAction({ ...reference, action: "merge" })
       .pipe(
         Effect.provideService(beforeMerge, ({ read }) =>
-          read.pipe(Effect.map((pr) => pr.headSha ?? undefined)),
+          read.pipe(Effect.map((pr) => (pr.headSha ? { sha: pr.headSha } : undefined))),
         ),
       );
     assert.deepStrictEqual(pinned, [head, head, head]);
@@ -1098,7 +1098,7 @@ it.effect(
       // host cannot tie to that head with the reason it is given.
       const supervised = Effect.provideService(beforeMerge, ({ unpinned }) =>
         unpinned === undefined
-          ? Effect.succeed(head)
+          ? Effect.succeed({ sha: head })
           : Effect.fail(new TeamleadError({ code: "landing-blocked", message: unpinned })),
       );
       const web = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 } as const;

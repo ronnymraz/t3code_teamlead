@@ -321,8 +321,8 @@ function resetTask(task: TeamleadTask): TeamleadTask {
 }
 
 /**
- * A landing TeamLead claimed and has not recorded the outcome of. Only that outcome replaces it, so
- * TeamLead can always tell from the destination whether the claimed transition happened.
+ * A landing TeamLead claimed and has not recorded the outcome of. Only that outcome replaces it:
+ * what the destination shows for a local landing, or how the push or merge ended.
  */
 export function pendingLanding(task: TeamleadTask | undefined) {
   return task?.landingCheck?.landing?.state === "claimed" ? task.landingCheck : undefined;
@@ -723,9 +723,9 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
 }
 
 /**
- * Claims an authorized local landing right before Git is written: the team runs, the lead controls
- * the task, its result is accepted on current prerequisites and the human authorization matches
- * the ready check. The claim uses the authorization and records the exact new tip.
+ * Claims an authorized landing right before its write: the team runs, the lead controls the task,
+ * its result is accepted on current prerequisites and the human authorization matches the ready
+ * check. The claim uses the authorization and records the commit it lands.
  */
 export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLandingCheck) {
   const { target } = claim;
@@ -755,7 +755,7 @@ export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLan
   );
 }
 
-/** Replaces a landing claim with what Git did. */
+/** Replaces a landing claim with what its write did. */
 export function projectLandingOutcome(
   session: TeamleadSession,
   claim: TeamleadLandingCheck,
