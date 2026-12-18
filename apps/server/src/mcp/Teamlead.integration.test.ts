@@ -4867,6 +4867,52 @@ describe("lead wakes, counted at the lead's provider", () => {
     }),
   );
 
+  // t69-4: an edit list whose later edits change the task it adds is present as a whole.
+  for (const later of ["update", "cancel"] as const)
+    wakeRow(
+      `accepts an edit list the lead repeats that adds a task and then edits it: ${later}`,
+      (story) =>
+        Effect.gen(function* () {
+          const extra = TeamleadTaskId.make("extra");
+          const add = {
+            _tag: "add",
+            task: {
+              taskId: extra,
+              title: "extra",
+              brief: "Write extra.",
+              dependsOn: [TeamleadTaskId.make("a")],
+              worker: story.team.worker,
+            },
+          } as const;
+          const edits: TeamleadCommand["action"] = {
+            _tag: "revise",
+            edits: [
+              add,
+              later === "update"
+                ? { _tag: "update", taskId: extra, brief: "Write extra tests." }
+                : { _tag: "cancel", taskId: extra },
+            ],
+          };
+          yield* rejected(story);
+          yield* losingAcceptance(story, story.endTurn);
+          yield* story.command(edits, lead(story));
+          yield* story.restart;
+          yield* story.releaseQueue;
+          const before = yield* story.team.session;
+          const repeated = yield* commandAs(story, "same-list", before.revision, edits);
+          assert.equal(repeated.revision, before.revision);
+          assert.equal((yield* story.team.session).planVersion, 2);
+          // The same task id with a different task is a different request.
+          const different = yield* Effect.flip(
+            commandAs(story, "other-list", before.revision, {
+              _tag: "revise",
+              edits: [{ ...add, task: { ...add.task, brief: "Write something else." } }],
+            }),
+          );
+          assert.isTrue(isTeamleadError(different) && different.code === "invalid-transition");
+        }),
+    );
+
   // t61-1: an edit the lead makes on a decision's first delivery is its own.
   wakeRow("applies an edit the lead makes on a decision's first delivery", (story) =>
     Effect.gen(function* () {
