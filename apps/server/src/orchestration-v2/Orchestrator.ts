@@ -1,5 +1,6 @@
 import { isReviewer, verdictSchema } from "./TeamleadReviewer.ts";
 import {
+  agentQueueRequest,
   answeringLead,
   heldRefusal,
   isReservedChild,
@@ -7,6 +8,7 @@ import {
   personFirstPutBack,
   reservedWorker,
   restartWorkSuperseded,
+  sentByPerson,
   supersededRefusal,
   teamleadControlTarget,
   teamleadDelivery,
@@ -14148,7 +14150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread,
       queuedRun,
       queuedMessage,
-      command.unattended === true ? "unattended" : "person",
+      command.unattended === true || (yield* agentQueueRequest) ? "unattended" : "person",
     );
     if (teamleadRefusal !== undefined) {
       return yield* new OrchestratorDispatchError({
@@ -14680,6 +14682,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: "Automatic completion deliveries cannot be edited.",
+      });
+    }
+    // The edit keeps the message's sender, so an agent's text would pass as the person's.
+    if (
+      (yield* agentQueueRequest) &&
+      teamleadControlTarget(projection.thread) !== undefined &&
+      sentByPerson(queuedMessage)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Only a person can edit a person's queued message on a TeamLead thread.",
       });
     }
     // The agent text and the shown text of a guest message must stay the guest's words.

@@ -278,6 +278,11 @@ export const heldRefusal = (control: { readonly halted: boolean; readonly heldWo
 
 export const supersededRefusal = "Newer work replaced this message, so it does not start.";
 
+/** Set while an agent's tool call dispatches a queue command, which is no person's choice. */
+export const agentQueueRequest = Context.Reference<boolean>("t3/teamlead/agentQueueRequest", {
+  defaultValue: () => false,
+});
+
 export const answeringLead = Context.Reference<TeamleadScope | undefined>(
   "t3/teamlead/answeringLead",
   {

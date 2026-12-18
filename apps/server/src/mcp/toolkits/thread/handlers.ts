@@ -1,4 +1,4 @@
-import { answeringLead } from "../../../orchestration-v2/TeamleadExecution.ts";
+import { agentQueueRequest, answeringLead } from "../../../orchestration-v2/TeamleadExecution.ts";
 import { graphemeSegmenter } from "../../../utils/graphemePrefix.ts";
 
 import {
@@ -487,7 +487,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
                   : dispatchFailure(error),
               ),
             );
-            const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
+            const result = yield* threads
+              .dispatch(command)
+              .pipe(
+                Effect.provideService(agentQueueRequest, true),
+                Effect.mapError(dispatchFailure),
+              );
             return { sequence: result.sequence };
           }
           case "reorder": {
@@ -506,7 +511,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               type: "queued-message.promote-to-steer",
               queuedRunId: runId,
               targetRunId,
-            }));
+            })).pipe(Effect.provideService(agentQueueRequest, true));
           }
           default:
             return yield* dispatch(input.threadId, (common) => ({
