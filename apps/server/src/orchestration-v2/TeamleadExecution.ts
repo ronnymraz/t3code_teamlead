@@ -144,6 +144,12 @@ export const isTeamleadRestartWork = (
   teamleadControlTarget(thread) !== undefined &&
   (run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined);
 
+/** When the work stopped: the end of the cut turn, or when a hold put the send back. */
+function restartWorkCutAt(runs: ReadonlyArray<OrchestrationV2Run>, work: OrchestrationV2Run) {
+  if (work.restartContinuationOfRunId === undefined) return work.heldBackAt;
+  return runs.find((run) => run.id === work.restartContinuationOfRunId)?.completedAt ?? undefined;
+}
+
 /** Work that ran after the cut supersedes it. */
 export function restartWorkSuperseded(
   runs: ReadonlyArray<OrchestrationV2Run>,
@@ -162,6 +168,25 @@ export function restartWorkSuperseded(
         run.status !== "queued" &&
         !cancelledBeforeStart(run) &&
         (run.completedAt === null || DateTime.isGreaterThan(run.completedAt, cutAt)),
+    )
+  );
+}
+
+/** A person's message sent after the cut and still held in the queue goes before the work. */
+export function restartWorkWaits(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  sentByPerson: (run: OrchestrationV2Run) => boolean,
+  work: OrchestrationV2Run,
+): boolean {
+  const cutAt = restartWorkCutAt(runs, work);
+  return (
+    cutAt !== undefined &&
+    runs.some(
+      (run) =>
+        run.status === "queued" &&
+        run.queueHeld === true &&
+        sentByPerson(run) &&
+        DateTime.isGreaterThan(run.requestedAt, cutAt),
     )
   );
 }

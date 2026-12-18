@@ -34,6 +34,7 @@ import {
   neverStarted,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
+  restartThreadBlockReason,
   supersedesRestartSource,
 } from "./RestartBackgroundNote.ts";
 
@@ -55,11 +56,8 @@ function restartContinuationBlockReason(
 ) {
   const { thread } = projection;
   if (mode === "continue" && isReviewer(thread.id)) return "reviewer";
-  if (thread.archivedAt !== null) return "archived";
-  if (thread.deletedAt !== null) return "deleted";
-  if (thread.settledOverride === "settled") return "settled";
-  if (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
-    return "snoozed";
+  const threadReason = restartThreadBlockReason(thread, now);
+  if (threadReason) return threadReason;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
   if (
     !settled &&

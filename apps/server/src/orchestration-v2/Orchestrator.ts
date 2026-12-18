@@ -5,6 +5,7 @@ import {
   isTeamleadRestartWork,
   reservedWorker,
   restartWorkSuperseded,
+  restartWorkWaits,
   teamleadControlTarget,
 } from "./TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -27,6 +28,7 @@ import {
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isListedThreadLineage, sameThreadGroup, threadIssueKeysEqual } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -194,6 +196,7 @@ import {
   delegatedTaskRuns,
   isRestartContinuationSource,
   latestRestartContinuation,
+  restartThreadBlockReason,
   runOutcome,
 } from "./RestartBackgroundNote.ts";
 import {
@@ -2863,6 +2866,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
+        /** Decide only TeamLead restart work; start nothing else queued. */
+        readonly restartWorkOnly?: boolean;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -2892,7 +2897,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const message = projection.messages.find((m) => m.id === run.userMessageId);
         return !message || hold.holds(message.id, message);
       };
-      // Released restart work runs before anything queued with it, unless newer work retired it.
+      // Released restart work runs before anything queued with it, unless newer work or the
+      // thread's current restart eligibility retired it. A picked run is the user's own start.
       const restartWork = projection.runs
         .filter(
           (run) =>
@@ -2904,10 +2910,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const { runs } = yield* projectionStore
           .getThreadRecords(threadId, ["runs"])
           .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-        const retired = restartWork.filter((run) => restartWorkSuperseded(runs, run));
-        resumedRunId = restartWork.find((run) => !retired.includes(run))?.id;
+        const now = yield* DateTime.now;
+        const continues =
+          resolveProjectSettings(
+            yield* serverSettings.getSettings.pipe(Effect.orDie),
+            projection.thread.projectId,
+          ).settings.continueThreadsAfterServerUpdate &&
+          restartThreadBlockReason(projection.thread, now) === undefined;
+        const retired = restartWork.filter(
+          (run) =>
+            run.id !== options?.queuedRunId &&
+            (restartWorkSuperseded(runs, run) ||
+              (run.restartContinuationOfRunId !== undefined && !continues)),
+        );
+        const next = restartWork.find((run) => !retired.includes(run));
         if (retired.length > 0) {
-          const now = yield* DateTime.now;
           yield* writeSystemEvents(
             retired.flatMap((run) =>
               queuedRunCancellationEvents(projection, withoutRestartSource(run), now),
@@ -2915,7 +2932,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           projection = yield* readCommandProjection(threadId, recentRuns);
         }
+        if (next !== undefined && options?.queuedRunId === undefined) {
+          const sentByPerson = (run: OrchestrationV2Run) => {
+            const message = projection.messages.find((m) => m.id === run.userMessageId);
+            return message?.createdBy === "user" && message.scheduledTaskId === undefined;
+          };
+          if (restartWorkWaits(runs, sentByPerson, next)) return;
+          resumedRunId = next.id;
+        }
       }
+      if (options?.restartWorkOnly === true && resumedRunId === undefined) return;
       const pickedRunId = options?.queuedRunId ?? resumedRunId;
       let storedQueuedRun =
         pickedRunId === undefined
@@ -4297,28 +4323,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const resumeTeamleadQueue = Effect.fn("Orchestrator.resumeTeamleadQueue")(function* (
     threadId: ThreadId,
+    options?: { readonly restartWorkOnly?: boolean },
   ) {
     yield* threadDispatch
-      .withLock(
-        threadId,
-        Effect.gen(function* () {
-          // A hold kept the last run's end from releasing what a restart held behind it.
-          if ((yield* projectionStore.getHeldQueuedRuns(threadId)).length > 0) {
-            const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-            const latest = latestExecutedRun(runs);
-            if (latest?.status === "completed") yield* releaseUnattendedHolds(threadId, latest.id);
-          }
-          yield* startNextQueuedRun(threadId, { latestRunEnded: true });
-        }),
-      )
+      .withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true, ...options }))
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
   });
 
+  // Finishes a Resume or Release that a restart cut off. It decides only TeamLead restart work, as
+  // that release's own promotion would, and leaves every other queued run where recovery put it.
   const resumeTeamleadQueues = Effect.gen(function* () {
     for (const threadId of yield* projectionStore.getRecoveryThreadIds("queued-runs")) {
       const thread = yield* projectionStore.getThreadShell(threadId);
       if (thread === null || teamleadControlTarget(thread) === undefined) continue;
-      yield* resumeTeamleadQueue(threadId).pipe(
+      yield* resumeTeamleadQueue(threadId, { restartWorkOnly: true }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Failed to resume a TeamLead queue after recovery", {
             threadId,
