@@ -1037,7 +1037,9 @@ function TeamTask({
               {!spec?.cancelled && (
                 <>
                   <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
-                  {!active && row.settled && <Review key={attempt.attemptId} row={row} />}
+                  {!active && row.settled && (
+                    <Review key={`review-${attempt.attemptId}`} row={row} />
+                  )}
                   {!accepted &&
                     task.reviewGate?.status !== "running" &&
                     !reviewActive(task.reviewGate) &&
@@ -1054,7 +1056,7 @@ function TeamTask({
                       >{gt`Cancel attempt`}</Command>
                     ) : (
                       <Retry
-                        key={attempt.attemptId}
+                        key={`retry-${attempt.attemptId}`}
                         attempt={attempt}
                         rejected={review?.verdict === "changes-requested"}
                         disabled={
