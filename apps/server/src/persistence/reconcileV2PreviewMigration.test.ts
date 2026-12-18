@@ -131,6 +131,9 @@ describe("V2 preview upgrade", () => {
         [150, "TeamleadProjections"],
         [151, "TeamleadPublications"],
         [152, "TeamleadControl"],
+        [153, "TeamleadStableTasks"],
+        [154, "TeamleadWakes"],
+        [155, "TeamleadDeliveryRecords"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);

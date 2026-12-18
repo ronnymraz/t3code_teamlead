@@ -139,6 +139,14 @@ it.effect(
         (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json, completion_delivery_state)
         VALUES ('legacy','lead','parent','codex','child','app_owned','completed','2026-12-16T00:00:00Z','{}','delivered')`;
         yield* runMigrations({ toMigrationInclusive: 151 });
+        // The current store also keeps the receipts of commands that changed nothing and the tasks
+        // owed to each lead (migration 155).
+        yield* sql`CREATE TABLE teamlead_receipts (environment_id TEXT NOT NULL, lead_id TEXT NOT NULL,
+          command_id TEXT NOT NULL, request_json TEXT NOT NULL, revision INTEGER NOT NULL,
+          PRIMARY KEY (environment_id, lead_id, command_id))`;
+        yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN owed_json TEXT NOT NULL DEFAULT '[]'`;
+        yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN delivery_sequence INTEGER NOT NULL DEFAULT 0`;
+        yield* sql`ALTER TABLE teamlead_sessions ADD COLUMN wake_release TEXT`;
         const store = yield* Store.TeamleadProjectionStore;
         assert.isNull(yield* store.getSession(scope));
         assert.deepStrictEqual(yield* store.listActive(scope.environmentId), []);
@@ -294,6 +302,8 @@ it.effect(
           _tag: "snapshot",
           scope,
           session: null,
+          owed: [],
+          sequence: 0,
         });
         return Queue.take(queue);
       });
@@ -489,16 +499,27 @@ it.effect(
       yield* store.commitCommand(command(11, { _tag: "authorizeLanding", target }), actor);
       const task = (yield* store.getSession(scope))?.tasks[0];
       assert.deepStrictEqual(task?.landingAuthorization, target);
-      assert.deepStrictEqual(task?.review, review);
+      assert.deepStrictEqual(task?.review, { ...review, revision: 8 });
       assert.strictEqual(task?.currentAttempt?.executedModel, "actual");
       yield* store.commitCommand(command(12, { _tag: "revokeLanding", target }), actor);
       assert.isNull((yield* store.getSession(scope))?.tasks[0]?.landingAuthorization);
+      const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
       const dependent = {
         ...queued,
         taskId: TeamleadTaskId.make("second"),
         attemptId: TeamleadAttemptId.make("next"),
         delegationId: NodeId.make("next"),
+        baseSha: "c".repeat(40),
+        inputs,
       };
+      // A dependent starts only from a commit prepared from exactly its accepted dependencies.
+      const { inputs: _unpinned, ...unpinned } = dependent;
+      for (const wrong of [
+        { ...unpinned, baseSha },
+        { ...dependent, inputs: { ...inputs, results: [{ ...result, resultSha: baseSha }] } },
+        { ...dependent, inputs: { ...inputs, planBaseSha: "c".repeat(40) } },
+      ])
+        yield* Effect.flip(store.reserveLaunch(scope, 13, wrong));
       yield* store.reserveLaunch(scope, 13, dependent);
       yield* Effect.flip(
         store.recordAttempt(scope, 14, {
@@ -890,7 +911,8 @@ it.effect(
         workState: "result_available",
       });
       yield* Effect.flip(store.commitCommand(command(4, { _tag: "cancel", attempt: ref }), actor));
-      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      // The lead decides on a failure, so startup reconciles the session to ask it.
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       yield* store.commitCommand(command(4, { _tag: "retry", attempt: ref }), actor);
       assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       const retry = {
@@ -906,7 +928,7 @@ it.effect(
         attemptId: retry.attemptId,
         delegationId: retry.delegationId,
       });
-      assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
       const retried = { ...result, attemptId: retry.attemptId };
       yield* store.commitCommand(
         command(7, { _tag: "review", review: { result: retried, verdict: "approved" } }),
@@ -952,6 +974,113 @@ it.effect("replaces only the notes when retrying a launched correction after a f
       notes: "New notes",
     });
   }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "holds a dependent on conflicting inputs and withdraws acceptance built on changed inputs",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ready;
+      const lead = { kind: "agent", id: scope.leadThreadId } as const;
+      const taskId = TeamleadTaskId.make("second");
+      const task = Effect.map(store.getSession(scope), (s) => s!.tasks[1]!);
+      const accept = Effect.fn(function* (revision: number, accepted: typeof result) {
+        const review = { result: accepted, verdict: "approved" } as const;
+        yield* store.commitCommand(command(revision, { _tag: "review", review }), actor);
+        yield* store.commitCommand(
+          command(revision + 1, { _tag: "accept", result: accepted }),
+          actor,
+        );
+      });
+      yield* store.reserveLaunch(scope, 2, queued);
+      yield* store.recordAttempt(scope, 3, done);
+      yield* accept(4, result);
+      const conflict = {
+        inputs: [result],
+        inputTaskId: result.taskId,
+        reason: "conflict",
+        files: ["shared.txt"],
+        fileCount: 21,
+      } as const;
+      yield* Effect.flip(
+        store.holdTask(scope, taskId, { ...conflict, inputs: [{ ...result, resultSha: baseSha }] }),
+      );
+      yield* store.holdTask(scope, taskId, conflict);
+      assert.deepEqual((yield* task).inputConflict, conflict);
+      const entries = (yield* store.history({ scope, limit: 10 })).entries;
+      assert.deepEqual(entries.find(({ change }) => change._tag === "inputConflict")?.change, {
+        _tag: "inputConflict",
+        taskId,
+        conflict,
+      });
+      const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
+      const dependent = {
+        ...queued,
+        taskId,
+        attemptId: TeamleadAttemptId.make("next"),
+        delegationId: NodeId.make("next"),
+        baseSha: "c".repeat(40),
+        inputs,
+      };
+      yield* Effect.flip(store.reserveLaunch(scope, 7, dependent));
+      // A changed prerequisite result releases the hold.
+      const moved = { ...result, resultSha: "e".repeat(40) };
+      yield* store.recordAttempt(scope, 7, { ...done, resultSha: moved.resultSha });
+      assert.isUndefined((yield* task).inputConflict);
+      yield* accept(8, moved);
+      const pinned = { ...dependent, inputs: { ...inputs, results: [moved] } };
+      yield* store.reserveLaunch(scope, 10, pinned);
+      const built = { ...ref, taskId, attemptId: pinned.attemptId, resultSha: "f".repeat(40) };
+      yield* store.recordAttempt(scope, 11, {
+        ...pinned,
+        child: { ...child, threadId: ThreadId.make("child-2") },
+        childRunId: RunId.make("run-2"),
+        status: "completed",
+        workState: "result_available",
+        actualBaseSha: pinned.baseSha,
+        resultSha: built.resultSha,
+      });
+      yield* accept(12, built);
+      assert.deepEqual((yield* task).acceptedResult, built);
+      const target = {
+        result: built,
+        operation: "merge",
+        repositoryId: "repo",
+        destinationRef: "refs/heads/main",
+        destinationTipSha: baseSha,
+      } as const;
+      yield* store.commitCommand(command(14, { _tag: "checkLanding", target }), actor);
+      yield* store.recordLandingCheck(scope, 15, {
+        target,
+        status: "ready",
+        checkedAt: "2026-12-16T00:00:00Z",
+      });
+      yield* store.commitCommand(command(16, { _tag: "authorizeLanding", target }), actor);
+      assert.deepEqual((yield* task).landingAuthorization, target);
+      // Acceptance and landing permission built on inputs that are no longer accepted are withdrawn.
+      yield* store.recordAttempt(scope, 17, { ...done, resultSha: "1".repeat(40) });
+      const stale = yield* task;
+      assert.isNull(stale.acceptedResult);
+      assert.isNull(stale.landingCheck);
+      assert.isNull(stale.landingAuthorization);
+      assert.isTrue(stale.inputsChanged);
+      assert.equal(stale.review?.verdict, "approved");
+      const refused = yield* Effect.flip(
+        store.commitCommand(command(18, { _tag: "accept", result: built }), actor),
+      );
+      assert.include(refused.message, "prerequisite results changed");
+      yield* store.commitCommand(
+        command(18, {
+          _tag: "retry",
+          attempt: { planVersion: 1, taskId, attemptId: pinned.attemptId },
+        }),
+        lead,
+      );
+      const retried = yield* task;
+      assert.isNull(retried.currentAttempt);
+      assert.isUndefined(retried.inputsChanged);
+      assert.equal(retried.correction?.from.attemptId, pinned.attemptId);
+    }).pipe(Effect.provide(memory)),
 );
 
 it.effect("preserves approval but prevents acceptance of a cancelled task until restore", () =>
@@ -1105,4 +1234,27 @@ it.effect.each(editCases)(
         );
       }
     }).pipe(Effect.provide(memory)),
+);
+
+it.effect("names in its snapshot the tasks whose decision the lead has not received", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    yield* store.reserveLaunch(scope, 2, queued);
+    yield* store.recordAttempt(scope, 3, running);
+    yield* store.recordAttempt(scope, 4, done);
+    assert.deepEqual((yield* store.snapshot(scope)).owed, [TeamleadTaskId.make("first")]);
+    // The lead's own verdict needs no message, and the same verdict again records nothing.
+    const lead = { kind: "agent", id: scope.leadThreadId } as const;
+    const rejection = { _tag: "review", review: { result, verdict: "changes-requested" } } as const;
+    yield* store.commitCommand(command(5, rejection), lead);
+    assert.deepEqual((yield* store.snapshot(scope)).owed, []);
+    const again = { ...command(6, rejection), commandId: CommandId.make("again") };
+    assert.equal((yield* store.commitCommand(again, lead)).revision, 6);
+    assert.lengthOf((yield* store.history({ scope, limit: 50 })).entries, 6);
+    // A person's rejection of the same commit after an approval is a new decision.
+    const approval = { _tag: "review", review: { result, verdict: "approved" } } as const;
+    yield* store.commitCommand(command(6, approval), actor);
+    yield* store.commitCommand(command(7, rejection), actor);
+    assert.deepEqual((yield* store.snapshot(scope)).owed, [TeamleadTaskId.make("first")]);
+  }).pipe(Effect.provide(memory)),
 );

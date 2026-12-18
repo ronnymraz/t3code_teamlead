@@ -62,8 +62,11 @@ export const makeCapturingCodexAdapter = (
   options: {
     readonly response: string;
     readonly modelSelection: ModelSelection;
-    /** Holds each turn open until this completes, so a test can act mid-turn. */
-    readonly holdTurn?: Effect.Effect<void>;
+    /**
+     * Holds each turn open until this completes, so a test can act mid-turn. `"dropped"` ends the
+     * turn as a provider that dropped the request before keeping it.
+     */
+    readonly holdTurn?: Effect.Effect<void | "dropped">;
     readonly hooks?: CapturingHooks;
   },
 ) =>
@@ -162,6 +165,20 @@ export const makeCapturingCodexAdapter = (
               },
             ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>);
           });
+        const dropTurn = (turnInput: ProviderAdapter.ProviderAdapterTurnInput) =>
+          PubSub.publish(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: turnInput.providerThread.id,
+            providerTurnId: ProviderTurnId.make(
+              `provider-turn:${turnInput.threadId}:${turnInput.runOrdinal}`,
+            ),
+            runOrdinal: turnInput.runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+            promptDropped: true,
+          });
         return {
           instanceId,
           driver,
@@ -232,7 +249,11 @@ export const makeCapturingCodexAdapter = (
                 if (options.hooks?.afterRunning !== undefined)
                   yield* options.hooks.afterRunning(turnInput);
                 yield* Effect.forkDetach(
-                  options.holdTurn.pipe(Effect.andThen(finishTurn(turnInput))),
+                  options.holdTurn.pipe(
+                    Effect.flatMap((outcome) =>
+                      outcome === "dropped" ? dropTurn(turnInput) : finishTurn(turnInput),
+                    ),
+                  ),
                 );
                 return;
               }

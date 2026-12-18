@@ -59,7 +59,10 @@ export type TaskCondition =
   | { readonly kind: "idle" }
   | { readonly kind: "ready" }
   | { readonly kind: "blocked-dependency"; readonly on: readonly TeamleadTaskId[] }
-  | { readonly kind: "human-input"; readonly reason: "start-approval" | "approval" | "question" }
+  | {
+      readonly kind: "human-input";
+      readonly reason: "start-approval" | "approval" | "question" | "input-conflict";
+    }
   | { readonly kind: "peer-wait"; readonly on: "lead" | "children" }
   | {
       readonly kind: "review";
@@ -256,6 +259,7 @@ export function classifyTask(input: {
   if (attempt === null) {
     if (session.startApproval?.planVersion !== plan.version)
       return { kind: "human-input", reason: "start-approval" };
+    if (task.inputConflict) return { kind: "human-input", reason: "input-conflict" };
     const byId = new Map(session.tasks.map((t) => [t.taskId, t]));
     const on = spec.dependsOn.filter((id) => !accepted(byId.get(id)));
     return on.length > 0 ? { kind: "blocked-dependency", on } : { kind: "ready" };

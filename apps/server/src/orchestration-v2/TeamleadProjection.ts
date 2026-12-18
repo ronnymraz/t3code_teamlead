@@ -1,16 +1,16 @@
 import {
-  OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
   teamleadIndependence,
   sameScope,
   type TeamleadCorrection,
+  type TeamleadInputConflict,
   type TeamleadTaskEdit,
+  type TeamleadTaskSpec,
   independenceAllows,
   reviewMinimum,
   type RunId,
   type TeamleadActor,
   type TeamleadAttempt,
-  type TeamleadAttemptRef,
   type TeamleadCommand,
   type TeamleadLandingCheck,
   TeamleadPlan,
@@ -24,39 +24,36 @@ import {
   type TeamleadTask,
   type TeamleadTaskId,
 } from "@t3tools/contracts";
+import {
+  active,
+  correctionLimitReached,
+  dependencyInputs,
+  eligibleTask,
+  failed,
+  matchesAttempt as matches,
+  occupied,
+  rejected,
+  reviewing,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+export {
+  accepted,
+  active,
+  dependencyInputs,
+  eligibleTask,
+  occupied,
+  reviewing,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
+
 const isTeamleadError = Schema.is(TeamleadError);
-
-const terminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
-
-export function active(attempt: TeamleadAttempt) {
-  return (
-    !terminal(attempt.status) ||
-    attempt.hasPendingChildRuns ||
-    attempt.questions.some((q) => q.status === "pending") ||
-    attempt.pendingApproval !== null ||
-    attempt.workState !== "result_available"
-  );
-}
-
-export function reviewing(task: TeamleadTask) {
-  const reviewer = task.reviewGate?.reviewer;
-  return !!reviewer && !task.reviewGate?.stopFailed && active(reviewer);
-}
 
 export function reviewAssignment(gate: TeamleadReviewGate) {
   return Struct.omit(gate, ["status", "independence", "reasonCode", "reason"]);
-}
-
-export function occupied(task: TeamleadTask) {
-  return reviewing(task) || !!(task.currentAttempt && active(task.currentAttempt));
-}
-
-export function userControlled(task: TeamleadTask) {
-  return task.currentAttempt?.control === "user" || task.reviewGate?.reviewer?.control === "user";
 }
 
 export function reviewTarget(attempt: TeamleadAttempt) {
@@ -81,17 +78,11 @@ function invalid(message: string) {
   return new TeamleadError({ code: "invalid-transition", message });
 }
 
-function matches(
-  attempt: TeamleadAttempt | null,
-  ref: TeamleadAttemptRef,
-): attempt is TeamleadAttempt {
-  return (
-    attempt !== null &&
-    attempt.planVersion === ref.planVersion &&
-    attempt.taskId === ref.taskId &&
-    attempt.attemptId === ref.attemptId
-  );
-}
+const inputsChanged = () =>
+  new TeamleadError({
+    code: "stale-result",
+    message: "Its prerequisite results changed after this attempt started. Retry the task.",
+  });
 
 function sameQuestion(a: TeamleadQuestionRef, b: TeamleadQuestionRef) {
   return a.requestId === b.requestId && a.runId === b.runId && Equal.equals(a.child, b.child);
@@ -181,27 +172,6 @@ export function authorityError(
 }
 
 const isPlan = Schema.is(TeamleadPlan);
-const failed = (attempt: TeamleadAttempt) =>
-  ["failed", "cancelled", "interrupted"].includes(attempt.status);
-
-function rejected(task: TeamleadTask, attempt: TeamleadAttempt) {
-  const review = task.review;
-  return (
-    attempt.status === "completed" &&
-    review?.verdict === "changes-requested" &&
-    matches(attempt, review.result) &&
-    attempt.resultSha === review.result.resultSha
-  );
-}
-
-function correctionLimitReached(task: TeamleadTask, cycles: number) {
-  const attempt = task.currentAttempt;
-  if (!attempt) return false;
-  return (
-    (failed(attempt) && (task.failureCount ?? 0) > cycles) ||
-    (rejected(task, attempt) && (task.rejectionCount ?? 0) > cycles)
-  );
-}
 
 export function applyEdits(
   current: TeamleadStoredPlan,
@@ -479,6 +449,7 @@ export function projectCommand(
     case "acceptWithoutReview": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (task.inputsChanged) return inputsChanged();
       const gate = task.reviewGate;
       if (
         !gate ||
@@ -553,8 +524,8 @@ export function projectCommand(
         const correction = rejected(task, attempt);
         const by = actor.kind === "user" ? "user" : "lead";
         if (by === "lead") {
-          if (!correction && !failed(attempt))
-            return invalid("Retry requires a failure or a rejected result.");
+          if (!correction && !failed(attempt) && !task.inputsChanged)
+            return invalid("Retry requires a failure, a rejected result or changed prerequisites.");
           if (correctionLimitReached(task, plan.limits!.correctionCycles))
             return invalid("Correction limit reached. Ask the user to retry.");
         }
@@ -609,6 +580,10 @@ export function projectCommand(
       const task = resultTask(session, action.review.result);
       if (isTeamleadError(task)) return task;
       if (task.reviewGate) return invalid("Only the assigned reviewer may submit this verdict.");
+      // The same verdict on the same commit with the same summary is already recorded, also once
+      // the result was accepted.
+      if (task.review && Equal.equals(Struct.omit(task.review, ["revision"]), action.review))
+        return previous;
       if (task.acceptedResult) return invalid("Result already accepted.");
       const reviewer = action.review.reviewerDelegationId;
       if (reviewer !== undefined) {
@@ -628,12 +603,13 @@ export function projectCommand(
         ...(action.review.verdict === "changes-requested"
           ? count(task, action.review.result.attemptId, "rejectionCount")
           : task),
-        review: action.review,
+        review: { ...action.review, revision: session.revision },
       });
     }
     case "accept": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
+      if (task.inputsChanged) return inputsChanged();
       if (
         task.acceptedResult ||
         task.review?.verdict !== "approved" ||
@@ -687,46 +663,87 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
   );
 }
 
-export function accepted(task: TeamleadTask | undefined) {
-  const result = task?.acceptedResult;
-  const attempt = task?.currentAttempt;
-  return !!(
-    result &&
-    attempt &&
-    matches(attempt, result) &&
-    attempt.status === "completed" &&
-    !active(attempt) &&
-    attempt.resultSha === result.resultSha &&
-    (task.reviewGate?.status === "waived" ||
-      (task.review?.verdict === "approved" && Equal.equals(task.review.result, result)))
+/**
+ * Keeps derived input state true after every change. A result built on inputs that are no
+ * longer the accepted results of exactly its dependencies loses its acceptance and landing
+ * permission, which in turn invalidates its own dependents. A conflict hold lasts only while
+ * the dependent would be prepared from the same inputs.
+ */
+export function settleInputs(session: TeamleadSession, plan: TeamleadStoredPlan) {
+  const specs = new Map(plan.tasks.map((spec) => [spec.taskId, spec]));
+  let current = session;
+  for (let changed = true; changed;) {
+    changed = false;
+    const before = current;
+    const tasks = before.tasks.map((task) => {
+      const spec = specs.get(task.taskId);
+      const inputs = spec && dependencyInputs(before, spec);
+      const pinned = task.currentAttempt?.inputs;
+      const stale = !!pinned && !Equal.equals(pinned.results, inputs);
+      let next = task;
+      // Clearing an acceptance can make another task's inputs stale, so repeat until stable.
+      if (stale && (task.acceptedResult || task.landingCheck || task.landingAuthorization)) {
+        changed = true;
+        next = { ...next, acceptedResult: null, landingCheck: null, landingAuthorization: null };
+      }
+      if (stale !== !!task.inputsChanged)
+        next = stale ? { ...next, inputsChanged: true } : Struct.omit(next, ["inputsChanged"]);
+      const conflict = task.inputConflict;
+      if (conflict && (task.currentAttempt || !Equal.equals(conflict.inputs, inputs)))
+        next = Struct.omit(next, ["inputConflict"]);
+      return next;
+    });
+    if (tasks.some((task, index) => task !== before.tasks[index])) current = { ...before, tasks };
+  }
+  return current;
+}
+
+/** Holds a dependent whose prerequisites cannot be combined. It takes no slot and never launches. */
+export function projectHold(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  taskId: TeamleadTaskId,
+  conflict: TeamleadInputConflict,
+) {
+  const spec = plan.tasks.find((t) => t.taskId === taskId);
+  const task = session.tasks.find((t) => t.taskId === taskId);
+  if (
+    !spec ||
+    spec.cancelled ||
+    task?.currentAttempt !== null ||
+    session.halted ||
+    session.startApproval?.planVersion !== plan.version ||
+    !conflict.inputs.some((input) => input.taskId === conflict.inputTaskId) ||
+    !Equal.equals(conflict.inputs, dependencyInputs(session, spec))
+  )
+    return invalid("Task is not waiting to start from these inputs.");
+  if (Equal.equals(task.inputConflict, conflict)) return session;
+  return replace(
+    { ...session, revision: session.revision + 1 },
+    { ...task, inputConflict: conflict },
   );
 }
 
-export function eligibleTask(session: TeamleadSession) {
-  const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
-  return (spec: TeamleadStoredPlan["tasks"][number]) =>
-    !spec.cancelled &&
-    tasks.get(spec.taskId)?.currentAttempt === null &&
-    spec.dependsOn.every((id) => {
-      const dependency = tasks.get(id);
-      return dependency && !userControlled(dependency) && accepted(dependency);
-    });
-}
-
-export function launchable(session: TeamleadSession, plan: TeamleadStoredPlan) {
+// A dependent starts from the commit prepared from exactly its accepted dependencies. A correction
+// whose inputs changed since its rejected attempt starts there too, instead of at the rejected commit.
+function reservedInputs(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  spec: TeamleadTaskSpec,
+  task: TeamleadTask,
+  attempt: TeamleadAttempt,
+) {
+  const pinned = attempt.inputs;
+  const sameCorrection = Equal.equals(task.correction, attempt.correction);
+  if (!spec.dependsOn.length) return !pinned && attempt.baseSha === plan.baseSha && sameCorrection;
   return (
-    !session.halted &&
-    session.startApproval !== null &&
-    (session.tasks.some(
-      (t) =>
-        !userControlled(t) &&
-        (reviewing(t) ||
-          (t.reviewGate &&
-            t.currentAttempt?.status === "completed" &&
-            !plan.tasks.find((spec) => spec.taskId === t.taskId)?.cancelled &&
-            t.reviewGate.status === "pending")),
-    ) ||
-      (!session.tasks.some(occupied) && plan.tasks.some(eligibleTask(session))))
+    !!pinned &&
+    !!attempt.baseSha &&
+    pinned.planBaseSha === plan.baseSha &&
+    Equal.equals(pinned.results, dependencyInputs(session, spec)) &&
+    (sameCorrection ||
+      (!!task.correction?.resultSha &&
+        Equal.equals(Struct.omit(task.correction, ["resultSha", "branch"]), attempt.correction)))
   );
 }
 
@@ -747,8 +764,7 @@ export function projectAttempt(
       (attempt.planVersion !== plan.version ||
         session.startApproval?.planVersion !== plan.version ||
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
-        attempt.baseSha !== plan.baseSha ||
-        !Equal.equals(task.correction, attempt.correction) ||
+        !reservedInputs(session, plan, spec, task, attempt) ||
         attempt.providerInstanceId !== spec.worker.providerInstanceId ||
         attempt.model !== spec.worker.model))
   ) {
@@ -785,6 +801,7 @@ export function projectAttempt(
     old.providerInstanceId !== attempt.providerInstanceId ||
     old.model !== attempt.model ||
     old.baseSha !== attempt.baseSha ||
+    !Equal.equals(old.inputs, attempt.inputs) ||
     !Equal.equals(old.correction, attempt.correction) ||
     old.control !== attempt.control ||
     (old.child && !Equal.equals(old.child, attempt.child)) ||
@@ -990,6 +1007,7 @@ export function projectGate(
       reviewerDelegationId: reviewer.delegationId,
       verdict: verdict.verdict,
       summary: verdict.summary,
+      revision: next.revision,
     },
     acceptedResult: verdict.verdict === "approved" && gate.policy.autoAccept ? result : null,
   });

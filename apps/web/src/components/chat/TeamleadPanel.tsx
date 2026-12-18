@@ -3,8 +3,9 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   sameLandingTarget,
+  selectTeamlead,
   type TeamleadAttention,
-  type selectTeamlead,
+  type TeamleadLeadThread,
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   CommandId,
@@ -22,6 +23,7 @@ import {
   type TeamleadAttempt,
   type TeamleadCommand,
   type TeamleadHistoryEntry,
+  type TeamleadInputConflict,
   type TeamleadLandingTarget,
   type TeamleadStoredPlan,
   type TeamleadQuestion,
@@ -31,7 +33,7 @@ import {
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
-import { useGT, useMessages } from "gt-react";
+import { part, plural, useGT, useMessages } from "gt-react";
 import { ArrowUpRightIcon } from "lucide-react";
 import { createContext, use, useId, useState, type ReactNode } from "react";
 import { randomUUID } from "~/lib/utils";
@@ -57,6 +59,7 @@ const controls = "flex flex-wrap items-center gap-1.5";
 const Panel = createContext<{
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
+  lead: TeamleadLeadThread | undefined;
   revision: number;
   disabled: boolean;
   openChild: (id: ThreadId) => void;
@@ -139,6 +142,37 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       <code dir="ltr" className="select-text">
         {children}
       </code>
+    </div>
+  );
+}
+
+function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
+  const gt = useGT();
+  const { inputTaskId, reason, files } = conflict;
+  const count = conflict.fileCount - files.length;
+  return (
+    <div className="space-y-1">
+      <p className="text-warning-foreground">
+        {reason === "conflict"
+          ? gt`The accepted result of ${{ inputTaskId }} conflicts with the other prerequisites.`
+          : gt`The accepted result of ${{ inputTaskId }} shares no history with the plan base.`}
+      </p>
+      {files.length > 0 && (
+        <ul className="list-inside list-disc">
+          {files.map((file) => (
+            <li key={file}>
+              <code dir="ltr" className="select-text">
+                {file}
+              </code>
+            </li>
+          ))}
+        </ul>
+      )}
+      {count > 0 && (
+        <p className="text-muted-foreground">
+          {gt`${plural({ count }, { one: part`${{ count }} more file`, other: part`${{ count }} more files` })}`}
+        </p>
+      )}
     </div>
   );
 }
@@ -374,6 +408,11 @@ function Attempt({ attempt }: { attempt: TeamleadAttempt }) {
         <p>{gt`Superseded by attempt ${{ attemptId: attempt.supersededBy }}`}</p>
       )}
       {attempt.branchProvenance && <code>{attempt.branchProvenance}</code>}
+      {attempt.inputs && (
+        <Field label={gt`Prerequisites`}>
+          {attempt.inputs.results.map((r) => `${r.taskId} · ${r.resultSha}`).join(", ")}
+        </Field>
+      )}
       {attempt.actualBaseSha && <Field label={gt`Base commit`}>{attempt.actualBaseSha}</Field>}
       {attempt.resultIdentity && <Field label={gt`Branch`}>{attempt.resultIdentity.branch}</Field>}
       {attempt.resultSha && <Field label={gt`Result`}>{attempt.resultSha}</Field>}
@@ -658,6 +697,7 @@ function Reviewer({ row }: { row: Task }) {
     result &&
     row.settled &&
     !accepted &&
+    !task.inputsChanged &&
     (!gate || gate.status === "blocked" || gate.status === "revoked") &&
     !reviewActive(gate);
   return (
@@ -706,9 +746,12 @@ function Review({ row }: { row: Task }) {
       {review?.reviewerDelegationId && (
         <Field label={gt`Reviewer`}>{review.reviewerDelegationId}</Field>
       )}
-      {!accepted && row.task.reviewGate && review?.verdict === "approved" && (
-        <Command primary action={{ _tag: "accept", result }}>{gt`Accept result`}</Command>
-      )}
+      {!accepted &&
+        !row.task.inputsChanged &&
+        row.task.reviewGate &&
+        review?.verdict === "approved" && (
+          <Command primary action={{ _tag: "accept", result }}>{gt`Accept result`}</Command>
+        )}
       {!accepted && !row.task.reviewGate && (
         <>
           <Textarea
@@ -729,7 +772,7 @@ function Review({ row }: { row: Task }) {
               action={{ _tag: "review", review: { ...details, verdict: "approved" } }}
               onSuccess={() => setSummary("")}
             >{gt`Approve review`}</Command>
-            {review?.verdict === "approved" && (
+            {review?.verdict === "approved" && !row.task.inputsChanged && (
               <Command
                 primary
                 disabled={!!summary.trim()}
@@ -860,9 +903,15 @@ function TeamTask({
   halted: boolean;
 }) {
   const gt = useGT();
-  const { task, attempt, spec, review, accepted } = row;
+  const { task, attempt, spec, review, accepted, state, leadHeld } = row;
   const [expanded, setExpanded] = useState(false);
   const status = useAttemptStatus(attempt);
+  const waiting =
+    state?.kind === "blocked"
+      ? gt`Waiting for prerequisites`
+      : state?.kind === "queued"
+        ? gt`Waiting for a free slot`
+        : undefined;
   const active =
     attempt &&
     (!terminal(attempt.status) ||
@@ -870,19 +919,23 @@ function TeamTask({
       attempt.workState !== "result_available" ||
       attempt.pendingApproval ||
       attempt.questions.some((q) => q.status === "pending"));
-  const verdict = accepted
-    ? task.reviewGate?.status === "waived"
-      ? gt`Accepted without review`
-      : gt`Accepted`
-    : task.reviewGate?.status === "running"
-      ? gt`Reviewing`
-      : task.reviewGate?.status === "blocked"
-        ? gt`Review blocked`
-        : review?.verdict === "approved"
-          ? gt`Reviewed`
-          : review?.verdict === "changes-requested"
-            ? gt`Changes requested`
-            : status;
+  const verdict = task.inputConflict
+    ? gt({ context: "task status" })`Prerequisites conflict`
+    : task.inputsChanged
+      ? gt({ context: "task status" })`Prerequisites changed`
+      : accepted
+        ? task.reviewGate?.status === "waived"
+          ? gt`Accepted without review`
+          : gt`Accepted`
+        : task.reviewGate?.status === "running"
+          ? gt`Reviewing`
+          : task.reviewGate?.status === "blocked"
+            ? gt`Review blocked`
+            : review?.verdict === "approved"
+              ? gt`Reviewed`
+              : review?.verdict === "changes-requested"
+                ? gt`Changes requested`
+                : (waiting ?? status);
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
@@ -892,6 +945,9 @@ function TeamTask({
         <span className={accepted ? "text-success-foreground" : "text-muted-foreground"}>
           {" "}
           · {spec?.cancelled ? gt`Cancelled` : verdict}
+          {state?.kind === "lead" && (
+            <> · {leadHeld ? gt`Waiting for you` : gt`Waiting for the lead`}</>
+          )}
         </span>
         {task.reviewGate?.status === "settled" && (
           <>
@@ -911,6 +967,15 @@ function TeamTask({
                 <Field label={gt`Depends on`}>{spec.dependsOn.join(", ")}</Field>
               )}
             </>
+          )}
+          {task.inputConflict && (
+            <>
+              <InputConflict conflict={task.inputConflict} />
+              <p>{gt`The task starts when its prerequisites change. Ask the lead to add a task with a reviewer that merges the conflicting results and add it to this task's dependencies.`}</p>
+            </>
+          )}
+          {task.inputsChanged && (
+            <p className="text-warning-foreground">{gt`Its prerequisite results changed after this attempt started. Retry it to start from the current results.`}</p>
           )}
           {limit !== undefined ? (
             <div className="flex flex-wrap gap-x-3 text-muted-foreground">
@@ -995,23 +1060,37 @@ function TeamTask({
 function Attention({
   item,
   prefix,
-  title,
+  titles,
   proposal,
 }: {
   proposal: boolean;
   item: TeamleadAttention;
   prefix: string;
-  title: string | undefined;
+  titles: ReadonlyMap<string, string | undefined>;
 }) {
   const gt = useGT();
   const taskId =
-    "attempt" in item
-      ? item.attempt.taskId
-      : "result" in item
-        ? item.result.taskId
-        : "target" in item
-          ? item.target.result.taskId
-          : null;
+    "taskId" in item
+      ? item.taskId
+      : "attempt" in item
+        ? item.attempt.taskId
+        : "result" in item
+          ? item.result.taskId
+          : "target" in item
+            ? item.target.result.taskId
+            : null;
+  if (item.kind === "lead")
+    return (
+      <li>
+        <p className="font-medium">
+          {item.hold === "stopped"
+            ? gt`The lead's decisions are held after a Stop. Send the lead a message to release them.`
+            : item.hold === "held"
+              ? gt`The lead's decisions are held. Send the lead a message or choose Resume thread to release them.`
+              : gt`The lead's decisions wait while the lead is in plan mode. Leave plan mode to send them.`}
+        </p>
+      </li>
+    );
   const label = {
     plan: proposal ? gt`Review proposal` : gt`Review plan`,
     permission: gt`Needs approval`,
@@ -1027,6 +1106,12 @@ function Attention({
     stale: gt`Target changed`,
     blocked: gt`Blocked`,
     requested: gt`Ready for authorization`,
+    conflict: gt({ context: "task status" })`Prerequisites conflict`,
+    "inputs-changed": gt({ context: "task status" })`Prerequisites changed`,
+    stopped:
+      "attempt" in item && item.attempt.status === "cancelled"
+        ? gt({ context: "task status" })`Stopped`
+        : gt`Finished without a commit`,
   }[item.kind];
   const targetId = prefix + (taskId ?? (proposal ? "/proposal" : ""));
   return (
@@ -1045,7 +1130,7 @@ function Attention({
           }
         }}
       >
-        {taskId ? <>{title ?? taskId} · </> : null}
+        {taskId ? <>{titles.get(taskId) ?? taskId} · </> : null}
         {label}
       </button>
       {item.kind === "permission" && item.attempt.child && (
@@ -1058,6 +1143,7 @@ function Attention({
           action={item.ownershipAction}
         />
       )}
+      {item.kind === "conflict" && <InputConflict conflict={item.conflict} />}
     </li>
   );
 }
@@ -1100,6 +1186,15 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
       </>
     );
   }
+  if (change._tag === "inputConflict")
+    return (
+      <>
+        <strong>
+          {change.taskId} · {gt({ context: "task status" })`Prerequisites conflict`}
+        </strong>
+        <InputConflict conflict={change.conflict} />
+      </>
+    );
   if (change._tag === "landingCheck")
     return (
       <>
@@ -1244,14 +1339,26 @@ function History() {
 
 function Session() {
   const gt = useGT();
-  const { leads, scope } = use(Panel)!;
-  const team = useAtomValue(leads.teamAtom(scope));
+  const { leads, scope, lead } = use(Panel)!;
+  const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
   const prefix = useId();
-  if (!team) return null;
+  if (!stored) return null;
+  const team = lead ? selectTeamlead(stored.session, stored.plan, lead, stored.owed) : stored;
   const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
+  const progress =
+    team.progress &&
+    {
+      unapproved: undefined,
+      halted: gt({ context: "team status" })`Halted`,
+      working: gt({ context: "team status" })`Working`,
+      lead: team.hold ? gt`Waiting for you` : gt`Waiting for the lead`,
+      user: gt`Waiting for you`,
+      complete: gt({ context: "team status" })`Complete`,
+      stranded: gt`No task can continue`,
+    }[team.progress.status];
   return (
     <>
       <div className="space-y-2 pb-2">
@@ -1266,7 +1373,7 @@ function Session() {
                 item={item}
                 proposal={item.kind === "plan" && item.planVersion === team.proposal?.planVersion}
                 prefix={prefix}
-                title={"attempt" in item ? titles.get(item.attempt.taskId) : undefined}
+                titles={titles}
               />
             ))}
           </ul>
@@ -1298,6 +1405,7 @@ function Session() {
           <section>
             <h3 className="pt-2 font-semibold">
               {gt`Team`} · {team.tasks.length}
+              {progress && <span className="font-normal text-muted-foreground"> · {progress}</span>}
             </h3>
             {team.tasks.map((row) => (
               <TeamTask
@@ -1340,10 +1448,13 @@ function PlanContent({
 export function TeamleadPanel({
   leads,
   scope,
+  lead,
   openChild,
 }: {
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
+  /** The lead's own thread, whose queue and mode can hold the lead's decisions. */
+  lead?: TeamleadLeadThread | undefined;
   openChild: (id: ThreadId) => void;
 }) {
   const gt = useGT();
@@ -1368,7 +1479,9 @@ export function TeamleadPanel({
     return true;
   };
   return (
-    <Panel value={{ leads, scope, openChild, revision: state.requiredRevision, disabled, submit }}>
+    <Panel
+      value={{ leads, scope, lead, openChild, revision: state.requiredRevision, disabled, submit }}
+    >
       <section
         aria-label={gt`TeamLead`}
         className="min-w-0 space-y-2 border-b border-border/60 p-2 text-xs leading-relaxed wrap-anywhere"

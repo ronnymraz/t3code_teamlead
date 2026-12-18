@@ -10558,6 +10558,26 @@
   "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
   "7bde58ccb12946d1": "TeamLead-Lead",
   "f24edee7f15d476e": "TeamLead",
+  "69eb616b753308a9": [
+    "Das angenommene Ergebnis von ",
+    ["inputTaskId"],
+    " steht im Konflikt mit den anderen Voraussetzungen."
+  ],
+  "f06c825571ae597c": [
+    "Das angenommene Ergebnis von ",
+    ["inputTaskId"],
+    " hat keine gemeinsame Historie mit der Plan-Basis."
+  ],
+  "a7bda5b74327cc28": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " weitere Datei"],
+        "other": [["count"], " weitere Dateien"]
+      }
+    ]
+  ],
   "a004925201ea5f96": ["Terminal-Auszug, ", ["label"]],
   "f983c86e40757526": ["Zeile ", ["lineStart"]],
   "5ab46cb99970414f": "Erfasste Terminal-Ausgabe",
@@ -10880,6 +10900,7 @@
   "153dca26049e2574": "Fertig",
   "1d1eab2bbb405001": ["Korrektur von Versuch ", ["attemptId"]],
   "c5f85b7db1bbd26b": ["Ersetzt durch Versuch ", ["attemptId"]],
+  "0256ec335c0e4b0c": "Voraussetzungen",
   "8bcb2174415df170": "Ergebnis",
   "e2d822a16278d7de": "Worker öffnen",
   "923f23c203c37117": "Aufgaben",
@@ -12571,6 +12592,11 @@
   "b0e67819483ba238": "Erwähnung konnte nicht kopiert werden",
   "95acc5776c80a51d": "Öffne einen Chat für dieses Projekt und versuche es erneut.",
   "da538f16f19de0d3": "Wird geladen…",
+  "ece7a8759457ca66": "Angehalten",
+  "f10c1cf6198c9055": "Arbeitet",
+  "a069b8e067b76254": "Wartet auf dich",
+  "a0bd7ab02b3ff689": "Abgeschlossen",
+  "a5767a106d3016c8": "Keine Aufgabe kann fortgesetzt werden",
   "f514e4bdbb7087ce": "Vorschlag",
   "bf1eaad21319e24e": "Team",
   "297f415036fbc412": "Verlauf",
@@ -14674,6 +14700,9 @@
   "2d1a5f9429b12bf0": "Entwürfe ausblenden",
   "76182af1ca82e194": "Genehmigt",
   "b2278352631abb42": "Änderungen angefordert",
+  "83dbb679081fe73d": "Wartet auf die Leitung",
+  "e192af6f29d5c85c": "Die Aufgabe startet, wenn sich ihre Voraussetzungen ändern. Bitte die Leitung, eine Aufgabe mit Prüfer hinzuzufügen, die die widersprüchlichen Ergebnisse zusammenführt, und sie zu den Abhängigkeiten dieser Aufgabe hinzuzufügen.",
+  "5480e665c4158035": "Die Ergebnisse ihrer Voraussetzungen haben sich nach dem Start dieses Versuchs geändert. Wiederhole ihn, um mit den aktuellen Ergebnissen zu starten.",
   "a25e7c6111a27da9": ["Fehlschläge: ", ["count"], " von ", ["limit"]],
   "0f9576e6fe330b00": ["Ablehnungen: ", ["count"], " von ", ["limit"]],
   "e2a544133f483dc2": "Ohne unabhängige Prüfung akzeptieren",
@@ -14683,9 +14712,16 @@
   "fa9bd1a16bc85e25": "Im Thread antworten",
   "9984d70c2c98ed0e": "Hinweise für den nächsten Versuch",
   "b4fd1b3fbc6f34d0": "Korrektur anfordern",
+  "fe348bc361b8f133": "Wartet auf Voraussetzungen",
+  "9cee7c0cadf0390f": "Wartet auf einen freien Platz",
+  "9907ec46e4be9659": "Konflikt in Voraussetzungen",
+  "57c57f9313c52402": "Voraussetzungen geändert",
   "d427a8aee03faad8": "Ohne Prüfung akzeptiert",
   "9db30902441e85e6": "Wird geprüft",
   "57760afbb4e4c303": "Versuch abbrechen",
+  "378cf8d5f1db8f74": "Die Entscheidungen der Leitung werden nach einem Stopp zurückgehalten. Sende der Leitung eine Nachricht, um sie freizugeben.",
+  "9b524ac443953907": "Die Entscheidungen der Leitung werden zurückgehalten. Sende der Leitung eine Nachricht oder wähle Thread fortsetzen, um sie freizugeben.",
+  "1ae769f0b7e875ca": "Die Entscheidungen der Leitung warten, solange die Leitung im Planmodus ist. Verlasse den Planmodus, um sie zu senden.",
   "13887104a504a19b": "Vorschlag prüfen",
   "c473aaf93dfb864c": "Plan prüfen",
   "cd510d9826cff631": "Frage",
@@ -18382,6 +18418,8 @@
   "8b47a54db7cec7b7": ["Nutzungszugriff für ", ["provider"]],
   "35ec87449559ba42": "Einrichtung",
   "e08e4b7b6a81417a": "Korrekturlimit erreicht",
+  "b9a61d06383cb30b": "Gestoppt",
+  "a739a60d5a3259d8": "Ohne Commit abgeschlossen",
   "a97a2bca7216d622": "Genehmigungsanfrage öffnen",
   "5534e6a895e3f8bf": "An Leitung zurückgeben",
   "6ee5645abf2ec4d0": "Für mich reservieren",

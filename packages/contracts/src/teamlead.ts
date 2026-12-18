@@ -259,6 +259,33 @@ export const TeamleadResultRef = Schema.Struct({
 });
 export type TeamleadResultRef = typeof TeamleadResultRef.Type;
 
+const inputResults = Schema.Array(TeamleadResultRef).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(maxTasks),
+);
+
+// A dependent's accepted prerequisite results, in dependsOn order. The attempt's baseSha is the
+// candidate commit built from them on planBaseSha. The digest also binds the local repository.
+export const TeamleadAttemptInputs = Schema.Struct({
+  results: inputResults,
+  planBaseSha: TeamleadSha,
+  digest: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+});
+export type TeamleadAttemptInputs = typeof TeamleadAttemptInputs.Type;
+
+export const TEAMLEAD_CONFLICT_MAX_FILES = 20;
+// The ordered inputs a dependent was held at, and the input whose merge failed.
+export const TeamleadInputConflict = Schema.Struct({
+  inputs: inputResults,
+  inputTaskId: TeamleadTaskId,
+  reason: Schema.Literals(["conflict", "unrelated-history"]),
+  files: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))).check(
+    Schema.isMaxLength(TEAMLEAD_CONFLICT_MAX_FILES),
+  ),
+  fileCount: NonNegativeInt,
+});
+export type TeamleadInputConflict = typeof TeamleadInputConflict.Type;
+
 const Child = Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId });
 export const TeamleadQuestionRef = Schema.Struct({
   child: Child,
@@ -303,6 +330,7 @@ export const TeamleadAttempt = Schema.Struct({
   branchProvenance: delegate.branchProvenance,
   setup: delegate.setup,
   baseSha: Schema.optionalKey(TeamleadSha),
+  inputs: Schema.optionalKey(TeamleadAttemptInputs),
   actualBaseSha: Schema.optionalKey(TeamleadSha),
   resultSha: Schema.optionalKey(TeamleadSha),
   resultIdentity: Schema.optionalKey(TeamleadResultIdentity),
@@ -354,6 +382,12 @@ export const TeamleadReview = Schema.Struct({
   reviewerDelegationId: Schema.optionalKey(NodeId),
 });
 export type TeamleadReview = typeof TeamleadReview.Type;
+/** A verdict as recorded, with the session revision that recorded it. */
+export const TeamleadRecordedReview = Schema.Struct({
+  ...TeamleadReview.fields,
+  revision: Schema.optionalKey(PositiveInt),
+});
+export type TeamleadRecordedReview = typeof TeamleadRecordedReview.Type;
 
 const landingFields = {
   repositoryId: TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),
@@ -397,12 +431,14 @@ export type TeamleadLandingCheck = typeof TeamleadLandingCheck.Type;
 export const TeamleadTask = Schema.Struct({
   taskId: TeamleadTaskId,
   currentAttempt: Schema.NullOr(TeamleadAttempt),
-  review: Schema.NullOr(TeamleadReview),
+  review: Schema.NullOr(TeamleadRecordedReview),
   reviewGate: Schema.optionalKey(TeamleadReviewGate),
   correction: Schema.optionalKey(TeamleadCorrection),
   failureCount: Schema.optionalKey(NonNegativeInt),
   rejectionCount: Schema.optionalKey(NonNegativeInt),
   counted: Schema.optionalKey(TeamleadAttemptId),
+  inputConflict: Schema.optionalKey(TeamleadInputConflict),
+  inputsChanged: Schema.optionalKey(Schema.Literal(true)),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
@@ -517,6 +553,10 @@ export const TeamleadHistoryEntry = Schema.Struct({
     }),
     Schema.TaggedStruct("attempt", { attempt: TeamleadAttempt }),
     Schema.TaggedStruct("reviewGate", { taskId: TeamleadTaskId, gate: TeamleadReviewGate }),
+    Schema.TaggedStruct("inputConflict", {
+      taskId: TeamleadTaskId,
+      conflict: TeamleadInputConflict,
+    }),
     Schema.TaggedStruct("landingCheck", { check: TeamleadLandingCheck }),
   ]),
 });
@@ -540,6 +580,14 @@ export type TeamleadHistoryPage = typeof TeamleadHistoryPage.Type;
 export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   scope: TeamleadScope,
   session: Schema.NullOr(TeamleadSession),
+  /** Tasks whose decision the lead has not received yet, as the server last recorded them. */
+  owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
+  /**
+   * Advances in the transaction of every change to the session, to `owed`, or to what of the lead's
+   * own thread holds its decisions (a held queue, plan mode, a Stop), so of two snapshots the newer
+   * has the larger one. Older servers send none; their snapshots order by revision.
+   */
+  sequence: Schema.optionalKey(NonNegativeInt),
 }).check(
   Schema.makeFilter(
     ({ scope, session }) =>

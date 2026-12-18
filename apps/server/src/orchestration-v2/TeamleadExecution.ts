@@ -1,5 +1,6 @@
 import * as Landing from "./TeamleadLanding.ts";
 import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 import * as NodeUtil from "node:util";
 import {
@@ -16,20 +17,26 @@ import {
   type TeamleadActor,
   type TeamleadAttempt,
   TeamleadAttemptId,
+  type TeamleadAttemptInputs,
   type TeamleadCommand,
+  type TeamleadHistoryEntry,
+  type TeamleadInputConflict,
   TeamleadError,
   type TeamleadStoredPlan,
   type TeamleadReceipt,
   type TeamleadResultRef,
   type TeamleadReviewGate,
   type TeamleadReviewTarget,
+  type TeamleadSha,
   teamleadModelAllowed,
+  type TeamleadTask,
   type TeamleadTaskId,
   type TeamleadScope,
   type TeamleadSession,
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { type TeamleadLeadDecision, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -39,6 +46,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { dropHeldAnswers } from "./TeamleadAnswers.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
@@ -48,6 +56,7 @@ import {
   controlError,
   applyEdits,
   authorityError,
+  dependencyInputs,
   eligibleTask,
   launchConfirmed,
   occupied,
@@ -58,7 +67,7 @@ import {
   reviewTarget,
   userControlled,
 } from "./TeamleadProjection.ts";
-import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
+import { type LeadQueue, TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { cancelledBeforeStart, supersedesRestartSource } from "./RestartBackgroundNote.ts";
 
@@ -77,6 +86,14 @@ const boundary = <A>(
     ),
   );
 
+export type Prepared =
+  | {
+      readonly _tag: "prepared";
+      readonly inputs: TeamleadAttemptInputs;
+      readonly candidateSha: TeamleadSha;
+    }
+  | { readonly _tag: "conflict"; readonly conflict: TeamleadInputConflict };
+
 export interface Workers {
   readonly environmentId: EnvironmentId;
   /** A Stop of the lead holds admission until a person messages the lead. */
@@ -84,6 +101,24 @@ export interface Workers {
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   /** Moves every TeamLead queue its control state allows, as a Release would. */
   readonly resumeQueues: Operation<void>;
+  /** Builds a dependent's starting commit from its accepted prerequisite results, outside SQL. */
+  readonly prepare: (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    task: TeamleadTaskSpec,
+    results: readonly TeamleadResultRef[],
+  ) => Operation<Prepared>;
+  /** Fails with stale-result unless a dependent's result contains its starting commit. */
+  readonly verifyResult: (scope: TeamleadScope, attempt: TeamleadAttempt) => Operation<void>;
+  /**
+   * Queues a wake on the lead's thread, unless the thread was archived or deleted. The turn start
+   * decides what it says, or retires it when nothing is owed (`teamleadWakeAtStart`).
+   */
+  readonly wake: (scope: TeamleadScope, id: string) => Operation<void>;
+  /** Starts the lead's next queued run as a run end would. Holds and ordering still apply. */
+  readonly moveQueue: (threadId: ThreadId) => Operation<void>;
+  /** Cancels a queued wake of the lead that nothing needs any more. */
+  readonly retireWake: (threadId: ThreadId, runId: RunId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -109,7 +144,10 @@ export interface Workers {
     attempt: TeamleadAttempt,
     canLaunch: Operation<boolean>,
     cancelRequested?: boolean,
-    review?: TeamleadReviewTarget & { requestedModel?: string | null },
+    review?: TeamleadReviewTarget & {
+      requestedModel?: string | null;
+      inputs?: readonly TeamleadResultRef[];
+    },
     predecessors?: readonly TeamleadAttempt[],
   ) => Operation<TeamleadAttempt>;
 }
@@ -128,8 +166,13 @@ export class TeamleadExecution extends Context.Service<
     ) => Operation<TeamleadReceipt>;
     readonly status: (scope: TeamleadScope) => Operation<TeamleadSession | null>;
     readonly recover: Operation<void>;
-    readonly observe: (childThreadId: ThreadId) => Operation<void> | undefined;
+    /** Follows a worker's thread, or a lead's while it owes or waits on a decision. */
+    readonly observe: (threadId: ThreadId) => Operation<void> | undefined;
     readonly reconcile: (scope: TeamleadScope) => Operation<void>;
+    /** Applies `teamleadWakeDue` after a commit to the lead's session. */
+    readonly keepWakeLive: (scope: TeamleadScope) => Operation<void>;
+    /** The sessions this service's store commits, as `TeamleadProjectionStore.commits`. */
+    readonly commits: TeamleadProjectionStore["Service"]["commits"];
   }
 >()("t3/orchestration-v2/TeamleadExecution") {}
 
@@ -144,6 +187,11 @@ const reservedChildPrefix = IdAllocator.derive.delegatedTaskThread({
   commandId: CommandId.make("teamlead:"),
 });
 export const isReservedChild = (threadId: ThreadId) => threadId.startsWith(reservedChildPrefix);
+const reservedTaskPrefix = IdAllocator.derive.delegatedTaskNode({
+  commandId: CommandId.make("teamlead:"),
+});
+/** A TeamLead worker's or reviewer's delegated task, as a completion message names it. */
+export const isReservedTask = (taskId: string) => taskId.startsWith(reservedTaskPrefix);
 
 type TeamleadThread = Pick<
   OrchestrationV2AppThread,
@@ -378,6 +426,168 @@ export const answeringLead = Context.Reference<TeamleadScope | undefined>(
 // Only server-created commands can carry this property. A wire command cannot opt into idle dispatch.
 export const reservedWorker = Symbol("reserved Teamlead worker");
 
+type Ready = Extract<Prepared, { _tag: "prepared" }> & { readonly restart: boolean };
+
+function wakeLine(decision: TeamleadLeadDecision) {
+  const { taskId } = decision;
+  if (decision.kind === "conflict") {
+    const { inputTaskId, fileCount } = decision.conflict;
+    return `${taskId} is held: the accepted result of ${inputTaskId} conflicts with its other prerequisites in ${fileCount} files. Revise to add a task with a reviewer that merges them and add it to ${taskId}'s dependsOn, or report it to the user.`;
+  }
+  const { attemptId, status, resultSha } = decision.attempt;
+  switch (decision.kind) {
+    case "correct":
+      return `${taskId}: changes were requested on attempt ${attemptId}. Retry with notes, or revise.`;
+    case "retry":
+      return `${taskId}: attempt ${attemptId} ${status}. Retry with notes, or revise.`;
+    case "inputs-changed":
+      return `${taskId}: its prerequisite results changed after attempt ${attemptId} started. Retry it, or revise.`;
+    case "limit":
+      return `${taskId}: attempt ${attemptId} reached the correction limit. Report it to the user and wait.`;
+    case "review":
+      return `${taskId}: attempt ${attemptId} settled at ${resultSha} without a review gate. Review it.`;
+    case "question":
+      return `${taskId}: attempt ${attemptId} has a question.`;
+  }
+}
+
+const clip = (text: string) => {
+  const line = text.replace(/\s+/g, " ");
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+};
+
+function actionLine({ change }: TeamleadHistoryEntry) {
+  if (change._tag !== "command") return change._tag;
+  const { action } = change;
+  const result = (ref: TeamleadResultRef) =>
+    `${ref.taskId} attempt ${ref.attemptId} at ${ref.resultSha}`;
+  switch (action._tag) {
+    case "review": {
+      const { verdict, summary } = action.review;
+      return `review ${result(action.review.result)}: ${verdict}${summary ? `. ${clip(summary)}` : ""}`;
+    }
+    case "revise": {
+      const edits = action.edits.map(
+        (edit) => `${edit._tag} ${edit._tag === "add" ? edit.task.taskId : edit.taskId}`,
+      );
+      return `revise to plan version ${action.planVersion}: ${edits.join(", ")}`;
+    }
+    case "retry":
+    case "cancel": {
+      const { taskId, attemptId } = action.attempt;
+      const notes = action._tag === "retry" && action.notes ? `. Notes: ${clip(action.notes)}` : "";
+      return `${action._tag} ${taskId} attempt ${attemptId}${notes}`;
+    }
+    case "accept":
+    case "attachReviewer":
+      return `${action._tag} ${result(action.result)}`;
+    case "checkLanding":
+      return `checkLanding ${result(action.target.result)}`;
+    case "decide": {
+      const { taskId, summary } = action.decision;
+      return `decide${taskId ? ` ${taskId}` : ""}: ${clip(summary)}`;
+    }
+    case "propose":
+      return `propose plan version ${action.planVersion}`;
+    default:
+      return action._tag;
+  }
+}
+
+const wakeHeader = "TeamLead needs your decision. Check teamlead_status, then act:";
+const resentHeader =
+  "This repeats a message that may not have reached you. Since it was first sent, you recorded:";
+const listedActions = 20;
+const wakeText = (
+  decisions: readonly TeamleadLeadDecision[],
+  resent: readonly TeamleadHistoryEntry[],
+) =>
+  [
+    wakeHeader,
+    ...decisions.map((decision) => `- ${wakeLine(decision)}`),
+    ...(resent.length ? [resentHeader] : []),
+    ...(resent.length > listedActions
+      ? [`- ${resent.length - listedActions} earlier actions, not listed`]
+      : []),
+    ...resent.slice(-listedActions).map((entry) => `- ${actionLine(entry)}`),
+  ].join("\n");
+
+/** TeamLead's own wake message on a lead thread. A client cannot send one: it stamps `user`. */
+export const isLeadWake = (
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
+) =>
+  message.id.startsWith(teamleadWakePrefix) &&
+  message.createdBy === "agent" &&
+  message.creationSource === "server";
+
+/** A lead's wake stays queued while its lead is in plan mode or a hold withholds its decisions. */
+export const wakeWaits = (
+  thread: Pick<OrchestrationV2AppThread, "interactionMode">,
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
+  withheld: boolean,
+) => (thread.interactionMode === "plan" || withheld) && isLeadWake(message);
+
+/**
+ * Re-evaluated after every change: with something owed, queue a wake or start one the queue passed
+ * over while the lead idled (a held one waits for a person). With nothing owed or withheld,
+ * retire queued wakes; one a temporary hold withholds keeps its hold or release.
+ */
+function teamleadWakeDue(owed: boolean, withheld: boolean, queue: LeadQueue) {
+  if (!owed) return withheld ? undefined : queue.queued;
+  if (queue.wake === undefined) return "dispatch";
+  return queue.wake === "queued" && queue.idle ? "move" : undefined;
+}
+
+export type WakeAtStart =
+  | { readonly _tag: "retire" | "wait" | "hold" }
+  | { readonly _tag: "start"; readonly keys: readonly string[]; readonly text: string };
+
+/**
+ * What a lead's wake does at turn start, from what the lead owes then: retired once nothing is owed
+ * or withheld, held while a person's pause of the lead's wake stands, waiting while plan mode or a
+ * hold withholds it, held after a Stop until a person's message, held after a cut or failed run
+ * until a release, and otherwise naming what is owed.
+ */
+export function teamleadWakeAtStart(input: {
+  readonly owed: readonly TeamleadLeadDecision[];
+  /** Not owed now only because the team is halted or a person holds the task. */
+  readonly withheld: readonly TeamleadLeadDecision[];
+  readonly planMode: boolean;
+  /** A person stopped the lead, and no person's message reached it since. */
+  readonly stopped: boolean;
+  /** The lead's pending wake was paused, as by a restart, and no person released it since. */
+  readonly paused: boolean;
+  /** Resume or a person's message released this wake, or the wake it replaced, from a pause. */
+  readonly released: boolean;
+  readonly previous: {
+    readonly status: OrchestrationV2Run["status"];
+    /** A restart cancelled the run and queued its continuation. */
+    readonly continued: boolean;
+  } | null;
+  /** The lead's own actions recorded since an earlier wake carried one of the owed decisions. */
+  readonly resent: readonly TeamleadHistoryEntry[];
+}): WakeAtStart {
+  if (!input.owed.length) return { _tag: input.withheld.length ? "wait" : "retire" };
+  // Held in plan mode too, so its release stays in view.
+  if (input.paused && !input.released) return { _tag: "hold" };
+  if (input.planMode) return { _tag: "wait" };
+  const { previous } = input;
+  if (
+    input.stopped ||
+    (!input.released &&
+      previous !== null &&
+      (previous.status === "interrupted" ||
+        previous.status === "failed" ||
+        (previous.status === "cancelled" && !previous.continued)))
+  )
+    return { _tag: "hold" };
+  return {
+    _tag: "start",
+    keys: input.owed.map((d) => d.key),
+    text: wakeText(input.owed, input.resent),
+  };
+}
+
 const make = Effect.gen(function* () {
   const landing = yield* Landing.TeamleadLanding;
   const store = yield* TeamleadProjectionStore;
@@ -386,6 +596,10 @@ const make = Effect.gen(function* () {
   const workers = yield* WorkerRuntime;
   const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const lock = yield* KeyedLock.make<ThreadId>();
+  // Wake passes for one lead run one at a time, apart from the reconciliation lock.
+  const wakeLock = yield* KeyedLock.make<ThreadId>();
+  // Leads with a decision owed, withheld or in flight, whose own thread events can change its wake.
+  const waking = new Set<ThreadId>();
   const owners = new Map<ThreadId, TeamleadScope>();
   const serverScope = yield* Effect.scope;
   const retrying = new Set<ThreadId>();
@@ -394,6 +608,7 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     verified?: ReadonlyMap<TeamleadTaskId, TeamleadResultRef>,
+    prepared?: ReadonlyMap<TeamleadTaskId, Ready | null>,
   ) {
     const session = yield* store.getSession(scope);
     if (
@@ -411,24 +626,31 @@ const make = Effect.gen(function* () {
     let revision = session.revision;
     for (const task of plan.tasks) {
       if (slots <= 0) break;
-      if (
-        !eligible(task) ||
-        !task.dependsOn.every((id) =>
-          NodeUtil.isDeepStrictEqual(byId.get(id)?.acceptedResult, verified?.get(id)),
-        )
-      )
-        continue;
+      if (!eligible(task)) continue;
+      let inputs: Ready | null | undefined;
+      if (task.dependsOn.length) {
+        const results = dependencyInputs(session, task);
+        if (!results?.every((r) => NodeUtil.isDeepStrictEqual(verified?.get(r.taskId), r)))
+          continue;
+        inputs = prepared?.get(task.taskId);
+        if (inputs === null) continue;
+        // A dependent keeps its place in plan order until it is prepared.
+        if (!inputs || !NodeUtil.isDeepStrictEqual(inputs.inputs.results, results)) break;
+      }
       const key = [scope.environmentId, scope.leadThreadId, plan.version, task.taskId, revision]
         .map((value) => encodeURIComponent(value))
         .join(":");
       const attemptId = TeamleadAttemptId.make(
         Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(key))),
       );
-      const correction = byId.get(task.taskId)?.correction;
+      const pending = byId.get(task.taskId)?.correction;
+      const correction =
+        inputs?.restart && pending ? Struct.omit(pending, ["resultSha", "branch"]) : pending;
       revision = yield* store.reserveLaunch(scope, revision, {
         taskId: task.taskId,
         planVersion: plan.version,
-        baseSha: plan.baseSha,
+        baseSha: inputs?.candidateSha ?? plan.baseSha,
+        ...(inputs && { inputs: inputs.inputs }),
         ...(correction && { correction }),
         attemptId,
         delegationId: IdAllocator.derive.delegatedTaskNode({
@@ -447,6 +669,89 @@ const make = Effect.gen(function* () {
       });
       slots--;
     }
+  });
+
+  // Preparation runs Git outside SQL. A conflict holds the dependent without taking a slot.
+  const readyInputs = Effect.fn("TeamleadExecution.readyInputs")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    spec: TeamleadTaskSpec,
+    results: readonly TeamleadResultRef[],
+    correction: TeamleadTask["correction"],
+  ) {
+    // A correction continues on its rejected commit only while its inputs are unchanged and
+    // that commit still contains them.
+    if (correction?.resultSha) {
+      const prior = yield* store.getAttempt(scope, correction.from);
+      if (
+        prior?.inputs &&
+        prior.baseSha &&
+        prior.inputs.planBaseSha === plan.baseSha &&
+        NodeUtil.isDeepStrictEqual(prior.inputs.results, results)
+      ) {
+        const kept = yield* workers
+          .verifyResult(scope, { ...prior, resultSha: correction.resultSha })
+          .pipe(Effect.result);
+        if (kept._tag === "Success")
+          return {
+            _tag: "prepared",
+            inputs: prior.inputs,
+            candidateSha: prior.baseSha,
+            restart: false,
+          } as const;
+        if (kept.failure.code !== "stale-result") return yield* kept.failure;
+      }
+    }
+    const prepared = yield* workers.prepare(scope, plan, spec, results);
+    return prepared._tag === "conflict"
+      ? prepared
+      : { ...prepared, restart: !!correction?.resultSha };
+  });
+
+  const schedule = Effect.fn("TeamleadExecution.schedule")(function* (
+    scope: TeamleadScope,
+    plan: TeamleadStoredPlan,
+    verified: ReadonlyMap<TeamleadTaskId, TeamleadResultRef>,
+  ) {
+    let failure: TeamleadError | undefined;
+    const prepared = new Map<TeamleadTaskId, Ready | null>();
+    const session = yield* store.getSession(scope);
+    if (session && !session.halted && session.planVersion === plan.version) {
+      const eligible = eligibleTask(session);
+      let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+      for (const spec of plan.tasks) {
+        if (slots <= 0) break;
+        const results = dependencyInputs(session, spec);
+        if (
+          !eligible(spec) ||
+          !results ||
+          !results.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
+        )
+          continue;
+        if (results.length) {
+          const task = session.tasks.find((t) => t.taskId === spec.taskId);
+          const ready = yield* boundary(
+            readyInputs(scope, plan, spec, results, task?.correction),
+          ).pipe(Effect.result);
+          if (ready._tag === "Failure") {
+            failure ??= ready.failure;
+            break;
+          }
+          if (ready.success._tag === "conflict") {
+            const held = yield* boundary(
+              store.holdTask(scope, spec.taskId, ready.success.conflict),
+            ).pipe(Effect.result);
+            if (held._tag === "Failure") failure ??= held.failure;
+            prepared.set(spec.taskId, null);
+            continue;
+          }
+          prepared.set(spec.taskId, ready.success);
+        }
+        slots--;
+      }
+    }
+    yield* sql.withTransaction(reserve(scope, plan, verified, prepared));
+    return failure;
   });
 
   const refreshResult = Effect.fn("TeamleadExecution.refreshResult")(function* (
@@ -593,6 +898,19 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
+      // A commit cannot change, so its prerequisites need checking once, before review starts.
+      if (!gate.reviewer && !stopping && attempt.inputs) {
+        const contained = yield* workers.verifyResult(scope, attempt).pipe(Effect.result);
+        if (contained._tag === "Failure") {
+          if (contained.failure.code === "stale-result" || !retry(contained.failure))
+            yield* save({
+              ...reviewAssignment(gate),
+              status: "blocked",
+              reasonCode: "unverified-result",
+            });
+          continue;
+        }
+      }
       const id =
         gate.reviewer?.attemptId ??
         TeamleadAttemptId.make(`review:${attempt.attemptId}:${current.revision}`);
@@ -649,6 +967,7 @@ const make = Effect.gen(function* () {
         .reconcile(scope, plan, reviewSpec, reviewer, canLaunch, stopping, {
           ...target,
           requestedModel: attempt.model,
+          ...(attempt.inputs && { inputs: attempt.inputs.results }),
         })
         .pipe(Effect.result);
       if (observed._tag === "Failure") {
@@ -815,7 +1134,7 @@ const make = Effect.gen(function* () {
     });
     if (!changedChild) {
       yield* refreshSignoffs();
-      yield* sql.withTransaction(reserve(scope, plan, verified));
+      failure ??= yield* schedule(scope, plan, verified);
     }
     const deferred = new Map<TeamleadTaskId, TeamleadError>();
     const seen = new Set<TeamleadAttemptId>();
@@ -843,7 +1162,7 @@ const make = Effect.gen(function* () {
                 (t.reviewGate?.status === "blocked" && reviewing(t)),
             );
             yield* refreshSignoffs();
-            yield* sql.withTransaction(reserve(scope, plan, verified));
+            failure ??= yield* schedule(scope, plan, verified);
             continue;
           }
         }
@@ -865,8 +1184,18 @@ const make = Effect.gen(function* () {
         WHERE a.environment_id=${scope.environmentId} AND a.lead_id=${scope.leadThreadId}
           AND a.attempt_id=${attempt.attemptId}
           AND a.active=1 AND a.is_current=1`.pipe(Effect.map((rows) => rows[0]));
+      const inputsCurrent = Effect.map(store.getSession(scope), (latest) => {
+        const inputs = latest && dependencyInputs(latest, task);
+        return (
+          !task.dependsOn.length || NodeUtil.isDeepStrictEqual(attempt.inputs?.results, inputs)
+        );
+      });
       const canLaunch = boundary(
-        permission.pipe(Effect.map((row) => !!row && !row.cancel_requested && !row.held)),
+        permission.pipe(
+          Effect.flatMap((row) =>
+            !!row && !row.cancel_requested && !row.held ? inputsCurrent : Effect.succeed(false),
+          ),
+        ),
       );
       const state = yield* permission;
       if (!state) continue;
@@ -883,18 +1212,13 @@ const make = Effect.gen(function* () {
         if (task.dependsOn.some((id) => unavailable.has(id))) continue;
         const latest = yield* store.getSession(scope);
         if (!latest) return;
+        const inputs = dependencyInputs(latest, task);
         // A crash can leave a dispatched, preparing child behind a reservation with no child id.
-        cancelled = !task.dependsOn.every((id) =>
-          accepted(latest.tasks.find((t) => t.taskId === id)),
-        );
+        // A reservation without pinned inputs, or with changed ones, must not start.
+        cancelled = !inputs || !NodeUtil.isDeepStrictEqual(attempt.inputs?.results, inputs);
         if (
           !cancelled &&
-          !task.dependsOn.every((id) =>
-            NodeUtil.isDeepStrictEqual(
-              verified.get(id),
-              latest.tasks.find((t) => t.taskId === id)?.acceptedResult,
-            ),
-          )
+          !inputs?.every((r) => NodeUtil.isDeepStrictEqual(verified.get(r.taskId), r))
         ) {
           failure ??= invalid("Dependency acceptance changed during verification.");
           continue;
@@ -951,12 +1275,38 @@ const make = Effect.gen(function* () {
           return prior.control === "user" && next.status === "completed";
         }),
       );
+      if (!active(next)) failure ??= yield* schedule(scope, plan, verified);
       if (!active(next) && seen.has(attempt.attemptId)) {
         if (!keepWatching) owners.delete(childId);
         reviewsChecked = false;
       }
     }
   });
+  // What a wake says is decided when it starts, so nothing here cancels, rebuilds or resends one.
+  // Questions wake the lead on their own.
+  const wakePass = (scope: TeamleadScope) =>
+    wakeLock.withLock(
+      scope.leadThreadId,
+      Effect.gen(function* () {
+        const { owed, withheld, inFlight } = yield* store.recordOwed(scope);
+        const due = teamleadWakeDue(
+          owed.length > 0,
+          withheld.length > 0,
+          yield* store.leadQueue(scope),
+        );
+        if (typeof due === "object")
+          for (const runId of due) yield* workers.retireWake(scope.leadThreadId, runId);
+        if (!owed.length && !withheld.length && !inFlight) {
+          waking.delete(scope.leadThreadId);
+          return;
+        }
+        waking.add(scope.leadThreadId);
+        if (due === "dispatch")
+          yield* workers.wake(scope, yield* Effect.sync(() => SecureRandom.uuidV4Unsafe()));
+        else if (due === "move") yield* workers.moveQueue(scope.leadThreadId);
+      }).pipe(boundary),
+    );
+
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
     lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)));
 
@@ -975,6 +1325,7 @@ const make = Effect.gen(function* () {
       for (const [index, delay] of delays.entries()) {
         yield* Effect.sleep(delay);
         const result = yield* runPass(scope, undefined, index === delays.length - 1).pipe(
+          Effect.andThen(wakePass(scope)),
           Effect.result,
         );
         if (result._tag === "Success") return;
@@ -989,9 +1340,14 @@ const make = Effect.gen(function* () {
 
   const reconcile = (scope: TeamleadScope, changedChild?: ThreadId) =>
     runPass(scope, changedChild).pipe(Effect.tapError((error) => defer(scope, error)));
-  const observe = (childThreadId: ThreadId) => {
-    const scope = owners.get(childThreadId);
-    return scope && reconcile(scope, childThreadId);
+  const keepWakeLive = (scope: TeamleadScope) =>
+    wakePass(scope).pipe(Effect.tapError((error) => defer(scope, error)));
+  const observe = (threadId: ThreadId) => {
+    const scope = owners.get(threadId);
+    if (scope) return reconcile(scope, threadId);
+    // The lead's queue, turn or mode changed, it left the archive, or a wake's delivery settled.
+    if (waking.has(threadId))
+      return keepWakeLive({ environmentId: workers.environmentId, leadThreadId: threadId });
   };
 
   // Each released queue decides its held work under the control state it has now.
@@ -1131,6 +1487,9 @@ const make = Effect.gen(function* () {
               code: "stale-result",
               message: "Refresh the worker result and review the current commit.",
             });
+          // Approving or accepting a dependent's result requires it to contain its prerequisites.
+          if (latest.inputs && (action._tag !== "review" || action.review.verdict === "approved"))
+            yield* workers.verifyResult(scope, latest);
           if (action._tag === "attachReviewer")
             yield* workers.validate(scope, plan, {
               task: spec,
@@ -1299,6 +1658,12 @@ const make = Effect.gen(function* () {
     });
     // Completes a Resume or Release whose commit a restart cut off from its queue promotion.
     yield* workers.resumeQueues.pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+    // Commits before this start were never followed. Commits from here on are.
+    for (const scope of yield* store.leadsWithQueuedWakes(workers.environmentId))
+      scopes.set(scope.leadThreadId, scope);
+    yield* Effect.forEach(scopes.values(), (scope) => keepWakeLive(scope).pipe(Effect.ignore), {
+      discard: true,
+    });
   });
   const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
@@ -1311,6 +1676,8 @@ const make = Effect.gen(function* () {
     recover: boundary(recover),
     reconcile,
     observe,
+    keepWakeLive,
+    commits: store.commits,
   });
 });
 

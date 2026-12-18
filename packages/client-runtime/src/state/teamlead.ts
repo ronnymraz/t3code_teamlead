@@ -78,6 +78,10 @@ const initial: TeamleadState = {
 const ttl = 5 * 60_000;
 const matches = (a: TeamleadScope, b: TeamleadScope) =>
   a.environmentId === b.environmentId && a.leadThreadId === b.leadThreadId;
+// By session revision, then by the server's delivery sequence, which also advances when only what
+// the lead is owed changes. Older servers send no sequence.
+const snapshotOrder = (a: TeamleadSnapshot, b: TeamleadSnapshot) =>
+  (a.session?.revision ?? 0) - (b.session?.revision ?? 0) || (a.sequence ?? 0) - (b.sequence ?? 0);
 const scopeKey = (scope: TeamleadScope) =>
   threadKey({ environmentId: scope.environmentId, threadId: scope.leadThreadId });
 
@@ -143,8 +147,9 @@ function leadAtoms<E>(scope: TeamleadScope, registration: TeamleadRegistration<E
       )
         return;
       const previous = state.snapshot;
-      if (previous && (previous.session?.revision ?? 0) === revision && state.status === "live")
-        return;
+      // An older reply never replaces newer state, even of the same revision.
+      const order = previous ? snapshotOrder(snapshot, previous) : 1;
+      if (order < 0 || (order === 0 && state.status === "live")) return;
       retries = 0;
       retry?.interruptUnsafe();
       retry = undefined;
@@ -362,7 +367,7 @@ export function createTeamleadAtoms<E>(boundary: TeamleadBoundary<E>) {
       const session = snapshot?.session;
       if (!session) return null;
       const plan = AsyncResult.getOrElse(get(planAtoms(key)(session.planVersion)), () => undefined);
-      return { ...selectTeamlead(session, plan), status, pending };
+      return { ...selectTeamlead(session, plan), owed: snapshot.owed ?? [], status, pending };
     }).pipe(Atom.setIdleTTL(0)),
   );
   return {

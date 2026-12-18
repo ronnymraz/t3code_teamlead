@@ -188,6 +188,27 @@ describe("classifyTask", () => {
     });
     assert.deepStrictEqual(classify(session(null)), { kind: "ready" });
     assert.deepStrictEqual(
+      classify(
+        session(null, {
+          inputConflict: {
+            inputs: [
+              {
+                planVersion: 1,
+                taskId: second,
+                attemptId: TeamleadAttemptId.make("b"),
+                resultSha: baseSha,
+              },
+            ],
+            inputTaskId: second,
+            reason: "conflict",
+            files: [],
+            fileCount: 0,
+          },
+        }),
+      ),
+      { kind: "human-input", reason: "input-conflict" },
+    );
+    assert.deepStrictEqual(
       Stall.classifyTask({
         session: session(null),
         plan,

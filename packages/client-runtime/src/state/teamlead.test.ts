@@ -3,11 +3,13 @@ import {
   ORCHESTRATION_V2_WS_METHODS as methods,
   CommandId,
   EnvironmentId,
+  MessageId,
   TEAMLEAD_HISTORY_MAX_ROWS,
   TeamleadHistoryPage,
   TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
+  TeamleadTaskId,
   ThreadId,
   type TeamleadCommand,
   type TeamleadHistoryInput,
@@ -21,16 +23,19 @@ import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { teamleadProgress, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import {
   createTeamleadAtoms,
   createTeamleadEnvironmentAtoms,
   selectTeamlead,
+  type TeamleadLeadThread,
   type TeamleadReader,
   type TeamleadRegistration,
   type TeamleadState,
@@ -276,6 +281,85 @@ describe("Teamlead projection", () => {
       expect(calls).toEqual([]);
       yield* Queue.offer(updates, snapshot(2));
       yield* live(2);
+    }),
+  );
+  it.effect("applies a snapshot of the same revision that changes what the lead is owed", () =>
+    Effect.gen(function* () {
+      const { updates, live, until, read } = yield* fixture();
+      yield* Queue.offer(updates, snapshot(1));
+      yield* live(1);
+      const owed = [TeamleadTaskId.make("task")];
+      yield* Queue.offer(updates, { ...snapshot(1), owed, sequence: 1 });
+      yield* until((state) => state.snapshot?.owed?.length === 1);
+      expect(read()).toMatchObject({
+        status: "live",
+        snapshot: { ...snapshot(1), owed, sequence: 1 },
+      });
+    }),
+  );
+  // t69-3: a refresh read while a wake was in flight returns after the server sent newer state.
+  it.effect("keeps the newer of two snapshots of one revision in any order", () =>
+    Effect.gen(function* () {
+      const { session } = view({});
+      const inFlight: TeamleadSnapshot = {
+        _tag: "snapshot",
+        scope,
+        session,
+        owed: [],
+        sequence: 10,
+      };
+      const refused: TeamleadSnapshot = {
+        ...inFlight,
+        owed: [TeamleadTaskId.make("task")],
+        sequence: 11,
+      };
+      const held: TeamleadLeadThread = {
+        interactionMode: "default",
+        runs: [
+          {
+            status: "queued",
+            queueHeld: true,
+            userMessageId: MessageId.make(`${teamleadWakePrefix}lead:1`),
+            requestedAt: DateTime.makeUnsafe(Date.UTC(2026, 11, 1)),
+            startedAt: null,
+          },
+        ],
+        messages: [],
+        turnItems: [],
+      };
+      // Which reply arrives first, and whether it is the newer one. t72-4: the subscription sends
+      // the in-flight state, then the outstanding refresh returns the refused one.
+      for (const [first, newer] of [
+        ["refresh", "refresh"],
+        ["subscription", "subscription"],
+        ["subscription", "refresh"],
+      ] as const) {
+        yield* Effect.gen(function* () {
+          const { updates, reads, live, read } = yield* fixture();
+          yield* Queue.offer(updates, snapshot(1));
+          yield* live(1);
+          yield* Queue.offer(updates, changed(2));
+          const refresh = yield* Queue.take(reads);
+          const byRefresh = newer === "refresh" ? refused : inFlight;
+          const bySubscription = newer === "refresh" ? inFlight : refused;
+          if (first === "refresh") {
+            yield* Deferred.succeed(refresh, byRefresh);
+            yield* live(2);
+            yield* Queue.offer(updates, bySubscription);
+          } else {
+            yield* Queue.offer(updates, bySubscription);
+            yield* live(2);
+            yield* Deferred.succeed(refresh, byRefresh);
+          }
+          // The next refresh starts only after the earlier reply and update were applied.
+          yield* Queue.offer(updates, changed(3));
+          yield* Queue.take(reads);
+          const kept = read().snapshot!;
+          expect(kept).toEqual(refused);
+          const team = selectTeamlead(kept.session!, plan, held, kept.owed);
+          expect(team.needsYou.map(({ kind }) => kind)).toEqual(["lead", "review"]);
+        }).pipe(Effect.scoped);
+      }
     }),
   );
   it.effect("coalesces invalidations without publishing stale or foreign snapshots", () =>
@@ -552,7 +636,7 @@ describe("Teamlead attention", () => {
       const currentAttempt = { ...attempt, status };
       expect(kinds({ currentAttempt, failureCount: 2 })).toEqual(["limit"]);
       expect(kinds({ currentAttempt, failureCount: 1, rejectionCount: 2 })).toEqual(
-        status === "cancelled" ? [] : ["failure"],
+        status === "cancelled" ? ["stopped"] : ["failure"],
       );
     }
     const review = { result, verdict: "changes-requested" };
@@ -572,6 +656,183 @@ describe("Teamlead attention", () => {
     expect(view({ review, rejectionCount: 2 }).needsYou.map((i) => i.kind)).toEqual([
       "changes-requested",
     ]);
+  });
+  it("lists each decision that wakes the lead, and each stop nobody else moves, in Needs you", () => {
+    const bounded = decodePlan({
+      ...plan,
+      limits: {
+        workers: [plan.tasks[0]!.worker],
+        reviewers: [],
+        maxTasks: 1,
+        requireReview: false,
+        correctionCycles: 1,
+      },
+    });
+    const conflict = {
+      inputs: [result],
+      inputTaskId: "task",
+      reason: "conflict",
+      files: ["shared.txt"],
+      fileCount: 1,
+    };
+    const failed = { ...attempt, status: "failed" };
+    const cases = [
+      { currentAttempt: failed, failureCount: 1 },
+      { currentAttempt: failed, failureCount: 2 },
+      { review: { result, verdict: "changes-requested" }, rejectionCount: 1 },
+      {},
+      { inputsChanged: true },
+      { currentAttempt: null, inputConflict: conflict },
+    ];
+    const decided = cases.map((changes) => {
+      const { session, needsYou } = selectTeamlead(view(changes).session, bounded);
+      const [decision, ...rest] = teamleadProgress(session, bounded).decisions;
+      expect(rest).toEqual([]);
+      // While the lead's wake waits behind a hold, the same decision waits here for a person.
+      expect(needsYou.map(({ kind }) => kind)).toHaveLength(1);
+      return [decision?.kind, needsYou[0]?.kind];
+    });
+    expect(decided).toEqual([
+      ["retry", "failure"],
+      ["limit", "limit"],
+      ["correct", "changes-requested"],
+      ["review", "review"],
+      ["inputs-changed", "inputs-changed"],
+      ["conflict", "conflict"],
+    ]);
+    const stopped = (changes: Parameters<typeof view>[0]) =>
+      selectTeamlead(view(changes).session, bounded);
+    const { resultSha: _none, ...noResult } = attempt;
+    for (const changes of [
+      { currentAttempt: { ...attempt, status: "cancelled" } },
+      { currentAttempt: noResult },
+      // An implementation that left its starting commit unchanged has nothing to review.
+      { currentAttempt: { ...attempt, actualBaseSha: attempt.resultSha } },
+    ]) {
+      const team = stopped(changes);
+      expect(team.needsYou.map(({ kind }) => kind)).toEqual(["stopped"]);
+      expect(team.progress?.status).toBe("user");
+    }
+    // A pending verdict, the lead's or a person's, leaves the review to a person.
+    const pending = stopped({ review: { result, verdict: "pending", summary: "Check it." } });
+    expect(pending.needsYou.map(({ kind }) => kind)).toEqual(["review"]);
+    expect(pending.progress?.status).toBe("user");
+    expect(pending.progress?.decisions).toEqual([]);
+    // A reached limit is the person's alone; changed prerequisites do not add a second item.
+    for (const changes of [
+      { currentAttempt: failed, failureCount: 2, inputsChanged: true },
+      {
+        review: { result, verdict: "changes-requested" },
+        rejectionCount: 2,
+        inputsChanged: true,
+      },
+    ]) {
+      const team = stopped(changes);
+      expect(team.needsYou.map(({ kind }) => kind)).toEqual(["limit"]);
+      expect(teamleadProgress(team.session, bounded).decisions.map(({ kind }) => kind)).toEqual([
+        "limit",
+      ]);
+    }
+  });
+  it("names what holds the lead's owed decisions and how a person releases them", () => {
+    const at = (minute: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 1, 0, minute));
+    const wake = {
+      status: "queued",
+      queueHeld: true,
+      userMessageId: MessageId.make(`${teamleadWakePrefix}lead:1`),
+      requestedAt: at(1),
+      startedAt: null,
+    } as const;
+    const stop = {
+      type: "run_interrupt_request",
+      status: "completed",
+      startedAt: at(2),
+      updatedAt: at(2),
+    } as const;
+    const message = {
+      ...wake,
+      queueHeld: false,
+      status: "completed",
+      userMessageId: MessageId.make("message:person"),
+      requestedAt: at(3),
+      startedAt: at(3),
+    } as const;
+    const owed = [TeamleadTaskId.make("task")];
+    const select = (
+      changes: Parameters<typeof view>[0],
+      lead: Partial<TeamleadLeadThread>,
+      received = false,
+    ) =>
+      selectTeamlead(
+        view(changes).session,
+        plan,
+        { interactionMode: "default", runs: [wake], messages: [], turnItems: [], ...lead },
+        received ? [] : owed,
+      );
+    const shown = (changes: Parameters<typeof view>[0], lead: Partial<TeamleadLeadThread>) => {
+      const team = select(changes, lead);
+      return [team.hold, team.needsYou.map(({ kind }) => kind)];
+    };
+    // t61-6: a queued wake does not hold a decision the lead already received.
+    const received = select({}, {}, true);
+    expect([received.hold, received.needsYou.map(({ kind }) => kind)]).toEqual([
+      undefined,
+      ["review"],
+    ]);
+    expect(received.tasks.map(({ leadHeld }) => leadHeld)).toEqual([false]);
+    expect(shown({}, {})).toEqual(["held", ["lead", "review"]]);
+    expect(select({}, {}).tasks.map(({ leadHeld }) => leadHeld)).toEqual([true]);
+    // After a Stop only a person's message releases the lead, until one is sent.
+    expect(shown({}, { turnItems: [stop] })).toEqual(["stopped", ["lead", "review"]]);
+    const person = { id: message.userMessageId, createdBy: "user" } as const;
+    expect(shown({}, { turnItems: [stop], runs: [wake, message], messages: [person] })).toEqual([
+      "held",
+      ["lead", "review"],
+    ]);
+    const released = { ...wake, queueHeld: false } as const;
+    // Resume lets the queue go, but the Stop still holds the wake until a person's message.
+    expect(shown({}, { turnItems: [stop], runs: [released] })).toEqual([
+      "stopped",
+      ["lead", "review"],
+    ]);
+    expect(shown({}, { runs: [released], interactionMode: "plan" })).toEqual([
+      "plan",
+      ["lead", "review"],
+    ]);
+    // A wake the queue will start, and a person's held message, hold nothing of the lead's.
+    expect(shown({}, { runs: [released] })).toEqual([undefined, ["review"]]);
+    const queuedByPerson = { ...wake, userMessageId: message.userMessageId };
+    expect(shown({}, { runs: [queuedByPerson], interactionMode: "plan" })).toEqual([
+      undefined,
+      ["review"],
+    ]);
+    // With nothing left for the lead, a leftover wake holds nothing either.
+    const pending = { review: { result, verdict: "pending" } };
+    expect(shown(pending, {})).toEqual([undefined, ["review"]]);
+  });
+  it("asks for a person on held prerequisites and on results built from changed ones", () => {
+    const conflict = {
+      inputs: [
+        { ...result, taskId: "left" },
+        { ...result, taskId: "right", resultSha: baseSha },
+      ],
+      inputTaskId: "right",
+      reason: "conflict",
+      files: ["shared.txt"],
+      fileCount: 1,
+    };
+    const held = view({ currentAttempt: null, inputConflict: conflict }).needsYou;
+    expect(held.map(({ kind }) => kind)).toEqual(["conflict"]);
+    expect(held[0]).toMatchObject({ taskId: "task", conflict });
+    const changed = (changes: Parameters<typeof view>[0]) =>
+      view({
+        inputsChanged: true,
+        review: { result, verdict: "approved" },
+        ...changes,
+      }).needsYou.map(({ kind }) => kind);
+    expect(changed({})).toEqual(["inputs-changed"]);
+    // A running attempt keeps working; the item appears once it ends.
+    expect(changed({ currentAttempt: { ...attempt, status: "running" } })).toEqual(["setup"]);
   });
   it("keeps earlier attempts and their verdicts, but only requests attention for a newer proposal", () => {
     const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
@@ -671,7 +932,7 @@ describe("Teamlead attention", () => {
         currentAttempt: { ...attempt, status, questions: [{ ...question, status: "resolved" }] },
       });
       expect(terminal.needsYou.map((item) => item.kind)).toEqual(
-        status === "cancelled" ? [] : ["failure"],
+        status === "cancelled" ? ["stopped"] : ["failure"],
       );
     }
   });

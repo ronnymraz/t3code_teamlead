@@ -1,6 +1,12 @@
 import {
   type EnvironmentId,
+  MessageId,
+  type OrchestrationV2Run,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2TurnItem,
+  type RunAttemptId,
   type RunId,
+  ScheduledTaskId,
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadActor,
   TeamleadAttempt,
@@ -10,23 +16,36 @@ import {
   TeamleadHistoryEntry,
   TeamleadHistoryInput,
   type TeamleadHistoryPage,
+  type TeamleadInputConflict,
   TeamleadLandingCheck,
   TeamleadStoredPlan,
   type TeamleadPlanInput,
   type TeamleadReceipt,
   type TeamleadScope,
   TeamleadSession,
+  type TeamleadSnapshot,
   type TeamleadReviewGate,
-  type TeamleadTaskId,
+  TeamleadTaskId,
   type TeamleadUpdate,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import {
+  type TeamleadLeadDecision,
+  type TeamleadLeadThread,
+  type TeamleadProgress,
+  teamleadProgress,
+  teamleadThreadHold,
+  teamleadWakePrefix,
+} from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -34,12 +53,13 @@ import type * as SqlError from "effect/sql/SqlError";
 import {
   active,
   applyEdits,
-  launchable,
   launchConfirmed,
   projectAttempt,
   projectCheck,
   projectGate,
   projectCommand,
+  projectHold,
+  settleInputs,
 } from "./TeamleadProjection.ts";
 
 const SessionJson = Schema.fromJsonString(TeamleadSession);
@@ -49,9 +69,12 @@ const EntryJson = Schema.fromJsonString(TeamleadHistoryEntry);
 const RequestJson = Schema.fromJsonString(
   Schema.Struct({ command: TeamleadCommand, actor: TeamleadActor }),
 );
+const OwedJson = Schema.fromJsonString(Schema.Array(TeamleadTaskId));
 const isTeamleadError = Schema.is(TeamleadError);
 const decodeAttempt = Schema.decodeEffect(AttemptJson);
 const decodeEntry = Schema.decodeEffect(EntryJson);
+const decodeOwed = Schema.decodeEffect(OwedJson);
+const encodeOwed = Schema.encodeEffect(OwedJson);
 const decodePlan = Schema.decodeEffect(PlanJson);
 const decodeSession = Schema.decodeEffect(SessionJson);
 const decodeTeamleadHistoryInput = Schema.decodeEffect(TeamleadHistoryInput);
@@ -62,6 +85,310 @@ const encodeRequest = Schema.encodeEffect(RequestJson);
 const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
+
+const owedTasks = (decisions: readonly TeamleadLeadDecision[]) => [
+  ...new Set(decisions.map((d) => d.taskId)),
+];
+
+export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
+  MessageId.make(`${teamleadWakePrefix}${leadThreadId}:${wakeId}`);
+
+const ownedIn = (sql: SqlClient.SqlClient, scope: TeamleadScope) =>
+  sql`environment_id = ${scope.environmentId} AND lead_id = ${scope.leadThreadId}`;
+
+const sessionOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: TeamleadScope) {
+  const [row] = yield* sql<{
+    state_json: string;
+  }>`SELECT state_json FROM teamlead_sessions WHERE ${ownedIn(sql, scope)}`;
+  if (!row) return null;
+  const state = yield* decodeSession(row.state_json);
+  const rows = yield* sql<{ attempt_json: string }>`SELECT attempt_json FROM teamlead_attempts
+    WHERE ${ownedIn(sql, scope)} AND is_current = 1`;
+  const attempts = new Map<string, TeamleadAttempt>();
+  for (const row of rows) {
+    const attempt = yield* decodeAttempt(row.attempt_json);
+    attempts.set(attempt.taskId, attempt);
+  }
+  return {
+    ...state,
+    tasks: state.tasks.map((task) => ({
+      ...task,
+      currentAttempt: attempts.get(task.taskId) ?? null,
+    })),
+  };
+});
+
+const planOf = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  { scope, planVersion }: TeamleadPlanInput,
+) {
+  const [row] = yield* sql<{
+    plan_json: string;
+  }>`SELECT plan_json FROM teamlead_plans WHERE ${ownedIn(sql, scope)} AND version = ${planVersion}`;
+  return row ? yield* decodePlan(row.plan_json) : null;
+});
+
+// A wake attempt's decisions are told once a provider turn of it kept the prompt, or its run
+// completed without one that dropped it; a start time is no proof, as the server writes it
+// before calling the provider. While the attempt's run runs they are in flight: told, or owed
+// again if it ends without delivery. An empty attempt marks a decision learned another way.
+const none: LeadOwed = { owed: [], withheld: [], inFlight: false };
+const owedFor = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  scope: TeamleadScope,
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+) {
+  const lead = (progress: TeamleadProgress) =>
+    progress.decisions.filter((d) => d.kind !== "question");
+  const current = lead(teamleadProgress(session, plan));
+  const keys = new Set(current.map((d) => d.key));
+  const held = lead(teamleadProgress(session, plan, { ignoreHolds: true })).filter(
+    (d) => !keys.has(d.key),
+  );
+  const decisions = [...current, ...held];
+  if (!decisions.length) return none;
+  const rows = yield* sql<{ decision_key: string; told: number; running: number }>`
+    SELECT w.decision_key,
+      w.run_attempt_id=''
+        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+          WHERE t.run_attempt_id=w.run_attempt_id
+            AND COALESCE(json_extract(t.payload_json,'$.promptDropped'),0)=0)
+        OR (EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
+            JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+            WHERE a.attempt_id=w.run_attempt_id AND r.status='completed')
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+            WHERE t.run_attempt_id=w.run_attempt_id
+              AND json_extract(t.payload_json,'$.promptDropped')=1)) AS told,
+      EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
+        JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+        WHERE a.attempt_id=w.run_attempt_id AND r.status IN ('running','waiting')) AS running
+    FROM teamlead_wakes w
+    WHERE w.environment_id=${scope.environmentId} AND w.lead_id=${scope.leadThreadId}
+      AND w.decision_key IN ${sql.in(decisions.map((d) => d.key))}`;
+  const told = new Set(rows.flatMap((row) => (row.told === 1 ? [row.decision_key] : [])));
+  const running = new Set(rows.flatMap((row) => (row.running === 1 ? [row.decision_key] : [])));
+  const open = (d: TeamleadLeadDecision) => !told.has(d.key) && !running.has(d.key);
+  return {
+    owed: current.filter(open),
+    withheld: held.filter(open),
+    inFlight: decisions.some((d) => running.has(d.key)),
+  } satisfies LeadOwed;
+});
+
+const owedOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: TeamleadScope) {
+  const session = yield* sessionOf(sql, scope);
+  const plan = session && (yield* planOf(sql, session));
+  return session && plan ? yield* owedFor(sql, scope, session, plan) : none;
+});
+
+/** No wake waits: nothing is owed or held back. A person's pause or release is then spent. */
+const settled = (result: LeadOwed) => !result.owed.length && !result.withheld.length;
+
+// The lead's thread as `teamleadThreadHold` reads it: its mode, its stops, and the runs that can
+// hold or release a wake, those queued and those requested since the last stop, with their messages.
+const leadThread = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, threadId: ThreadId) {
+  const [thread] = yield* sql<{
+    interaction_mode: TeamleadLeadThread["interactionMode"];
+  }>`SELECT interaction_mode FROM orchestration_v2_projection_threads WHERE thread_id=${threadId}`;
+  if (!thread) return undefined;
+  const stops = yield* sql<{
+    status: OrchestrationV2TurnItem["status"];
+    started_at: string | null;
+    updated_at: string;
+  }>`SELECT status, json_extract(payload_json,'$.startedAt') AS started_at, updated_at
+    FROM orchestration_v2_projection_turn_items
+    WHERE thread_id=${threadId} AND type='run_interrupt_request'`;
+  const turnItems = stops.map((stop) => ({
+    type: "run_interrupt_request" as const,
+    status: stop.status,
+    startedAt: stop.started_at === null ? null : DateTime.makeUnsafe(stop.started_at),
+    updatedAt: DateTime.makeUnsafe(stop.updated_at),
+  }));
+  const lastStop = stops
+    .filter((stop) => stop.status !== "cancelled")
+    .map((stop) => stop.started_at ?? stop.updated_at)
+    .toSorted()
+    .at(-1);
+  // To the second, so a run stored at another precision is not missed; the rule compares exactly.
+  const since = lastStop?.slice(0, 19) ?? null;
+  const rows = yield* sql<{
+    status: OrchestrationV2Run["status"];
+    requested_at: string;
+    started_at: string | null;
+    queue_held: number | null;
+    user_message_id: string;
+  }>`SELECT status, requested_at, json_extract(payload_json,'$.startedAt') AS started_at,
+      json_extract(payload_json,'$.queueHeld') AS queue_held,
+      json_extract(payload_json,'$.userMessageId') AS user_message_id
+    FROM orchestration_v2_projection_runs
+    WHERE thread_id=${threadId}
+      AND (status='queued' OR (${since} IS NOT NULL AND requested_at >= ${since}))`;
+  const runs = rows.map((row) => ({
+    status: row.status,
+    ...(row.queue_held === null ? {} : { queueHeld: row.queue_held === 1 }),
+    userMessageId: MessageId.make(row.user_message_id),
+    requestedAt: DateTime.makeUnsafe(row.requested_at),
+    startedAt: row.started_at === null ? null : DateTime.makeUnsafe(row.started_at),
+  }));
+  const senders = rows.length
+    ? yield* sql<{
+        message_id: string;
+        created_by: "user" | "agent" | "system";
+        scheduled_task_id: string | null;
+      }>`SELECT message_id, json_extract(payload_json,'$.createdBy') AS created_by,
+          json_extract(payload_json,'$.scheduledTaskId') AS scheduled_task_id
+        FROM orchestration_v2_projection_messages
+        WHERE message_id IN ${sql.in(rows.map((row) => row.user_message_id))}`
+    : [];
+  const messages = senders.map((message) => ({
+    id: MessageId.make(message.message_id),
+    createdBy: message.created_by,
+    ...(message.scheduled_task_id === null
+      ? {}
+      : { scheduledTaskId: ScheduledTaskId.make(message.scheduled_task_id) }),
+  }));
+  return {
+    interactionMode: thread.interaction_mode,
+    runs,
+    messages,
+    turnItems,
+  } satisfies TeamleadLeadThread;
+});
+
+// Lead thread events that can change what holds the lead's decisions or a person's pause of them.
+const holdChanges = new Set(["run.created", "run.updated", "thread.interaction-mode-updated"]);
+
+/**
+ * A person's last word on a lead's pending wake: `held` while it waits for a release, as after a
+ * restart, a Stop or a cut turn, and `released` once Resume or a person's message let it go.
+ */
+export type WakeRelease = "held" | "released";
+
+// What the lead's queued wakes show of it. With none queued the recorded value stands.
+const queuedRelease = (thread: TeamleadLeadThread): WakeRelease | undefined => {
+  const wakes = thread.runs.filter(
+    (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
+  );
+  if (wakes.some((run) => run.queueHeld === true)) return "held";
+  return wakes.some((run) => run.queueHeld === false) ? "released" : undefined;
+};
+
+/**
+ * Records what holds each TeamLead lead these events touched (`teamleadThreadHold`), a person's
+ * pause or release of its wake, and, when a wake's run moved, what it is owed, advancing the
+ * delivery sequence when the hold or owed changed. It runs in every event write's transaction,
+ * so a wake that ends undelivered is owed in its own commit and a replacement keeps the pause.
+ */
+export const recordLeadHolds = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  events: ReadonlyArray<OrchestrationV2StoredEvent>,
+) {
+  const threads = new Set<ThreadId>();
+  const attempts = new Map<ThreadId, RunAttemptId[]>();
+  const requested = new Map<ThreadId, MessageId[]>();
+  // A wake that started and ended without delivery, as a restart cuts one before its turn start.
+  const cut = new Set<ThreadId>();
+  for (const { event } of events) {
+    if (
+      holdChanges.has(event.type) ||
+      (event.type === "turn-item.updated" && event.payload.type === "run_interrupt_request")
+    )
+      threads.add(event.threadId);
+    if (event.type === "run.updated" && event.payload.activeAttemptId !== null)
+      attempts.set(event.threadId, [
+        ...(attempts.get(event.threadId) ?? []),
+        event.payload.activeAttemptId,
+      ]);
+    if (
+      event.type === "run.updated" &&
+      (event.payload.status === "interrupted" || event.payload.status === "failed") &&
+      event.payload.userMessageId.startsWith(teamleadWakePrefix)
+    )
+      cut.add(event.threadId);
+    if (event.type === "run.created")
+      requested.set(event.threadId, [
+        ...(requested.get(event.threadId) ?? []),
+        event.payload.userMessageId,
+      ]);
+  }
+  if (!threads.size) return;
+  const leads = yield* sql<{
+    environment_id: EnvironmentId;
+    lead_id: ThreadId;
+    hold: string | null;
+    owed_json: string;
+    wake_release: WakeRelease | null;
+  }>`SELECT environment_id, lead_id, hold, owed_json, wake_release FROM teamlead_sessions
+    WHERE lead_id IN ${sql.in([...threads])}`;
+  for (const lead of leads) {
+    const scope = { environmentId: lead.environment_id, leadThreadId: lead.lead_id };
+    const thread = yield* leadThread(sql, lead.lead_id);
+    const hold = (thread && teamleadThreadHold(thread)) ?? null;
+    const queued = thread && queuedRelease(thread);
+    let release = queued ?? lead.wake_release;
+    // A release lets one wake start; after a cut the next waits for another.
+    if (queued === undefined && release === "released" && cut.has(lead.lead_id)) release = null;
+    // A person's message from a client releases a held queue, so also a pause no queued wake shows.
+    const asked = requested.get(lead.lead_id) ?? [];
+    if (
+      queued === undefined &&
+      release === "held" &&
+      asked.length > 0 &&
+      (yield* sql`SELECT 1 FROM orchestration_v2_projection_messages
+        WHERE message_id IN ${sql.in(asked)} AND json_extract(payload_json,'$.createdBy')='user'
+          AND json_extract(payload_json,'$.creationSource') IN ('web','mobile')
+          AND json_extract(payload_json,'$.scheduledTaskId') IS NULL LIMIT 1`).length > 0
+    )
+      release = "released";
+    let owed = lead.owed_json;
+    const moved = attempts.get(lead.lead_id) ?? [];
+    const carried =
+      moved.length > 0 &&
+      (yield* sql`SELECT 1 FROM teamlead_wakes
+        WHERE ${ownedIn(sql, scope)} AND run_attempt_id IN ${sql.in(moved)} LIMIT 1`).length > 0;
+    if (carried) {
+      const result = yield* owedOf(sql, scope);
+      owed = yield* encodeOwed(owedTasks(result.owed));
+      if (settled(result)) release = null;
+    }
+    if (hold === lead.hold && owed === lead.owed_json && release === lead.wake_release) continue;
+    // The snapshot shows the hold and what is owed; a pause alone changes neither.
+    const advance = hold !== lead.hold || owed !== lead.owed_json ? 1 : 0;
+    yield* sql`UPDATE teamlead_sessions SET hold=${hold}, owed_json=${owed},
+      wake_release=${release}, delivery_sequence=delivery_sequence+${advance}
+      WHERE ${ownedIn(sql, scope)}`;
+  }
+});
+
+/** What a lead has not been told of its decisions. */
+export interface LeadOwed {
+  readonly owed: readonly TeamleadLeadDecision[];
+  /** Not owed now only because the team is halted or a person holds the task. */
+  readonly withheld: readonly TeamleadLeadDecision[];
+  /** A wake's run that named some decision is still running, so its delivery is not settled. */
+  readonly inFlight: boolean;
+}
+
+/** What a lead owes, with a person's pause or release of the wake that waits for it. */
+export interface LeadWake extends LeadOwed {
+  readonly release: WakeRelease | null;
+}
+
+/** A lead's pending wake and whether a turn of the lead is under way. */
+export interface LeadQueue {
+  /** `held` waits for a person's release; `queued` starts when the lead's queue next moves. */
+  readonly wake: "starting" | "queued" | "held" | undefined;
+  readonly idle: boolean;
+  readonly queued: ReadonlyArray<RunId>;
+}
+
+/**
+ * Startup recovery reconciles a session when the server has a step to take or follow, or the
+ * lead has a decision, because no active attempt row surfaces either. Stored as `launchable`.
+ */
+const launchable = (progress: TeamleadProgress) =>
+  progress.serverStep || progress.decisions.some((d) => d.kind !== "question");
 type Write<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError | TeamleadError>;
 type AttemptWrite = (
   scope: TeamleadScope,
@@ -75,7 +402,17 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly subscribe: (
       scope: TeamleadScope,
     ) => Stream.Stream<TeamleadUpdate, SqlError.SqlError | Schema.SchemaError>;
+    /**
+     * Each session commit, once its transaction has committed. It subscribes when it runs, so
+     * what a later recovery pass commits is not missed.
+     */
+    readonly commits: Effect.Effect<Stream.Stream<TeamleadScope>, never, Scope.Scope>;
     readonly getSession: (scope: TeamleadScope) => Read<TeamleadSession | null>;
+    /**
+     * The session with the tasks whose decision the lead has not received yet, as last recorded,
+     * and the delivery sequence that orders snapshots.
+     */
+    readonly snapshot: (scope: TeamleadScope) => Read<TeamleadSnapshot>;
     readonly getPlan: (input: TeamleadPlanInput) => Read<TeamleadStoredPlan | null>;
     readonly latestVersion: (scope: TeamleadScope) => Read<number>;
     readonly getAttempt: (
@@ -106,39 +443,67 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly reserveLaunch: AttemptWrite;
     readonly recordAttempt: AttemptWrite;
     readonly supersede: (scope: TeamleadScope, successor: TeamleadAttempt) => Write<void>;
+    /** Holds a dependent at the inputs it was prepared from, if they are still its inputs. */
+    readonly holdTask: (
+      scope: TeamleadScope,
+      taskId: TeamleadTaskId,
+      conflict: TeamleadInputConflict,
+    ) => Write<number>;
     readonly recordLandingCheck: (
       scope: TeamleadScope,
       requestRevision: number,
       check: TeamleadLandingCheck,
     ) => Write<number>;
+    /** The TeamLead session a lead thread runs, if it has one. */
+    readonly leadScope: (leadThreadId: ThreadId) => Read<TeamleadScope | null>;
+    /** Every lead thread that runs a TeamLead session. */
+    readonly leadThreads: Read<readonly ThreadId[]>;
+    /**
+     * The lead's decisions it has not been told, from one snapshot, with a person's pause or
+     * release of its pending wake. A decision is told once a provider turn of a wake attempt that
+     * named it kept the prompt or that attempt's run completed, or when the lead reviewed the task
+     * itself. One a running wake names is not owed while it runs.
+     */
+    readonly owedDecisions: (scope: TeamleadScope) => Read<LeadWake>;
+    /**
+     * As `owedDecisions`, and records the owed tasks for snapshots if they changed. The lead thread's
+     * own events change them without a TeamLead write, so the wake pass that follows those events
+     * records them and has each subscriber compare its sequence.
+     */
+    readonly recordOwed: (scope: TeamleadScope) => Read<LeadOwed>;
+    /**
+     * If exactly these decisions are owed, records that a wake attempt's prompt names them, with the
+     * session revision, in place of any earlier record of that attempt. Runs in the transaction of
+     * the attempt's running write, which commits only if this holds.
+     */
+    readonly carryWake: (
+      scope: TeamleadScope,
+      runAttemptId: RunAttemptId,
+      keys: readonly string[],
+    ) => Effect.Effect<boolean>;
+    /** Forgets what a wake attempt carried, after its provider refused it before the prompt. */
+    readonly uncarryWake: (scope: TeamleadScope, runAttemptId: RunAttemptId) => Read<void>;
+    /**
+     * The lead's own commands recorded after the first attempted send of a wake that carried one of
+     * these decisions, oldest first. Empty unless such a send exists, so a first delivery lists none.
+     */
+    readonly resentActions: (
+      scope: TeamleadScope,
+      keys: readonly string[],
+    ) => Read<readonly TeamleadHistoryEntry[]>;
+    /** The lead's wake that is queued or starting, which names what is owed once it starts. */
+    readonly leadQueue: (scope: TeamleadScope) => Read<LeadQueue>;
+    /** Leads with a queued wake, which startup recovery checks are still owed something. */
+    readonly leadsWithQueuedWakes: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const owned = (scope: TeamleadScope) =>
-    sql`environment_id = ${scope.environmentId} AND lead_id = ${scope.leadThreadId}`;
+  const owned = (scope: TeamleadScope) => ownedIn(sql, scope);
 
   const load = Effect.fn("TeamleadProjectionStore.load")(function* (scope: TeamleadScope) {
-    const [row] = yield* sql<{
-      state_json: string;
-    }>`SELECT state_json FROM teamlead_sessions WHERE ${owned(scope)}`;
-    if (!row) return null;
-    const state = yield* decodeSession(row.state_json);
-    const rows = yield* sql<{ attempt_json: string }>`SELECT attempt_json FROM teamlead_attempts
-      WHERE ${owned(scope)} AND is_current = 1`;
-    const attempts = new Map<string, TeamleadAttempt>();
-    for (const row of rows) {
-      const attempt = yield* decodeAttempt(row.attempt_json);
-      attempts.set(attempt.taskId, attempt);
-    }
-    return {
-      ...state,
-      tasks: state.tasks.map((task) => ({
-        ...task,
-        currentAttempt: attempts.get(task.taskId) ?? null,
-      })),
-    };
+    return yield* sessionOf(sql, scope);
   });
   const getSession = Effect.fn("TeamleadProjectionStore.getSession")(function* (
     scope: TeamleadScope,
@@ -146,59 +511,69 @@ const make = Effect.gen(function* () {
     return yield* sql.withTransaction(load(scope)).pipe(NodeSqliteClient.readOnly);
   });
 
+  // Each subscriber's hint that the session or what the lead is owed changed.
   const watchers = new Map<string, Set<Queue.Queue<void>>>();
+  const saved = yield* PubSub.unbounded<TeamleadScope>();
   const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
+  const notify = (scope: TeamleadScope) => {
+    const group = watchers.get(key(scope));
+    if (group) for (const watcher of group) Queue.offerUnsafe(watcher, undefined);
+  };
   const subscribe = (scope: TeamleadScope) =>
     Stream.unwrap(
       Effect.gen(function* () {
         const id = key(scope);
-        const wake = yield* Queue.sliding<void>(1);
+        const watcher = yield* Queue.sliding<void>(1);
         yield* Effect.acquireRelease(
           Effect.sync(() => {
             const group = watchers.get(id) ?? new Set<Queue.Queue<void>>();
             watchers.set(id, group);
-            group.add(wake);
+            group.add(watcher);
             return group;
           }),
           (group) =>
             Effect.sync(() => {
-              group.delete(wake);
+              group.delete(watcher);
               if (!group.size) watchers.delete(id);
             }),
         );
-        // Both reads queue on the writer behind any enclosing transaction, including a
-        // save before registration. A wake is only a hint and can precede rollback.
-        const session = yield* sql.withTransaction(load(scope));
-        let last = session?.revision ?? 0;
-        return Stream.succeed<TeamleadUpdate>({ _tag: "snapshot", scope, session }).pipe(
+        // Every read queues on the writer behind any enclosing transaction, including a save
+        // before registration. A hint can precede rollback.
+        const first = yield* sql.withTransaction(readSnapshot(scope));
+        let revision = first.session?.revision ?? 0;
+        let sent = first.sequence;
+        // Every change advances the sequence. A new revision is a hint, for which the client reads
+        // the session; a change only to what the lead is owed is sent whole.
+        const unchanged: readonly TeamleadUpdate[] = [];
+        const next = Effect.gen(function* () {
+          const [row] = yield* sql<{ revision: number; delivery_sequence: number }>`
+            SELECT revision, delivery_sequence FROM teamlead_sessions WHERE ${owned(scope)}`;
+          if (!row || row.delivery_sequence <= sent) return unchanged;
+          if (row.revision > revision) {
+            revision = row.revision;
+            sent = row.delivery_sequence;
+            return [{ _tag: "changed", scope, revision } satisfies TeamleadUpdate];
+          }
+          const snapshot = yield* sql.withTransaction(readSnapshot(scope));
+          revision = Math.max(revision, snapshot.session?.revision ?? 0);
+          sent = snapshot.sequence;
+          return [snapshot];
+        });
+        return Stream.succeed<TeamleadUpdate>(first).pipe(
           Stream.concat(
-            Stream.fromQueue(wake).pipe(
-              Stream.mapEffect(
-                () =>
-                  sql<{
-                    revision: number;
-                  }>`SELECT revision FROM teamlead_sessions WHERE ${owned(scope)}`,
-              ),
-              Stream.map((rows) => rows[0]?.revision ?? 0),
-              Stream.filter((revision) => revision > last),
-              Stream.map((revision): TeamleadUpdate => {
-                last = revision;
-                return { _tag: "changed", scope, revision };
-              }),
+            Stream.fromQueue(watcher).pipe(
+              Stream.mapEffect(() => next),
+              Stream.flattenIterable,
             ),
           ),
         );
       }),
     );
 
-  const getPlan = Effect.fn("TeamleadProjectionStore.getPlan")(function* ({
-    scope,
-    planVersion,
-  }: TeamleadPlanInput) {
-    const [row] = yield* sql<{
-      plan_json: string;
-    }>`SELECT plan_json FROM teamlead_plans WHERE ${owned(scope)} AND version = ${planVersion}`;
-    return row ? yield* decodePlan(row.plan_json) : null;
+  const getPlan = Effect.fn("TeamleadProjectionStore.getPlan")(function* (
+    input: TeamleadPlanInput,
+  ) {
+    return yield* planOf(sql, input);
   });
 
   const latestVersion = Effect.fn("TeamleadProjectionStore.latestVersion")(function* (
@@ -229,7 +604,7 @@ const make = Effect.gen(function* () {
       const session = yield* getSession(scope);
       const plan = session && (yield* getPlan(session));
       if (!session || !plan) continue;
-      if (launchable(session, plan)) scopes.push(scope);
+      if (launchable(teamleadProgress(session, plan))) scopes.push(scope);
       // Older servers indexed settled gates as launchable. Repair each stale entry
       // once without refreshing its checkouts or racing a new revision.
       else
@@ -289,8 +664,11 @@ const make = Effect.gen(function* () {
     actor: TeamleadActor,
   ) {
     const { scope, commandId } = command;
+    // A command id is bound once: by its history entry, or by its receipt when it changed nothing.
     const [row] = yield* sql<{ revision: number; request_json: string }>`
-      SELECT revision,request_json FROM teamlead_history WHERE ${owned(scope)} AND command_id = ${commandId}`;
+      SELECT revision,request_json FROM teamlead_history WHERE ${owned(scope)} AND command_id = ${commandId}
+      UNION ALL
+      SELECT revision,request_json FROM teamlead_receipts WHERE ${owned(scope)} AND command_id = ${commandId}`;
     if (!row) return null;
     if (row.request_json !== (yield* encodeRequest({ command, actor }))) {
       return yield* new TeamleadError({
@@ -327,14 +705,51 @@ const make = Effect.gen(function* () {
     return plan;
   });
 
+  const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (scope: TeamleadScope) {
+    return yield* owedOf(sql, scope);
+  });
+  // Records the tasks owed to the lead and advances the sequence that orders its snapshots, in the
+  // caller's transaction. A subscriber's read waits on the writer for that transaction. Once nothing
+  // waits, a person's pause or release is spent.
+  const deliver = Effect.fn("TeamleadProjectionStore.deliver")(function* (
+    scope: TeamleadScope,
+    result: LeadOwed,
+  ) {
+    yield* sql`UPDATE teamlead_sessions SET owed_json=${yield* encodeOwed(owedTasks(result.owed))},
+      ${settled(result) ? sql`wake_release=NULL,` : sql``}
+      delivery_sequence=delivery_sequence+1 WHERE ${owned(scope)}`;
+    notify(scope);
+  });
+
+  // Needs you shows a lead's hold only for a decision the lead has not received.
+  const readSnapshot = Effect.fn("TeamleadProjectionStore.readSnapshot")(function* (
+    scope: TeamleadScope,
+  ) {
+    const session = yield* load(scope);
+    const [row] = yield* sql<{ owed_json: string; delivery_sequence: number }>`
+      SELECT owed_json, delivery_sequence FROM teamlead_sessions WHERE ${owned(scope)}`;
+    return {
+      _tag: "snapshot",
+      scope,
+      session,
+      owed: row ? yield* decodeOwed(row.owed_json) : [],
+      sequence: row?.delivery_sequence ?? 0,
+    } satisfies TeamleadSnapshot;
+  });
+  const snapshot = Effect.fn("TeamleadProjectionStore.snapshot")(function* (scope: TeamleadScope) {
+    return yield* sql.withTransaction(readSnapshot(scope)).pipe(NodeSqliteClient.readOnly);
+  });
+
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
   const save = Effect.fn("TeamleadProjectionStore.save")(function* (
-    session: TeamleadSession,
+    projected: TeamleadSession,
     plan: TeamleadStoredPlan,
     change: TeamleadHistoryEntry["change"],
     request: string | null = null,
   ) {
+    const session = settleInputs(projected, plan);
     const { scope, revision, planVersion } = session;
+    const progress = teamleadProgress(session, plan);
     const state = yield* encodeSession({
       ...session,
       tasks: session.tasks.map((task) => ({ ...task, currentAttempt: null })),
@@ -345,15 +760,30 @@ const make = Effect.gen(function* () {
       change,
     });
     yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json,launchable)
-      VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(session, plan))})
+      VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(progress))})
       ON CONFLICT(environment_id,lead_id) DO UPDATE SET
       revision=excluded.revision,plan_version=excluded.plan_version,state_json=excluded.state_json,launchable=excluded.launchable`;
+    // The lead reviewed this task itself, so it already knows what its verdict leaves to do.
+    if (
+      change._tag === "command" &&
+      change.action._tag === "review" &&
+      change.actor.kind === "agent" &&
+      change.actor.id === scope.leadThreadId
+    ) {
+      const { taskId } = change.action.review.result;
+      for (const d of progress.decisions)
+        if (d.taskId === taskId)
+          yield* sql`INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
+            VALUES (${scope.environmentId},${scope.leadThreadId},${d.key},'')`;
+    }
     yield* sql`INSERT INTO teamlead_history(environment_id,lead_id,revision,command_id,request_json,entry_json)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
-    const group = watchers.get(key(scope));
-    if (group) for (const wake of group) Queue.offerUnsafe(wake, undefined);
+    yield* deliver(scope, yield* owedFor(sql, scope, session, plan));
+    yield* sql.afterCommit(PubSub.publish(saved, scope).pipe(Effect.asVoid));
     return revision;
   });
+
+  const commits = PubSub.subscribe(saved).pipe(Effect.map(Stream.fromSubscription));
 
   const updateAttempt = Effect.fn("TeamleadProjectionStore.updateAttempt")(function* (
     scope: TeamleadScope,
@@ -441,6 +871,12 @@ const make = Effect.gen(function* () {
     if (isTeamleadError(plan)) return yield* plan;
     const session = projectCommand(previous, command, plan, actor, currentPlan);
     if (isTeamleadError(session)) return yield* session;
+    // Its effect is already present: it keeps only its receipt, with no history entry or revision.
+    if (session === previous) {
+      yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
+        VALUES (${scope.environmentId},${scope.leadThreadId},${commandId},${request},${session.revision})`;
+      return { scope, commandId, revision: session.revision };
+    }
     switch (action._tag) {
       case "revise":
       case "propose": {
@@ -563,6 +999,21 @@ const make = Effect.gen(function* () {
     return yield* save(session, plan, { _tag: "reviewGate", taskId, gate });
   }, sql.withTransaction);
 
+  const holdTask = Effect.fn("TeamleadProjectionStore.holdTask")(function* (
+    scope: TeamleadScope,
+    taskId: TeamleadTaskId,
+    conflict: TeamleadInputConflict,
+  ) {
+    const previous = yield* load(scope);
+    if (!previous)
+      return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    const plan = yield* requirePlan(previous);
+    const session = projectHold(previous, plan, taskId, conflict);
+    if (isTeamleadError(session)) return yield* session;
+    if (session === previous) return previous.revision;
+    return yield* save(session, plan, { _tag: "inputConflict", taskId, conflict });
+  }, sql.withTransaction);
+
   const recordLandingCheck = Effect.fn("TeamleadProjectionStore.recordLandingCheck")(function* (
     scope: TeamleadScope,
     requestRevision: number,
@@ -595,9 +1046,163 @@ const make = Effect.gen(function* () {
     return yield* save(session, yield* requirePlan(previous), { _tag: "landingCheck", check });
   }, sql.withTransaction);
 
+  const leadScope = Effect.fn("TeamleadProjectionStore.leadScope")(function* (
+    leadThreadId: ThreadId,
+  ) {
+    const [row] = yield* sql<{ environment_id: EnvironmentId }>`SELECT environment_id
+      FROM teamlead_sessions WHERE lead_id=${leadThreadId} LIMIT 1`;
+    return row ? { environmentId: row.environment_id, leadThreadId } : null;
+  });
+
+  const leadThreads = sql<{
+    lead_id: ThreadId;
+  }>`SELECT DISTINCT lead_id FROM teamlead_sessions`.pipe(
+    Effect.map((rows) => rows.map((row) => row.lead_id)),
+    Effect.withSpan("TeamleadProjectionStore.leadThreads"),
+  );
+
+  const owedDecisions = Effect.fn("TeamleadProjectionStore.owedDecisions")(function* (
+    scope: TeamleadScope,
+  ) {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const result = yield* owed(scope);
+          const [row] = yield* sql<{ wake_release: WakeRelease | null }>`
+            SELECT wake_release FROM teamlead_sessions WHERE ${owned(scope)}`;
+          return { ...result, release: row?.wake_release ?? null } satisfies LeadWake;
+        }),
+      )
+      .pipe(NodeSqliteClient.readOnly);
+  });
+
+  const recordOwed = Effect.fn("TeamleadProjectionStore.recordOwed")(function* (
+    scope: TeamleadScope,
+  ) {
+    const current = Effect.gen(function* () {
+      const result = yield* owed(scope);
+      const [row] = yield* sql<{ owed_json: string; wake_release: WakeRelease | null }>`
+        SELECT owed_json, wake_release FROM teamlead_sessions WHERE ${owned(scope)}`;
+      const tasks = yield* encodeOwed(owedTasks(result.owed));
+      const spent = row?.wake_release != null && settled(result);
+      return { result, changed: !!row && (row.owed_json !== tasks || spent) };
+    });
+    const read = yield* sql.withTransaction(current).pipe(NodeSqliteClient.readOnly);
+    const result = !read.changed
+      ? read.result
+      : yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const { result, changed } = yield* current;
+            if (changed) yield* deliver(scope, result);
+            return result;
+          }),
+        );
+    // The lead's own events can move the sequence with its hold; each subscriber compares.
+    notify(scope);
+    return result;
+  });
+
+  const resentActions = Effect.fn("TeamleadProjectionStore.resentActions")(function* (
+    scope: TeamleadScope,
+    keys: readonly string[],
+  ) {
+    if (!keys.length) return [];
+    const [first] = yield* sql<{ revision: number | null }>`SELECT MIN(revision) AS revision
+      FROM teamlead_wakes
+      WHERE ${owned(scope)} AND run_attempt_id <> '' AND decision_key IN ${sql.in(keys)}`;
+    if (first?.revision == null) return [];
+    const rows = yield* sql<{ entry_json: string }>`SELECT entry_json FROM teamlead_history
+      WHERE ${owned(scope)} AND revision > ${first.revision} AND command_id IS NOT NULL
+        AND json_extract(entry_json,'$.change.actor.kind')='agent'
+        AND json_extract(entry_json,'$.change.actor.id')=${scope.leadThreadId}
+      ORDER BY revision`;
+    return yield* Effect.forEach(rows, (row) => decodeEntry(row.entry_json));
+  });
+
+  const carryWake = Effect.fn("TeamleadProjectionStore.carryWake")(
+    function* (scope: TeamleadScope, runAttemptId: RunAttemptId, keys: readonly string[]) {
+      const { owed: decisions } = yield* owed(scope);
+      if (decisions.length !== keys.length || decisions.some((d) => !keys.includes(d.key)))
+        return false;
+      const [session] = yield* sql<{ revision: number }>`SELECT revision FROM teamlead_sessions
+        WHERE ${owned(scope)}`;
+      yield* sql`DELETE FROM teamlead_wakes WHERE ${owned(scope)} AND run_attempt_id=${runAttemptId}`;
+      for (const key of keys)
+        yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id,revision)
+          VALUES (${scope.environmentId},${scope.leadThreadId},${key},${runAttemptId},${session?.revision ?? 0})`;
+      // Once this running write commits, everything the lead was owed is in flight: nothing waits,
+      // and the release that let this wake start is spent.
+      yield* deliver(scope, none);
+      return true;
+    },
+    Effect.catch((error) =>
+      Effect.logWarning("Could not record the decisions a TeamLead wake names", error).pipe(
+        Effect.as(false),
+      ),
+    ),
+  );
+
+  const uncarryWake = Effect.fn("TeamleadProjectionStore.uncarryWake")(function* (
+    scope: TeamleadScope,
+    runAttemptId: RunAttemptId,
+  ) {
+    yield* sql`DELETE FROM teamlead_wakes WHERE ${owned(scope)} AND run_attempt_id=${runAttemptId}`;
+    yield* deliver(scope, yield* owed(scope));
+  }, sql.withTransaction);
+
+  const leadQueue = Effect.fn("TeamleadProjectionStore.leadQueue")(function* (
+    scope: TeamleadScope,
+  ) {
+    const prefix = wakeMessageId(scope.leadThreadId, "");
+    const runs = yield* sql<{ run_id: RunId; status: string; held: number | null; wake: number }>`
+      SELECT run_id, status, json_extract(payload_json,'$.queueHeld') AS held,
+        substr(json_extract(payload_json,'$.userMessageId'),1,${prefix.length})=${prefix} AS wake
+      FROM orchestration_v2_projection_runs
+      WHERE thread_id=${scope.leadThreadId}
+        AND status IN ('queued','preparing','starting','running','waiting')`;
+    // A running wake already named its decisions, so only a queued or starting one is pending.
+    const wakes = runs.filter(
+      (run) => run.wake === 1 && run.status !== "running" && run.status !== "waiting",
+    );
+    const queued = wakes.filter((run) => run.status === "queued");
+    return {
+      wake: wakes.some((run) => run.status !== "queued")
+        ? "starting"
+        : queued.some((run) => run.held !== 1)
+          ? "queued"
+          : queued.length
+            ? "held"
+            : undefined,
+      idle: runs.every((run) => run.status === "queued"),
+      queued: queued.map((run) => run.run_id),
+    } satisfies LeadQueue;
+  });
+
+  const leadsWithQueuedWakes = Effect.fn("TeamleadProjectionStore.leadsWithQueuedWakes")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: ThreadId }>`SELECT s.lead_id FROM teamlead_sessions s
+        WHERE s.environment_id=${environmentId} AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id=s.lead_id AND r.status='queued'
+            AND substr(json_extract(r.payload_json,'$.userMessageId'),1,${teamleadWakePrefix.length})=${teamleadWakePrefix})`;
+    return rows.map(({ lead_id }) => ({ environmentId, leadThreadId: lead_id }));
+  });
+
   return TeamleadProjectionStore.of({
+    leadScope,
+    leadThreads,
+    owedDecisions,
+    recordOwed,
+    carryWake,
+    uncarryWake,
+    resentActions,
+    leadQueue,
+    leadsWithQueuedWakes,
     subscribe,
+    commits,
     getSession,
+    snapshot,
     getPlan,
     latestVersion,
     getAttempt,
@@ -610,6 +1215,7 @@ const make = Effect.gen(function* () {
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
     supersede,
+    holdTask,
     recordLandingCheck,
   });
 });
