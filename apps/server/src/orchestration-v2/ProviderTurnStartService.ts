@@ -1202,9 +1202,11 @@ export const layer: Layer.Layer<
       // is sent (a Resume's unsent source). Its final pass also reads the fence counters the start
       // is then decided under, which every provider call of the start checks again.
       const target = teamleadControlTarget(projection.thread);
-      // A TeamLead turn whose message answers a question carries that answer's record.
-      const answerRequestId = target === undefined ? undefined : answerMessageRequestId(message);
-      const sentByAPerson = sentByPerson(message) && sentByPerson(unsentResumeMessage ?? message);
+      // A Resume carries the answer of the unsent source it will send, if any.
+      const gateMessage = unsentResumeMessage ?? message;
+      const answerRequestId =
+        target === undefined ? undefined : answerMessageRequestId(gateMessage);
+      const sentByAPerson = sentByPerson(message) && sentByPerson(gateMessage);
       const fenceThreads =
         target === undefined
           ? undefined
@@ -1533,8 +1535,15 @@ export const layer: Layer.Layer<
                 if (answerKey !== undefined && (verdict !== undefined || final)) {
                   const [staged] = yield* projectionStore.getAnswers(answerKey);
                   // Dropped or withdrawn, and whoever did it told its sender; or another attempt
-                  // is handing it over.
-                  if (staged === undefined || staged.state === "claimed") {
+                  // is handing it over; or, for a Resume, another run took the answer's message.
+                  if (
+                    staged === undefined ||
+                    staged.state === "claimed" ||
+                    (resumeSource !== undefined &&
+                      (yield* projectionStore.getMessagesById(threadId, [gateMessage.id])).get(
+                        gateMessage.id,
+                      )?.runId !== resumeSource.id)
+                  ) {
                     yield* retire("starting");
                     return undefined;
                   }

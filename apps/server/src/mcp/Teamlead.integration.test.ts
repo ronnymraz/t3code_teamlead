@@ -318,6 +318,8 @@ type RestartStep =
   | "dismiss question"
   /** The user edits the text of the worker's queued answer turn. */
   | "edit answer"
+  /** The user resumes the worker's latest interrupted turn, the answer's, as the client's Resume does. */
+  | "resume answer turn"
   /** The lead promotes the worker's queued answer turn to steer its running turn, over MCP. */
   | "lead promote answer"
   /** The user promotes the worker's queued answer turn to steer its running turn. */
@@ -366,6 +368,8 @@ interface RestartRow {
   readonly promotions?: ReadonlyArray<string>;
   /** Each edit of the queued answer turn: "edited", or the refusal it returned. */
   readonly edits?: ReadonlyArray<string>;
+  /** Each Resume of the interrupted answer turn: "resumed", or the refusal it returned. */
+  readonly resumes?: ReadonlyArray<string>;
 }
 
 // t26 rows fail before round 3 (88bfc9b); t32 rows fail on round 3 (01b70a8).
@@ -2948,6 +2952,68 @@ const restartRows = [
     edits: ["A queued answer to a question cannot be edited. Cancel it and answer again."],
     notSent: ["Use only the NEW answer"],
   },
+  // t87 B1: a Resume of the worker's interrupted answer turn does not send the answer a hold
+  // dropped and the question no longer takes, after Stop or after a restart.
+  {
+    name: "resume dropped answer turn after stop",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "lead answer waiting",
+      "take control",
+      "stop worker",
+      "deliver",
+      "dismiss question",
+      "resume answer turn",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 completed", "answer 2 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    question: "answered",
+    provider: ["worker: assignment"],
+    answers: [
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
+    ],
+    resumes: [
+      "The interrupted turn carried an answer to a question that no longer takes it, so it cannot be resumed. Answer the question again if it is still open.",
+    ],
+    notSent: ["Use the second approach"],
+  },
+  {
+    name: "resume dropped answer turn after restart",
+    continueAfterRestart: false,
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "lead answer waiting",
+      "take control",
+      "crash",
+      "dismiss question",
+      "resume answer turn",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 interrupted"],
+    worker: ["assignment 1 completed", "answer 2 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    question: "answered",
+    provider: ["worker: assignment"],
+    answers: [
+      "A person took control of this worker, so the question stays open for them. Answer again after Release.",
+    ],
+    resumes: [
+      "The interrupted turn carried an answer to a question that no longer takes it, so it cannot be resumed. Answer the question again if it is still open.",
+    ],
+    notSent: ["Use the second approach"],
+  },
 ] as const satisfies ReadonlyArray<RestartRow>;
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -4280,6 +4346,7 @@ it.live.each([
         const steerDecisionRelease = Deferred.makeUnsafe<void>();
         const promotions: Array<string> = [];
         const edits: Array<string> = [];
+        const resumes: Array<string> = [];
         // The message of a failed MCP tool call.
         const toolRefusal = (result: { readonly content: ReadonlyArray<unknown> }) =>
           (
@@ -5102,6 +5169,33 @@ it.live.each([
                 requestId: RuntimeRequestId.make("worker-question"),
               });
               break;
+            case "resume answer turn": {
+              const source = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+                (candidate) => candidate.userMessageId === "async-answer:worker-question",
+              )!;
+              const resumed = yield* orchestrator
+                .dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make("resume-answer-turn"),
+                  threadId: childThreadId,
+                  messageId: MessageId.make("resume-answer-turn"),
+                  text: "Continue where you left off.",
+                  attachments: [],
+                  createdBy: "user",
+                  creationSource: "web",
+                  dispatchMode: { type: "start_immediately" },
+                  manualContinuationOfRunId: source.id,
+                })
+                .pipe(Effect.result);
+              resumes.push(
+                Result.isSuccess(resumed)
+                  ? "resumed"
+                  : resumed.failure._tag === "OrchestratorCommandRejectedError"
+                    ? String(resumed.failure.cause)
+                    : String(dispatchRefusal(resumed)),
+              );
+              break;
+            }
             case "edit answer": {
               const queued = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
                 (candidate) =>
@@ -5462,6 +5556,7 @@ it.live.each([
         assert.deepEqual(answered, [...(restart.answers ?? [])]);
         assert.deepEqual(promotions, [...(restart.promotions ?? [])]);
         assert.deepEqual(edits, [...(restart.edits ?? [])]);
+        assert.deepEqual(resumes, [...(restart.resumes ?? [])]);
         for (const text of restart.notSent ?? []) {
           for (const turn of yield* Ref.get(capturedTurns)) assert.notInclude(turn.text, text);
         }

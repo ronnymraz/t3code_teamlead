@@ -8696,6 +8696,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This thread can no longer be resumed from that run.",
         });
       }
+      // On a TeamLead thread a Resume that would send an unsent answer needs that answer still
+      // staged for the run it came from; a dropped, dismissed or replaced answer is not replayed.
+      const unsent = unsentManualContinuationSource(
+        { manualContinuationOfRunId: command.manualContinuationOfRunId },
+        projection,
+      );
+      const unsentMessage = projection.messages.find(
+        (message) => message.id === unsent?.userMessageId,
+      );
+      const unsentAnswer =
+        teamleadControlTarget(projection.thread) === undefined || unsentMessage === undefined
+          ? undefined
+          : answerRequestId(unsentMessage);
+      if (
+        unsentAnswer !== undefined &&
+        (unsentMessage?.runId !== unsent?.id ||
+          (yield* projectionStore
+            .getAnswers({ threadId: command.threadId, requestId: unsentAnswer })
+            .pipe(mapDispatchError(command)))[0]?.state !== "staged")
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause:
+            "The interrupted turn carried an answer to a question that no longer takes it, so it cannot be resumed. Answer the question again if it is still open.",
+        });
+      }
     }
     if (command.usageLimitContinuationOfRunId !== undefined) {
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
