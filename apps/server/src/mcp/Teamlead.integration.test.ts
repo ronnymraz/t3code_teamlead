@@ -34,7 +34,6 @@ import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides
 import * as GitManager from "../git/GitManager.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
@@ -3969,7 +3968,19 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     yield* quiet;
     const cwd = child.thread.worktreePath!;
     if (commit) yield* team.write(`${taskId}.txt`, `from ${taskId}\n`)(cwd);
+    // Its provider reports the end from a fiber of its own, which a drain does not wait for.
+    const afterSequence = yield* events.latestSequence();
     yield* held.endTurn(child.thread.id);
+    yield* events
+      .stream({ threadId: child.thread.id, afterSequence, eventType: "run.updated" })
+      .pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            ["completed", "interrupted", "failed", "cancelled"].includes(event.payload.status),
+        ),
+        Stream.runHead,
+      );
     yield* quiet;
     return {
       planVersion: attempt.planVersion,
@@ -3978,6 +3989,20 @@ const wakeStory = Effect.fn("Story.wake")(function* (
       resultSha: yield* team.head(cwd),
     };
   });
+  // The server stops as the lead's provider is about to take what `work` sends. The drains in
+  // `work` run that start, which blocks in the provider, so `work` ends only if it never came.
+  const cutAtProvider = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      held.hooks.beforeStart = Deferred.succeed(reached, undefined).pipe(
+        Effect.andThen(Effect.never),
+      );
+      yield* Effect.raceFirst(
+        Deferred.await(reached),
+        work.pipe(Effect.andThen(Effect.die("The lead's provider was never asked to start."))),
+      );
+      held.hooks.beforeStart = Effect.void;
+    });
   const review = (result: TeamleadResultRef) =>
     `- ${result.taskId}: attempt ${result.attemptId} settled at ${result.resultSha} without a review gate. Review it.`;
   const attempt = (result: TeamleadResultRef) => ({
@@ -4006,6 +4031,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     command,
     commandNow,
     finish,
+    cutAtProvider,
     review,
     attempt,
     events,
@@ -4271,14 +4297,7 @@ describe("lead wakes, counted at the lead's provider", () => {
     Effect.gen(function* () {
       yield* story.endTurn;
       // The lead's provider is about to take the wake when the server stops.
-      const reached = yield* Deferred.make<void>();
-      story.held.hooks.beforeStart = Deferred.succeed(reached, undefined).pipe(
-        Effect.andThen(Effect.never),
-      );
-      const finishing = yield* Effect.forkChild(story.finish("a"));
-      yield* Deferred.await(reached);
-      yield* Fiber.interrupt(finishing);
-      story.held.hooks.beforeStart = Effect.void;
+      yield* story.cutAtProvider(story.finish("a"));
       yield* story.restart;
       yield* story.restart;
       assert.deepEqual(yield* story.sent, [plan]);
@@ -4377,14 +4396,7 @@ describe("lead wakes, counted at the lead's provider", () => {
   ) {
     if (at === "provider") {
       yield* story.endTurn;
-      const reached = yield* Deferred.make<void>();
-      story.held.hooks.beforeStart = Deferred.succeed(reached, undefined).pipe(
-        Effect.andThen(Effect.never),
-      );
-      const finishing = yield* Effect.forkChild(story.finish("a"));
-      yield* Deferred.await(reached);
-      yield* Fiber.interrupt(finishing);
-      story.held.hooks.beforeStart = Effect.void;
+      yield* story.cutAtProvider(story.finish("a"));
     } else {
       // The released wake is starting, its turn start not yet run, when the server stops.
       yield* story.finish("a");
@@ -5181,16 +5193,9 @@ describe("lead wakes, counted at the lead's provider", () => {
           let legacy: string | undefined;
           if (outcome === "cut") {
             // The server stops as the lead's provider is about to take it.
-            const reached = yield* Deferred.make<void>();
-            story.held.hooks.beforeStart = Deferred.succeed(reached, undefined).pipe(
-              Effect.andThen(Effect.never),
-            );
-            const sending = yield* Effect.forkChild(
+            yield* story.cutAtProvider(
               sendLegacyCompletion(story).pipe(Effect.andThen(story.quiet)),
             );
-            yield* Deferred.await(reached);
-            yield* Fiber.interrupt(sending);
-            story.held.hooks.beforeStart = Effect.void;
           } else {
             legacy = yield* sendLegacyCompletion(story);
             yield* story.quiet;
