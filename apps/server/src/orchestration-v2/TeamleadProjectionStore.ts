@@ -47,7 +47,6 @@ import type * as SqlError from "effect/sql/SqlError";
 import {
   active,
   applyEdits,
-  editsPresent,
   launchConfirmed,
   projectAttempt,
   projectCheck,
@@ -654,9 +653,7 @@ const make = Effect.gen(function* () {
       action._tag === "propose"
         ? action.plan
         : action._tag === "revise"
-          ? editsPresent(currentPlan, action.edits)
-            ? currentPlan
-            : applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1)
+          ? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1)
           : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
             ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
             : currentPlan;
