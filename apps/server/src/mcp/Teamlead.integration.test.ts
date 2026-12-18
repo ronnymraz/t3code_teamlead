@@ -3791,7 +3791,7 @@ const leadWakeStory = Effect.fn("Story.leadWake")(function* (
 const leadWakeRows = [
   "idle",
   "resolved while waiting",
-  "resolved across a restart",
+  "resolved after a cut send",
   "halted",
   "taken over",
   "taken over during the send",
@@ -3837,7 +3837,21 @@ it.live.each(leadWakeRows)(
                 );
               },
             })
-          : execution;
+          : row === "resolved after a cut send"
+            ? // The pass stops right after the wake is queued.
+              yield* story.execute({
+                wake: (scope, plan, wake) =>
+                  story.workers
+                    .wake(scope, plan, wake)
+                    .pipe(
+                      Effect.andThen(
+                        Effect.fail(
+                          new TeamleadError({ code: "not-found", message: "The server stopped." }),
+                        ),
+                      ),
+                    ),
+              })
+            : execution;
       const result = yield* story.settle(sender);
       const decision = story.review(result.attemptId, result.resultSha);
       const once = ["Plan stacked work", decision];
@@ -3869,13 +3883,12 @@ it.live.each(leadWakeRows)(
         assert.deepEqual(yield* sent, ["Plan stacked work"]);
         return;
       }
-      if (row === "resolved across a restart") {
-        const restarted = yield* story.restart;
-        yield* resolve(restarted);
+      if (row === "resolved after a cut send") {
+        yield* resolve(execution);
         yield* story.quiet;
         yield* story.restart;
         yield* story.quiet;
-        assert.notInclude(yield* sent, decision);
+        assert.deepEqual(yield* sent, ["Plan stacked work"]);
         return;
       }
       const [stop, release] =
