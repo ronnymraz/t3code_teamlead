@@ -38,6 +38,7 @@ import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { accepted as isAccepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
+import { checkoutMismatch } from "./TeamleadCheckout.ts";
 import type { MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
@@ -100,16 +101,16 @@ export class TeamleadLanding extends Context.Service<
     readonly push: (caller?: ThreadId) => PushGuard;
     readonly merge: (caller?: ThreadId) => MergeGuard;
     /**
-     * The final observation behind a decision: every result the task requires, and theirs in turn,
-     * accepted and shown clean at HEAD on its branch after its recorded run, and `result`'s own
-     * worker settled at its commit. Record the decision right after it, with no wait between.
+     * The final observation behind a decision: each required result shown clean on its branch after
+     * its recorded run, `result`'s worker settled at its commit, and for a review also its checkout
+     * clean on `review.branch` and the reviewer's. Record the decision right after it.
      */
     readonly observe: (
       scope: TeamleadScope,
       plan: TeamleadStoredPlan,
       taskId: TeamleadTaskId,
       result?: TeamleadResultRef,
-      reviewer?: ReviewEvidence,
+      review?: { readonly branch: string; readonly reviewer: ReviewEvidence },
     ) => Effect.Effect<Observation, TeamleadError>;
   }
 >()("t3/orchestration-v2/TeamleadLanding") {}
@@ -210,27 +211,25 @@ const make = Effect.gen(function* () {
       blocked("TeamLead needs a single verifiable origin URL. Check the worker remote and retry."),
     ),
   );
+  // A worker shows a result only from a full, clean checkout of it on its branch.
   const workerStatus = Effect.fn("TeamleadLanding.workerStatus")(function* (
     cwd: string,
     branch: string,
     sha: string,
   ) {
-    const status = (yield* run(
-      cwd,
-      ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-      "--no-optional-locks",
-      "status",
-      "--porcelain=v2",
-      "--branch",
-      "--no-ahead-behind",
-      "--untracked-files=normal",
-      "--ignore-submodules=none",
-    )).split("\n");
-    if (!status.includes("# branch.oid " + sha)) return "Worker commit changed.";
-    if (branch === "(detached)" || !status.includes("# branch.head " + branch))
-      return "Worker branch changed.";
-    if (status.some((line) => !line.startsWith("# "))) return "Worker has uncommitted changes.";
-    return null;
+    const mismatch = yield* checkoutMismatch(git, cwd, { sha, branch, untracked: "refused" });
+    switch (mismatch?._tag) {
+      case undefined:
+        return null;
+      case "head":
+        return "Worker commit changed.";
+      case "branch":
+        return "Worker branch changed.";
+      case "hidden":
+        return "Worker hides tracked files with a sparse checkout, skip-worktree or assume-unchanged.";
+      default:
+        return "Worker has uncommitted changes.";
+    }
   });
   const observe = Effect.fn("TeamleadLanding.observe")(
     function* (
@@ -238,7 +237,7 @@ const make = Effect.gen(function* () {
       plan: TeamleadStoredPlan,
       taskId: TeamleadTaskId,
       result?: TeamleadResultRef,
-      reviewer?: ReviewEvidence,
+      review?: { readonly branch: string; readonly reviewer: ReviewEvidence },
     ) {
       const session = yield* store.getSession(scope);
       const reads: Effect.Effect<Observation | null>[] = [];
@@ -283,8 +282,9 @@ const make = Effect.gen(function* () {
         );
       }
       if (result) {
-        const [row] = yield* sql<{ cwd: string | null }>`
-          SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd
+        const [row] = yield* sql<{ cwd: string | null; branch: string | null }>`
+          SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,
+            json_extract(t.payload_json,'$.branch') AS branch
           FROM teamlead_attempts a
           JOIN orchestration_v2_projection_threads t ON t.thread_id=a.child_thread_id
           ${lastRun}
@@ -294,16 +294,22 @@ const make = Effect.gen(function* () {
           result.taskId,
           `The worker of ${result.taskId} is missing, working again or no longer at this result.`,
         );
-        if (!row?.cwd) return moved;
+        if (!row?.cwd || (review && row.branch !== review.branch)) return moved;
+        // A review signs off on the clean checkout it was given; a person decides from the commit.
         reads.push(
-          run(row.cwd, "rev-parse", "--verify", "HEAD").pipe(
-            Effect.map((head) => (head.toLowerCase() === result.resultSha ? null : moved)),
-            Effect.orElseSucceed(() => moved),
-          ),
+          (review
+            ? workerStatus(row.cwd, review.branch, result.resultSha).pipe(
+                Effect.map((issue) => (issue ? moved : null)),
+              )
+            : run(row.cwd, "rev-parse", "--verify", "HEAD").pipe(
+                Effect.map((head) => (head.toLowerCase() === result.resultSha ? null : moved)),
+              )
+          ).pipe(Effect.orElseSucceed(() => moved)),
         );
       }
       // A signoff from a review reads the reviewer again: the run that gave the verdict is still its
       // last, settled, and its checkout is clean at the reviewed commit on its branch.
+      const reviewer = review?.reviewer;
       if (result && reviewer) {
         const [row] = yield* sql<{ cwd: string | null; branch: string | null }>`
           SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,

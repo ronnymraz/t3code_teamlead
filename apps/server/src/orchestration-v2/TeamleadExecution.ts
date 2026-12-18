@@ -790,7 +790,13 @@ const make = Effect.gen(function* () {
               providerInstanceId: next.providerInstanceId,
             };
           const shown = yield* boundary(
-            landing.observe(scope, plan, row.taskId, target, evidence || undefined),
+            landing.observe(
+              scope,
+              plan,
+              row.taskId,
+              target,
+              evidence ? { branch: target.branch, reviewer: evidence } : undefined,
+            ),
           ).pipe(Effect.result);
           const missing =
             shown._tag === "Failure"

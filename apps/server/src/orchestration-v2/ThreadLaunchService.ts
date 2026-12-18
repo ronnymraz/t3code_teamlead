@@ -1,4 +1,4 @@
-import { checkoutMismatch } from "./TeamleadCheckout.ts";
+import { checkoutMismatch, startMismatchMessage } from "./TeamleadCheckout.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -1119,12 +1119,12 @@ const make = Effect.gen(function* () {
       if (input.expectedBaseSha !== undefined) {
         const fail = mapError(input, "provision-worktree", threadId);
         if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
-        const mismatch = yield* checkoutMismatch(
-          gitDriver,
-          worktreePath,
-          input.expectedBaseSha,
-        ).pipe(Effect.mapError(fail));
-        if (mismatch !== undefined) return yield* fail(mismatch);
+        const expected = input.expectedBaseSha.toLowerCase();
+        const mismatch = yield* checkoutMismatch(gitDriver, worktreePath, {
+          sha: expected,
+          untracked: "allowed",
+        }).pipe(Effect.mapError(fail));
+        if (mismatch !== undefined) return yield* fail(startMismatchMessage(mismatch, expected));
       }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.

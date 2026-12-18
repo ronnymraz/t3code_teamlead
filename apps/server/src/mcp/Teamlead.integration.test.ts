@@ -4157,29 +4157,53 @@ it.live(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live("does not run the worker's repository commands while verifying a prerequisite", () =>
-  Effect.gen(function* () {
-    const execution = yield* TeamleadExecution;
-    const fs = yield* FileSystem.FileSystem;
-    const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
-    const human = { kind: "user", id: "human" } as const;
-    yield* team.start(execution);
-    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
-    yield* team.accept(execution, a);
-    const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
-    const marker = `${team.workspaceRoot}.fsmonitor-ran`;
-    const hook = `${team.workspaceRoot}.fsmonitor`;
-    yield* fs.writeFileString(hook, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
-    yield* fs.chmod(hook, 0o755);
-    yield* team.git(team.workspaceRoot, "config", "core.fsmonitor", hook);
-    yield* team.command(
-      execution,
-      { _tag: "review", review: { result: b, verdict: "approved" } },
-      human,
-    );
-    yield* team.command(execution, { _tag: "accept", result: b });
-    assert.isFalse(yield* fs.exists(marker));
-  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+// t41.5, t66.7: the checks of a new checkout and of a prerequisite run no fsmonitor.
+it.live(
+  "does not run the worker's repository commands while checking a new checkout or verifying a prerequisite",
+  () => {
+    const armed: { configure?: ((path: string) => Effect.Effect<void>) | undefined } = {};
+    const { layer } = teamleadLayer(true, false, {
+      afterCreateWorktree: (path) =>
+        Effect.suspend(() => {
+          const configure = armed.configure;
+          armed.configure = undefined;
+          return configure?.(path) ?? Effect.void;
+        }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      const marker = `${team.workspaceRoot}.fsmonitor-ran`;
+      const hook = `${team.workspaceRoot}.fsmonitor`;
+      yield* fs.writeFileString(hook, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+      yield* fs.chmod(hook, 0o755);
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      // Only b's new checkout has the monitor, from its own worktree configuration, before
+      // TeamLead checks it.
+      yield* team.git(team.workspaceRoot, "config", "extensions.worktreeConfig", "true");
+      armed.configure = (path) =>
+        team
+          .git(path, "config", "--worktree", "core.fsmonitor", hook)
+          .pipe(Effect.asVoid, Effect.orDie);
+      yield* team.accept(execution, a);
+      const bCwd = yield* team.worktree("b");
+      assert.isUndefined(armed.configure, "b's checkout was not created");
+      assert.isFalse(yield* fs.exists(marker), "checking b's new checkout ran fsmonitor");
+      yield* team.git(bCwd, "config", "--worktree", "--unset", "core.fsmonitor");
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      yield* team.git(team.workspaceRoot, "config", "core.fsmonitor", hook);
+      yield* team.command(
+        execution,
+        { _tag: "review", review: { result: b, verdict: "approved" } },
+        human,
+      );
+      yield* team.command(execution, { _tag: "accept", result: b });
+      assert.isFalse(yield* fs.exists(marker));
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
 );
 
 // Commits in a's worker once, when the armed boundary is reached.
@@ -4379,21 +4403,22 @@ const timedMove = (
       moved = true;
       return move;
     });
-    const read = (input: Parameters<typeof git.execute>[0]) =>
-      input.operation === "TeamleadLanding" && input.args.includes("status");
+    // A worker's check is its status, then its index entries once the status is clean.
+    const read = (input: Parameters<typeof git.execute>[0], step: "status" | "ls-files") =>
+      input.operation === "TeamleadCheckout.verify" && input.args.includes(step);
     return {
       moved: () => moved,
       git: {
         ...git,
         execute: (input) =>
           timing === "before"
-            ? input.operation === "TeamleadLanding" &&
-              (input.args.includes("--show-toplevel") || read(input))
+            ? (input.operation === "TeamleadLanding" && input.args.includes("--show-toplevel")) ||
+              read(input, "status")
               ? Effect.andThen(once, git.execute(input))
               : git.execute(input)
-            : read(input) && input.cwd === workers.a
+            : read(input, "ls-files") && input.cwd === workers.a
               ? git.execute(input).pipe(Effect.tap(() => Deferred.succeed(aRead, undefined)))
-              : read(input) && input.cwd === workers.b
+              : read(input, "status") && input.cwd === workers.b
                 ? Deferred.await(aRead).pipe(
                     Effect.andThen(once),
                     Effect.andThen(git.execute(input)),
@@ -4626,7 +4651,7 @@ it.live.each(
       const moving = Layer.succeed(GitVcsDriver.GitVcsDriver, {
         ...git,
         execute: (input) =>
-          input.operation !== "TeamleadLanding"
+          input.operation !== "TeamleadLanding" && input.operation !== "TeamleadCheckout.verify"
             ? git.execute(input)
             : timing === "before" && input.args.includes("--show-toplevel")
               ? Effect.andThen(once, git.execute(input))
@@ -5264,8 +5289,96 @@ it.live.each(["dependent", "reviewer"] as const)(
   },
 );
 
-// t60.3: an automatic signoff reads the reviewer's run and checkout in its final observation.
-it.live.each(["commit", "tracked edit"] as const)(
+// t66.8: TeamLead reads its record of the work at the same last point before the prompt as the
+// checkout. A start whose prerequisites it withdrew while the start waited is retired unsent.
+it.live.each(["dependent", "reviewer"] as const)(
+  "sends no prompt to a %s whose prerequisites TeamLead withdraws while its start waits for the checkpoint",
+  (worker) => {
+    const started: ThreadId[] = [];
+    const armed: {
+      child?: ThreadId | undefined;
+      wait?: Effect.Effect<void> | undefined;
+    } = {};
+    const { layer } = teamleadLayer(true, false, {
+      startTurn: (threadId) => Effect.sync(() => void started.push(threadId)),
+      // The first read that finds the child's run running follows the running write and its
+      // checkpoint, and comes before the prompt is sent.
+      projections: (store) => ({
+        ...store,
+        getRun: (threadId, runId) =>
+          store.getRun(threadId, runId).pipe(
+            Effect.tap((run) =>
+              Effect.suspend(() => {
+                const wait =
+                  run?.status === "running" && threadId === armed.child ? armed.wait : undefined;
+                if (wait) armed.wait = undefined;
+                return wait ?? Effect.void;
+              }),
+            ),
+          ),
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const effects = yield* OrchestrationEffectWorkerV2;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      if (worker === "reviewer")
+        yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const task = yield* team.task("b");
+      const pinned = worker === "dependent" ? task.currentAttempt! : task.reviewGate!.reviewer!;
+      const child = pinned.child!.threadId;
+      assert.equal((yield* team.preparedChild(child)).runs[0]?.status, "starting");
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      armed.child = child;
+      armed.wait = Deferred.succeed(reached, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const drained = yield* effects.drain().pipe(Effect.forkScoped);
+      yield* Deferred.await(reached);
+      // a's worker commits and TeamLead records it while the start is running and unsent.
+      yield* team.write("later.txt", "later\n")(yield* team.worktree("a"));
+      yield* execution.reconcile(team.owner);
+      assert.isTrue((yield* team.task("b")).inputsChanged);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(drained);
+      const projection = yield* orchestrator.getThreadProjection(child);
+      assert.notInclude(started, child, "the withdrawn start reached the provider");
+      assert.equal(projection.runs[0]?.status, "failed");
+      assert.include(JSON.stringify(projection.turnItems), "TeamLead withdrew it");
+      yield* execution.reconcile(team.owner);
+      if (worker === "reviewer") {
+        assert.deepInclude((yield* team.task("b")).reviewGate, {
+          status: "blocked",
+          reasonCode: "prerequisites",
+        });
+        assert.isNull((yield* team.task("b")).acceptedResult);
+        return;
+      }
+      const stale = (yield* team.task("b")).currentAttempt!;
+      assert.equal(stale.status, "failed");
+      // Retried on a's current result once it is accepted again.
+      const a2 = { ...a, resultSha: (yield* team.task("a")).currentAttempt!.resultSha! };
+      yield* team.accept(execution, a2);
+      const { planVersion, taskId, attemptId } = stale;
+      yield* team.command(execution, {
+        _tag: "retry",
+        attempt: { planVersion, taskId, attemptId },
+      });
+      assert.deepEqual((yield* team.task("b")).currentAttempt?.inputs?.results, [a2]);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
+// t60.3, t66.5: an automatic signoff reads the reviewer's run and checkout in its final observation.
+it.live.each(["commit", "tracked edit", "hidden edit"] as const)(
   "settles no automatic review whose reviewer checkout gets a %s during auto-accept validation",
   (change) => {
     const armed: { edit?: Effect.Effect<void> | undefined } = {};
@@ -5303,7 +5416,13 @@ it.live.each(["commit", "tracked edit"] as const)(
       armed.edit = (
         change === "commit"
           ? team.write("later.txt", "later\n")(cwd)
-          : fs.writeFileString(`${cwd}/b.txt`, "edited\n")
+          : change === "tracked edit"
+            ? fs.writeFileString(`${cwd}/b.txt`, "edited\n")
+            : // Git status shows no change to a file marked assume-unchanged.
+              Effect.andThen(
+                team.git(cwd, "update-index", "--assume-unchanged", "b.txt"),
+                fs.writeFileString(`${cwd}/b.txt`, "edited\n"),
+              )
       ).pipe(Effect.orDie);
       yield* team.settleReview(execution, "b", b.resultSha, "approved", "Looks right.");
       assert.isUndefined(armed.edit, "auto-accept validation did not run");
@@ -5323,6 +5442,142 @@ it.live.each(["commit", "tracked edit"] as const)(
   },
 );
 
+// The lead lands an authorized local target with its MCP tool.
+const landByLead = (
+  team: Effect.Success<ReturnType<typeof stackedTeam>>,
+  target: TeamleadLandingTarget,
+) =>
+  Effect.flatMap(McpServer.McpServer, (server) =>
+    server.callTool({ name: "teamlead_check_landing", arguments: { target } }).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        environmentId: team.owner.environmentId,
+        requestNamespace: "session:lead",
+        thread: {
+          threadId: team.threadId,
+          providerSessionId: "lead",
+          providerInstanceId: instanceId,
+          subagent: false,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"] as const),
+        issuedAt: 1,
+      }),
+      Effect.provideService(McpSchema.McpServerClient, stackedClient),
+    ),
+  );
+
+// t66.5-6: an automatic signoff needs the same full, clean checkouts of the result and of every
+// result it was built on as any other decision, in its final observation.
+it.live.each([
+  ["a's checkout", "hides a.txt with a sparse checkout"],
+  ["b's checkout", "gets a tracked edit"],
+  ["b's checkout", "switches to another branch"],
+] as const)(
+  "settles no automatic review when %s %s during auto-accept validation",
+  ([, change]) => {
+    const armed: { edit?: Effect.Effect<void> | undefined } = {};
+    const { layer } = teamleadLayer(true, false, {
+      workers: (workers) => ({
+        ...workers,
+        validate: (scope, plan, review) =>
+          workers.validate(scope, plan, review).pipe(
+            Effect.tap(() =>
+              Effect.suspend(() => {
+                const edit = review === "accept" ? armed.edit : undefined;
+                if (edit) armed.edit = undefined;
+                return edit ?? Effect.void;
+              }),
+            ),
+          ),
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: true }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const aCwd = yield* team.worktree("a");
+      const bCwd = yield* team.worktree("b");
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      armed.edit =
+        change === "hides a.txt with a sparse checkout"
+          ? team
+              .git(aCwd, "sparse-checkout", "set", "--no-cone", "/shared.txt")
+              .pipe(Effect.asVoid, Effect.orDie)
+          : change === "gets a tracked edit"
+            ? fs.writeFileString(`${bCwd}/b.txt`, "edited\n").pipe(Effect.orDie)
+            : team.git(bCwd, "switch", "-c", "alt").pipe(Effect.asVoid, Effect.orDie);
+      // A pass that finds b's own checkout changed defers to the next one, which records it.
+      yield* team
+        .settleReview(execution, "b", b.resultSha, "approved", "Looks right.")
+        .pipe(Effect.catchTags({ TeamleadError: () => Effect.void }));
+      assert.isUndefined(armed.edit, "auto-accept validation did not run");
+      yield* execution.reconcile(team.owner);
+      assert.notEqual((yield* team.task("b")).reviewGate?.status, "settled");
+      assert.isNull((yield* team.task("b")).acceptedResult);
+      const history = (yield* store.history({ scope: team.owner, limit: 50 })).entries;
+      assert.isFalse(
+        history.some(
+          ({ change }) => change._tag === "reviewGate" && change.gate.status === "settled",
+        ),
+        "a settled review reached history",
+      );
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
+// t66.5: a prerequisite whose checkout hides an edited file with assume-unchanged shows no clean
+// result, so nothing built on it is approved or landed.
+it.live.each(["approval", "landing"] as const)(
+  "refuses the %s of a result whose prerequisite hides an edited file from Git status",
+  (decision) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b", dependsOn: ["a"] }], 1);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const root = team.workspaceRoot;
+      const tip = yield* team.head(root);
+      const target = {
+        ...landingTarget(team, b),
+        operation: "merge",
+        destinationTipSha: tip,
+      } as const;
+      if (decision === "landing") {
+        yield* team.accept(execution, b);
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+      }
+      // Git status shows a's checkout clean at its accepted commit.
+      const aCwd = yield* team.worktree("a");
+      yield* team.git(aCwd, "update-index", "--assume-unchanged", "a.txt");
+      yield* fs.writeFileString(`${aCwd}/a.txt`, "edited\n");
+      assert.equal((yield* team.git(aCwd, "status", "--porcelain")).stdout, "");
+      if (decision === "approval") {
+        const refused = yield* team
+          .command(execution, { _tag: "review", review: { result: b, verdict: "approved" } }, human)
+          .pipe(Effect.flip);
+        assert.include(refused.message, "prerequisite results changed");
+        assert.isNull((yield* team.task("b")).review);
+        return;
+      }
+      const landed = yield* landByLead(team, target);
+      assert.isTrue(landed.isError, JSON.stringify(landed));
+      assert.equal(yield* team.head(root), tip);
+      assert.isNull((yield* team.task("b")).landingAuthorization);
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 // t60.5: TeamLead lands a local merge or cherry-pick itself, from the authorized tip to the exact
 // result, and changes nothing when the destination or its checkout does not allow it.
 it.live.each([
@@ -5334,7 +5589,6 @@ it.live.each([
 ] as const)("lands a local %s itself: it %s", ([operation, situation]) =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
-    const server = yield* McpServer.McpServer;
     const fs = yield* FileSystem.FileSystem;
     const team = yield* stackedTeam([{ taskId: "a" }], 1);
     const human = { kind: "user", id: "human" } as const;
@@ -5354,24 +5608,7 @@ it.live.each([
     if (situation === "refuses uncommitted tracked changes")
       yield* fs.writeFileString(`${root}/shared.txt`, "my own work\n");
     const before = yield* team.head(root);
-    const landed = yield* server
-      .callTool({ name: "teamlead_check_landing", arguments: { target } })
-      .pipe(
-        Effect.provideService(McpInvocationContext.McpInvocationContext, {
-          environmentId: team.owner.environmentId,
-          requestNamespace: "session:lead",
-          thread: {
-            threadId: team.threadId,
-            providerSessionId: "lead",
-            providerInstanceId: instanceId,
-            subagent: false,
-          },
-          client: undefined,
-          capabilities: new Set(["orchestration"] as const),
-          issuedAt: 1,
-        }),
-        Effect.provideService(McpSchema.McpServerClient, stackedClient),
-      );
+    const landed = yield* landByLead(team, target);
     if (situation !== "moves main and its checkout") {
       assert.isTrue(landed.isError, JSON.stringify(landed));
       assert.include(

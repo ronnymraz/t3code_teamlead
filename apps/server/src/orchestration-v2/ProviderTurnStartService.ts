@@ -1,5 +1,10 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { checkoutMismatch, pinnedStart, TeamleadCheckoutChangedError } from "./TeamleadCheckout.ts";
+import {
+  checkoutMismatch,
+  pinnedStart,
+  startMismatchMessage,
+  TeamleadStartRefusedError,
+} from "./TeamleadCheckout.ts";
 import { teamleadControlTarget } from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
@@ -1623,7 +1628,13 @@ export const layer: Layer.Layer<
       const pinnedMismatch = (expected: string) =>
         worktreePath === null
           ? Effect.succeed("The checkout is missing.")
-          : checkoutMismatch(gitDriver, worktreePath, expected);
+          : checkoutMismatch(gitDriver, worktreePath, { sha: expected, untracked: "allowed" }).pipe(
+              Effect.map((mismatch) =>
+                mismatch === undefined
+                  ? undefined
+                  : startMismatchMessage(mismatch, expected.toLowerCase()),
+              ),
+            );
       if (pinned !== undefined) {
         const read = yield* Effect.result(pinnedMismatch(pinned));
         if (Result.isFailure(read) && input.willRetry === true) return yield* read.failure;
@@ -1681,9 +1692,35 @@ export const layer: Layer.Layer<
         return;
       }
       const opened = sessionResult.success;
-      // Each send reads the checkout first, after settings, the baseline, context and ownership
-      // reads, including a delayed or recovered send, until one reaches the provider.
+      // Each send reads the checkout and TeamLead's record of the work first, after settings, the
+      // baseline, context and ownership reads, including a delayed or recovered send, until one
+      // reaches the provider.
       let sent = false;
+      const refusal = (pinnedSha: string) =>
+        Effect.all(
+          [
+            pinnedMismatch(pinnedSha).pipe(
+              Effect.catch((error) =>
+                Effect.succeed(`Could not read the checkout: ${error.message}`),
+              ),
+            ),
+            target === undefined || assignedWorker === undefined
+              ? Effect.undefined
+              : projectionStore.teamleadAssignmentCurrent(target.leadId, assignedWorker).pipe(
+                  Effect.map((current) =>
+                    current
+                      ? undefined
+                      : "The prerequisite results this work was built on changed before its agent started, so TeamLead withdrew it.",
+                  ),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      `Could not read TeamLead's record of this work: ${error.message}`,
+                    ),
+                  ),
+                ),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.map(([mismatch, withdrawn]) => withdrawn ?? mismatch));
       const beforeSend = (
         turn: {
           readonly threadId: ThreadId;
@@ -1694,12 +1731,9 @@ export const layer: Layer.Layer<
       ): Effect.Effect<void, ProviderAdapter.ProviderAdapterError> =>
         pinned === undefined || sent
           ? send
-          : pinnedMismatch(pinned).pipe(
-              Effect.catch((error) =>
-                Effect.succeed(`Could not read the checkout: ${error.message}`),
-              ),
-              Effect.flatMap((mismatch) =>
-                mismatch === undefined
+          : refusal(pinned).pipe(
+              Effect.flatMap((refused) =>
+                refused === undefined
                   ? send.pipe(Effect.tap(() => Effect.sync(() => void (sent = true))))
                   : Effect.fail(
                       new ProviderAdapter.ProviderAdapterTurnStartError({
@@ -1707,7 +1741,7 @@ export const layer: Layer.Layer<
                         threadId: turn.threadId,
                         providerThreadId: turn.providerThread.id,
                         runId: turn.runId,
-                        cause: new TeamleadCheckoutChangedError({ detail: mismatch }),
+                        cause: new TeamleadStartRefusedError({ detail: refused }),
                       }),
                     ),
               ),

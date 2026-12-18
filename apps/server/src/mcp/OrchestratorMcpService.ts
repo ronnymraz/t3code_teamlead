@@ -2,6 +2,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { startSha } from "../orchestration-v2/TeamleadProjection.ts";
+import { checkoutMismatch } from "../orchestration-v2/TeamleadCheckout.ts";
 import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import * as TeamleadDependencyInputs from "../orchestration-v2/TeamleadDependencyInputs.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -152,7 +153,6 @@ import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTit
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -3591,30 +3591,13 @@ const make = Effect.gen(function* () {
       child.thread.branch &&
       !controls.runtimeRequests.some((request) => request.status === "pending")
     ) {
-      const gitStatus = yield* gitDriver
-        .execute({
-          operation: "TeamleadResult",
-          cwd,
-          // The worker's repository config must not run anything while TeamLead verifies it.
-          args: [
-            ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-          ],
-          maxOutputBytes: 8192,
-        })
-        .pipe(Effect.mapError(unavailable));
-      const lines = gitStatus.stdout.trimEnd().split("\n");
-      if (
-        !gitStatus.stdoutTruncated &&
-        lines.includes("# branch.oid " + resultSha) &&
-        lines.includes("# branch.head " + child.thread.branch) &&
-        lines.every((line) => line.startsWith("# "))
-      )
+      // A result has a clean identity only in a full, clean checkout of it on the worker's branch.
+      const mismatch = yield* checkoutMismatch(gitDriver, cwd, {
+        sha: resultSha,
+        branch: child.thread.branch,
+        untracked: "refused",
+      }).pipe(Effect.mapError(unavailable));
+      if (mismatch === undefined)
         resultIdentity = {
           runId: lastRun.id,
           branch: child.thread.branch,
