@@ -1189,7 +1189,8 @@ const make = Effect.gen(function* () {
       if (blocked) return yield* blocked;
       if (action._tag === "checkLanding") {
         yield* landingPrerequisites(scope, action.target.result.taskId);
-        yield* resolveLandings(scope);
+        // An unreadable destination keeps its claim; the check refuses only for that task.
+        yield* resolveLandings(scope).pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
         return yield* landing.request(input, actor, action.target);
       }
       // The final observation behind a decision. It runs after the decision's locks are taken and
