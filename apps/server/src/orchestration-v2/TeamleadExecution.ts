@@ -49,6 +49,7 @@ import {
   accepted,
   controlError,
   applyEdits,
+  editsPresent,
   authorityError,
   dependencyInputs,
   eligibleTask,
@@ -1178,8 +1179,9 @@ const make = Effect.gen(function* () {
       if (!target) return yield* invalid("No proposed plan.");
       const deniedAction = authorityError(action, actor, session, target);
       if (deniedAction) return yield* deniedAction;
+      // A revision whose every edit is already in the plan changes nothing; the store records none.
       const plan =
-        action._tag === "revise"
+        action._tag === "revise" && !editsPresent(target, action.edits)
           ? applyEdits(target, action.edits, (yield* store.latestVersion(scope)) + 1)
           : target;
       if (isTeamleadError(plan)) return yield* plan;
@@ -1246,7 +1248,7 @@ const make = Effect.gen(function* () {
       if (
         action._tag === "propose" ||
         action._tag === "approveAndStart" ||
-        action._tag === "revise"
+        (action._tag === "revise" && plan !== target)
       ) {
         const prior = session?.startApproval
           ? action._tag === "revise"

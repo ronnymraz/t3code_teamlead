@@ -176,17 +176,22 @@ export function applyEdits(
   current: TeamleadStoredPlan,
   edits: readonly TeamleadTaskEdit[],
   version: number,
+  /** Reads an add of a task the plan has exactly as a move, and a cancellation state it has as done. */
+  again = false,
 ) {
   const tasks = [...current.tasks];
   for (const edit of edits) {
     const id = edit._tag === "add" ? edit.task.taskId : edit.taskId;
     const index = tasks.findIndex((task) => task.taskId === id);
     const existing = tasks[index];
-    if (edit._tag === "add" ? existing : !existing)
+    const readded = again && edit._tag === "add" && Equal.equals(existing, edit.task);
+    if (edit._tag === "add" ? existing && !readded : !existing)
       return invalid("Expected a new ID for add and an existing task for every other edit.");
     if (edit._tag === "cancel" || edit._tag === "restore") {
-      if (!!existing!.cancelled === (edit._tag === "cancel"))
+      if (!!existing!.cancelled === (edit._tag === "cancel")) {
+        if (again) continue;
         return invalid("Task already has this cancellation state.");
+      }
       tasks[index] =
         edit._tag === "cancel"
           ? { ...existing!, cancelled: true }
@@ -204,7 +209,10 @@ export function applyEdits(
         continue;
       }
       tasks.splice(index, 1);
-    } else next = edit.task;
+    } else {
+      next = edit.task;
+      if (readded) tasks.splice(index, 1);
+    }
     const target =
       edit.before == null ? tasks.length : tasks.findIndex((task) => task.taskId === edit.before);
     if (target < 0) return invalid("Move before another task in this plan.");
@@ -214,6 +222,12 @@ export function applyEdits(
   return isPlan(plan)
     ? plan
     : invalid("Tasks must fit the approved limits and have valid dependencies.");
+}
+
+/** The plan already has every edit's effect, so a revision with them would change nothing. */
+export function editsPresent(current: TeamleadStoredPlan, edits: readonly TeamleadTaskEdit[]) {
+  const replayed = applyEdits(current, edits, current.version, true);
+  return !isTeamleadError(replayed) && Equal.equals(replayed.tasks, current.tasks);
 }
 
 function validateRevision(
@@ -375,6 +389,8 @@ export function projectCommand(
       return { ...session, halted };
     }
     case "revise": {
+      // The plan already has every edit's effect (`editsPresent`): nothing new to record.
+      if (plan === currentPlan) return previous;
       if (!sameScope(currentPlan, plan) || plan.version <= currentPlan.version)
         return invalid("A revision must keep the approved scope.");
       const error = validateRevision(currentPlan, plan, session);
@@ -594,6 +610,8 @@ export function projectCommand(
         )
           return invalid("Reviewer must identify a completed review worker in this plan.");
       }
+      // The same verdict on the same commit with the same summary is already recorded.
+      if (Equal.equals(task.review, action.review)) return previous;
       return replace(session, {
         ...(action.review.verdict === "changes-requested"
           ? count(task, action.review.result.attemptId, "rejectionCount")

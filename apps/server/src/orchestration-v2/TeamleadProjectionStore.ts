@@ -41,13 +41,13 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as Struct from "effect/Struct";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import {
   active,
   applyEdits,
+  editsPresent,
   launchConfirmed,
   projectAttempt,
   projectCheck,
@@ -375,14 +375,8 @@ const make = Effect.gen(function* () {
     actor: TeamleadActor,
   ) {
     const { scope, commandId } = command;
-    const [recorded] = yield* sql<{ revision: number; request_json: string }>`
+    const [row] = yield* sql<{ revision: number; request_json: string }>`
       SELECT revision,request_json FROM teamlead_history WHERE ${owned(scope)} AND command_id = ${commandId}`;
-    // Only the lead's repeated actions leave receipts without history (`repeatsLead`).
-    const [row] =
-      recorded || actor.kind !== "agent" || actor.id !== scope.leadThreadId
-        ? [recorded]
-        : yield* sql<{ revision: number; request_json: string }>`SELECT revision,request_json
-            FROM teamlead_receipts WHERE ${owned(scope)} AND command_id = ${commandId}`;
     if (!row) return null;
     if (row.request_json !== (yield* encodeRequest({ command, actor }))) {
       return yield* new TeamleadError({
@@ -586,56 +580,6 @@ const make = Effect.gen(function* () {
     });
   }, sql.withTransaction);
 
-  // A wake sent again after a cut can make the lead repeat what it did for the first delivery.
-  // While its turn answers such a second delivery, an action equal in full to one the lead
-  // recorded while answering the earlier delivery of the same decisions is that action again.
-  const repeatsLead = Effect.fn("TeamleadProjectionStore.repeatsLead")(function* (
-    command: TeamleadCommand,
-    actor: TeamleadActor,
-  ) {
-    const { scope, action } = command;
-    if (actor.kind !== "agent" || actor.id !== scope.leadThreadId || action._tag === "propose")
-      return false;
-    const prefix = wakeMessageId(scope.leadThreadId, "");
-    const [turn] = yield* sql<{ attempt: string; started: string | null }>`SELECT
-        a.attempt_id AS attempt, json_extract(r.payload_json,'$.startedAt') AS started
-      FROM orchestration_v2_projection_runs r
-      JOIN orchestration_v2_projection_run_attempts a
-        ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
-      WHERE r.thread_id=${scope.leadThreadId} AND r.status IN ('running','waiting')
-        AND substr(json_extract(r.payload_json,'$.userMessageId'),1,${prefix.length})=${prefix}`;
-    if (!turn?.started) return false;
-    // Recovery clears the start of a cut run, so the earlier delivery counts from its request.
-    const [first] = yield* sql<{ started: string }>`SELECT
-        json_extract(r.payload_json,'$.requestedAt') AS started
-      FROM teamlead_wakes w
-      JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=w.run_attempt_id
-      JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
-      WHERE ${owned(scope)} AND w.run_attempt_id NOT IN ('', ${turn.attempt})
-        AND w.decision_key IN (SELECT decision_key FROM teamlead_wakes
-          WHERE ${owned(scope)} AND run_attempt_id=${turn.attempt})
-        AND json_extract(r.payload_json,'$.requestedAt') < ${turn.started}
-      ORDER BY started DESC LIMIT 1`;
-    if (!first) return false;
-    const rows = yield* sql<{ entry_json: string }>`SELECT entry_json FROM teamlead_history
-      WHERE ${owned(scope)} AND json_extract(entry_json,'$.change._tag')='command'
-        AND json_extract(entry_json,'$.change.actor.kind')='agent'
-        AND json_extract(entry_json,'$.change.actor.id')=${scope.leadThreadId}
-        AND json_extract(entry_json,'$.change.action._tag')=${action._tag}
-        AND json_extract(entry_json,'$.at')>=${first.started}
-        AND json_extract(entry_json,'$.at')<${turn.started}`;
-    for (const row of rows) {
-      const { change } = yield* decodeEntry(row.entry_json);
-      if (change._tag !== "command") continue;
-      const recorded =
-        change.action._tag === "revise"
-          ? Struct.omit(change.action, ["planVersion"])
-          : change.action;
-      if (Equal.equals(recorded, action)) return true;
-    }
-    return false;
-  });
-
   const commitCommand = Effect.fn("TeamleadProjectionStore.commitCommand")(function* (
     command: TeamleadCommand,
     actor: TeamleadActor,
@@ -645,12 +589,6 @@ const make = Effect.gen(function* () {
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
-    // Recorded before any plan version is taken, so a retry of this command gets this receipt.
-    if (previous && (yield* repeatsLead(command, actor))) {
-      yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
-        VALUES (${scope.environmentId},${scope.leadThreadId},${commandId},${request},${previous.revision})`;
-      return { scope, commandId, revision: previous.revision };
-    }
     if (action._tag === "propose") {
       if (action.plan.version <= (yield* latestVersion(scope)))
         return yield* new TeamleadError({
@@ -666,13 +604,17 @@ const make = Effect.gen(function* () {
       action._tag === "propose"
         ? action.plan
         : action._tag === "revise"
-          ? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1)
+          ? editsPresent(currentPlan, action.edits)
+            ? currentPlan
+            : applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1)
           : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
             ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
             : currentPlan;
     if (isTeamleadError(plan)) return yield* plan;
     const session = projectCommand(previous, command, plan, actor, currentPlan);
     if (isTeamleadError(session)) return yield* session;
+    // Its effect is already present, so it records nothing and takes no revision.
+    if (session === previous) return { scope, commandId, revision: session.revision };
     switch (action._tag) {
       case "revise":
       case "propose": {
