@@ -1,6 +1,7 @@
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { startSha } from "../orchestration-v2/TeamleadProjection.ts";
 import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
@@ -8,7 +9,12 @@ import {
   CommandId,
   TeamleadError,
   TeamleadVerdict,
-  teamleadReviewerFor,
+  teamleadIndependence,
+  reviewMinimum,
+  independenceAllows,
+  type TeamleadModelChoice,
+  type ProviderInstanceId,
+  teamleadModelAllowed,
   type TeamleadReviewTarget,
   type TeamleadScope,
   type TeamleadAttempt,
@@ -2876,10 +2882,9 @@ const make = Effect.gen(function* () {
     parent: Pick<OrchestrationV2ThreadProjection, "thread">,
     cwd: string,
     providers: readonly ServerProvider[],
-    task: TeamleadTaskSpec,
-    implementationDriver?: string,
+    { providerInstanceId, model }: TeamleadModelChoice,
+    reviewer: boolean,
   ) {
-    const { providerInstanceId, model } = task.worker;
     if (
       !(yield* threadManagement.isProviderInstanceEnabledForProject({
         projectId: parent.thread.projectId,
@@ -2890,22 +2895,16 @@ const make = Effect.gen(function* () {
         `Worker provider ${providerInstanceId} is unavailable for this project.`,
       );
     }
-    if (implementationDriver) {
-      const required = teamleadReviewerFor(implementationDriver);
-      const provider = providers.find((p) => p.instanceId === providerInstanceId);
-      const adapter = yield* providerAdapters
-        .get(providerInstanceId)
-        .pipe(Effect.mapError(() => TeamleadExecution.denied("Reviewer adapter unavailable.")));
-      if (
-        !required ||
-        required.model !== model ||
-        provider?.driver !== required.driver ||
-        providerConstraints(provider, true).length > 0 ||
-        adapter.driver !== required.driver ||
-        !provider.models.some((m) => m.slug === model && !m.isCustom)
-      )
-        return yield* TeamleadExecution.denied("Required reviewer provider and model unavailable.");
-    }
+    const provider = providers.find((p) => p.instanceId === providerInstanceId);
+    const adapter = yield* providerAdapters
+      .get(providerInstanceId)
+      .pipe(
+        Effect.mapError(() =>
+          TeamleadExecution.denied(`Worker adapter ${providerInstanceId} unavailable.`),
+        ),
+      );
+    if (!provider || adapter.driver !== provider.driver)
+      return yield* TeamleadExecution.denied("Worker adapter does not match the provider driver.");
     const target = yield* resolveTargetRechecking({
       parent,
       cwd,
@@ -2914,10 +2913,10 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.mapError(workerFailure));
     const runtimeMode = yield* resolveRuntimeMode(
       parent.thread.runtimeMode,
-      implementationDriver ? "approval-required" : undefined,
+      reviewer ? "approval-required" : undefined,
       target,
     ).pipe(Effect.mapError(workerFailure));
-    return { runtimeMode, modelSelection: target.modelSelection };
+    return { runtimeMode, modelSelection: target.modelSelection, driver: adapter.driver };
   });
 
   const validate = Effect.fn("OrchestratorMcpService.validateTeamlead")(function* (
@@ -2942,41 +2941,63 @@ const make = Effect.gen(function* () {
     const attachment = typeof review === "object" ? review : undefined;
     const { parent, cwd } = yield* leadCheckout(scope, plan, !!attachment);
     const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
-    for (const task of attachment ? [attachment.task] : plan.tasks) {
-      if (!attachment) yield* workerTarget(parent, cwd, providers, task);
-      const policy = review === "admit" ? task.reviewer : attachment?.policy;
-      if (!policy) continue;
-      const instanceId = task.worker.providerInstanceId;
-      const driver =
-        attachment?.driver ??
-        (yield* providerAdapters.get(instanceId).pipe(
-          Effect.map((adapter) => adapter.driver),
-          Effect.mapError(() => TeamleadExecution.denied("Implementation adapter unavailable.")),
-        ));
+    const minimum = reviewMinimum(plan);
+    const unsuitable = () =>
+      TeamleadExecution.denied("Reviewer does not meet the approved independence level.");
+    if (attachment) {
+      const { attempt, policy, task } = attachment;
       if (
         task.worker.role !== "implementation" ||
-        policy.providerInstanceId === instanceId ||
-        (!attachment && providers.find((p) => p.instanceId === instanceId)?.driver !== driver) ||
-        !teamleadReviewerFor(driver)
+        !attempt.resultIdentity ||
+        !attempt.model ||
+        (plan.limits &&
+          (!teamleadModelAllowed(plan.limits.reviewers, policy) ||
+            policy.autoAccept !== plan.limits.autoAccept))
       )
-        return yield* TeamleadExecution.denied(
-          "Independent review requires a Codex or Claude implementation.",
-        );
-      yield* workerTarget(
-        parent,
-        cwd,
-        providers,
+        return yield* unsuitable();
+      const { driver } = yield* workerTarget(parent, cwd, providers, policy, true);
+      const level = teamleadIndependence(
         {
-          ...task,
-          worker: {
-            environmentId: scope.environmentId,
-            role: "review",
-            providerInstanceId: policy.providerInstanceId,
-            model: policy.model,
-          },
+          driver: attempt.resultIdentity.driver,
+          model: attempt.model,
+          executedModel: attempt.resultIdentity.model ?? attempt.executedModel,
         },
-        driver,
+        { driver, model: policy.model },
       );
+      if (!independenceAllows(minimum, level)) return yield* unsuitable();
+      return;
+    }
+    const drivers = new Map<ProviderInstanceId, ProviderDriverKind>();
+    const resolve = Effect.fn("Teamlead.resolveChoice")(function* (
+      choice: TeamleadModelChoice,
+      reviewer: boolean,
+    ) {
+      const { driver } = yield* workerTarget(parent, cwd, providers, choice, reviewer);
+      drivers.set(choice.providerInstanceId, driver);
+    });
+    const independent = (worker: TeamleadModelChoice, reviewer: TeamleadModelChoice) =>
+      independenceAllows(
+        minimum,
+        teamleadIndependence(
+          { driver: drivers.get(worker.providerInstanceId)!, model: worker.model },
+          { driver: drivers.get(reviewer.providerInstanceId)!, model: reviewer.model },
+        ),
+      );
+    const limits = review === "admit" ? plan.limits : undefined;
+    if (limits) {
+      for (const pair of limits.workers) yield* resolve(pair, false);
+      for (const pair of limits.reviewers) yield* resolve(pair, true);
+      if (
+        limits.requireReview &&
+        limits.workers.some((worker) => !limits.reviewers.some((pair) => independent(worker, pair)))
+      )
+        return yield* unsuitable();
+    }
+    for (const { worker, reviewer } of plan.tasks) {
+      if (!limits) yield* resolve(worker, false);
+      if (review !== "admit" || !reviewer) continue;
+      if (!limits) yield* resolve(reviewer, true);
+      if (!independent(worker, reviewer)) return yield* unsuitable();
     }
   });
 
@@ -2987,9 +3008,22 @@ const make = Effect.gen(function* () {
     attempt: TeamleadAttempt,
     canLaunch: Effect.Effect<boolean, TeamleadError>,
     cancelRequested = false,
-    review?: TeamleadReviewTarget,
+    review?: TeamleadReviewTarget & { requestedModel?: string | null },
   ): Effect.fn.Return<TeamleadAttempt, TeamleadError> {
     const commandId = TeamleadExecution.workerCommandId(attempt.attemptId);
+    const independent = (driver: string) =>
+      !review ||
+      independenceAllows(
+        reviewMinimum(plan),
+        teamleadIndependence(
+          {
+            driver: review.driver,
+            model: review.requestedModel ?? review.model ?? task.worker.model,
+            executedModel: review.model,
+          },
+          { driver, model: task.worker.model },
+        ),
+      );
     const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
     const lookup = loadTasks(scope.leadThreadId, [attempt.delegationId]).pipe(
       Effect.map((tasks) =>
@@ -3029,9 +3063,16 @@ const make = Effect.gen(function* () {
         return { ...attempt, status: "failed", workState: "result_available" };
       }
       const prepared = yield* Effect.gen(function* () {
-        const { parent, cwd, project, base, run, parentNodeId } = checkout.success;
+        const { parent, cwd, project, run, parentNodeId } = checkout.success;
+        const base = startSha(attempt) ?? checkout.success.base;
         const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
-        const target = yield* workerTarget(parent, cwd, providers, task, review?.driver).pipe(
+        const { driver, ...target } = yield* workerTarget(
+          parent,
+          cwd,
+          providers,
+          task.worker,
+          !!review,
+        ).pipe(
           Effect.mapError(
             (error) =>
               new TeamleadError({
@@ -3041,6 +3082,12 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
+        if (!independent(driver))
+          return yield* new TeamleadError({
+            code: "forbidden",
+            message: "Reviewer no longer meets the approved independence level.",
+            reviewReason: "provider",
+          });
         let brief = task.brief;
         if (review) {
           const diff = (summary: boolean) =>
@@ -3154,10 +3201,11 @@ const make = Effect.gen(function* () {
     if (
       preparation?.type !== "worktree" ||
       !preparation.verifyBaseCommit ||
-      preparation.baseRef?.toLowerCase() !== (review?.resultSha ?? plan.baseSha) ||
+      preparation.baseRef?.toLowerCase() !==
+        (review?.resultSha ?? startSha(attempt) ?? plan.baseSha) ||
       (review &&
         (child.thread.runtimeMode !== "approval-required" ||
-          delegated.driver !== teamleadReviewerFor(review.driver)?.driver ||
+          (!cancelRequested && !independent(delegated.driver)) ||
           run.modelSelection.model !== attempt.model ||
           run.providerInstanceId !== attempt.providerInstanceId)) ||
       child.thread.lineage.parentThreadId !== scope.leadThreadId ||
@@ -3348,6 +3396,10 @@ const make = Effect.gen(function* () {
           runId: lastRun.id,
           branch: child.thread.branch,
           driver: resultProvider.driver,
+          // Keep pre-upgrade identities stable when refreshing an already reviewed run.
+          ...(_priorIdentity?.runId !== lastRun.id || _priorIdentity.model
+            ? { model: result.executedModel ?? lastRun.modelSelection.model }
+            : {}),
         };
     }
     const turn = latestProviderTurnForAttempt(controls.providerTurns, run.activeAttemptId);

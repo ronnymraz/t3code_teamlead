@@ -1,14 +1,17 @@
 import {
   OrchestratorMcpTerminalDelegatedTaskStatus,
   TeamleadError,
-  teamleadReviewerFor,
+  teamleadIndependence,
+  independenceAllows,
+  reviewMinimum,
   type RunId,
   type TeamleadActor,
   type TeamleadAttempt,
   type TeamleadAttemptRef,
   type TeamleadCommand,
   type TeamleadLandingCheck,
-  type TeamleadPlan,
+  TeamleadPlan,
+  teamleadModelAllowed,
   type TeamleadQuestionRef,
   type TeamleadResultRef,
   type TeamleadReviewGate,
@@ -19,6 +22,7 @@ import {
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 const isTeamleadError = Schema.is(TeamleadError);
 
@@ -37,6 +41,10 @@ export function active(attempt: TeamleadAttempt) {
 export function reviewing(task: TeamleadTask) {
   const reviewer = task.reviewGate?.reviewer;
   return !!reviewer && !task.reviewGate?.stopFailed && active(reviewer);
+}
+
+export function reviewAssignment(gate: TeamleadReviewGate) {
+  return Struct.omit(gate, ["status", "independence", "reasonCode", "reason"]);
 }
 
 export function occupied(task: TeamleadTask) {
@@ -111,13 +119,72 @@ function resultTask(session: TeamleadSession, ref: TeamleadResultRef) {
   return task;
 }
 
+export function permits(
+  action: TeamleadCommand["action"],
+  actor: TeamleadActor,
+  scope: TeamleadSession["scope"],
+) {
+  const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
+  if (action._tag === "propose") return lead;
+  if (actor.kind === "user") return true;
+  if (!lead) return false;
+  if (action._tag === "review")
+    return action.review.verdict !== "approved" && !action.review.reviewerDelegationId;
+  return ["accept", "decide", "checkLanding"].includes(action._tag);
+}
+
+const isPlan = Schema.is(TeamleadPlan);
+
+function validateRevision(current: TeamleadPlan, next: TeamleadPlan, session: TeamleadSession) {
+  if (!isPlan(next)) return invalid("Tasks must fit the proposed limits.");
+  const specs = new Map(next.tasks.map((spec) => [spec.taskId, spec]));
+  const tasks = new Map(session.tasks.map((task) => [task.taskId, task]));
+  for (const spec of current.tasks) {
+    const replacement = specs.get(spec.taskId);
+    if (!replacement) return invalid("A revision must keep every approved task ID.");
+    const task = tasks.get(spec.taskId);
+    if (!task) return invalid("Missing approved task.");
+    const attempt = task.currentAttempt;
+    const editable =
+      !occupied(task) &&
+      !task.acceptedResult &&
+      !userControlled(task) &&
+      (!attempt ||
+        ["failed", "cancelled", "interrupted"].includes(attempt.status) ||
+        (task.review?.verdict === "changes-requested" &&
+          matches(attempt, task.review.result) &&
+          attempt.resultSha === task.review.result.resultSha));
+    if (!editable && !Equal.equals(spec, replacement))
+      return invalid("Cannot edit an active, controlled, accepted or unreviewed task.");
+  }
+}
+
+function tasksForPlan(plan: TeamleadPlan, session: TeamleadSession | null) {
+  const tasks = new Map(session?.tasks.map((task) => [task.taskId, task]));
+  return plan.tasks.map(({ taskId }) => tasks.get(taskId) ?? emptyTask(taskId));
+}
+
+function count(
+  task: TeamleadTask,
+  attemptId: TeamleadAttempt["attemptId"],
+  counter: "rejectionCount",
+) {
+  if (task.counted === attemptId) return task;
+  return { ...task, counted: attemptId, [counter]: (task[counter] ?? 0) + 1 };
+}
+
+export const startSha = (attempt: TeamleadAttempt) => attempt.baseSha;
+
 export function controlError(
   session: TeamleadSession | null,
   action: TeamleadCommand["action"],
   actor: TeamleadActor,
 ) {
   const human = actor.kind === "user";
-  if (!human && ["takeControl", "releaseControl", "halt", "resume"].includes(action._tag))
+  if (
+    !human &&
+    ["takeControl", "releaseControl", "halt", "resume", "declineProposal"].includes(action._tag)
+  )
     return new TeamleadError({
       code: "forbidden",
       message: "Only a user can change team control.",
@@ -161,13 +228,17 @@ export function projectCommand(
   command: TeamleadCommand,
   plan: TeamleadPlan,
   actor: TeamleadActor,
+  currentPlan: TeamleadPlan,
 ): TeamleadSession | TeamleadError {
   const blocked = controlError(previous, command.action, actor);
   if (blocked) return blocked;
   const { action, scope } = command;
   if (action._tag === "propose") {
-    if (plan.version <= (previous?.planVersion ?? 0) || previous?.tasks.some(occupied)) {
-      return invalid("A new plan requires a higher version and no active attempts.");
+    if (previous?.startApproval) {
+      const error = validateRevision(currentPlan, plan, previous);
+      return (
+        error ?? { ...previous, revision: previous.revision + 1, proposedPlanVersion: plan.version }
+      );
     }
     return {
       scope,
@@ -175,7 +246,7 @@ export function projectCommand(
       planVersion: plan.version,
       startApproval: null,
       halted: false,
-      tasks: plan.tasks.map((t) => emptyTask(t.taskId)),
+      tasks: tasksForPlan(plan, previous),
     };
   }
   if (!previous) return invalid("Propose a plan first.");
@@ -189,9 +260,25 @@ export function projectCommand(
       if (!!session.halted === halted) return invalid("Team already has this state.");
       return { ...session, halted };
     }
-    case "approveAndStart":
-      if (action.planVersion !== plan.version || session.startApproval)
+    case "declineProposal": {
+      if (action.planVersion !== session.proposedPlanVersion)
+        return invalid("No matching proposal to decline.");
+      const { proposedPlanVersion: _declined, ...rest } = session;
+      return rest;
+    }
+    case "approveAndStart": {
+      const { proposedPlanVersion, ...rest } = session;
+      if (
+        action.planVersion !== plan.version ||
+        (session.startApproval
+          ? proposedPlanVersion !== plan.version || plan.version <= session.planVersion
+          : plan.version !== session.planVersion)
+      )
         return invalid("Plan is stale or already approved.");
+      if (session.startApproval) {
+        const error = validateRevision(currentPlan, plan, session);
+        if (error) return error;
+      }
       if (action.confirmedBaseSha !== plan.baseSha)
         return new TeamleadError({
           code: "base-mismatch",
@@ -200,17 +287,16 @@ export function projectCommand(
       if (plan.tasks.some((spec) => spec.reviewer) && !action.confirmReviewers)
         return invalid("Confirm the assigned reviewers before starting.");
       return {
-        ...session,
-        tasks: session.tasks.map((task) => {
-          const policy = plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer;
-          return policy ? { ...task, reviewGate: { policy, status: "pending" as const } } : task;
-        }),
+        ...rest,
+        planVersion: plan.version,
+        tasks: tasksForPlan(plan, session),
         startApproval: {
           planVersion: plan.version,
           confirmedBaseSha: plan.baseSha,
           ...(action.confirmReviewers && { confirmReviewers: true }),
         },
       };
+    }
     case "attachReviewer": {
       const task = resultTask(session, action.result);
       if (isTeamleadError(task)) return task;
@@ -221,17 +307,14 @@ export function projectCommand(
         task.acceptedResult ||
         reviewing(task) ||
         (task.reviewGate && !["revoked", "blocked"].includes(task.reviewGate.status)) ||
-        spec.worker.providerInstanceId === action.policy.providerInstanceId ||
-        (task.currentAttempt?.resultIdentity &&
-          teamleadReviewerFor(task.currentAttempt.resultIdentity.driver)?.model !==
-            action.policy.model)
+        (plan.limits &&
+          (!teamleadModelAllowed(plan.limits.reviewers, action.policy) ||
+            action.policy.autoAccept !== plan.limits.autoAccept))
       )
         return invalid("Attach a separate reviewer to an unaccepted implementation result.");
       return replace(session, {
         ...task,
         review: null,
-        ...(task.review?.verdict === "changes-requested" &&
-          !task.rejectionCount && { rejectionCount: 1 }),
         reviewGate: { policy: action.policy, status: "pending" },
       });
     }
@@ -265,7 +348,7 @@ export function projectCommand(
       return replace(session, {
         ...task,
         review: null,
-        reviewGate: { ...task.reviewGate, status: "revoked" },
+        reviewGate: { ...reviewAssignment(task.reviewGate), status: "revoked" },
       });
     }
     case "decide":
@@ -305,18 +388,12 @@ export function projectCommand(
       if (action._tag === "retry") {
         if (occupied(task) || task.acceptedResult)
           return invalid("Cannot retry an active or accepted attempt.");
-        const policy = plan.tasks.find((spec) => spec.taskId === task.taskId)?.reviewer;
         return replace(session, {
           ...emptyTask(task.taskId),
           ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
-          ...(task.reviewGate && {
-            reviewGate: {
-              policy: policy ?? task.reviewGate.policy,
-              status:
-                policy && task.reviewGate.status !== "revoked"
-                  ? ("pending" as const)
-                  : ("revoked" as const),
-            },
+          ...(task.counted && { counted: task.counted }),
+          ...(task.reviewGate?.status === "revoked" && {
+            reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
           }),
         });
       }
@@ -353,12 +430,10 @@ export function projectCommand(
           return invalid("Reviewer must identify a completed review worker in this plan.");
       }
       return replace(session, {
-        ...task,
+        ...(action.review.verdict === "changes-requested"
+          ? count(task, action.review.result.attemptId, "rejectionCount")
+          : task),
         review: action.review,
-        ...(action.review.verdict === "changes-requested" &&
-          task.review?.verdict !== "changes-requested" && {
-            rejectionCount: (task.rejectionCount ?? 0) + 1,
-          }),
       });
     }
     case "accept": {
@@ -470,15 +545,17 @@ export function projectAttempt(
   if (
     !spec ||
     !task ||
-    attempt.planVersion !== plan.version ||
-    session.startApproval?.planVersion !== plan.version ||
-    session.startApproval.confirmedBaseSha !== plan.baseSha ||
-    attempt.providerInstanceId !== spec.worker.providerInstanceId ||
-    attempt.model !== spec.worker.model
+    (reserve &&
+      (attempt.planVersion !== plan.version ||
+        session.startApproval?.planVersion !== plan.version ||
+        session.startApproval.confirmedBaseSha !== plan.baseSha ||
+        attempt.baseSha !== plan.baseSha ||
+        attempt.providerInstanceId !== spec.worker.providerInstanceId ||
+        attempt.model !== spec.worker.model))
   ) {
     return invalid("Attempt does not match the approved task.");
   }
-  if (attempt.actualBaseSha !== undefined && attempt.actualBaseSha !== plan.baseSha) {
+  if (attempt.actualBaseSha !== undefined && attempt.actualBaseSha !== startSha(attempt)) {
     return new TeamleadError({
       code: "base-mismatch",
       message: "Attempt base differs from the approved plan.",
@@ -506,6 +583,9 @@ export function projectAttempt(
   } else if (
     !matches(old, attempt) ||
     old.delegationId !== attempt.delegationId ||
+    old.providerInstanceId !== attempt.providerInstanceId ||
+    old.model !== attempt.model ||
+    old.baseSha !== attempt.baseSha ||
     old.control !== attempt.control ||
     (old.child && !Equal.equals(old.child, attempt.child)) ||
     (old.childRunId && old.childRunId !== attempt.childRunId) ||
@@ -520,7 +600,7 @@ export function projectAttempt(
   const ownsRun = (id: RunId) => id === attempt.childRunId || continuationRuns.has(id);
   if (
     (attempt.child &&
-      (attempt.child.environmentId !== spec.worker.environmentId ||
+      (attempt.child.environmentId !== (old?.child?.environmentId ?? spec.worker.environmentId) ||
         (attempt.child.environmentId === session.scope.environmentId &&
           attempt.child.threadId === session.scope.leadThreadId))) ||
     (!attempt.child && attempt.childRunId) ||
@@ -566,17 +646,21 @@ export function projectAttempt(
     active(attempt) ||
     attempt.status !== "completed" ||
     (old?.resultIdentity && !Equal.equals(old.resultIdentity, attempt.resultIdentity));
-  const gate = task.reviewGate;
+  const gate =
+    reserve && task.reviewGate?.status !== "revoked"
+      ? spec.reviewer && { policy: spec.reviewer, status: "pending" as const }
+      : task.reviewGate;
   return replace(
     { ...session, revision: session.revision + 1 },
     {
       ...(changed ? emptyTask(task.taskId) : task),
       ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
+      ...(task.counted && { counted: task.counted }),
       ...(gate && {
         reviewGate:
           changed && (gate.target || old?.resultSha) && gate.status !== "revoked"
             ? {
-                ...gate,
+                ...reviewAssignment(gate),
                 status: "blocked" as const,
                 reasonCode: "result-changed" as const,
               }
@@ -587,28 +671,50 @@ export function projectAttempt(
   );
 }
 
-export function reviewBlockReason(target: TeamleadReviewTarget, reviewer: TeamleadAttempt) {
-  if (active(reviewer)) return "review-input";
-  if (reviewer.status !== "completed") return "review-failed";
+export function reviewAssessment(
+  plan: TeamleadPlan,
+  attempt: TeamleadAttempt,
+  target: TeamleadReviewTarget,
+  reviewer: TeamleadAttempt,
+) {
+  const blocked = (reasonCode: NonNullable<TeamleadReviewGate["reasonCode"]>) =>
+    ({ status: "blocked", reasonCode }) as const;
+  if (active(reviewer)) return blocked("review-input");
+  if (reviewer.status !== "completed") return blocked("review-failed");
   if (
     !reviewer.resultIdentity ||
     reviewer.resultSha !== target.resultSha ||
     reviewer.actualBaseSha !== target.resultSha
   )
-    return "review-checkout";
-  const required = teamleadReviewerFor(target.driver);
-  if (
-    !required ||
-    reviewer.resultIdentity.driver !== required.driver ||
-    reviewer.executedModel !== required.model ||
-    reviewer.resultIdentity.runId !== reviewer.childRunId
-  )
-    return "identity";
-  if (reviewer.verdict?.resultSha !== target.resultSha) return "missing-verdict";
+    return blocked("review-checkout");
+  if (!attempt.model || !reviewer.model || reviewer.resultIdentity.runId !== reviewer.childRunId)
+    return blocked("identity");
+  const independence = teamleadIndependence(
+    {
+      driver: target.driver,
+      model: attempt.model,
+      executedModel: target.model ?? attempt.executedModel,
+    },
+    {
+      driver: reviewer.resultIdentity.driver,
+      model: reviewer.model,
+      executedModel: reviewer.executedModel,
+    },
+  );
+  if (!independenceAllows(reviewMinimum(plan), independence))
+    return {
+      ...blocked("provider"),
+      independence,
+      reason: `A ${independence} review does not meet the approved minimum.`,
+    };
+  if (reviewer.executedModel !== reviewer.model) return blocked("identity");
+  if (reviewer.verdict?.resultSha !== target.resultSha) return blocked("missing-verdict");
+  return { status: "settled", independence } as const;
 }
 
 export function projectGate(
   session: TeamleadSession,
+  plan: TeamleadPlan,
   taskId: TeamleadTaskId,
   gate: TeamleadReviewGate,
 ) {
@@ -652,13 +758,14 @@ export function projectGate(
     reviewer.providerInstanceId !== gate.policy.providerInstanceId ||
     reviewer.model !== gate.policy.model ||
     reviewer.taskId !== taskId ||
-    reviewer.planVersion !== session.planVersion ||
+    reviewer.planVersion !== (prior.reviewer?.planVersion ?? session.planVersion) ||
     reviewer.delegationId === attempt.delegationId ||
     (prior.reviewer?.childRunId && prior.reviewer.childRunId !== reviewer.childRunId) ||
     (prior.reviewer?.child && !Equal.equals(prior.reviewer.child, reviewer.child))
   )
     return invalid("Reviewer does not match the reserved result.");
   if (gate.status === "running") return replace(next, { ...task, reviewGate: gate });
+  const assessment = reviewAssessment(plan, attempt, target, reviewer);
   const verdict = reviewer.verdict;
   if (
     gate.status !== "settled" ||
@@ -668,14 +775,14 @@ export function projectGate(
     reviewer.child.environmentId !== session.scope.environmentId ||
     reviewer.child.threadId === session.scope.leadThreadId ||
     reviewer.child.threadId === attempt.child?.threadId ||
-    reviewer.executedModel !== gate.policy.model ||
-    reviewBlockReason(target, reviewer)
+    assessment.status !== "settled" ||
+    gate.independence !== assessment.independence
   )
     return invalid("Only a settled, verified reviewer may sign off.");
   const { planVersion, attemptId, resultSha } = target;
   const result = { taskId, planVersion, attemptId, resultSha };
   return replace(next, {
-    ...task,
+    ...(verdict.verdict === "changes-requested" ? count(task, attemptId, "rejectionCount") : task),
     reviewGate: gate,
     review: {
       result,
@@ -683,9 +790,6 @@ export function projectGate(
       verdict: verdict.verdict,
       summary: verdict.summary,
     },
-    ...(verdict.verdict === "changes-requested" && {
-      rejectionCount: (task.rejectionCount ?? 0) + 1,
-    }),
     acceptedResult: verdict.verdict === "approved" && gate.policy.autoAccept ? result : null,
   });
 }

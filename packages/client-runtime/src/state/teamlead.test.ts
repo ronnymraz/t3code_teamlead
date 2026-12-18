@@ -41,7 +41,8 @@ const scope = Schema.decodeSync(TeamleadScope)({
   leadThreadId: "lead",
 });
 const baseSha = "a".repeat(40);
-const plan = Schema.decodeSync(TeamleadPlan)({
+const decodePlan = Schema.decodeSync(TeamleadPlan);
+const plan = decodePlan({
   version: 1,
   brief: "Plan",
   baseSha,
@@ -534,6 +535,57 @@ function view(changes: Partial<Record<keyof TeamleadTask, unknown>>, revision = 
   );
 }
 describe("Teamlead attention", () => {
+  it("keeps earlier attempts and their verdicts, but only requests attention for a newer proposal", () => {
+    const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
+    const old = view({
+      review: { result, verdict: "approved" },
+      acceptedResult: result,
+      landingCheck: check,
+      reviewGate: { status: "settled", policy, independence: "same-provider" },
+    });
+    const session = {
+      ...old.session,
+      planVersion: 3,
+      proposedPlanVersion: 4,
+      startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+    };
+    const current = decodePlan({
+      ...plan,
+      version: 3,
+      limits: {
+        workers: [plan.tasks[0]!.worker],
+        reviewers: [policy],
+        requireReview: false,
+        reviewIndependence: "same-provider",
+        maxTasks: 3,
+      },
+    });
+    const next = selectTeamlead(session, current);
+    expect(next.limits).toEqual(current.limits);
+    expect(next.proposal).toEqual({ planVersion: 4, stale: false });
+    expect(next.tasks[0]).toMatchObject({
+      accepted: true,
+      result,
+      independence: "same-provider",
+      signoff: "requested",
+    });
+    expect(next.needsYou).toMatchObject([
+      { kind: "plan", planVersion: 4 },
+      { kind: "requested", target },
+    ]);
+    const stale = selectTeamlead({ ...session, proposedPlanVersion: 2 }, current);
+    expect(stale.proposal).toEqual({ planVersion: 2, stale: true });
+    expect(stale.needsYou).toMatchObject([{ kind: "requested", target }]);
+    const waiting = view({ currentAttempt: { ...attempt, questions: [question] } });
+    expect(selectTeamlead({ ...session, tasks: waiting.session.tasks }).needsYou).toContainEqual(
+      expect.objectContaining({
+        kind: "question",
+        ownershipAction: expect.objectContaining({
+          attempt: expect.objectContaining({ planVersion: 1 }),
+        }),
+      }),
+    );
+  });
   it("keeps native permission and question ownership separate, deduplicates requests and clears resolved items", () => {
     const currentAttempt = {
       ...attempt,

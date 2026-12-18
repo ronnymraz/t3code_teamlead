@@ -72,13 +72,7 @@ const sameAttempt = (a: TeamleadAttemptRef, b: TeamleadAttemptRef) =>
 /** An attempt may take part only while it is the current, unfinished attempt of its task. */
 function isLiveAttempt(session: TeamleadSession, ref: TeamleadAttemptRef) {
   const attempt = session.tasks.find((task) => task.taskId === ref.taskId)?.currentAttempt;
-  return (
-    session.planVersion === ref.planVersion &&
-    attempt !== null &&
-    attempt !== undefined &&
-    sameAttempt(attempt, ref) &&
-    active(attempt)
-  );
+  return attempt !== null && attempt !== undefined && sameAttempt(attempt, ref) && active(attempt);
 }
 
 const deriveExchangeId = (

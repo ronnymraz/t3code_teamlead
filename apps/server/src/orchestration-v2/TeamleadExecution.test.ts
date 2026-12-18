@@ -19,6 +19,7 @@ import {
   TeamleadPlan,
   TeamleadTaskId,
   ThreadId,
+  type TeamleadActor,
   type TeamleadAttempt,
   type TeamleadCommand,
 } from "@t3tools/contracts";
@@ -75,7 +76,7 @@ it.effect(
   "binds approval to the revision, recovers the same reservation and fills only eligible slots",
   () => {
     const calls: TeamleadAttempt[] = [];
-    let done = false;
+    const running = new Set(["first", "other"]);
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       leadStopped: () => Effect.succeed(false),
@@ -96,15 +97,15 @@ it.effect(
               }),
             },
             childRunId: RunId.make(task.taskId),
-            ...(done
-              ? {
+            ...(running.has(task.taskId)
+              ? { status: "running" as const }
+              : {
                   status:
                     task.taskId === "dependent" ? ("failed" as const) : ("completed" as const),
                   workState: "result_available" as const,
                   actualBaseSha: baseSha,
                   resultSha: baseSha,
-                }
-              : { status: "running" as const }),
+                }),
           });
         }),
     });
@@ -161,12 +162,45 @@ it.effect(
       assert.deepEqual([...new Set(calls.map((a) => a.taskId))], ["first"]);
       assert.isUndefined(execution.observe(ThreadId.make("ordinary")));
       const child = session.tasks[0]!.currentAttempt!.child!.threadId;
-      done = true;
-      yield* execution.observe(child)!;
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("raise-parallelism"),
+          expectedRevision: session.revision,
+          action: { _tag: "propose", plan: { ...plan, version: 2, maxParallelism: 2 } },
+        },
+        lead,
+      );
+      assert.isNull((yield* read).tasks[2]!.currentAttempt);
+      running.delete("first");
+      const observeFirst = execution.observe(child);
+      assert.isDefined(observeFirst);
+      yield* observeFirst;
       assert.isUndefined(execution.observe(child));
       assert.deepEqual([...new Set(calls.map((a) => a.taskId))], ["first", "other"]);
       session = yield* read;
       const first = session.tasks[0]!.currentAttempt!;
+      assert.equal(first.status, "completed");
+      assert.equal(session.proposedPlanVersion, 2);
+      const other = session.tasks[2]!.currentAttempt!;
+      assert.equal(other.planVersion, 1);
+      assert.equal(other.status, "running");
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("decline"),
+          expectedRevision: session.revision,
+          action: { _tag: "declineProposal", planVersion: 2 },
+        },
+        human,
+      );
+      running.delete("other");
+      const observeOther = execution.observe(other.child!.threadId);
+      assert.isDefined(observeOther);
+      yield* observeOther;
+      session = yield* read;
+      assert.isUndefined(session.proposedPlanVersion);
+      assert.equal(session.tasks[2]!.currentAttempt?.status, "completed");
       const result = {
         planVersion: 1,
         taskId: first.taskId,
@@ -922,6 +956,8 @@ it.effect.each([
     const stale = yield* read;
     assert.isTrue(stale.tasks.every((t) => !t.acceptedResult));
     assert.isNull(stale.tasks[0]!.review);
+    assert.equal(stale.tasks[0]!.reviewGate?.reasonCode, "result-changed");
+    assert.isUndefined(stale.tasks[0]!.reviewGate?.independence);
     assert.isNull(stale.tasks[1]!.review);
     assert.equal(stale.tasks[3]!.reviewGate?.status, "revoked");
     yield* execution.command(
@@ -1089,3 +1125,209 @@ it.effect(
       }).pipe(Effect.provide(runtime));
     }).pipe(Effect.provide(Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
 );
+
+const settle = (
+  outcome: (task: TeamleadTaskId, attempt: TeamleadAttempt) => "completed" | "failed",
+) =>
+  Execution.WorkerRuntime.of({
+    environmentId: scope.environmentId,
+    leadStopped: () => Effect.succeed(false),
+    resumeQueues: Effect.void,
+    resumeQueue: () => Effect.void,
+    validate: () => Effect.void,
+    reconcile: (_, __, task, attempt) =>
+      Effect.succeed({
+        ...attempt,
+        child: {
+          environmentId: scope.environmentId,
+          threadId: IdAllocator.derive.delegatedTaskThread({
+            commandId: Execution.workerCommandId(attempt.attemptId),
+          }),
+        },
+        childRunId: RunId.make(attempt.attemptId),
+        actualBaseSha: baseSha,
+        workState: "result_available" as const,
+        ...(outcome(task.taskId, attempt) === "completed"
+          ? {
+              status: "completed" as const,
+              resultSha: (task.taskId === "first" ? "b" : "c").repeat(40),
+            }
+          : { status: "failed" as const }),
+      }),
+  });
+const withExecution = <A, E>(
+  workers: Execution.Workers,
+  body: Effect.Effect<A, E, Execution.TeamleadExecution | Store.TeamleadProjectionStore>,
+) =>
+  body.pipe(
+    Effect.provide(
+      Execution.layer.pipe(
+        Layer.provideMerge([
+          Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          landingSupport,
+          Layer.succeed(Execution.WorkerRuntime, workers),
+        ]),
+      ),
+    ),
+  );
+const twoTasks = TeamleadPlan.make({
+  ...plan,
+  maxParallelism: 2,
+  tasks: [plan.tasks[0]!, plan.tasks[2]!],
+});
+const resultOf = (attempt: TeamleadAttempt) => ({
+  planVersion: attempt.planVersion,
+  taskId: attempt.taskId,
+  attemptId: attempt.attemptId,
+  resultSha: attempt.resultSha!,
+});
+const ref = ({ planVersion, taskId, attemptId }: TeamleadAttempt) => ({
+  planVersion,
+  taskId,
+  attemptId,
+});
+
+it.effect("keeps settled results when the lead revises the plan to add a reviewer", () =>
+  withExecution(
+    settle(() => "completed"),
+    Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      let step = 0;
+      const send = (action: TeamleadCommand["action"], actor: TeamleadActor = lead) =>
+        Effect.flatMap(read, (session) =>
+          execution.command(
+            {
+              scope,
+              commandId: CommandId.make(`step-${++step}`),
+              expectedRevision: session.revision,
+              action,
+            },
+            actor,
+          ),
+        );
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("propose"),
+          expectedRevision: 0,
+          action: { _tag: "propose", plan: twoTasks },
+        },
+        lead,
+      );
+      yield* execution.command(start, human);
+      const [first, other] = (yield* read).tasks.map((task) => task.currentAttempt!);
+      assert.equal(first!.status, "completed");
+      assert.equal(other!.status, "completed");
+      yield* send(
+        { _tag: "review", review: { result: resultOf(other!), verdict: "approved" } },
+        human,
+      );
+      yield* send({ _tag: "accept", result: resultOf(other!) }, human);
+      yield* send({
+        _tag: "review",
+        review: {
+          result: resultOf(first!),
+          verdict: "changes-requested",
+          summary: "Defect found.",
+        },
+      });
+      yield* send({
+        _tag: "decide",
+        decision: {
+          taskId: first!.taskId,
+          summary: "Review first",
+          rationale: "Independent check.",
+        },
+      });
+      const settled = (yield* read).tasks;
+      yield* send({
+        _tag: "propose",
+        plan: TeamleadPlan.make({
+          ...twoTasks,
+          version: 2,
+          tasks: [
+            ...twoTasks.tasks,
+            {
+              ...twoTasks.tasks[0]!,
+              taskId: TeamleadTaskId.make("review-first"),
+              title: "Review first",
+              brief: `Review first at ${first!.resultSha}.`,
+              worker: { ...twoTasks.tasks[0]!.worker, role: "review" },
+            },
+          ],
+        }),
+      });
+      const pending = yield* read;
+      assert.equal(pending.proposedPlanVersion, 2);
+      assert.equal(pending.startApproval?.planVersion, 1);
+      assert.deepEqual(pending.tasks, settled);
+      yield* send({ ...start.action, planVersion: 2 }, human);
+      const current = yield* read;
+      assert.equal(current.startApproval?.planVersion, 2);
+      assert.isUndefined(current.proposedPlanVersion);
+      const revised = current.tasks;
+      assert.equal(revised[2]?.currentAttempt?.planVersion, 2);
+      for (const task of settled) {
+        assert.deepEqual(
+          revised.find((t) => t.taskId === task.taskId),
+          task,
+          `${task.taskId} lost its attempt, review or acceptance in the revision`,
+        );
+      }
+    }),
+  ),
+);
+
+// Defect: retry is human-only, so a failed attempt or rejected result strands the session until a person acts.
+it.effect.fails("lets the lead retry a failed attempt and a rejected result", () => {
+  let failing: TeamleadAttempt["attemptId"] | undefined;
+  return withExecution(
+    settle((task, attempt) => {
+      if (task === "first") failing ??= attempt.attemptId;
+      return failing === attempt.attemptId ? "failed" : "completed";
+    }),
+    Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      let step = 0;
+      const send = (action: TeamleadCommand["action"]) =>
+        Effect.flatMap(read, (session) =>
+          execution.command(
+            {
+              scope,
+              commandId: CommandId.make(`step-${++step}`),
+              expectedRevision: session.revision,
+              action,
+            },
+            lead,
+          ),
+        );
+      yield* execution.command(
+        {
+          scope,
+          commandId: CommandId.make("propose"),
+          expectedRevision: 0,
+          action: { _tag: "propose", plan: twoTasks },
+        },
+        lead,
+      );
+      yield* execution.command(start, human);
+      const [failed, rejected] = (yield* read).tasks.map((task) => task.currentAttempt!);
+      assert.equal(failed!.status, "failed");
+      assert.equal(rejected!.status, "completed");
+      yield* send({
+        _tag: "review",
+        review: { result: resultOf(rejected!), verdict: "changes-requested", summary: "Defect." },
+      });
+      for (const attempt of [failed!, rejected!]) {
+        yield* send({ _tag: "retry", attempt: ref(attempt) });
+        const next = (yield* read).tasks.find((t) => t.taskId === attempt.taskId)!.currentAttempt;
+        assert.notEqual(next?.attemptId, attempt.attemptId);
+        assert.equal(next?.status, "completed");
+      }
+    }),
+  );
+});

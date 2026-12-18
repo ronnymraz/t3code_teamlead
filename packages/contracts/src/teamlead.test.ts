@@ -7,6 +7,10 @@ import {
   TeamleadHistoryPage,
   TeamleadPlan,
   TeamleadStoredPlan,
+  teamleadIndependence,
+  reviewMinimum,
+  independenceAllows,
+  sameScope,
   TeamleadUpdate,
 } from "./index.ts";
 
@@ -110,15 +114,14 @@ describe("Teamlead supervision", () => {
   it("rejects plans that could strand tasks, including cycles across forward references", () => {
     const next = { ...task, taskId: "next", dependsOn: [task.taskId] };
     expect(decodePlan({ ...plan, tasks: [next, task] }).tasks).toEqual([next, task]);
-    const reviewer = { providerInstanceId: "codex-2", model: "gpt-6.3-astra", autoAccept: false };
-    expect(() =>
-      decodeCommand({
-        ...command,
-        action: { _tag: "propose", plan: { ...plan, tasks: [{ ...task, reviewer }] } },
-      }),
-    ).toThrow();
     for (const tasks of [
-      [{ ...task, reviewer }],
+      [
+        {
+          ...task,
+          worker: { ...task.worker, role: "review" },
+          reviewer: { providerInstanceId: "other", model: "test", autoAccept: true },
+        },
+      ],
       [task, task],
       [next],
       [next, { ...task, dependsOn: ["next"] }],
@@ -127,6 +130,83 @@ describe("Teamlead supervision", () => {
       expect(() => decodePlan({ ...plan, tasks })).toThrow();
     }
   });
+
+  it("decodes M2 plans and sessions without new authority or implied approval limits", () => {
+    const old = decodeStoredPlan(plan);
+    expect(old.limits).toBeUndefined();
+    expect(reviewMinimum(old)).toBe("cross-provider");
+    const session = {
+      scope,
+      revision: 2,
+      planVersion: 1,
+      startApproval: { planVersion: 1, confirmedBaseSha: baseSha },
+      tasks: [
+        {
+          taskId: task.taskId,
+          currentAttempt: null,
+          review: null,
+          acceptedResult: null,
+          landingCheck: null,
+          landingAuthorization: null,
+        },
+      ],
+    };
+    const snapshot = { _tag: "snapshot", scope, session };
+    expect(decodeUpdate(snapshot)).toEqual(snapshot);
+  });
+
+  it("enforces the scope of a proposal and defaults to one cycle and automatic cross-provider review", () => {
+    const worker = { providerInstanceId: "codex", model: "model" };
+    const choice = { providerInstanceId: "custom", model: "other" };
+    const limits = { workers: [worker], reviewers: [choice], maxTasks: 1, requireReview: true };
+    const reviewed = { ...task, reviewer: { ...choice, autoAccept: true } };
+    const proposed = { ...plan, limits, tasks: [reviewed] };
+    const current = decodePlan(proposed);
+    expect(current.limits).toEqual({
+      ...limits,
+      correctionCycles: 1,
+      reviewIndependence: "cross-provider",
+      autoAccept: true,
+    });
+    expect(sameScope(current, { ...current, version: 2, tasks: [] })).toBe(true);
+    expect(sameScope(current, { ...current, limits: { ...current.limits!, maxTasks: 2 } })).toBe(
+      false,
+    );
+    for (const change of [
+      { tasks: [task] },
+      { tasks: [reviewed, { ...reviewed, taskId: "two" }] },
+      { limits: { ...limits, workers: [choice] } },
+      { limits: { ...limits, reviewers: [worker] } },
+      { limits: { ...limits, autoAccept: false } },
+      { limits: { ...limits, correctionCycles: 6 } },
+      {
+        limits: { ...limits, reviewers: [] },
+        tasks: [{ ...task, worker: { ...worker, environmentId: "remote", role: "review" } }],
+      },
+    ])
+      expect(() => decodePlan({ ...proposed, ...change })).toThrow();
+  });
+
+  it.each([
+    ["other", "second", null, "cross-provider"],
+    ["driver", "second", null, "same-provider"],
+    ["driver", "first", null, "same-model"],
+    ["other", "second", "actual", "same-model"],
+    ["other", "actual", null, "same-model"],
+    ["other", "second", "first", "same-model"],
+  ] as const)(
+    "teamleadIndependence uses the weakest requested or executed evidence for %s/%s/%s",
+    (driver, model, executedModel, expected) => {
+      const level = teamleadIndependence(
+        { driver: "driver", model: "first", executedModel: "actual" },
+        { driver, model, executedModel },
+      );
+      expect(level).toBe(expected);
+      expect(independenceAllows("cross-provider", level)).toBe(expected === "cross-provider");
+      expect(independenceAllows("same-provider", level)).toBe(expected !== "same-model");
+      expect(independenceAllows("same-model", level)).toBe(true);
+    },
+  );
 
   it("keeps stored reviewer models readable independently of the current pairing", () => {
     const reviewer = { providerInstanceId: "alternate", model: "retired-model", autoAccept: false };

@@ -1132,7 +1132,7 @@ const layerBase: Layer.Layer<
     }) =>
       sql`
         SELECT 1 FROM teamlead_attempts a JOIN teamlead_sessions s
-          ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id AND s.plan_version=a.plan_version
+          ON s.environment_id=a.environment_id AND s.lead_id=a.lead_id
         JOIN orchestration_v2_projection_runtime_requests r ON r.thread_id=a.child_thread_id
         JOIN orchestration_v2_projection_nodes n ON n.node_id=r.node_id AND n.thread_id=r.thread_id
         JOIN orchestration_v2_projection_runs run ON run.thread_id=n.thread_id AND run.run_id=n.run_id
