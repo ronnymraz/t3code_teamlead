@@ -8,7 +8,6 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
-  RuntimeRequestId,
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
@@ -438,106 +437,117 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          // The TeamLead delivery gate: control can change between accepting a steer and sending
-          // it. The decision and the submission hold the delivery lock, which Halt and Take
-          // control wait for. A held steer is declined, and its message goes back to the queue.
+          // The TeamLead gate: the decision and the submission are one delivery, which Halt and
+          // Take control wait for. A held steer is declined back to the queue; one into a run Stop
+          // reached, or that Stop ends in flight, is declined too, and its follow-up drops it.
           const thread = yield* projections.getThreadShell(input.threadId);
           const target = thread === null ? undefined : teamleadControlTarget(thread);
-          const delivered = <E>(submit: Effect.Effect<void, E>) =>
-            thread === null || target === undefined
-              ? submit
-              : dispatch.withDeliveryLock(
-                  input.threadId,
-                  Effect.gen(function* () {
-                    // A lead's answer sent as a message that TeamLead withdrew is not sent.
-                    if (message.id.startsWith("async-answer:")) {
-                      const request = yield* projections.getRuntimeRequest(
-                        input.threadId,
-                        RuntimeRequestId.make(message.id.slice("async-answer:".length)),
-                      );
-                      if (request?.status !== "resolved") return;
-                    }
-                    const control = yield* projections.getTeamleadControl(
-                      target.leadId,
-                      target.workerId,
-                    );
-                    if (
-                      teamleadDelivery({ control, thread, runs: [], messages: [], message }) !==
-                      undefined
-                    )
-                      return yield* new ProviderTurnControlError({
-                        threadId: input.threadId,
-                        operation: "steer",
-                        providerTurnId: input.providerTurnId,
-                        steerDeclined: true,
-                        cause: "TeamLead control holds this message until release.",
-                      });
-                    return yield* submit;
+          const submit = loaded.session.value
+            .steerTurn({
+              threadId: input.threadId,
+              runId: run.id,
+              providerThread: loaded.providerThread,
+              providerTurnId: loaded.providerTurn.id,
+              ...(input.modelSelection === undefined
+                ? {}
+                : { modelSelection: input.modelSelection }),
+              ...(appContext.length === 0 ? {} : { appContext }),
+              message: {
+                messageId: message.id,
+                text: withMessageSenderNote(
+                  message,
+                  projectComposerContextForProvider({
+                    text: message.text,
+                    records: message.context?.records ?? [],
                   }),
-                );
-          yield* delivered(
-            loaded.session.value
-              .steerTurn({
-                threadId: input.threadId,
-                runId: run.id,
-                providerThread: loaded.providerThread,
-                providerTurnId: loaded.providerTurn.id,
-                ...(input.modelSelection === undefined
+                ),
+                attachments: message.attachments,
+                createdBy: message.createdBy,
+                creationSource: message.creationSource,
+                ...(message.scheduledTaskId === undefined
                   ? {}
-                  : { modelSelection: input.modelSelection }),
-                ...(appContext.length === 0 ? {} : { appContext }),
-                message: {
-                  messageId: message.id,
-                  text: withMessageSenderNote(
-                    message,
-                    projectComposerContextForProvider({
-                      text: message.text,
-                      records: message.context?.records ?? [],
-                    }),
-                  ),
-                  attachments: message.attachments,
-                  createdBy: message.createdBy,
-                  creationSource: message.creationSource,
-                  ...(message.scheduledTaskId === undefined
-                    ? {}
-                    : { scheduledTaskId: message.scheduledTaskId }),
-                  ...(message.senderThreadId === undefined
-                    ? {}
-                    : { senderThreadId: message.senderThreadId }),
-                },
-              })
-              .pipe(
-                Effect.catchTags({
-                  ProviderAdapterSteerDeclinedError: (cause) =>
-                    Effect.fail(
-                      new ProviderTurnControlError({
-                        threadId: input.threadId,
-                        operation: "steer",
-                        providerTurnId: input.providerTurnId,
-                        steerDeclined: true,
-                        cause,
-                      }),
-                    ),
-                }),
-                Effect.catch((cause) =>
-                  Effect.gen(function* () {
-                    if (isProviderTurnControlError(cause)) return yield* cause;
-                    const current = yield* projections.getProviderControlContext(
-                      input.threadId,
-                      input,
-                    );
-                    const status = current.providerTurn?.status;
-                    return yield* new ProviderTurnControlError({
+                  : { scheduledTaskId: message.scheduledTaskId }),
+                ...(message.senderThreadId === undefined
+                  ? {}
+                  : { senderThreadId: message.senderThreadId }),
+              },
+            })
+            .pipe(
+              Effect.catchTags({
+                ProviderAdapterSteerDeclinedError: (cause) =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
                       threadId: input.threadId,
                       operation: "steer",
                       providerTurnId: input.providerTurnId,
-                      turnCompleted: status === "completed",
+                      steerDeclined: true,
                       cause,
-                    });
-                  }),
-                ),
+                    }),
+                  ),
+              }),
+              Effect.catch((cause) =>
+                Effect.gen(function* () {
+                  if (isProviderTurnControlError(cause)) return yield* cause;
+                  const current = yield* projections.getProviderControlContext(
+                    input.threadId,
+                    input,
+                  );
+                  const status = current.providerTurn?.status;
+                  return yield* new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    turnCompleted: status === "completed",
+                    cause,
+                  });
+                }),
               ),
-          );
+            );
+          if (thread === null || target === undefined) return yield* submit;
+          yield* dispatch
+            .deliver(
+              input.threadId,
+              Effect.gen(function* () {
+                const control = yield* projections.getTeamleadControl(
+                  target.leadId,
+                  target.workerId,
+                );
+                if (
+                  teamleadDelivery({ control, thread, runs: [], messages: [], message }) !==
+                  undefined
+                )
+                  return yield* new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    steerDeclined: true,
+                    cause: "TeamLead control holds this message until release.",
+                  });
+                if (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
+                  return yield* new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    steerDeclined: true,
+                    cause: "Stop reached this run before the steer was sent.",
+                  });
+                yield* submit;
+              }),
+            )
+            .pipe(
+              Effect.catchTags({
+                TeamleadDeliveryStopped: () =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      steerDeclined: true,
+                      cause: "Stop ended this steer before the provider confirmed it.",
+                    }),
+                  ),
+              }),
+            );
         },
         (effect, input) =>
           effect.pipe(

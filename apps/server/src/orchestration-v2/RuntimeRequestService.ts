@@ -1,6 +1,4 @@
-import * as NodeUtil from "node:util";
 import {
-  MessageId,
   ProviderApprovalDecision,
   ProviderSessionId,
   ProviderUserInputAnswers,
@@ -8,7 +6,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -16,8 +13,6 @@ import * as Schema from "effect/Schema";
 
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { teamleadControlTarget, teamleadDelivery } from "./TeamleadExecution.ts";
-import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<RuntimeRequestResponseExecutionError>()(
   "RuntimeRequestResponseExecutionError",
@@ -54,10 +49,6 @@ export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<Run
 const isRuntimeRequestResponseExecutionError = Schema.is(RuntimeRequestResponseExecutionError);
 
 export interface RuntimeRequestServiceV2Shape {
-  /**
-   * Returns `withheld` when TeamLead control holds the lead's answer, and `stale` when a
-   * withdrawal or a later answer replaced it; neither was sent.
-   */
   readonly respond: (input: {
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -65,11 +56,7 @@ export interface RuntimeRequestServiceV2Shape {
     readonly decision?: ProviderApprovalDecision;
     readonly feedback?: string;
     readonly answers?: ProviderUserInputAnswers;
-    /** A TeamLead lead's answer to its worker. */
-    readonly fromLead?: boolean;
-    /** When the lead's answer resolved the request. */
-    readonly answeredAt?: string;
-  }) => Effect.Effect<void | "withheld" | "stale", RuntimeRequestResponseExecutionError>;
+  }) => Effect.Effect<void, RuntimeRequestResponseExecutionError>;
 }
 
 export class RuntimeRequestServiceV2 extends Context.Service<
@@ -86,7 +73,6 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-    const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
@@ -101,8 +87,6 @@ export const layer: Layer.Layer<
             });
           }
           // Dispatch persists resolution before this effect runs; pending requests are not executable.
-          // A lead's answer that TeamLead withdrew reopened its request; nothing is sent.
-          if (request.status !== "resolved" && input.fromLead === true) return "stale" as const;
           if (request.status !== "resolved") {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "request-not-ready",
@@ -131,48 +115,12 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          // The TeamLead delivery gate for the lead's answer: the decision and the submission hold
-          // the delivery lock, which Halt and Take control wait for.
-          const thread =
-            input.fromLead === true ? yield* projections.getThreadShell(input.threadId) : null;
-          const target = thread === null ? undefined : teamleadControlTarget(thread);
-          const respond = session.value.respondToRuntimeRequest({
+          yield* session.value.respondToRuntimeRequest({
             requestId: input.requestId,
             ...(input.decision === undefined ? {} : { decision: input.decision }),
             ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
             ...(input.answers === undefined ? {} : { answers: input.answers }),
           });
-          if (thread === null || target === undefined) return yield* respond;
-          return yield* dispatch.withDeliveryLock(
-            input.threadId,
-            Effect.all([
-              projections.getTeamleadControl(target.leadId, target.workerId),
-              projections.getRuntimeRequest(input.threadId, input.requestId),
-            ]).pipe(
-              Effect.flatMap(([control, current]) =>
-                // Only the answer the request still holds is sent; a withdrawal reopened it.
-                current?.status !== "resolved" ||
-                (input.answeredAt === undefined
-                  ? !NodeUtil.isDeepStrictEqual(current.answers, input.answers)
-                  : current.resolvedAt === null ||
-                    DateTime.formatIso(current.resolvedAt) !== input.answeredAt)
-                  ? Effect.succeed("stale" as const)
-                  : teamleadDelivery({
-                        control,
-                        thread,
-                        runs: [],
-                        messages: [],
-                        message: {
-                          id: MessageId.make(`async-answer:${input.requestId}`),
-                          createdBy: "agent",
-                          creationSource: "mcp",
-                        },
-                      }) === undefined
-                    ? respond
-                    : Effect.succeed("withheld" as const),
-              ),
-            ),
-          );
         },
         (effect, input) =>
           effect.pipe(
@@ -191,4 +139,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-).pipe(Layer.provide(ThreadCommandExecutor.layer));
+);

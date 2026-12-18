@@ -79,7 +79,6 @@ it.effect(
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       leadStopped: () => Effect.succeed(false),
-      withdrawAnswers: () => Effect.void,
       resumeQueue: () => Effect.void,
       resumeQueues: Effect.void,
       validate: () => Effect.void,
@@ -267,7 +266,6 @@ it.effect(
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       leadStopped: () => Effect.succeed(false),
-      withdrawAnswers: () => Effect.void,
       resumeQueue: () => Effect.void,
       resumeQueues: Effect.void,
       validate: () => Effect.void,
@@ -394,7 +392,6 @@ it.effect.each(["accept", "startup", "reserved", "observe", "sibling", "exhaust"
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
       leadStopped: () => Effect.succeed(false),
-      withdrawAnswers: () => Effect.void,
       resumeQueue: () => Effect.void,
       resumeQueues: Effect.void,
       validate: () => Effect.void,
@@ -593,7 +590,6 @@ it.effect.each([
   const workers = Execution.WorkerRuntime.of({
     environmentId: scope.environmentId,
     leadStopped: () => Effect.succeed(false),
-    withdrawAnswers: () => Effect.void,
     resumeQueue: () => Effect.void,
     resumeQueues: Effect.void,
     validate: () => Effect.void,
@@ -973,7 +969,6 @@ it.effect(
       const workers = Execution.WorkerRuntime.of({
         environmentId: scope.environmentId,
         leadStopped: () => Effect.succeed(false),
-        withdrawAnswers: () => Effect.void,
         resumeQueue: (id) =>
           Effect.sync(() => {
             resumed.push(id);

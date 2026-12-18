@@ -1,5 +1,8 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
+  leadAnswerRefusal,
+  leadAnswerRequestId,
+  leadAnswerResolution,
   personFirstPutBack,
   teamleadControlTarget,
   teamleadDelivery,
@@ -39,7 +42,9 @@ import {
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1144,14 +1149,18 @@ export const layer: Layer.Layer<
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
           : undefined;
       const providerMessage = unsentResumeMessage ?? message;
-      // A hold can land after the outbox committed a start or while its session opens.
-      // The TeamLead delivery gate decides again under the dispatch lock, before the session
-      // opens and at the running write, and puts the same unstarted run back if it may not start.
-      // It judges what is sent, which for a Resume is the unsent source message it replays.
+      // A hold can land after the outbox committed a start or while its session opens. The
+      // TeamLead gate decides again before the session opens and at the running write, judging what
+      // is sent (a Resume's unsent source). A held run goes back to the queue, but a lead's answer
+      // is refused: the running write records it, and only while the lead's call waits.
       const target = teamleadControlTarget(projection.thread);
-      const unlessHeld = <A, E>(effect: Effect.Effect<A, E>) =>
+      const answerRequestId = leadAnswerRequestId(threadId, message);
+      const unlessHeld = <A, E>(
+        deliver: (answer: ReadonlyArray<OrchestrationV2DomainEvent>) => Effect.Effect<A, E>,
+        final = false,
+      ) =>
         !target
-          ? effect
+          ? deliver([])
           : dispatch.withLock(
               threadId,
               Effect.gen(function* () {
@@ -1186,6 +1195,47 @@ export const layer: Layer.Layer<
                     ],
                   });
                 });
+                // Retired work never started, so it supersedes nothing and is no task's result.
+                const retire = Effect.fn("ProviderTurnStartService.retireStartingRun")(
+                  function* () {
+                    const {
+                      restartContinuationOfRunId: _source,
+                      heldBackAt: _heldBackAt,
+                      ...retired
+                    } = run;
+                    const { delegatedTaskId: _task, ...unowned } = retired;
+                    yield* update(
+                      {
+                        ...(answerRequestId === undefined ? retired : unowned),
+                        status: "cancelled",
+                        queuePosition: null,
+                        completedAt: now,
+                      },
+                      [
+                        {
+                          id: yield* idAllocator.allocate.event({ threadId }),
+                          type: "run-attempt.updated",
+                          threadId,
+                          runId,
+                          nodeId: rootNode.id,
+                          providerInstanceId: run.providerInstanceId,
+                          occurredAt: now,
+                          payload: { ...attempt, status: "cancelled", completedAt: now },
+                        },
+                        {
+                          id: yield* idAllocator.allocate.event({ threadId }),
+                          type: "node.updated",
+                          threadId,
+                          runId,
+                          nodeId: rootNode.id,
+                          providerInstanceId: run.providerInstanceId,
+                          occurredAt: now,
+                          payload: { ...rootNode, status: "cancelled", completedAt: now },
+                        },
+                      ],
+                    );
+                  },
+                );
                 const restartWork =
                   run.restartContinuationOfRunId !== undefined || run.heldBackAt !== undefined;
                 const { runs } = yield* projectionStore.getThreadRecords(
@@ -1221,7 +1271,89 @@ export const layer: Layer.Layer<
                     ? {}
                     : { order: { aheadOfQueue: input.choice.aheadOfQueue, chosenAt } }),
                 });
-                if (verdict === undefined) return yield* effect;
+                if (answerRequestId !== undefined && (verdict !== undefined || final)) {
+                  const offer = yield* dispatch.takeLeadAnswer(message.id);
+                  const context =
+                    verdict === undefined && offer !== undefined
+                      ? yield* projectionStore.getRuntimeResponseContext(threadId, answerRequestId)
+                      : undefined;
+                  const refusal =
+                    verdict !== undefined
+                      ? leadAnswerRefusal(control, verdict)
+                      : context?.request?.status !== "pending"
+                        ? "The question was answered or closed before the answer reached the worker."
+                        : undefined;
+                  if (offer === undefined || context?.request === undefined || refusal) {
+                    yield* retire();
+                    if (offer !== undefined)
+                      yield* Deferred.succeed(offer.outcome, {
+                        _tag: "refused",
+                        reason: refusal ?? "The answer did not reach the worker.",
+                      });
+                    return;
+                  }
+                  const resolved = leadAnswerResolution({
+                    request: context.request,
+                    node: context.node,
+                    item: context.item,
+                    answers: offer.answers,
+                    now,
+                  });
+                  // The answer reached the provider once the turn it starts did.
+                  yield* Effect.addFinalizer((exit) =>
+                    projectionStore.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
+                      Effect.map(({ runs: [started] }) =>
+                        Exit.isSuccess(exit) &&
+                        started !== undefined &&
+                        started.status !== "starting" &&
+                        started.status !== "failed" &&
+                        started.status !== "interrupted" &&
+                        started.status !== "cancelled"
+                          ? ({ _tag: "delivered" } as const)
+                          : ({
+                              _tag: "refused",
+                              reason:
+                                "The worker's turn did not start, so the answer did not reach it.",
+                            } as const),
+                      ),
+                      Effect.orElseSucceed(
+                        () =>
+                          ({
+                            _tag: "refused",
+                            reason:
+                              "The worker's turn did not start, so the answer did not reach it.",
+                          }) as const,
+                      ),
+                      Effect.flatMap((outcome) => Deferred.succeed(offer.outcome, outcome)),
+                    ),
+                  );
+                  return yield* deliver(
+                    yield* Effect.forEach(
+                      [
+                        { type: "runtime-request.updated" as const, payload: resolved.request },
+                        ...(resolved.node === undefined
+                          ? []
+                          : [{ type: "node.updated" as const, payload: resolved.node }]),
+                        ...(resolved.item === undefined
+                          ? []
+                          : [{ type: "turn-item.updated" as const, payload: resolved.item }]),
+                      ],
+                      (event) =>
+                        Effect.map(
+                          idAllocator.allocate.event({ threadId }),
+                          (id): OrchestrationV2DomainEvent => ({
+                            id,
+                            threadId,
+                            ...(context.node?.runId == null ? {} : { runId: context.node.runId }),
+                            nodeId: context.request!.nodeId,
+                            occurredAt: now,
+                            ...event,
+                          }),
+                        ),
+                    ),
+                  );
+                }
+                if (verdict === undefined) return yield* deliver([]);
                 if (verdict === "hold") {
                   yield* update({ ...run, status: "queued", queuePosition: 1, heldBackAt: now });
                   return;
@@ -1234,41 +1366,11 @@ export const layer: Layer.Layer<
                   );
                   return;
                 }
-                // Retired work never started, so it supersedes nothing and is no task's result.
-                const {
-                  restartContinuationOfRunId: _source,
-                  heldBackAt: _heldBackAt,
-                  ...retired
-                } = run;
-                yield* update(
-                  { ...retired, status: "cancelled", queuePosition: null, completedAt: now },
-                  [
-                    {
-                      id: yield* idAllocator.allocate.event({ threadId }),
-                      type: "run-attempt.updated",
-                      threadId,
-                      runId,
-                      nodeId: rootNode.id,
-                      providerInstanceId: run.providerInstanceId,
-                      occurredAt: now,
-                      payload: { ...attempt, status: "cancelled", completedAt: now },
-                    },
-                    {
-                      id: yield* idAllocator.allocate.event({ threadId }),
-                      type: "node.updated",
-                      threadId,
-                      runId,
-                      nodeId: rootNode.id,
-                      providerInstanceId: run.providerInstanceId,
-                      occurredAt: now,
-                      payload: { ...rootNode, status: "cancelled", completedAt: now },
-                    },
-                  ],
-                );
+                yield* retire();
               }),
             );
       const reviewer = isReviewer(threadId);
-      const authorized = yield* unlessHeld(
+      const authorized = yield* unlessHeld(() =>
         reviewer
           ? projectionStore
               .reviewerAuthorized(projection.thread, run, providerThread.driver)
@@ -3241,15 +3343,17 @@ export const layer: Layer.Layer<
       }
       // From the final gate through the provider's acceptance in startRootRun, Halt and Take
       // control wait, so the delivery happens before the hold or the gate refuses it.
-      if (target) yield* dispatch.holdDeliveryLock(threadId);
+      if (target) yield* dispatch.holdDelivery(threadId);
       const runningWrite = yield* unlessHeld(
-        eventSink.writeIfRunCurrent({
-          threadId: projection.thread.id,
-          runId: run.id,
-          activeAttemptId: attempt.id,
-          expectedStatus: "starting",
-          events,
-        }),
+        (answer) =>
+          eventSink.writeIfRunCurrent({
+            threadId: projection.thread.id,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "starting",
+            events: [...events, ...answer],
+          }),
+        true,
       );
       if (!runningWrite?.committed) {
         return;

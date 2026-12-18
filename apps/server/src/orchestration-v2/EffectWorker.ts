@@ -548,25 +548,8 @@ export const layerExecutor: Layer.Layer<
                 ...(effect.request.answers === undefined
                   ? {}
                   : { answers: effect.request.answers }),
-                ...(effect.request.fromLead === true ? { fromLead: true } : {}),
-                ...(effect.request.answeredAt === undefined
-                  ? {}
-                  : { answeredAt: effect.request.answeredAt }),
               })
               .pipe(
-                // A held answer was not sent: its question opens again.
-                Effect.flatMap((outcome) =>
-                  outcome === "withheld"
-                    ? threads
-                        .dispatch({
-                          type: "runtime-request.delivery.withhold",
-                          commandId: CommandId.make(`${effect.commandId}:withheld`),
-                          threadId: effect.threadId,
-                          requestId,
-                        })
-                        .pipe(Effect.asVoid)
-                    : Effect.void,
-                ),
                 Effect.tapCause((cause) =>
                   willRetry || Cause.hasInterruptsOnly(cause)
                     ? Effect.void

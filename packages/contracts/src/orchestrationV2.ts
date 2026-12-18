@@ -4302,16 +4302,6 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     requestId: RuntimeRequestId,
   }),
-  /**
-   * TeamLead control held the lead's answer to `requestId` before it reached the worker, so the
-   * question opens again. Only the question's own undelivered answer is withdrawn.
-   */
-  Schema.Struct({
-    type: Schema.Literal("runtime-request.delivery.withhold"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    requestId: RuntimeRequestId,
-  }),
   /** The provider did not confirm a Stop of this turn in time. */
   Schema.Struct({
     type: Schema.Literal("thread.interrupt.unresponsive"),

@@ -27,6 +27,20 @@ export interface CapturedTurn {
   readonly delivery?: "steer" | "answer";
 }
 
+/**
+ * Seams a test arms mid-run; the adapter reads them on each call. A hook runs before the call is
+ * captured, so content a hook fails or a Stop interrupts never counts as received.
+ */
+export interface CapturingHooks {
+  beforeStart?:
+    | ((
+        input: ProviderAdapter.ProviderAdapterTurnInput,
+      ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>)
+    | undefined;
+  beforeRespond?: Effect.Effect<void> | undefined;
+  beforeSteer?: Effect.Effect<void> | undefined;
+}
+
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 
@@ -44,6 +58,7 @@ export const makeCapturingCodexAdapter = (
     readonly modelSelection: ModelSelection;
     /** Holds each turn open until this completes, so a test can act mid-turn. */
     readonly holdTurn?: Effect.Effect<void>;
+    readonly hooks?: CapturingHooks;
   },
 ) =>
   ({
@@ -69,7 +84,7 @@ export const makeCapturingCodexAdapter = (
         };
         const providerTurnUpdate = (
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
-          status: "running" | "completed",
+          status: "running" | "completed" | "interrupted",
           startedAt: DateTime.Utc,
           completedAt: DateTime.Utc | null,
         ): ProviderAdapter.ProviderAdapterEvent => ({
@@ -91,6 +106,8 @@ export const makeCapturingCodexAdapter = (
             completedAt,
           },
         });
+        // Turns a held turn's Stop ends, by provider turn.
+        const heldTurns = new Map<ProviderTurnId, ProviderAdapter.ProviderAdapterTurnInput>();
         const finishTurn = (turnInput: ProviderAdapter.ProviderAdapterTurnInput) =>
           Effect.gen(function* () {
             const eventTime = yield* DateTime.now;
@@ -174,6 +191,8 @@ export const makeCapturingCodexAdapter = (
           resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
           startTurn: (turnInput) =>
             Effect.gen(function* () {
+              if (options.hooks?.beforeStart !== undefined)
+                yield* options.hooks.beforeStart(turnInput);
               yield* Ref.update(capturedTurns, (turns) => [
                 ...turns,
                 {
@@ -185,6 +204,12 @@ export const makeCapturingCodexAdapter = (
               if (options.holdTurn !== undefined) {
                 // Ends the turn later, as a live provider does; startTurn returns now.
                 // Until then the turn is running, so Stop and steering can target it.
+                heldTurns.set(
+                  ProviderTurnId.make(
+                    `provider-turn:${turnInput.threadId}:${turnInput.runOrdinal}`,
+                  ),
+                  turnInput,
+                );
                 yield* PubSub.publish(
                   events,
                   providerTurnUpdate(turnInput, "running", yield* DateTime.now, null),
@@ -197,28 +222,56 @@ export const makeCapturingCodexAdapter = (
               yield* finishTurn(turnInput);
             }),
           steerTurn: (steerInput) =>
-            Ref.update(capturedTurns, (turns) => [
-              ...turns,
-              {
-                threadId: steerInput.threadId,
-                providerThreadId: steerInput.providerThread.id,
-                text: steerInput.message.text,
-                delivery: "steer" as const,
-              },
-            ]),
-          interruptTurn: () => Effect.void,
+            (options.hooks?.beforeSteer ?? Effect.void).pipe(
+              Effect.andThen(
+                Ref.update(capturedTurns, (turns) => [
+                  ...turns,
+                  {
+                    threadId: steerInput.threadId,
+                    providerThreadId: steerInput.providerThread.id,
+                    text: steerInput.message.text,
+                    delivery: "steer" as const,
+                  },
+                ]),
+              ),
+            ),
+          // A held turn ends as interrupted, as a provider reports a Stop it took.
+          interruptTurn: ({ providerTurnId }) =>
+            Effect.gen(function* () {
+              const turnInput = heldTurns.get(providerTurnId);
+              if (turnInput === undefined) return;
+              heldTurns.delete(providerTurnId);
+              const eventTime = yield* DateTime.now;
+              yield* PubSub.publishAll(events, [
+                providerTurnUpdate(turnInput, "interrupted", eventTime, eventTime),
+                {
+                  type: "turn.terminal",
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId,
+                  runOrdinal: turnInput.runOrdinal,
+                  status: "interrupted",
+                  failure: null,
+                  threadDisposition: "reusable",
+                },
+              ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>);
+            }),
           respondToRuntimeRequest: (response) =>
-            Ref.update(capturedTurns, (turns) => [
-              ...turns,
-              {
-                threadId: sessionInput.threadId,
-                providerThreadId: ProviderThreadId.make(
-                  `provider-thread:${driver}:${sessionInput.threadId}`,
-                ),
-                text: JSON.stringify(response.answers ?? response.decision ?? null),
-                delivery: "answer" as const,
-              },
-            ]),
+            (options.hooks?.beforeRespond ?? Effect.void).pipe(
+              Effect.andThen(
+                Ref.update(capturedTurns, (turns) => [
+                  ...turns,
+                  {
+                    threadId: sessionInput.threadId,
+                    providerThreadId: ProviderThreadId.make(
+                      `provider-thread:${driver}:${sessionInput.threadId}`,
+                    ),
+                    text: JSON.stringify(response.answers ?? response.decision ?? null),
+                    delivery: "answer" as const,
+                  },
+                ]),
+              ),
+            ),
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in this test"),
           rollbackThread: () => unimplemented("rollbackThread unused in this test"),
           forkThread: () => unimplemented("forkThread unused in this test"),

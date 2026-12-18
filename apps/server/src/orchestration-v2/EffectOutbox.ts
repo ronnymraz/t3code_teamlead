@@ -71,6 +71,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
     subagent: Schema.optional(Schema.Struct({ id: NodeId, nativeTaskId: Schema.String })),
+    /** A TeamLead Stop, which runs ahead of an answer or a turn start in flight on its thread. */
+    overtakesSubmission: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.steer"),
@@ -105,10 +107,6 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     decision: Schema.optional(ProviderApprovalDecision),
     feedback: Schema.optional(Schema.String),
     answers: Schema.optional(ProviderUserInputAnswers),
-    /** A TeamLead lead's answer to its worker, which TeamLead control can still hold. */
-    fromLead: Schema.optional(Schema.Literal(true)),
-    /** When that answer resolved the request; a later resolution is another answer. */
-    answeredAt: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-thread.rollback"),
@@ -304,10 +302,6 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     target: Extract<OrchestrationEffectRequestV2, { type: "provider-turn.interrupt" }>,
   ) => Effect.Effect<boolean, EffectOutboxError>;
-  /** The requests whose TeamLead lead answer has not been sent yet. */
-  readonly listUnsettledLeadAnswers: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<RuntimeRequestId>, EffectOutboxError>;
   /** With a message id, only the steers that deliver that message. */
   readonly listUnsettledSteerEffectIds: (
     threadId: ThreadId,
@@ -503,6 +497,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
             )
+            -- A TeamLead Stop does not wait for an answer or a turn start in flight either.
+            AND NOT (
+              candidate.effect_type = 'provider-turn.interrupt'
+              AND json_extract(candidate.payload_json, '$.overtakesSubmission') = 1
+              AND active.effect_type IN ('runtime-request.respond', 'provider-turn.start')
+            )
         )
       `;
 
@@ -614,25 +614,6 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             Effect.mapError(
               (cause) =>
                 new EffectOutboxError({ operation: "has-unsettled-turn-interrupt", cause }),
-            ),
-          ),
-      ),
-      listUnsettledLeadAnswers: Effect.fn("EffectOutbox.listUnsettledLeadAnswers")(
-        (threadId) =>
-          sql<{ readonly request_id: RuntimeRequestId }>`
-            SELECT json_extract(payload_json, '$.requestId') AS request_id
-            FROM orchestration_v2_effect_outbox
-            WHERE thread_id = ${threadId}
-              AND status IN ('pending', 'running')
-              AND effect_type = 'runtime-request.respond'
-              AND json_extract(payload_json, '$.fromLead') = 1
-          `,
-        (effect) =>
-          effect.pipe(
-            NodeSqliteClient.readOnly,
-            Effect.map((rows) => rows.map(({ request_id }) => request_id)),
-            Effect.mapError(
-              (cause) => new EffectOutboxError({ operation: "list-unsettled-lead-answers", cause }),
             ),
           ),
       ),

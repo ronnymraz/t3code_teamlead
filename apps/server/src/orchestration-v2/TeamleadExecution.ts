@@ -8,8 +8,13 @@ import {
   type MessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  type ProviderUserInputAnswers,
+  RuntimeRequestId,
   type RunId,
   type ThreadId,
   type TeamleadActor,
@@ -75,8 +80,6 @@ export interface Workers {
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
   /** Moves every TeamLead queue its control state allows, as a Release would. */
   readonly resumeQueues: Operation<void>;
-  /** Withdraws the lead's answers a hold keeps from this held worker before they were sent. */
-  readonly withdrawAnswers: (threadId: ThreadId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadPlan,
@@ -271,6 +274,67 @@ export function teamleadDelivery(input: {
     ? "wait"
     : undefined;
 }
+
+/** The question a lead's answer sent as `message` resolves, when it is one. */
+export const leadAnswerRequestId = (
+  threadId: ThreadId,
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy">,
+) =>
+  isReservedChild(threadId) &&
+  message.createdBy === "agent" &&
+  message.id.startsWith("async-answer:")
+    ? RuntimeRequestId.make(message.id.slice("async-answer:".length))
+    : undefined;
+
+/** Why a lead's answer did not reach its worker, and when the lead may answer again. */
+export const leadAnswerRefusal = (
+  control: { readonly halted: boolean; readonly heldWorker: boolean } | undefined,
+  verdict: "hold" | "retire" | "wait",
+) =>
+  verdict === "wait"
+    ? "A person's message to this worker is queued and goes first, so the answer was not sent. Answer again when the worker is idle."
+    : control?.halted
+      ? "The team is halted, so the question stays open for the person in control. Answer again after Resume."
+      : control?.heldWorker
+        ? "A person took control of this worker, so the question stays open for them. Answer again after Release."
+        : "A retry replaced this worker, so its question no longer takes the lead's answer.";
+
+/** The records of a question that a lead's answer resolves, as the answer reaches the worker. */
+export const leadAnswerResolution = (input: {
+  readonly request: OrchestrationV2RuntimeRequest;
+  readonly node: OrchestrationV2ExecutionNode | undefined;
+  readonly item: OrchestrationV2TurnItem | undefined;
+  readonly answers: ProviderUserInputAnswers;
+  readonly now: DateTime.Utc;
+}) => ({
+  request: {
+    ...input.request,
+    status: "resolved" as const,
+    resolvedAt: input.now,
+    answers: input.answers,
+  },
+  node:
+    input.node === undefined
+      ? undefined
+      : { ...input.node, status: "completed" as const, completedAt: input.now },
+  item:
+    input.item?.type === "user_input_request"
+      ? {
+          ...input.item,
+          questionAnswer: {
+            requestId: input.request.id,
+            answers: input.answers,
+            attachmentsByQuestionId: {},
+            questionTextById: Object.fromEntries(
+              input.item.questions.map((question) => [question.id, question.question]),
+            ),
+          },
+          status: "completed" as const,
+          completedAt: input.now,
+          updatedAt: input.now,
+        }
+      : undefined,
+});
 
 /** Why Send now or Steer refuses held work. */
 export const heldRefusal = (control: { readonly halted: boolean; readonly heldWorker: boolean }) =>
@@ -1098,7 +1162,7 @@ const make = Effect.gen(function* () {
       }
       commit = dispatch.withLock(scope.leadThreadId, commit);
       // Halt and Take control wait for a delivery in flight on the threads they hold, so each
-      // delivery is either submitted before the hold or refused by its gate. Stop does not wait.
+      // delivery is either decided before the hold or refused by its gate. Stop does not wait.
       if (action._tag === "halt" || action._tag === "takeControl") {
         const held = [
           scope.leadThreadId,
@@ -1116,11 +1180,7 @@ const make = Effect.gen(function* () {
                 ),
           ),
         ];
-        // The lead's answers the hold keeps from its workers are withdrawn before any delivery
-        // resumes, so a short hold still reopens their questions.
-        const withdraw = Effect.forEach(held.slice(1), workers.withdrawAnswers, { discard: true });
-        commit = commit.pipe(Effect.tap(() => withdraw));
-        for (const id of held.toReversed()) commit = dispatch.withDeliveryLock(id, commit);
+        commit = dispatch.afterDeliveries(held, commit);
       }
       const changesAssignment =
         action._tag === "acceptWithoutReview" ||
@@ -1167,19 +1227,6 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {
       discard: true,
     });
-    // A restart between a hold's commit and its withdrawal of the lead's answers finishes it.
-    for (const scope of scopes.values()) {
-      const session = yield* store.getSession(scope).pipe(Effect.orElseSucceed(() => null));
-      for (const task of session?.tasks ?? []) {
-        if (!session?.halted && !userControlled(task)) continue;
-        for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer]) {
-          if (attempt?.child)
-            yield* workers
-              .withdrawAnswers(attempt.child.threadId)
-              .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
-        }
-      }
-    }
     // Completes a Resume or Release whose commit a restart cut off from its queue promotion.
     yield* workers.resumeQueues.pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
   });
