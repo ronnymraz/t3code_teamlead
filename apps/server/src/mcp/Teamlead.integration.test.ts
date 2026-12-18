@@ -1870,7 +1870,6 @@ it.live.each([
           assert.deepEqual((yield* session).tasks[0], authorized);
           yield* execution.command(yield* command("checkLanding"), actor);
           const signed = yield* session;
-          assert.isNotTrue((yield* call("teamlead_check_landing", { target })).isError);
           yield* check;
           yield* execution.landing
             .verify(owner, { ...target, operation: "merge" })
@@ -1901,6 +1900,10 @@ it.live.each([
           yield* guard(cwd, "origin", push.destinationRef).pipe(Effect.flip);
           yield* human(yield* command("checkLanding", push));
           yield* human(yield* command("authorizeLanding", push));
+          // A push is only checked; the push itself goes through the guarded push.
+          const pushCheck = yield* call("teamlead_check_landing", { target: push });
+          assert.isNotTrue(pushCheck.isError);
+          assert.notInclude(JSON.stringify(pushCheck), "landedSha");
           assert.include(yield* guard(cwd, "origin", push.destinationRef), {
             sha: result.resultSha,
             tip: expectedBaseSha,
@@ -5318,6 +5321,104 @@ it.live.each(["commit", "tracked edit"] as const)(
       );
     }).pipe(Effect.provide(layer), Effect.scoped);
   },
+);
+
+// t60.5: TeamLead lands a local merge or cherry-pick itself, from the authorized tip to the exact
+// result, and changes nothing when the destination or its checkout does not allow it.
+it.live.each([
+  ["cherry-pick", "lands"],
+  ["merge", "lands"],
+  ["cherry-pick", "destination moved"],
+  ["merge", "untracked file in the way"],
+  ["cherry-pick", "tracked change in the checkout"],
+] as const)("lands a local %s itself when it %s", ([operation, situation]) =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const server = yield* McpServer.McpServer;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam([{ taskId: "a" }], 1);
+    const human = { kind: "user", id: "human" } as const;
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    // The lead's checkout has main checked out. For a merge, main has moved on since the base.
+    const root = team.workspaceRoot;
+    if (operation === "merge") yield* team.write("main.txt", "main\n")(root);
+    const tip = yield* team.head(root);
+    const target = { ...landingTarget(team, a), operation, destinationTipSha: tip } as const;
+    yield* team.command(execution, { _tag: "checkLanding", target }, human);
+    yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+    if (situation === "destination moved") yield* team.write("later.txt", "later\n")(root);
+    if (situation === "untracked file in the way")
+      yield* fs.writeFileString(`${root}/a.txt`, "my own work\n");
+    if (situation === "tracked change in the checkout")
+      yield* fs.writeFileString(`${root}/shared.txt`, "my own work\n");
+    const before = yield* team.head(root);
+    const landed = yield* server
+      .callTool({ name: "teamlead_check_landing", arguments: { target } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          environmentId: team.owner.environmentId,
+          requestNamespace: "session:lead",
+          thread: {
+            threadId: team.threadId,
+            providerSessionId: "lead",
+            providerInstanceId: instanceId,
+            subagent: false,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"] as const),
+          issuedAt: 1,
+        }),
+        Effect.provideService(McpSchema.McpServerClient, stackedClient),
+      );
+    if (situation !== "lands") {
+      assert.isTrue(landed.isError, JSON.stringify(landed));
+      assert.include(
+        JSON.stringify(landed),
+        situation === "destination moved"
+          ? "Destination tip changed"
+          : situation === "untracked file in the way"
+            ? "would overwrite"
+            : "uncommitted changes to tracked files",
+      );
+      // Nothing changed: main, the checkout's files and the user's work stay as they were.
+      assert.equal(yield* team.head(root), before);
+      if (situation === "destination moved") {
+        assert.isNull((yield* team.task("a")).landingAuthorization);
+        return;
+      }
+      const mine = situation === "untracked file in the way" ? "a.txt" : "shared.txt";
+      assert.equal(yield* team.read(root, mine), "my own work\n");
+      assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+      return;
+    }
+    assert.isNotTrue(landed.isError, JSON.stringify(landed));
+    const main = yield* team.head(root);
+    assert.include(JSON.stringify(landed), main);
+    if (operation === "merge") {
+      // A merge commit of the authorized tip and the exact result.
+      const parents = (yield* team.git(root, "rev-list", "--parents", "-n", "1", main)).stdout;
+      assert.equal(parents.trim(), `${main} ${tip} ${a.resultSha}`);
+    } else {
+      // The result's own commit, replayed onto the authorized tip.
+      assert.equal((yield* team.git(root, "rev-parse", `${main}^`)).stdout.trim(), tip);
+      assert.equal(
+        (yield* team.git(root, "show", "-s", "--format=%s", main)).stdout.trim(),
+        "write a.txt",
+      );
+    }
+    // The checkout that has main moved with it and stays clean.
+    assert.equal(yield* team.read(root, "a.txt"), "from a\n");
+    assert.equal(
+      (yield* team.git(root, "status", "--porcelain", "--untracked-files=no")).stdout,
+      "",
+    );
+    const used = (yield* team.task("a")).landingCheck;
+    assert.equal(used?.status, "stale");
+    assert.include(used?.reason ?? "", main);
+    assert.isNull((yield* team.task("a")).landingAuthorization);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 // t53.2: a landing authorization reads origin's destination after it takes the lead's lock.

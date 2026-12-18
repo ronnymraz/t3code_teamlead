@@ -6,6 +6,7 @@ import {
   type TeamleadSha,
   type TeamleadTaskId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -24,6 +25,9 @@ const RejectionReason = Schema.Literals([
   "conflict",
   "candidate-mismatch",
   "result-not-on-candidate",
+  "landing-conflict",
+  "landing-merges",
+  "landing-empty",
 ]);
 type RejectionReason = typeof RejectionReason.Type;
 
@@ -36,6 +40,9 @@ const messages: Record<RejectionReason, string> = {
   conflict: "Accepted prerequisites conflict with each other or with the base.",
   "candidate-mismatch": "The recorded starting commit does not match its prerequisites.",
   "result-not-on-candidate": "The result does not contain its prerequisite results.",
+  "landing-conflict": "The result does not apply cleanly to the destination.",
+  "landing-merges": "The result's commits include a merge, which a cherry-pick cannot land.",
+  "landing-empty": "The destination already has the result's changes.",
 };
 
 export class TeamleadDependencyInputRejected extends Schema.TaggedError<TeamleadDependencyInputRejected>()(
@@ -107,6 +114,20 @@ export class TeamleadDependencyInputs extends Context.Service<
         readonly resultSha?: TeamleadSha | undefined;
       },
     ) => Effect.Effect<void, TeamleadDependencyError>;
+    /**
+     * The commit a local landing moves the destination from `tipSha` to. A merge is `resultSha`
+     * itself when it contains the tip, else a merge commit of both. A cherry-pick replays the
+     * commits of `baseSha..resultSha` onto the tip, dropping changes the tip already has. Writes
+     * only Git objects.
+     */
+    readonly landing: (input: {
+      readonly cwd: string;
+      readonly taskId: TeamleadTaskId;
+      readonly operation: "merge" | "cherry-pick";
+      readonly tipSha: TeamleadSha;
+      readonly resultSha: TeamleadSha;
+      readonly baseSha: TeamleadSha;
+    }) => Effect.Effect<TeamleadSha, TeamleadDependencyError>;
   }
 >()("t3/orchestration-v2/TeamleadDependencyInputs") {}
 
@@ -283,6 +304,44 @@ const make = Effect.gen(function* () {
       return yield* reject("missing-commit", taskId ? { taskId } : undefined);
   });
 
+  /** One merge in the isolated directory: the merged tree, or a rejection naming the conflicts. */
+  const mergeTree = Effect.fnUntraced(function* (
+    repo: Git,
+    stage: string,
+    args: ReadonlyArray<string>,
+    conflict: "conflict" | "landing-conflict",
+    taskId: string,
+  ) {
+    // Conflicted paths follow the tree, one per line and quoted if unusual. Only the first
+    // ones are kept; every line is counted.
+    let lines = 0;
+    const merged = yield* repo.exec(
+      stage,
+      ["merge-tree", "--write-tree", "--no-messages", "--name-only", ...args],
+      {
+        maxOutputBytes: CONFLICT_OUTPUT_BYTES,
+        appendTruncationMarker: true,
+        keepLineCallbacksAfterTruncation: true,
+        progress: { onStdoutLine: () => Effect.sync(() => void lines++) },
+      },
+    );
+    const shown = merged.stdoutTruncated
+      ? merged.stdout.slice(0, merged.stdout.lastIndexOf("\n\n")).split("\n").slice(0, -1)
+      : merged.stdout.split("\n");
+    const [tree, ...conflicted] = shown.filter(Boolean);
+    if (merged.exitCode === 1)
+      return yield* reject(conflict, {
+        taskId,
+        files: conflicted
+          .filter((file) => file.length <= 1024)
+          .slice(0, TEAMLEAD_CONFLICT_MAX_FILES),
+        fileCount: Math.max(lines - 1, conflicted.length),
+      });
+    if (merged.exitCode !== 0 || merged.stdoutTruncated || !tree)
+      return yield* new TeamleadDependencyGitError({ stage, cause: merged.stderr });
+    return tree;
+  });
+
   const build = Effect.fn("TeamleadDependencyInputs.build")(function* (
     repo: Git,
     planBaseSha: TeamleadSha,
@@ -333,36 +392,13 @@ const make = Effect.gen(function* () {
         step("fast-forward");
         continue;
       }
-      // Conflicted paths follow the tree, one per line and quoted if unusual. Only the first
-      // ones are kept; every line is counted.
-      let lines = 0;
-      const merged = yield* repo.exec(
+      const tree = yield* mergeTree(
+        repo,
         "merging a prerequisite",
-        ["merge-tree", "--write-tree", "--no-messages", "--name-only", candidate, d.resultSha],
-        {
-          maxOutputBytes: CONFLICT_OUTPUT_BYTES,
-          appendTruncationMarker: true,
-          keepLineCallbacksAfterTruncation: true,
-          progress: { onStdoutLine: () => Effect.sync(() => void lines++) },
-        },
+        [candidate, d.resultSha],
+        "conflict",
+        d.taskId,
       );
-      const shown = merged.stdoutTruncated
-        ? merged.stdout.slice(0, merged.stdout.lastIndexOf("\n\n")).split("\n").slice(0, -1)
-        : merged.stdout.split("\n");
-      const [tree, ...conflicted] = shown.filter(Boolean);
-      if (merged.exitCode === 1)
-        return yield* reject("conflict", {
-          taskId: d.taskId,
-          files: conflicted
-            .filter((file) => file.length <= 1024)
-            .slice(0, TEAMLEAD_CONFLICT_MAX_FILES),
-          fileCount: Math.max(lines - 1, conflicted.length),
-        });
-      if (merged.exitCode !== 0 || merged.stdoutTruncated || !tree)
-        return yield* new TeamleadDependencyGitError({
-          stage: "merging a prerequisite",
-          cause: merged.stderr,
-        });
       // Dating the merge from its parents keeps the commit, and so its SHA, reproducible.
       const times = (yield* repo.gitOk("reading commit dates", [
         "show",
@@ -448,7 +484,89 @@ const make = Effect.gen(function* () {
       return yield* reject("result-not-on-candidate");
   }, Effect.scoped);
 
-  return TeamleadDependencyInputs.of({ prepare, verify });
+  const landing: TeamleadDependencyInputs["Service"]["landing"] = Effect.fn(
+    "TeamleadDependencyInputs.landing",
+  )(function* (input) {
+    const { taskId, tipSha, resultSha, baseSha } = input;
+    const repo = yield* isolate(input.cwd);
+    for (const sha of [tipSha, resultSha, baseSha]) yield* requireCommit(repo, sha, taskId);
+    const date = `@${Math.floor((yield* Clock.currentTimeMillis) / 1000)} +0000`;
+    const committer = {
+      GIT_COMMITTER_NAME: IDENTITY.name,
+      GIT_COMMITTER_EMAIL: IDENTITY.email,
+      GIT_COMMITTER_DATE: date,
+    };
+    if (input.operation === "merge") {
+      if (yield* isAncestor(repo, tipSha, resultSha)) return resultSha;
+      const tree = yield* mergeTree(
+        repo,
+        "merging the result",
+        [tipSha, resultSha],
+        "landing-conflict",
+        taskId,
+      );
+      return (yield* repo.gitOk(
+        "writing the merge",
+        [
+          "commit-tree",
+          "--no-gpg-sign",
+          "-p",
+          tipSha,
+          "-p",
+          resultSha,
+          "-m",
+          `Merge TeamLead result of ${taskId}\n\nResult: ${resultSha}`,
+          tree,
+        ],
+        {
+          GIT_AUTHOR_NAME: IDENTITY.name,
+          GIT_AUTHOR_EMAIL: IDENTITY.email,
+          GIT_AUTHOR_DATE: date,
+          ...committer,
+        },
+      )) as TeamleadSha;
+    }
+    if (!(yield* isAncestor(repo, baseSha, resultSha)))
+      return yield* reject("result-not-on-candidate", { taskId });
+    const commits = (yield* repo.gitOk("listing the result's commits", [
+      "rev-list",
+      "--reverse",
+      "--topo-order",
+      "--parents",
+      `${baseSha}..${resultSha}`,
+    ]))
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.split(" "));
+    if (commits.some((line) => line.length !== 2))
+      return yield* reject("landing-merges", { taskId });
+    let current: string = tipSha;
+    for (const [sha, parent] of commits) {
+      const tree = yield* mergeTree(
+        repo,
+        "applying a result commit",
+        [`--merge-base=${parent}`, current, sha!],
+        "landing-conflict",
+        taskId,
+      );
+      // A change the destination already has leaves its tree as it is and is dropped.
+      if (tree === (yield* repo.gitOk("reading a tree", ["rev-parse", `${current}^{tree}`])))
+        continue;
+      const [name = "", email = "", when = "", message = ""] = (yield* repo.gitOk(
+        "reading a result commit",
+        ["show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%B", sha!],
+      )).split("\0");
+      current = yield* repo.gitOk(
+        "writing a cherry-pick",
+        ["commit-tree", "--no-gpg-sign", "-p", current, "-m", message, tree],
+        { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: when, ...committer },
+      );
+    }
+    if (current === tipSha) return yield* reject("landing-empty", { taskId });
+    return current as TeamleadSha;
+  }, Effect.scoped);
+
+  return TeamleadDependencyInputs.of({ prepare, verify, landing });
 });
 
 export const layer = Layer.effect(TeamleadDependencyInputs, make);

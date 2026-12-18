@@ -1406,6 +1406,10 @@ const make = Effect.gen(function* () {
         landingPrerequisites(scope, target.result.taskId).pipe(
           Effect.andThen(landing.verify(scope, target, authorizeAtRevision)),
         ),
+      land: (scope, target) =>
+        landingPrerequisites(scope, target.result.taskId).pipe(
+          Effect.andThen(landing.land(scope, target)),
+        ),
     },
     status,
     command,

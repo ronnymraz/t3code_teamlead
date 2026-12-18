@@ -4,6 +4,7 @@ import {
   TeamleadSession,
   TeamleadLeadAction,
   TeamleadLandingTarget,
+  TeamleadSha,
   TeamleadPlan,
   TeamleadCommand,
   TeamleadReceipt,
@@ -132,9 +133,12 @@ const TeamleadStatusTool = Tool.make("teamlead_status", {
 
 const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
   description:
-    "Lead only. Required immediately before each direct landing. Supply the exact human-authorized target from teamlead_status. Never proceed on failure. Does not grant authorization or land work.",
+    "Lead only. Required for each direct landing. Supply the exact human-authorized target from teamlead_status. For a local merge or cherry-pick TeamLead lands it itself, moving the destination from the authorized tip, and returns landedSha; never run git merge or cherry-pick yourself. For a push or a pull request merge it only checks, then use that tool. Never proceed on failure. Does not grant authorization.",
   parameters: Schema.Struct({ target: TeamleadLandingTarget }),
-  success: Schema.Struct({ authorized: Schema.Literal(true) }),
+  success: Schema.Struct({
+    authorized: Schema.Literal(true),
+    landedSha: Schema.optional(TeamleadSha),
+  }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],

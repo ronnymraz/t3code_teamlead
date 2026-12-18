@@ -37,6 +37,7 @@ import { GitVcsDriver, ObjectsAsStored } from "../vcs/GitVcsDriver.ts";
 import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { accepted as isAccepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
+import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
 import type { MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
@@ -86,6 +87,16 @@ export class TeamleadLanding extends Context.Service<
       target: Target,
       authorizeAtRevision?: number,
     ) => Effect.Effect<{ readonly confirm: Effect.Effect<void, TeamleadError> }, TeamleadError>;
+    /**
+     * Lands an authorized local merge or cherry-pick itself and returns the destination's new tip.
+     * It builds the new tip, takes the final observation, then moves the destination from the
+     * authorized tip to it, or fails with nothing changed. A clean checkout that has the destination
+     * checked out moves with it; local changes there are never overwritten.
+     */
+    readonly land: (
+      scope: TeamleadScope,
+      target: Target,
+    ) => Effect.Effect<TeamleadSha, TeamleadError>;
     readonly push: (caller?: ThreadId) => PushGuard;
     readonly merge: (caller?: ThreadId) => MergeGuard;
     /**
@@ -112,6 +123,7 @@ const boundary = <A, E>(effect: Effect.Effect<A, E>) =>
 
 const make = Effect.gen(function* () {
   const store = yield* Store.TeamleadProjectionStore;
+  const dependencyInputs = yield* DependencyInputs.TeamleadDependencyInputs;
   const driver = yield* GitVcsDriver;
   const git: typeof driver = {
     ...driver,
@@ -578,6 +590,97 @@ const make = Effect.gen(function* () {
   }, boundary);
   const verify = (scope: TeamleadScope, target: Target, authorizeAtRevision?: number) =>
     inspect(scope, target, authorizeAtRevision).pipe(Effect.flatMap(({ confirm }) => confirm));
+  const land = Effect.fn("TeamleadLanding.land")(function* (scope: TeamleadScope, target: Target) {
+    if (target.operation === "push" || !target.repositoryId.startsWith("local:"))
+      return yield* blocked(
+        "TeamLead lands only a local merge or cherry-pick itself. Use the push or pull request tool.",
+      );
+    const tip = target.destinationTipSha;
+    const repository = target.repositoryId.slice("local:".length);
+    const { session } = yield* current(scope, target);
+    const attempt = yield* store.getAttempt(scope, target.result);
+    const { confirm } = yield* inspect(scope, target);
+    const landed = yield* dependencyInputs
+      .landing({
+        cwd: repository,
+        taskId: target.result.taskId,
+        operation: target.operation,
+        tipSha: tip,
+        resultSha: target.result.resultSha,
+        baseSha: attempt?.baseSha ?? (yield* plan(scope, session)).baseSha,
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          blocked(
+            error._tag === "TeamleadDependencyInputRejected" && error.files?.length
+              ? `${error.message} Conflicting files: ${error.files.join(", ")}.`
+              : error.message,
+          ),
+        ),
+      );
+    yield* confirm;
+    // A checkout that has the destination checked out moves with it, so it must be clean.
+    const holder = (yield* run(repository, "worktree", "list", "--porcelain"))
+      .split("\n\n")
+      .map((entry) => entry.split("\n"))
+      .find((lines) => lines.includes("branch " + target.destinationRef))
+      ?.find((line) => line.startsWith("worktree "))
+      ?.slice("worktree ".length);
+    if (holder !== undefined) {
+      const status = (yield* run(
+        holder,
+        ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=no",
+        "--ignore-submodules=none",
+      )).split("\n");
+      if (!status.includes("# branch.oid " + tip) || status.some((line) => !line.startsWith("# ")))
+        return yield* blocked(
+          `The checkout at ${holder} has uncommitted changes to tracked files, so nothing was landed. Commit or stash them, then land again.`,
+        );
+    }
+    const update = (cwd: string, args: ReadonlyArray<string>) =>
+      git.execute({ operation: "TeamleadLanding.land", cwd, args, allowNonZeroExit: true });
+    const moved = yield* update(repository, [
+      "update-ref",
+      "-m",
+      `TeamLead landing of ${target.result.taskId}`,
+      target.destinationRef,
+      landed,
+      tip,
+    ]);
+    if (moved.exitCode !== 0)
+      return yield* invalidate(session, target, "Destination tip changed or disappeared.");
+    if (holder !== undefined) {
+      // A two-way read-tree refuses to overwrite a changed or untracked file. The ref then goes back.
+      const checkedOut = yield* update(holder, [
+        ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+        "read-tree",
+        "-m",
+        "-u",
+        tip,
+        landed,
+      ]);
+      if (checkedOut.exitCode !== 0) {
+        yield* update(repository, [
+          "update-ref",
+          "-m",
+          "TeamLead landing undone",
+          target.destinationRef,
+          tip,
+          landed,
+        ]);
+        return yield* blocked(
+          `The checkout at ${holder} has files the landing would overwrite, so nothing was landed. Commit or move them, then land again.`,
+        );
+      }
+    }
+    yield* markStale(session, target, `Landed as ${landed}.`);
+    return landed;
+  }, boundary);
   const authorized = Effect.fn("TeamleadLanding.authorized")(function* (row: AttemptRow) {
     const scope = { environmentId, leadThreadId: row.lead };
     const session = yield* store.getSession(scope);
@@ -760,6 +863,7 @@ const make = Effect.gen(function* () {
     }, boundary);
   return TeamleadLanding.of({
     request,
+    land,
     verify: Effect.fn("TeamleadLanding.verify")((...args) => verify(...args).pipe(Effect.asVoid)),
     inspect: Effect.fn("TeamleadLanding.inspectForDecision")((...args) =>
       inspect(...args).pipe(Effect.map(({ confirm }) => ({ confirm: Effect.asVoid(confirm) }))),
@@ -769,4 +873,7 @@ const make = Effect.gen(function* () {
     observe,
   });
 });
-export const layer = Layer.effect(TeamleadLanding, make).pipe(Layer.provide(Store.layer));
+export const layer = Layer.effect(TeamleadLanding, make).pipe(
+  Layer.provide(Store.layer),
+  Layer.provide(DependencyInputs.layer),
+);
