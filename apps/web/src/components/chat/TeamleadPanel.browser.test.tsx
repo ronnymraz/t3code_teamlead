@@ -1,7 +1,12 @@
 import "~/index.css";
 import { RegistryContext } from "@effect/atom-react";
-import { createTeamleadAtoms, type TeamleadReader } from "@t3tools/client-runtime/state/teamlead";
 import {
+  createTeamleadAtoms,
+  type TeamleadLeadThread,
+  type TeamleadReader,
+} from "@t3tools/client-runtime/state/teamlead";
+import {
+  MessageId,
   ServerProvider,
   TeamleadHistoryPage,
   TeamleadStoredPlan,
@@ -11,6 +16,7 @@ import {
   type TeamleadSession,
   type TeamleadUpdate,
 } from "@t3tools/contracts";
+import { teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import * as Effect from "effect/Effect";
 
 import * as Schema from "effect/Schema";
@@ -23,6 +29,7 @@ import { serverEnvironment } from "~/state/server";
 import { render } from "../../../test/render";
 import { TeamleadPanel } from "./TeamleadPanel";
 
+const wakeId = `${teamleadWakePrefix}lead:1`;
 const decodeProvider = Schema.decodeSync(ServerProvider);
 const decodeTask = Schema.decodeSync(TeamleadTask);
 const decodeHistory = Schema.decodeSync(TeamleadHistoryPage);
@@ -203,6 +210,27 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect
     .element(screen.getByText("Build UI · Finished · Waiting for the lead"))
     .toBeVisible();
+  // A held wake leaves the review to a person until they message or resume the lead.
+  const panel = (lead?: TeamleadLeadThread) => (
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={scope} lead={lead} openChild={openChild} />
+    </RegistryContext>
+  );
+  await screen.rerender(
+    panel({
+      interactionMode: "default",
+      runs: [{ status: "queued", queueHeld: true, userMessageId: MessageId.make(wakeId) }],
+    }),
+  );
+  await expect
+    .element(
+      screen.getByText(
+        "The lead's decisions are held. Send the lead a message or choose Resume thread to release them.",
+      ),
+    )
+    .toBeVisible();
+  await expect.element(screen.getByText("Build UI · Finished · Waiting for you")).toBeVisible();
+  await screen.rerender(panel());
   await expect.element(button("Accept result")).not.toBeInTheDocument();
   await button("Approve review").click();
   expect(calls[3]).toMatchObject({

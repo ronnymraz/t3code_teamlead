@@ -3,6 +3,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS as methods,
   CommandId,
   EnvironmentId,
+  MessageId,
   TEAMLEAD_HISTORY_MAX_ROWS,
   TeamleadHistoryPage,
   TeamleadStoredPlan,
@@ -26,12 +27,13 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
+import { teamleadProgress, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import {
   createTeamleadAtoms,
   createTeamleadEnvironmentAtoms,
   selectTeamlead,
+  type TeamleadLeadThread,
   type TeamleadReader,
   type TeamleadRegistration,
   type TeamleadState,
@@ -650,6 +652,33 @@ describe("Teamlead attention", () => {
         "limit",
       ]);
     }
+  });
+  it("names what holds the lead's owed decisions and how a person releases them", () => {
+    const wake = {
+      status: "queued",
+      queueHeld: true,
+      userMessageId: MessageId.make(`${teamleadWakePrefix}lead:1`),
+    } as const;
+    const shown = (
+      changes: Parameters<typeof view>[0],
+      runs: TeamleadLeadThread["runs"],
+      interactionMode: "default" | "plan" = "default",
+    ) => {
+      const team = selectTeamlead(view(changes).session, plan, { interactionMode, runs });
+      return [team.hold, team.needsYou.map(({ kind }) => kind)];
+    };
+    expect(shown({}, [wake])).toEqual(["held", ["lead", "review"]]);
+    expect(shown({}, [{ ...wake, queueHeld: false }], "plan")).toEqual([
+      "plan",
+      ["lead", "review"],
+    ]);
+    // A wake the queue will start, and a person's held message, hold nothing of the lead's.
+    expect(shown({}, [{ ...wake, queueHeld: false }])).toEqual([undefined, ["review"]]);
+    const message = { ...wake, userMessageId: MessageId.make("message:person") };
+    expect(shown({}, [message], "plan")).toEqual([undefined, ["review"]]);
+    // With nothing left for the lead, a leftover wake holds nothing either.
+    const pending = { review: { result, verdict: "pending" } };
+    expect(shown(pending, [wake])).toEqual([undefined, ["review"]]);
   });
   it("asks for a person on held prerequisites and on results built from changed ones", () => {
     const conflict = {

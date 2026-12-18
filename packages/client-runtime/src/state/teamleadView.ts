@@ -1,5 +1,7 @@
 import { OrchestratorMcpTerminalDelegatedTaskStatus } from "@t3tools/contracts";
 import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2Run,
   TeamleadAttempt,
   TeamleadCommand,
   TeamleadInputConflict,
@@ -11,7 +13,12 @@ import type {
   TeamleadTask,
   TeamleadTaskId,
 } from "@t3tools/contracts";
-import { teamleadOutcome, teamleadProgress } from "@t3tools/shared/teamleadProgress";
+import {
+  type TeamleadProgress,
+  teamleadOutcome,
+  teamleadProgress,
+  teamleadWakePrefix,
+} from "@t3tools/shared/teamleadProgress";
 import * as Schema from "effect/Schema";
 
 const isTerminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
@@ -105,12 +112,43 @@ type Attention =
     }
   | { kind: "conflict"; taskId: TeamleadTaskId; conflict: TeamleadInputConflict }
   | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
-  | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget };
+  | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget }
+  | { kind: "lead"; hold: TeamleadLeadHold };
 
 export type TeamleadAttention = Attention &
   Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };
 
-export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPlan) {
+/** What of the lead's own thread decides whether its decisions reach it. */
+export interface TeamleadLeadThread {
+  readonly interactionMode: OrchestrationV2AppThread["interactionMode"];
+  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "status" | "queueHeld" | "userMessageId">>;
+}
+
+export type TeamleadLeadHold = "held" | "plan";
+
+/**
+ * Why the lead's decisions wait for a person: its wake is held after a Stop, a cut or failed
+ * turn or a paused queue until a person messages the lead or resumes it, or it waits while the
+ * lead is in plan mode. Decisions withheld by a halt or a person's control are no hold here.
+ */
+export function teamleadLeadHold(
+  progress: TeamleadProgress | undefined,
+  lead: TeamleadLeadThread,
+): TeamleadLeadHold | undefined {
+  if (!progress?.decisions.some((decision) => decision.kind !== "question")) return undefined;
+  const wakes = lead.runs.filter(
+    (run) => run.status === "queued" && run.userMessageId.startsWith(teamleadWakePrefix),
+  );
+  if (wakes.some((run) => run.queueHeld === true)) return "held";
+  return wakes.length > 0 && lead.interactionMode === "plan" ? "plan" : undefined;
+}
+
+export function selectTeamlead(
+  session: TeamleadSession,
+  plan?: TeamleadStoredPlan,
+  /** The lead's thread, where the team is shown beside it. */
+  lead?: TeamleadLeadThread,
+) {
   const { scope, revision, planVersion } = session;
   const current = plan?.version === planVersion ? plan : undefined;
   const proposal =
@@ -139,6 +177,8 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
     ]);
     items.set(key, { ...item, key, scope, expectedRevision: revision });
   }
+  const hold = lead && teamleadLeadHold(progress, lead);
+  if (hold) add({ kind: "lead", hold }, hold);
   if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
   if (proposal && !proposal.stale)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
@@ -206,6 +246,7 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
     session,
     plan: current,
     progress,
+    hold,
     proposal,
     limits: current?.limits,
     tasks,

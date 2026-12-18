@@ -3,8 +3,9 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   sameLandingTarget,
+  selectTeamlead,
   type TeamleadAttention,
-  type selectTeamlead,
+  type TeamleadLeadThread,
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   CommandId,
@@ -58,6 +59,7 @@ const controls = "flex flex-wrap items-center gap-1.5";
 const Panel = createContext<{
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
+  lead: TeamleadLeadThread | undefined;
   revision: number;
   disabled: boolean;
   openChild: (id: ThreadId) => void;
@@ -894,11 +896,13 @@ function TeamTask({
   id,
   limit,
   halted,
+  leadHeld,
 }: {
   row: Task;
   id: string;
   limit: number | undefined;
   halted: boolean;
+  leadHeld: boolean;
 }) {
   const gt = useGT();
   const { task, attempt, spec, review, accepted, state } = row;
@@ -943,7 +947,9 @@ function TeamTask({
         <span className={accepted ? "text-success-foreground" : "text-muted-foreground"}>
           {" "}
           · {spec?.cancelled ? gt`Cancelled` : verdict}
-          {state?.kind === "lead" && <> · {gt`Waiting for the lead`}</>}
+          {state?.kind === "lead" && (
+            <> · {leadHeld ? gt`Waiting for you` : gt`Waiting for the lead`}</>
+          )}
         </span>
         {task.reviewGate?.status === "settled" && (
           <>
@@ -1075,6 +1081,16 @@ function Attention({
           : "target" in item
             ? item.target.result.taskId
             : null;
+  if (item.kind === "lead")
+    return (
+      <li>
+        <p className="font-medium">
+          {item.hold === "held"
+            ? gt`The lead's decisions are held. Send the lead a message or choose Resume thread to release them.`
+            : gt`The lead's decisions wait while the lead is in plan mode. Leave plan mode to send them.`}
+        </p>
+      </li>
+    );
   const label = {
     plan: proposal ? gt`Review proposal` : gt`Review plan`,
     permission: gt`Needs approval`,
@@ -1323,11 +1339,12 @@ function History() {
 
 function Session() {
   const gt = useGT();
-  const { leads, scope } = use(Panel)!;
-  const team = useAtomValue(leads.teamAtom(scope));
+  const { leads, scope, lead } = use(Panel)!;
+  const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
   const prefix = useId();
-  if (!team) return null;
+  if (!stored) return null;
+  const team = lead ? selectTeamlead(stored.session, stored.plan, lead) : stored;
   const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
@@ -1337,7 +1354,7 @@ function Session() {
       unapproved: undefined,
       halted: gt({ context: "team status" })`Halted`,
       working: gt({ context: "team status" })`Working`,
-      lead: gt`Waiting for the lead`,
+      lead: team.hold ? gt`Waiting for you` : gt`Waiting for the lead`,
       user: gt`Waiting for you`,
       complete: gt({ context: "team status" })`Complete`,
       stranded: gt`No task can continue`,
@@ -1397,6 +1414,7 @@ function Session() {
                 row={row}
                 limit={team.limits?.correctionCycles}
                 halted={!!team.session.halted}
+                leadHeld={!!team.hold}
               />
             ))}
           </section>
@@ -1431,10 +1449,13 @@ function PlanContent({
 export function TeamleadPanel({
   leads,
   scope,
+  lead,
   openChild,
 }: {
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
+  /** The lead's own thread, whose queue and mode can hold the lead's decisions. */
+  lead?: TeamleadLeadThread | undefined;
   openChild: (id: ThreadId) => void;
 }) {
   const gt = useGT();
@@ -1459,7 +1480,9 @@ export function TeamleadPanel({
     return true;
   };
   return (
-    <Panel value={{ leads, scope, openChild, revision: state.requiredRevision, disabled, submit }}>
+    <Panel
+      value={{ leads, scope, lead, openChild, revision: state.requiredRevision, disabled, submit }}
+    >
       <section
         aria-label={gt`TeamLead`}
         className="min-w-0 space-y-2 border-b border-border/60 p-2 text-xs leading-relaxed wrap-anywhere"

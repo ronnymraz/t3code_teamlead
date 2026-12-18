@@ -14450,6 +14450,8 @@
   "d427a8aee03faad8": "Accepted without review",
   "9db30902441e85e6": "Reviewing",
   "57760afbb4e4c303": "Cancel attempt",
+  "9b524ac443953907": "The lead's decisions are held. Send the lead a message or choose Resume thread to release them.",
+  "1ae769f0b7e875ca": "The lead's decisions wait while the lead is in plan mode. Leave plan mode to send them.",
   "13887104a504a19b": "Review proposal",
   "c473aaf93dfb864c": "Review plan",
   "cd510d9826cff631": "Question",
