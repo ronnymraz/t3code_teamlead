@@ -45,9 +45,14 @@ import {
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
-import type { MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
+import type { LandingConfirmation, MergeGuard, PushGuard } from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
+/** How a claimed landing ended: landed, submitted to a host that finishes it later, or not. */
+type Outcome = {
+  readonly state: "landed" | "submitted" | "unchanged";
+  readonly reason: string;
+};
 type Ready = { readonly pushUrl: string | undefined; readonly sourceBranch: string };
 export type Observation =
   | { readonly _tag: "shown" }
@@ -709,15 +714,15 @@ const make = Effect.gen(function* () {
     );
   const outcomeCheck = (
     claim: TeamleadLandingCheck,
-    result: { readonly state: "landed" | "unchanged"; readonly reason: string },
+    result: Outcome,
     checkedAt: string,
   ): TeamleadLandingCheck => ({
     target: claim.target,
     status: "stale",
     reason: result.reason,
     checkedAt,
-    ...(result.state === "landed" &&
-      claim.landing && { landing: { sha: claim.landing.sha, state: "landed" } }),
+    ...(result.state !== "unchanged" &&
+      claim.landing && { landing: { sha: claim.landing.sha, state: result.state } }),
   });
   // One revision-checked step at the revision the final observation was taken at. It uses the
   // authorization, and refuses a stopped team, a worker the user controls, a revoked authorization
@@ -757,6 +762,10 @@ const make = Effect.gen(function* () {
       readonly landed: string;
       readonly failed: (detail: string) => string;
       readonly stopped: string;
+      /** For a host that can accept a merge and finish it after it replies. */
+      readonly submitted?: string;
+      /** For a write that succeeded without the host showing the landing. */
+      readonly unconfirmed?: (detail: string) => string;
     },
     landed: Effect.Effect<void, TeamleadError> = Effect.void,
   ) {
@@ -768,22 +777,39 @@ const make = Effect.gen(function* () {
       landing: { sha: target.result.resultSha, state: "claimed" },
     };
     const latest = yield* claimable(scope, claim);
-    return <A, E, R>(write: Effect.Effect<A, E, R>): Effect.Effect<A, E | TeamleadError, R> =>
+    const unshown = words.unconfirmed ?? words.failed;
+    const settled = (confirmed: LandingConfirmation): Outcome =>
+      confirmed.state === "landed"
+        ? { state: "landed", reason: words.landed }
+        : confirmed.state === "submitted" && words.submitted !== undefined
+          ? { state: "submitted", reason: words.submitted }
+          : {
+              state: "unchanged",
+              reason: unshown(
+                confirmed.state === "unconfirmed"
+                  ? confirmed.detail
+                  : "it finishes after replying.",
+              ),
+            };
+    return <A, E, R>(
+      write: Effect.Effect<A, E, R>,
+      confirmation?: (value: A) => LandingConfirmation,
+    ): Effect.Effect<A, E | TeamleadError, R> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           yield* claimAt(scope, latest.revision, claim);
           const exit = yield* Effect.exit(restore(write));
-          const result = Exit.isSuccess(exit)
-            ? ({ state: "landed", reason: words.landed } as const)
-            : ({
+          const result: Outcome = Exit.isSuccess(exit)
+            ? settled(confirmation?.(exit.value) ?? { state: "landed" })
+            : {
                 state: "unchanged",
                 reason: Cause.hasInterruptsOnly(exit.cause)
                   ? words.stopped
                   : words.failed(failureDetail(exit.cause)),
-              } as const);
+              };
           const checkedAt = DateTime.formatIso(yield* DateTime.now);
           const recorded = yield* Effect.exit(
-            (Exit.isSuccess(exit) ? landed : Effect.void).pipe(
+            (result.state === "landed" ? landed : Effect.void).pipe(
               Effect.andThen(
                 store.recordLandingOutcome(scope, claim, outcomeCheck(claim, result, checkedAt)),
               ),
@@ -792,7 +818,7 @@ const make = Effect.gen(function* () {
           );
           if (Exit.isSuccess(exit) && Exit.isFailure(recorded))
             return yield* blocked(
-              `${words.landed} TeamLead could not record the landing, so it stays claimed until the server restarts. Do not land it again.`,
+              `${result.reason} TeamLead could not record this, so the landing stays claimed until the server restarts. Do not land it again.`,
             );
           return yield* exit;
         }),
@@ -1126,9 +1152,13 @@ const make = Effect.gen(function* () {
         );
       const sha = target.result.resultSha;
       const pull = `pull request #${input.number}`;
+      // A landing only when the host shows the pull request merged with the reviewed head.
       const land = yield* remoteLanding(session.scope, target, {
         claimed: `TeamLead is merging ${pull}.`,
-        landed: `Merged ${pull} with head ${sha}.`,
+        landed: `The host merged ${pull} with head ${sha}.`,
+        submitted: `The host accepted the merge of ${pull} with head ${sha} and finishes it later, so TeamLead records it as submitted, not landed. Check the pull request before you continue.`,
+        unconfirmed: (detail) =>
+          `The host replied to the merge of ${pull} but did not show it merged with head ${sha}: ${detail} Check the pull request, then check the target again.`,
         failed: (detail) =>
           `The host did not merge ${pull}: ${detail} Check the pull request, then check the target again.`,
         stopped: `TeamLead stopped while it merged ${pull}, so it does not know whether the host merged it. Check the pull request, then check the target again.`,

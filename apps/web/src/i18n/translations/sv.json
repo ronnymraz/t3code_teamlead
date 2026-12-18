@@ -18861,6 +18861,7 @@
   "77b78b43a10e62cd": "Redo för tillstånd",
   "58d7fc72258b9450": "Tillåtet",
   "8893d950f8b6058b": "Förs in",
+  "02276755d7c21fe6": "Merge skickad",
   "643ecec974827744": "Införd",
   "9476db5469d9ddd1": "Tillståndet gäller ett försök även om det misslyckas. Ingen Git-åtgärd körs här.",
   "75d168df24cdd1d6": "Tillståndet kör inte Git-åtgärden.",

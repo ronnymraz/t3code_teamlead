@@ -18966,6 +18966,7 @@
   "77b78b43a10e62cd": "Listo para autorizar",
   "58d7fc72258b9450": "Autorizado",
   "8893d950f8b6058b": "Integrando",
+  "02276755d7c21fe6": "Fusión enviada",
   "643ecec974827744": "Integrado",
   "9476db5469d9ddd1": "Se permite un solo intento, aunque falle. Aquí no se ejecuta ninguna operación de Git.",
   "75d168df24cdd1d6": "La autorización no ejecuta la operación de Git.",

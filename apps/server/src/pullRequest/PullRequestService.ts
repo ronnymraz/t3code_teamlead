@@ -1,4 +1,8 @@
-import { beforeMerge, type LandingWrite } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import {
+  beforeMerge,
+  type LandingConfirmation,
+  type LandingWrite,
+} from "../orchestration-v2/TeamleadLandingHooks.ts";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -2679,6 +2683,9 @@ const make = Effect.gen(function* () {
               ),
               Effect.flatMap(({ expectedHeadSha, supervised, land, removeAgentCreditsOnMerge }) =>
                 supervisedWrite(
+                  project,
+                  input.number,
+                  expectedHeadSha,
                   land,
                   project.api
                     .runAction({
@@ -2826,14 +2833,28 @@ const make = Effect.gen(function* () {
       ...(pin.land === undefined ? {} : { land: pin.land }),
     };
   });
-  // TeamLead claims a supervised merge right before the host is asked to merge.
-  const supervisedWrite = <A>(
+  // TeamLead claims a supervised merge right before the host is asked to merge, and records it as
+  // landed only once the host shows the pull request merged with the reviewed head.
+  const supervisedWrite = (
+    project: SupportedProject,
+    number: number,
+    head: string | undefined,
     land: LandingWrite | undefined,
-    write: Effect.Effect<A, PullRequestError>,
-  ): Effect.Effect<A, PullRequestError> =>
-    land === undefined
+    write: Effect.Effect<ProviderChangeRequestSummary | void, PullRequestError>,
+  ): Effect.Effect<ProviderChangeRequestSummary | void, PullRequestError> =>
+    land === undefined || head === undefined
       ? write
-      : land(write).pipe(
+      : land(
+          write.pipe(
+            Effect.flatMap((reply) =>
+              mergeShown(project, number, head, reply).pipe(
+                Effect.map((confirmation) => ({ reply, confirmation })),
+              ),
+            ),
+          ),
+          ({ confirmation }) => confirmation,
+        ).pipe(
+          Effect.map(({ reply }) => reply),
           Effect.catchTags({
             TeamleadError: (error) =>
               Effect.fail(
@@ -2841,6 +2862,52 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
+  // What the host shows after it replied to a supervised merge: the reply itself when it shows the
+  // merged head, otherwise the pull request read again. A merge of another head is refused.
+  const mergeShown = Effect.fn("PullRequestService.mergeShown")(function* (
+    project: SupportedProject,
+    number: number,
+    head: string,
+    reply: ProviderChangeRequestSummary | void,
+  ) {
+    const classify = (shown: {
+      readonly state: ProviderChangeRequestSummary["state"];
+      readonly headSha?: string | null | undefined;
+      readonly autoMergeEnabled?: boolean | undefined;
+    }): Effect.Effect<LandingConfirmation, PullRequestOperationError> => {
+      if (shown.state === "merged")
+        return shown.headSha && isHeadSha(shown.headSha, head)
+          ? Effect.succeed({ state: "landed" })
+          : Effect.fail(
+              new PullRequestOperationError({
+                operation: "runAction",
+                detail: `Pull request #${number} was merged with head ${shown.headSha ?? "unknown"}, not the reviewed head ${head}.`,
+              }),
+            );
+      // A host that accepted the merge to finish it later shows it in progress.
+      return Effect.succeed(
+        shown.autoMergeEnabled === true
+          ? { state: "submitted" }
+          : { state: "unconfirmed", detail: `the pull request is still ${shown.state}.` },
+      );
+    };
+    if (reply !== undefined && reply.state === "merged" && reply.headSha !== undefined)
+      return yield* classify(reply);
+    const read = yield* project.api
+      .getChangeRequest({
+        cwd: project.project.workspaceRoot,
+        host: project.host,
+        repository: project.repository,
+        number,
+      })
+      .pipe(Effect.exit);
+    if (Exit.isSuccess(read)) return yield* classify(read.value);
+    const error = Cause.squash(read.cause);
+    return {
+      state: "unconfirmed",
+      detail: `TeamLead could not read the pull request again: ${error instanceof Error ? error.message : String(error)}`,
+    } satisfies LandingConfirmation;
+  });
 
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.
   const pinnedHead = (

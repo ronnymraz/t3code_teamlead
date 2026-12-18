@@ -744,14 +744,16 @@ describe("Teamlead attention", () => {
         "stale",
       ]);
     }
-    // TeamLead's own landing, done or underway, needs no one.
+    // TeamLead's own landing, underway, done or left with the host, needs no one.
     const landing = (state: string) => ({
       ...ready,
       landingCheck: { ...check, status: "stale", landing: { sha: baseSha, state } },
     });
     expect(view(landing("landed")).tasks[0]?.signoff).toBe("landed");
     expect(view(landing("claimed")).tasks[0]?.signoff).toBe("landing");
+    expect(view(landing("submitted")).tasks[0]?.signoff).toBe("submitted");
     expect(kinds(landing("landed"))).toEqual([]);
     expect(kinds(landing("claimed"))).toEqual([]);
+    expect(kinds(landing("submitted"))).toEqual([]);
   });
 });

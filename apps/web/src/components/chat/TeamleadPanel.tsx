@@ -477,6 +477,7 @@ function Landing({ row }: { row: Task }) {
             requested: gt`Ready for authorization`,
             authorized: gt`Authorized`,
             landing: gt({ context: "landing status" })`Landing`,
+            submitted: gt({ context: "landing status" })`Merge submitted`,
             landed: gt({ context: "landing status" })`Landed`,
           }[signoff]
         }
@@ -1209,6 +1210,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
           {change.check.landing
             ? {
                 claimed: gt({ context: "landing status" })`Landing`,
+                submitted: gt({ context: "landing status" })`Merge submitted`,
                 landed: gt({ context: "landing status" })`Landed`,
               }[change.check.landing.state]
             : {

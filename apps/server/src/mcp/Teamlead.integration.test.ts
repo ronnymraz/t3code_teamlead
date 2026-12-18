@@ -2143,6 +2143,12 @@ it.live.each([
           let headRepositoryNameWithOwner: string | null = "acme/app";
           // GitLab identifies a merge request from the same project by its ids, without a name.
           let sourceIsRepository = false;
+          // The host replies to a merge with the merged pull request, as GitHub does, or, set
+          // here, replies with nothing and shows this on the next read, as GitCafe does.
+          let afterMerge:
+            | { state: "open" | "merged"; headSha: string; autoMergeEnabled?: boolean }
+            | undefined;
+          let shown: typeof afterMerge;
           const writes: number[] = [];
           const merges: Array<{
             readonly mergeMethod: string | undefined;
@@ -2183,11 +2189,12 @@ it.live.each([
                     url: "https://github.com/acme/app/pull/" + number,
                     author: null,
                     headBranch,
-                    headSha,
+                    headSha: shown?.headSha ?? headSha,
                     headRepositoryNameWithOwner,
                     ...(sourceIsRepository ? { sourceIsRepository } : {}),
+                    ...(shown?.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
                     baseBranch,
-                    state: "open",
+                    state: shown?.state ?? "open",
                     isDraft: false,
                     mergeability: "mergeable",
                     additions: 1,
@@ -2214,6 +2221,21 @@ it.live.each([
                   Effect.sync(() => {
                     writes.push(number);
                     merges.push({ mergeMethod, expectedHeadSha });
+                    if (afterMerge !== undefined) {
+                      shown = afterMerge;
+                      return;
+                    }
+                    return {
+                      number,
+                      title: "Work",
+                      url: "https://github.com/acme/app/pull/" + number,
+                      headBranch,
+                      baseBranch,
+                      state: "merged" as const,
+                      headSha,
+                      updatedAt: date,
+                      mergedAt: date,
+                    };
                   }),
                 pinnedMergeMethods,
               }),
@@ -2386,9 +2408,56 @@ it.live.each([
           });
           assert.equal(
             (yield* session).tasks[0]!.landingCheck?.reason,
-            `Merged pull request #42 with head ${result.resultSha}.`,
+            `The host merged pull request #42 with head ${result.resultSha}.`,
           );
           yield* steer({ _tag: "resume", planVersion: 3 });
+          // t75.1-2: a merge counts as landed only when the host shows the pull request merged
+          // with the reviewed head. A merge the host accepted to finish later is submitted, one it
+          // does not show merged is not landed, and a pull request merged with another head is
+          // refused.
+          const hostShows = Effect.fn("Story.hostShows")(function* (
+            after: NonNullable<typeof afterMerge>,
+          ) {
+            yield* signMerge;
+            afterMerge = after;
+            const merged = yield* wsMerge(42).pipe(Effect.result);
+            afterMerge = undefined;
+            shown = undefined;
+            return { merged, task: (yield* session).tasks[0]! };
+          });
+          const submitted = yield* hostShows({
+            state: "open",
+            headSha: result.resultSha,
+            autoMergeEnabled: true,
+          });
+          assert.isTrue(Result.isSuccess(submitted.merged));
+          assert.deepEqual(submitted.task.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "submitted",
+          });
+          assert.include(submitted.task.landingCheck?.reason ?? "", "finishes it later");
+          assert.isNull(submitted.task.landingAuthorization);
+          const otherHead = "0123456789abcdef0123456789abcdef01234567";
+          const elsewhere = yield* hostShows({ state: "merged", headSha: otherHead });
+          assert.include(
+            Result.isFailure(elsewhere.merged) ? elsewhere.merged.failure.message : "",
+            `Pull request #42 was merged with head ${otherHead}, not the reviewed head ${result.resultSha}.`,
+          );
+          assert.isUndefined(elsewhere.task.landingCheck?.landing);
+          assert.isNull(elsewhere.task.landingAuthorization);
+          const unshown = yield* hostShows({ state: "open", headSha: result.resultSha });
+          assert.isTrue(Result.isSuccess(unshown.merged));
+          assert.isUndefined(unshown.task.landingCheck?.landing);
+          assert.include(
+            unshown.task.landingCheck?.reason ?? "",
+            `did not show it merged with head ${result.resultSha}: the pull request is still open.`,
+          );
+          const confirmed = yield* hostShows({ state: "merged", headSha: result.resultSha });
+          assert.isTrue(Result.isSuccess(confirmed.merged));
+          assert.deepEqual(confirmed.task.landingCheck?.landing, {
+            sha: result.resultSha,
+            state: "landed",
+          });
           // Later steps count only their own merges.
           writes.splice(0);
           yield* signMerge;

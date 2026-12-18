@@ -427,12 +427,13 @@ export const TeamleadLandingCheck = Schema.Struct({
   checkedAt: IsoDateTime,
   /**
    * TeamLead's landing of the target: claimed before the destination is written, with the commit
-   * it lands (the new local tip, or the pushed or reviewed head), then landed.
+   * it lands (the new local tip, or the pushed or reviewed head), then landed, or submitted to a
+   * host that accepted a pull request merge and finishes it later.
    */
   landing: Schema.optionalKey(
     Schema.Struct({
       sha: TeamleadSha,
-      state: Schema.Literals(["claimed", "landed"]),
+      state: Schema.Literals(["claimed", "submitted", "landed"]),
     }),
   ),
 });

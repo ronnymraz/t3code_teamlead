@@ -19067,6 +19067,7 @@
   "77b78b43a10e62cd": "Prêt pour autorisation",
   "58d7fc72258b9450": "Autorisé",
   "8893d950f8b6058b": "Intégration en cours",
+  "02276755d7c21fe6": "Fusion soumise",
   "643ecec974827744": "Intégré",
   "9476db5469d9ddd1": "Une seule tentative est autorisée, même en cas d’échec. Aucune opération Git n’est exécutée ici.",
   "75d168df24cdd1d6": "L’autorisation ne lance pas l’opération Git.",

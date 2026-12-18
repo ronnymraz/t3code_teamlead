@@ -3,11 +3,22 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
 /**
+ * What the host showed after a write that returned: the reviewed head merged, a merge it accepted
+ * and finishes later, or neither.
+ */
+export type LandingConfirmation =
+  | { readonly state: "landed" }
+  | { readonly state: "submitted" }
+  | { readonly state: "unconfirmed"; readonly detail: string };
+
+/**
  * Runs the write of a supervised landing. TeamLead claims the landing right before the write and
- * records its outcome from how the write ended.
+ * records its outcome from how the write ended: a write that returned lands unless `confirmation`
+ * reads the host's reply otherwise.
  */
 export type LandingWrite = <A, E, R>(
   write: Effect.Effect<A, E, R>,
+  confirmation?: (value: A) => LandingConfirmation,
 ) => Effect.Effect<A, E | TeamleadError, R>;
 
 export type PushGuard = (
