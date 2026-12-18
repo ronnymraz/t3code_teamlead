@@ -135,6 +135,10 @@ interface TeamleadHooks {
   readonly afterCreateWorktree?: (path: string) => Effect.Effect<void>;
   /** Runs as a provider gets each turn. With it, every provider turn runs and completes at once. */
   readonly startTurn?: (threadId: ThreadId) => Effect.Effect<void>;
+  /** Wraps the projection reads of the orchestration runtime. */
+  readonly projections?: (
+    store: ProjectionStore.ProjectionStoreV2Shape,
+  ) => ProjectionStore.ProjectionStoreV2Shape;
 }
 
 const teamleadLayer = (
@@ -208,6 +212,7 @@ const teamleadLayer = (
     Layer.provideMerge(
       McpToolkitSupport.makeMcpTestBaseLayer({
         name: "teamlead-delegation",
+        ...(hooks.projections && { wrapProjectionStore: hooks.projections }),
         settings: {
           continueThreadsAfterServerUpdate,
           providerInstances: {
@@ -5078,6 +5083,124 @@ it.live.each([
     assert.isTrue(yield* team.contains(yield* team.worktree("b"), a.resultSha));
     yield* effects.drain();
     assert.include(started, retried.child!.threadId);
+  }).pipe(Effect.provide(layer), Effect.scoped);
+});
+
+// t60.1: the checkout is read again right before the prompt is sent, after the run is marked
+// running and after the checkpoint baseline, context and ownership reads.
+it.live.each(["dependent", "reviewer"] as const)(
+  "starts no %s whose pinned checkout gets a tracked edit after its run is marked running",
+  (worker) => {
+    const started: ThreadId[] = [];
+    const armed: { child?: ThreadId | undefined; edit?: Effect.Effect<void> | undefined } = {};
+    const { layer } = teamleadLayer(true, false, {
+      startTurn: (threadId) => Effect.sync(() => void started.push(threadId)),
+      // The first read that finds the child's run running comes after the running write.
+      projections: (store) => ({
+        ...store,
+        getRun: (threadId, runId) =>
+          store.getRun(threadId, runId).pipe(
+            Effect.tap((run) =>
+              Effect.suspend(() => {
+                const edit =
+                  run?.status === "running" && threadId === armed.child ? armed.edit : undefined;
+                if (edit) armed.edit = undefined;
+                return edit ?? Effect.void;
+              }),
+            ),
+          ),
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const effects = yield* OrchestrationEffectWorkerV2;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+        1,
+      );
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      yield* team.accept(execution, a);
+      if (worker === "reviewer")
+        yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const task = yield* team.task("b");
+      const pinned = worker === "dependent" ? task.currentAttempt! : task.reviewGate!.reviewer!;
+      const child = pinned.child!.threadId;
+      const cwd = (yield* team.preparedChild(child)).thread.worktreePath!;
+      armed.child = child;
+      armed.edit = fs.writeFileString(`${cwd}/a.txt`, "during start\n").pipe(Effect.orDie);
+      yield* effects.drain();
+      assert.isUndefined(armed.edit, "the edit did not run inside the start");
+      const projection = yield* orchestrator.getThreadProjection(child);
+      assert.equal(projection.runs[0]?.status, "failed");
+      assert.notInclude(started, child);
+      assert.include(
+        JSON.stringify(projection.turnItems),
+        "A tracked file in the checkout differs",
+      );
+      yield* fs.writeFileString(`${cwd}/a.txt`, "from a\n");
+      yield* execution.reconcile(team.owner);
+      if (worker === "reviewer") {
+        assert.deepInclude((yield* team.task("b")).reviewGate, {
+          status: "blocked",
+          reasonCode: "review-failed",
+        });
+        assert.isNull((yield* team.task("b")).acceptedResult);
+        return;
+      }
+      assert.equal((yield* team.task("b")).currentAttempt?.status, "failed");
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
+// t60.2: a checkout that hides tracked files from Git status is refused and left as it is.
+it.live.each([
+  ["dependent", "sparse checkout"],
+  ["reviewer", "skip-worktree"],
+  ["dependent", "assume-unchanged"],
+] as const)("starts no %s whose checkout hides tracked files with %s", ([worker, hide]) => {
+  const started: ThreadId[] = [];
+  const { layer } = teamleadLayer(true, false, {
+    startTurn: (threadId) => Effect.sync(() => void started.push(threadId)),
+  });
+  return Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const effects = yield* OrchestrationEffectWorkerV2;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam(
+      [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+      1,
+    );
+    yield* team.start(execution);
+    const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+    yield* team.accept(execution, a);
+    if (worker === "reviewer") yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+    const task = yield* team.task("b");
+    const pinned = worker === "dependent" ? task.currentAttempt! : task.reviewGate!.reviewer!;
+    const child = pinned.child!.threadId;
+    const cwd = (yield* team.preparedChild(child)).thread.worktreePath!;
+    if (hide === "sparse checkout")
+      yield* team.git(cwd, "sparse-checkout", "set", "--no-cone", "/shared.txt");
+    else if (hide === "skip-worktree") {
+      yield* team.git(cwd, "update-index", "--skip-worktree", "a.txt");
+      yield* fs.remove(`${cwd}/a.txt`);
+    } else {
+      yield* team.git(cwd, "update-index", "--assume-unchanged", "shared.txt");
+      yield* fs.writeFileString(`${cwd}/shared.txt`, "edited\n");
+    }
+    // Git status shows a clean checkout at the pinned commit.
+    assert.equal((yield* team.git(cwd, "status", "--porcelain")).stdout, "");
+    yield* effects.drain();
+    const projection = yield* orchestrator.getThreadProjection(child);
+    assert.equal(projection.runs[0]?.status, "failed");
+    assert.notInclude(started, child);
+    assert.include(JSON.stringify(projection.turnItems), "from Git status");
+    // Nothing in the checkout was changed.
+    if (hide === "assume-unchanged") assert.equal(yield* team.read(cwd, "shared.txt"), "edited\n");
+    else assert.isFalse(yield* fs.exists(`${cwd}/a.txt`));
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
 

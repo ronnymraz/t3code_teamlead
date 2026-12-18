@@ -1,5 +1,5 @@
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { checkoutMismatch, pinnedStart } from "./TeamleadCheckout.ts";
+import { checkoutMismatch, pinnedStart, TeamleadCheckoutChangedError } from "./TeamleadCheckout.ts";
 import { teamleadControlTarget } from "./TeamleadExecution.ts";
 import { isReviewer } from "./TeamleadReviewer.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
@@ -1588,6 +1588,30 @@ export const layer: Layer.Layer<
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
       const opensFreshSession = brokenNativeThread && coldSession;
+      // A TeamLead checkout must hold its pinned commit before its provider reads it, as the
+      // session opens, and again right before the prompt is sent (the session below).
+      const pinned = pinnedStart(run);
+      const { worktreePath } = projection.thread;
+      const pinnedMismatch = (expected: string) =>
+        worktreePath === null
+          ? Effect.succeed("The checkout is missing.")
+          : checkoutMismatch(gitDriver, worktreePath, expected);
+      if (pinned !== undefined) {
+        const read = yield* Effect.result(pinnedMismatch(pinned));
+        if (Result.isFailure(read) && input.willRetry === true) return yield* read.failure;
+        const mismatch = Result.isFailure(read)
+          ? `Could not read the checkout: ${read.failure.message}`
+          : read.success;
+        if (mismatch !== undefined) {
+          yield* settleStartFailure({
+            signal: "pinned-checkout",
+            title: "Checkout changed before the agent started",
+            error: new Error(mismatch),
+            message: mismatch,
+          });
+          return;
+        }
+      }
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           teamleadRole: projection.thread.teamleadRole,
@@ -1628,7 +1652,51 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const session = sessionResult.success;
+      const opened = sessionResult.success;
+      // Each send reads the checkout first, after settings, the baseline, context and ownership
+      // reads, including a delayed or recovered send, until one reaches the provider.
+      let sent = false;
+      const beforeSend = (
+        turn: {
+          readonly threadId: ThreadId;
+          readonly runId: RunId;
+          readonly providerThread: { readonly id: OrchestrationV2ProviderThread["id"] };
+        },
+        send: Effect.Effect<void, ProviderAdapter.ProviderAdapterError>,
+      ): Effect.Effect<void, ProviderAdapter.ProviderAdapterError> =>
+        pinned === undefined || sent
+          ? send
+          : pinnedMismatch(pinned).pipe(
+              Effect.catch((error) =>
+                Effect.succeed(`Could not read the checkout: ${error.message}`),
+              ),
+              Effect.flatMap((mismatch) =>
+                mismatch === undefined
+                  ? send.pipe(Effect.tap(() => Effect.sync(() => void (sent = true))))
+                  : Effect.fail(
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: opened.driver,
+                        threadId: turn.threadId,
+                        providerThreadId: turn.providerThread.id,
+                        runId: turn.runId,
+                        cause: new TeamleadCheckoutChangedError({ detail: mismatch }),
+                      }),
+                    ),
+              ),
+            );
+      const session: typeof opened =
+        pinned === undefined
+          ? opened
+          : {
+              ...opened,
+              startTurn: (turn) => beforeSend(turn, opened.startTurn(turn)),
+              ...(opened.resumeTurn === undefined
+                ? {}
+                : { resumeTurn: (turn) => beforeSend(turn, opened.resumeTurn!(turn)) }),
+              ...(opened.compactThread === undefined
+                ? {}
+                : { compactThread: (turn) => beforeSend(turn, opened.compactThread!(turn)) }),
+            };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
@@ -3141,38 +3209,13 @@ export const layer: Layer.Layer<
           }
         }
       }
-      // A TeamLead checkout still holds its pinned commit when the provider first gets it, after
-      // every wait: a hold, the queue, the outbox and the session opening.
-      const pinned = pinnedStart(run);
-      const { worktreePath } = projection.thread;
       const runningWrite = yield* unlessHeld(
-        Effect.gen(function* () {
-          if (pinned !== undefined) {
-            const read =
-              worktreePath === null
-                ? Result.succeed("The checkout is missing.")
-                : yield* Effect.result(checkoutMismatch(gitDriver, worktreePath, pinned));
-            if (Result.isFailure(read) && input.willRetry === true) return yield* read.failure;
-            const mismatch = Result.isFailure(read)
-              ? `Could not read the checkout: ${read.failure.message}`
-              : read.success;
-            if (mismatch !== undefined) {
-              yield* settleStartFailure({
-                signal: "pinned-checkout",
-                title: "Checkout changed before the agent started",
-                error: new Error(mismatch),
-                message: mismatch,
-              });
-              return undefined;
-            }
-          }
-          return yield* eventSink.writeIfRunCurrent({
-            threadId: projection.thread.id,
-            runId: run.id,
-            activeAttemptId: attempt.id,
-            expectedStatus: "starting",
-            events,
-          });
+        eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          events,
         }),
       );
       if (!runningWrite?.committed) {
