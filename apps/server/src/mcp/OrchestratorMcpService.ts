@@ -3651,6 +3651,21 @@ const make = Effect.gen(function* () {
         threadManagement
           .moveTeamleadQueue(threadId)
           .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
+      // A wake that started meanwhile is not cancelled; its turn start retires it instead.
+      retireWake: (threadId, runId) =>
+        threadManagement
+          .dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make(`server:teamlead-wake-retire:${runId}`),
+            threadId,
+            runId,
+          })
+          .pipe(
+            Effect.tapError((cause) =>
+              Effect.logWarning("Could not retire a TeamLead wake", cause),
+            ),
+            Effect.ignore,
+          ),
       wake: Effect.fn("OrchestratorMcpService.wakeLead")(function* (scope, id) {
         const { thread } = yield* loadThreadRecords(scope.leadThreadId, ["runs"], {
           runStatuses: [],

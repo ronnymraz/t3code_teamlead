@@ -62,7 +62,8 @@ const pinnedInputs = {
 const quietLead = {
   wake: () => Effect.void,
   moveQueue: () => Effect.void,
-} satisfies Pick<Execution.Workers, "wake" | "moveQueue">;
+  retireWake: () => Effect.void,
+} satisfies Pick<Execution.Workers, "wake" | "moveQueue" | "retireWake">;
 // Stands in for a lead wake from its dispatch to its acceptance: the turn start names what is owed,
 // and the provider takes the prompt at once, recorded as a completed run. `accept` binds it to the
 // test's database; the integration tests start real wakes.
@@ -74,7 +75,8 @@ const recordingLead = () => {
     wake: (owner, id) => Effect.suspend(() => bound.deliver?.(owner, id) ?? Effect.void),
     // Each wake is taken at once, so none waits in a queue.
     moveQueue: () => Effect.void,
-  } satisfies Pick<Execution.Workers, "wake" | "moveQueue">;
+    retireWake: () => Effect.void,
+  } satisfies Pick<Execution.Workers, "wake" | "moveQueue" | "retireWake">;
   const accept = Effect.gen(function* () {
     const store = yield* Store.TeamleadProjectionStore;
     const sql = yield* SqlClient.SqlClient;

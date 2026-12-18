@@ -9,6 +9,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
+  type RunId,
   type ThreadId,
   type TeamleadActor,
   type TeamleadAttempt,
@@ -103,6 +104,8 @@ export interface Workers {
   readonly wake: (scope: TeamleadScope, id: string) => Operation<void>;
   /** Starts the lead's next queued run as a run end would. Holds and ordering still apply. */
   readonly moveQueue: (threadId: ThreadId) => Operation<void>;
+  /** Cancels a queued wake of the lead that nothing needs any more. */
+  readonly retireWake: (threadId: ThreadId, runId: RunId) => Operation<void>;
   readonly validate: (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -247,13 +250,12 @@ export const wakeWaits = (
 ) => (thread.interactionMode === "plan" || withheld) && isLeadWake(message);
 
 /**
- * What keeps a lead's owed decisions on their way to it, re-evaluated after every change that can
- * affect it. With no wake pending one is queued. A wake the queue passed over while the lead was
- * idle, such as one that waited on another task's hold, starts as a run end would start it. A
- * held wake waits for a person, which the panel shows (`teamleadLeadHold`).
+ * Re-evaluated after every change: with something owed, queue a wake or start one the queue passed
+ * over while the lead idled (a held one waits for a person). With nothing owed or withheld,
+ * retire queued wakes; one a temporary hold withholds keeps its hold or release.
  */
-function teamleadWakeDue(owed: boolean, queue: LeadQueue): "dispatch" | "move" | undefined {
-  if (!owed) return undefined;
+function teamleadWakeDue(owed: boolean, withheld: boolean, queue: LeadQueue) {
+  if (!owed) return withheld ? undefined : queue.queued;
   if (queue.wake === undefined) return "dispatch";
   return queue.wake === "queued" && queue.idle ? "move" : undefined;
 }
@@ -997,12 +999,18 @@ const make = Effect.gen(function* () {
       scope.leadThreadId,
       Effect.gen(function* () {
         const { owed, withheld, inFlight } = yield* store.owedDecisions(scope);
+        const due = teamleadWakeDue(
+          owed.length > 0,
+          withheld.length > 0,
+          yield* store.leadQueue(scope),
+        );
+        if (typeof due === "object")
+          for (const runId of due) yield* workers.retireWake(scope.leadThreadId, runId);
         if (!owed.length && !withheld.length && !inFlight) {
           waking.delete(scope.leadThreadId);
           return;
         }
         waking.add(scope.leadThreadId);
-        const due = teamleadWakeDue(owed.length > 0, yield* store.leadQueue(scope));
         if (due === "dispatch")
           yield* workers.wake(scope, yield* Effect.sync(() => SecureRandom.uuidV4Unsafe()));
         else if (due === "move") yield* workers.moveQueue(scope.leadThreadId);
@@ -1300,6 +1308,8 @@ const make = Effect.gen(function* () {
       discard: true,
     });
     // Commits before this start were never followed. Commits from here on are.
+    for (const scope of yield* store.leadsWithQueuedWakes(workers.environmentId))
+      scopes.set(scope.leadThreadId, scope);
     yield* Effect.forEach(scopes.values(), (scope) => keepWakeLive(scope).pipe(Effect.ignore), {
       discard: true,
     });

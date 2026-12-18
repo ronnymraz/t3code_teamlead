@@ -41,6 +41,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -94,6 +95,7 @@ export interface LeadQueue {
   /** `held` waits for a person's release; `queued` starts when the lead's queue next moves. */
   readonly wake: "starting" | "queued" | "held" | undefined;
   readonly idle: boolean;
+  readonly queued: ReadonlyArray<RunId>;
 }
 
 /**
@@ -184,6 +186,8 @@ export class TeamleadProjectionStore extends Context.Service<
     ) => Read<void>;
     /** The lead's wake that is queued or starting, which names what is owed once it starts. */
     readonly leadQueue: (scope: TeamleadScope) => Read<LeadQueue>;
+    /** Leads with a queued wake, which startup recovery checks are still owed something. */
+    readonly leadsWithQueuedWakes: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
   }
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
@@ -363,8 +367,14 @@ const make = Effect.gen(function* () {
     actor: TeamleadActor,
   ) {
     const { scope, commandId } = command;
-    const [row] = yield* sql<{ revision: number; request_json: string }>`
+    const [recorded] = yield* sql<{ revision: number; request_json: string }>`
       SELECT revision,request_json FROM teamlead_history WHERE ${owned(scope)} AND command_id = ${commandId}`;
+    // Only the lead's repeated actions leave receipts without history (`repeatsLead`).
+    const [row] =
+      recorded || actor.kind !== "agent" || actor.id !== scope.leadThreadId
+        ? [recorded]
+        : yield* sql<{ revision: number; request_json: string }>`SELECT revision,request_json
+            FROM teamlead_receipts WHERE ${owned(scope)} AND command_id = ${commandId}`;
     if (!row) return null;
     if (row.request_json !== (yield* encodeRequest({ command, actor }))) {
       return yield* new TeamleadError({
@@ -568,78 +578,52 @@ const make = Effect.gen(function* () {
     });
   }, sql.withTransaction);
 
-  // A wake sent again after a cut can make the lead act twice on one decision. Its latest action
-  // of the same kind on the same target, saying the same, is that action already recorded.
+  // A wake sent again after a cut can make the lead repeat what it did for the first delivery.
+  // While its turn answers such a second delivery, an action equal in full to one the lead
+  // recorded while answering the earlier delivery of the same decisions is that action again.
   const repeatsLead = Effect.fn("TeamleadProjectionStore.repeatsLead")(function* (
     command: TeamleadCommand,
     actor: TeamleadActor,
-    session: TeamleadSession,
   ) {
     const { scope, action } = command;
-    if (actor.kind !== "agent" || actor.id !== scope.leadThreadId) return false;
-    if (action._tag === "accept")
-      return Equal.equals(
-        session.tasks.find((t) => t.taskId === action.result.taskId)?.acceptedResult,
-        action.result,
-      );
-    if (
-      action._tag !== "review" &&
-      action._tag !== "decide" &&
-      action._tag !== "retry" &&
-      action._tag !== "cancel" &&
-      action._tag !== "attachReviewer"
-    )
+    if (actor.kind !== "agent" || actor.id !== scope.leadThreadId || action._tag === "propose")
       return false;
-    // A decision repeats only while its task keeps the attempt and result it was made about.
-    let since = 0;
-    if (action._tag === "decide" && action.decision.taskId !== undefined) {
-      const { taskId } = action.decision;
-      const attempt = session.tasks.find((t) => t.taskId === taskId)?.currentAttempt;
-      if (attempt) {
-        const [row] = yield* sql<{ first: number | null }>`SELECT MIN(revision) AS first
-          FROM teamlead_history WHERE ${owned(scope)}
-            AND json_extract(entry_json,'$.change._tag')='attempt'
-            AND json_extract(entry_json,'$.change.attempt.taskId')=${taskId}
-            AND json_extract(entry_json,'$.change.attempt.attemptId')=${attempt.attemptId}
-            AND json_extract(entry_json,'$.change.attempt.resultSha') IS ${attempt.resultSha ?? null}`;
-        since = row?.first ?? Number.MAX_SAFE_INTEGER;
-      }
-    }
-    const rows = yield* sql<{ revision: number; entry_json: string }>`SELECT revision, entry_json
-      FROM teamlead_history WHERE ${owned(scope)} AND revision > ${since}
-        AND json_extract(entry_json,'$.change._tag')='command'
+    const prefix = wakeMessageId(scope.leadThreadId, "");
+    const [turn] = yield* sql<{ attempt: string; started: string | null }>`SELECT
+        a.attempt_id AS attempt, json_extract(r.payload_json,'$.startedAt') AS started
+      FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_run_attempts a
+        ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+      WHERE r.thread_id=${scope.leadThreadId} AND r.status IN ('running','waiting')
+        AND substr(json_extract(r.payload_json,'$.userMessageId'),1,${prefix.length})=${prefix}`;
+    if (!turn?.started) return false;
+    // Recovery clears the start of a cut run, so the earlier delivery counts from its request.
+    const [first] = yield* sql<{ started: string }>`SELECT
+        json_extract(r.payload_json,'$.requestedAt') AS started
+      FROM teamlead_wakes w
+      JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=w.run_attempt_id
+      JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+      WHERE ${owned(scope)} AND w.run_attempt_id NOT IN ('', ${turn.attempt})
+        AND w.decision_key IN (SELECT decision_key FROM teamlead_wakes
+          WHERE ${owned(scope)} AND run_attempt_id=${turn.attempt})
+        AND json_extract(r.payload_json,'$.requestedAt') < ${turn.started}
+      ORDER BY started DESC LIMIT 1`;
+    if (!first) return false;
+    const rows = yield* sql<{ entry_json: string }>`SELECT entry_json FROM teamlead_history
+      WHERE ${owned(scope)} AND json_extract(entry_json,'$.change._tag')='command'
         AND json_extract(entry_json,'$.change.actor.kind')='agent'
         AND json_extract(entry_json,'$.change.actor.id')=${scope.leadThreadId}
         AND json_extract(entry_json,'$.change.action._tag')=${action._tag}
-      ORDER BY revision DESC`;
+        AND json_extract(entry_json,'$.at')>=${first.started}
+        AND json_extract(entry_json,'$.at')<${turn.started}`;
     for (const row of rows) {
       const { change } = yield* decodeEntry(row.entry_json);
       if (change._tag !== "command") continue;
-      const earlier = change.action;
-      switch (action._tag) {
-        case "review":
-          if (
-            earlier._tag === "review" &&
-            Equal.equals(earlier.review.result, action.review.result)
-          )
-            return earlier.review.verdict === action.review.verdict;
-          break;
-        case "decide":
-          if (earlier._tag === "decide" && earlier.decision.taskId === action.decision.taskId)
-            return (
-              earlier.decision.summary === action.decision.summary &&
-              earlier.decision.rationale === action.decision.rationale
-            );
-          break;
-        case "retry":
-        case "cancel":
-          if (earlier._tag === action._tag && Equal.equals(earlier.attempt, action.attempt))
-            return true;
-          break;
-        case "attachReviewer":
-          if (earlier._tag === "attachReviewer" && Equal.equals(earlier.result, action.result))
-            return Equal.equals(earlier.policy, action.policy);
-      }
+      const recorded =
+        change.action._tag === "revise"
+          ? Struct.omit(change.action, ["planVersion"])
+          : change.action;
+      if (Equal.equals(recorded, action)) return true;
     }
     return false;
   });
@@ -653,8 +637,12 @@ const make = Effect.gen(function* () {
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
-    if (previous && (yield* repeatsLead(command, actor, previous)))
+    // Recorded before any plan version is taken, so a retry of this command gets this receipt.
+    if (previous && (yield* repeatsLead(command, actor))) {
+      yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
+        VALUES (${scope.environmentId},${scope.leadThreadId},${commandId},${request},${previous.revision})`;
       return { scope, commandId, revision: previous.revision };
+    }
     if (action._tag === "propose") {
       if (action.plan.version <= (yield* latestVersion(scope)))
         return yield* new TeamleadError({
@@ -888,23 +876,39 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
   ) {
     const prefix = wakeMessageId(scope.leadThreadId, "");
-    const runs = yield* sql<{ status: string; held: number; wake: number }>`SELECT status,
-        COALESCE(json_extract(payload_json,'$.queueHeld'),0)=1 AS held,
+    const runs = yield* sql<{ run_id: RunId; status: string; held: number | null; wake: number }>`
+      SELECT run_id, status, json_extract(payload_json,'$.queueHeld') AS held,
         substr(json_extract(payload_json,'$.userMessageId'),1,${prefix.length})=${prefix} AS wake
       FROM orchestration_v2_projection_runs
       WHERE thread_id=${scope.leadThreadId}
         AND status IN ('queued','preparing','starting','running','waiting')`;
-    const wakes = runs.filter((run) => run.wake === 1);
+    // A running wake already named its decisions, so only a queued or starting one is pending.
+    const wakes = runs.filter(
+      (run) => run.wake === 1 && run.status !== "running" && run.status !== "waiting",
+    );
+    const queued = wakes.filter((run) => run.status === "queued");
     return {
       wake: wakes.some((run) => run.status !== "queued")
         ? "starting"
-        : wakes.some((run) => run.held !== 1)
+        : queued.some((run) => run.held !== 1)
           ? "queued"
-          : wakes.length
+          : queued.length
             ? "held"
             : undefined,
       idle: runs.every((run) => run.status === "queued"),
+      queued: queued.map((run) => run.run_id),
     } satisfies LeadQueue;
+  });
+
+  const leadsWithQueuedWakes = Effect.fn("TeamleadProjectionStore.leadsWithQueuedWakes")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const rows = yield* sql<{ lead_id: ThreadId }>`SELECT s.lead_id FROM teamlead_sessions s
+        WHERE s.environment_id=${environmentId} AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id=s.lead_id AND r.status='queued'
+            AND substr(json_extract(r.payload_json,'$.userMessageId'),1,${teamleadWakePrefix.length})=${teamleadWakePrefix})`;
+    return rows.map(({ lead_id }) => ({ environmentId, leadThreadId: lead_id }));
   });
 
   return TeamleadProjectionStore.of({
@@ -913,6 +917,7 @@ const make = Effect.gen(function* () {
     stillOwed,
     carryWake,
     leadQueue,
+    leadsWithQueuedWakes,
     subscribe,
     commits,
     getSession,
