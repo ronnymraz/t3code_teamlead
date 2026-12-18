@@ -11,6 +11,7 @@ import type {
   TeamleadTask,
   TeamleadTaskId,
 } from "@t3tools/contracts";
+import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import * as Schema from "effect/Schema";
 
 const isTerminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
@@ -99,7 +100,7 @@ type Attention =
       ownershipAction: ReturnType<typeof ownershipAction>;
     }
   | {
-      kind: "failure" | "limit" | "setup" | "review-blocked" | "inputs-changed";
+      kind: "failure" | "limit" | "setup" | "review-blocked" | "inputs-changed" | "stopped";
       attempt: TeamleadAttempt;
     }
   | { kind: "conflict"; taskId: TeamleadTaskId; conflict: TeamleadInputConflict }
@@ -120,10 +121,12 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
           stale: session.proposedPlanVersion <= planVersion,
         };
   const specs = new Map(current?.tasks.map((spec) => [spec.taskId, spec]));
+  const progress = current && teamleadProgress(session, current);
   const tasks = session.tasks.map((task) => ({
     ...taskView(task),
     independence: task.reviewGate?.independence,
     spec: specs.get(task.taskId),
+    state: progress?.tasks.get(task.taskId),
   }));
   const items = new Map<string, TeamleadAttention>();
   function add(item: Attention, ...identity: unknown[]) {
@@ -160,6 +163,9 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
       )
         add({ kind: "limit", attempt }, ...id);
       else if (failed) add({ kind: "failure", attempt }, ...id);
+      // Nobody moves a stopped attempt or one that finished without a commit until a person does.
+      else if (!task.inputsChanged && (attempt.status === "cancelled" || (settled && !result)))
+        add({ kind: "stopped", attempt }, ...id);
       const approval = attempt.pendingApproval;
       if (approval)
         add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
@@ -224,6 +230,7 @@ export function selectTeamlead(session: TeamleadSession, plan?: TeamleadStoredPl
   return {
     session,
     plan: current,
+    progress,
     proposal,
     limits: current?.limits,
     tasks,

@@ -901,9 +901,15 @@ function TeamTask({
   halted: boolean;
 }) {
   const gt = useGT();
-  const { task, attempt, spec, review, accepted } = row;
+  const { task, attempt, spec, review, accepted, state } = row;
   const [expanded, setExpanded] = useState(false);
   const status = useAttemptStatus(attempt);
+  const waiting =
+    state?.kind === "blocked"
+      ? gt`Waiting for prerequisites`
+      : state?.kind === "queued"
+        ? gt`Waiting for a free slot`
+        : undefined;
   const active =
     attempt &&
     (!terminal(attempt.status) ||
@@ -927,7 +933,7 @@ function TeamTask({
               ? gt`Reviewed`
               : review?.verdict === "changes-requested"
                 ? gt`Changes requested`
-                : status;
+                : (waiting ?? status);
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
@@ -937,6 +943,7 @@ function TeamTask({
         <span className={accepted ? "text-success-foreground" : "text-muted-foreground"}>
           {" "}
           · {spec?.cancelled ? gt`Cancelled` : verdict}
+          {state?.kind === "lead" && <> · {gt`Waiting for the lead`}</>}
         </span>
         {task.reviewGate?.status === "settled" && (
           <>
@@ -1085,6 +1092,10 @@ function Attention({
     requested: gt`Ready for authorization`,
     conflict: gt({ context: "task status" })`Prerequisites conflict`,
     "inputs-changed": gt({ context: "task status" })`Prerequisites changed`,
+    stopped:
+      "attempt" in item && item.attempt.status === "cancelled"
+        ? gt({ context: "task status" })`Stopped`
+        : gt`Finished without a commit`,
   }[item.kind];
   const targetId = prefix + (taskId ?? (proposal ? "/proposal" : ""));
   return (
@@ -1320,6 +1331,17 @@ function Session() {
   const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
+  const progress =
+    team.progress &&
+    {
+      unapproved: undefined,
+      halted: gt({ context: "team status" })`Halted`,
+      working: gt({ context: "team status" })`Working`,
+      lead: gt`Waiting for the lead`,
+      user: gt`Waiting for you`,
+      complete: gt({ context: "team status" })`Complete`,
+      stranded: gt`No task can continue`,
+    }[team.progress.status];
   return (
     <>
       <div className="space-y-2 pb-2">
@@ -1366,6 +1388,7 @@ function Session() {
           <section>
             <h3 className="pt-2 font-semibold">
               {gt`Team`} · {team.tasks.length}
+              {progress && <span className="font-normal text-muted-foreground"> · {progress}</span>}
             </h3>
             {team.tasks.map((row) => (
               <TeamTask

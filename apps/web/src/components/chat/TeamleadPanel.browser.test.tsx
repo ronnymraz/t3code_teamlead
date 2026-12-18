@@ -199,7 +199,10 @@ it("gates a versioned start and exact landing target on live owner state", async
     action: { _tag: "releaseQuestion", question },
   });
   publish(4, [finished]);
-  await expect.element(screen.getByText("Build UI · Finished")).toBeVisible();
+  // Without a review gate the lead is asked to review the result.
+  await expect
+    .element(screen.getByText("Build UI · Finished · Waiting for the lead"))
+    .toBeVisible();
   await expect.element(button("Accept result")).not.toBeInTheDocument();
   await button("Approve review").click();
   expect(calls[3]).toMatchObject({
@@ -745,6 +748,9 @@ it("shows a held dependent's conflicting files in Needs you and offers a retry w
     .toBeVisible();
   await expect.element(needsYou.getByText("README.md")).toBeVisible();
   await expect.element(needsYou.getByText("23 more files")).toBeVisible();
+  await expect
+    .element(screen.getByRole("heading", { name: "Team · 4 · Waiting for the lead" }))
+    .toBeVisible();
   await button("Build UI · Prerequisites conflict").click();
   await expect
     .element(screen.getByText(/^The task starts when its prerequisites change\./))

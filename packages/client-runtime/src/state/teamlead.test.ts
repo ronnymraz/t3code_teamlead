@@ -26,6 +26,7 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import {
   createTeamleadAtoms,
@@ -552,7 +553,7 @@ describe("Teamlead attention", () => {
       const currentAttempt = { ...attempt, status };
       expect(kinds({ currentAttempt, failureCount: 2 })).toEqual(["limit"]);
       expect(kinds({ currentAttempt, failureCount: 1, rejectionCount: 2 })).toEqual(
-        status === "cancelled" ? [] : ["failure"],
+        status === "cancelled" ? ["stopped"] : ["failure"],
       );
     }
     const review = { result, verdict: "changes-requested" };
@@ -572,6 +573,61 @@ describe("Teamlead attention", () => {
     expect(view({ review, rejectionCount: 2 }).needsYou.map((i) => i.kind)).toEqual([
       "changes-requested",
     ]);
+  });
+  it("lists each decision that wakes the lead, and each stop nobody else moves, in Needs you", () => {
+    const bounded = decodePlan({
+      ...plan,
+      limits: {
+        workers: [plan.tasks[0]!.worker],
+        reviewers: [],
+        maxTasks: 1,
+        requireReview: false,
+        correctionCycles: 1,
+      },
+    });
+    const conflict = {
+      inputs: [result],
+      inputTaskId: "task",
+      reason: "conflict",
+      files: ["shared.txt"],
+      fileCount: 1,
+    };
+    const failed = { ...attempt, status: "failed" };
+    const cases = [
+      { currentAttempt: failed, failureCount: 1 },
+      { currentAttempt: failed, failureCount: 2 },
+      { review: { result, verdict: "changes-requested" }, rejectionCount: 1 },
+      {},
+      { inputsChanged: true },
+      { currentAttempt: null, inputConflict: conflict },
+    ];
+    const decided = cases.map((changes) => {
+      const { session, needsYou } = selectTeamlead(view(changes).session, bounded);
+      const [decision, ...rest] = teamleadProgress(session, bounded).decisions;
+      expect(rest).toEqual([]);
+      // While the lead's wake waits behind a hold, the same decision waits here for a person.
+      expect(needsYou.map(({ kind }) => kind)).toHaveLength(1);
+      return [decision?.kind, needsYou[0]?.kind];
+    });
+    expect(decided).toEqual([
+      ["retry", "failure"],
+      ["limit", "limit"],
+      ["correct", "changes-requested"],
+      ["review", "review"],
+      ["inputs-changed", "inputs-changed"],
+      ["conflict", "conflict"],
+    ]);
+    const stopped = (changes: Parameters<typeof view>[0]) =>
+      selectTeamlead(view(changes).session, bounded);
+    const { resultSha: _none, ...noResult } = attempt;
+    for (const changes of [
+      { currentAttempt: { ...attempt, status: "cancelled" } },
+      { currentAttempt: noResult },
+    ]) {
+      const team = stopped(changes);
+      expect(team.needsYou.map(({ kind }) => kind)).toEqual(["stopped"]);
+      expect(team.progress?.status).toBe("user");
+    }
   });
   it("asks for a person on held prerequisites and on results built from changed ones", () => {
     const conflict = {
@@ -695,7 +751,7 @@ describe("Teamlead attention", () => {
         currentAttempt: { ...attempt, status, questions: [{ ...question, status: "resolved" }] },
       });
       expect(terminal.needsYou.map((item) => item.kind)).toEqual(
-        status === "cancelled" ? [] : ["failure"],
+        status === "cancelled" ? ["stopped"] : ["failure"],
       );
     }
   });
