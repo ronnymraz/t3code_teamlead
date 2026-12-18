@@ -471,12 +471,13 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  // A first run a hold queued at release has not started its provider.
-  const queuedRun = (threadId: ThreadId) =>
-    sql`SELECT 1 FROM orchestration_v2_projection_runs
-      WHERE thread_id=${threadId} AND ordinal=1 AND status='queued'`.pipe(
-      Effect.map((rows) => rows.length > 0),
-    );
+  // A worker's provider has not started while its first run is missing, preparing, or queued by a
+  // hold at release. TeamLead's record of the checkout can lag behind that run.
+  const firstRun = (threadId: ThreadId | undefined) =>
+    threadId === undefined
+      ? Effect.undefined
+      : sql<{ status: string }>`SELECT status FROM orchestration_v2_projection_runs
+          WHERE thread_id=${threadId} AND ordinal=1`.pipe(Effect.map(([row]) => row?.status));
 
   const reconcileReviews = Effect.fn("TeamleadExecution.reconcileReviews")(function* (
     scope: TeamleadScope,
@@ -578,20 +579,15 @@ const make = Effect.gen(function* () {
       }
       // A reviewer that has not started never starts on a result whose prerequisites changed. One
       // that started finishes; its verdict stays as history and approves nothing.
-      if (
-        !stopping &&
-        latest.inputsChanged &&
-        gate.reviewer?.child &&
-        gate.reviewer.actualBaseSha &&
-        (yield* queuedRun(gate.reviewer.child.threadId))
-      ) {
+      const first = stopping ? undefined : yield* firstRun(gate.reviewer?.child?.threadId);
+      if (first === "queued" && latest.inputsChanged) {
         yield* save({ ...reviewAssignment(gate), status: "blocked", reasonCode: "prerequisites" });
         continue;
       }
       if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
       // A reviewer is admitted only for a result built on the current accepted prerequisites,
-      // shown by their workers. One whose checkout is not confirmed is admitted again on recovery.
-      if (!gate.reviewer?.actualBaseSha && !stopping) {
+      // shown by their workers, and again on recovery until its checkout is done.
+      if (!stopping && (first === undefined || first === "preparing")) {
         const refreshed = yield* boundary(
           Effect.zipWith(
             refreshPrerequisites(scope, plan, row.taskId),
@@ -954,9 +950,17 @@ const make = Effect.gen(function* () {
         if (!child.length) continue;
       }
       const pinned = !!task.dependsOn.length || !!attempt.inputs;
-      if (!cancelled && !state.held && pinned && !attempt.actualBaseSha) {
+      const first =
+        !cancelled && !state.held && pinned
+          ? yield* firstRun(attempt.child ? childId : undefined)
+          : "unchecked";
+      if (first === "queued") {
+        // Once TeamLead has recorded that its prerequisites changed, a run a hold queued at release
+        // never starts.
+        cancelled = !inputsCurrent(current, task, attempt);
+      } else if (first === undefined || first === "preparing") {
         // A dependent is admitted to launch only while its prerequisites are shown by their
-        // workers, until its checkout is confirmed.
+        // workers, and again on recovery until its checkout is done.
         if (requiredBy(plan, task.taskId).some((id) => unreadable.has(id))) continue;
         const shown = yield* boundary(landing.observe(scope, plan, task.taskId)).pipe(
           Effect.result,
@@ -984,10 +988,6 @@ const make = Effect.gen(function* () {
           failure ??= unshown(shown.success);
           continue;
         }
-      } else if (!cancelled && !state.held && pinned && attempt.child) {
-        // Once TeamLead has recorded that its prerequisites changed, a run a hold queued at release
-        // never starts.
-        cancelled = !inputsCurrent(current, task, attempt) && (yield* queuedRun(childId));
       }
       // Starting depends only on TeamLead's records. A hold queues a released run by itself.
       const canLaunch = boundary(

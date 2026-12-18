@@ -131,7 +131,7 @@ interface TeamleadHooks {
     git: GitVcsDriver.GitVcsDriver["Service"],
   ) => GitVcsDriver.GitVcsDriver["Service"];
   /** Runs after each worktree is created, before its launch continues. */
-  readonly afterCreateWorktree?: Effect.Effect<void>;
+  readonly afterCreateWorktree?: (path: string) => Effect.Effect<void>;
 }
 
 const teamleadLayer = (
@@ -195,7 +195,9 @@ const teamleadLayer = (
           createWorktree: (input, options) =>
             git.createWorktree(input, options).pipe(
               Effect.provide(TestClock.layer()),
-              Effect.tap(() => hooks.afterCreateWorktree ?? Effect.void),
+              Effect.tap(
+                (created) => hooks.afterCreateWorktree?.(created.worktree.path) ?? Effect.void,
+              ),
             ),
         })),
       ),
@@ -4142,7 +4144,7 @@ const movingTeamlead = () => {
           Effect.andThen(workers.reconcile(scope, plan, task, ...rest)),
         ),
     }),
-    afterCreateWorktree: Effect.suspend(() => at("createWorktree")),
+    afterCreateWorktree: () => at("createWorktree"),
   });
   return { armed, layer };
 };
@@ -4179,7 +4181,20 @@ it.live.each([
       armed.point = point;
       armed.move = team.write("later.txt", "later\n")(aCwd).pipe(Effect.orDie);
     };
-    if (boundary === "reviewer verification") arm("verifyResult b");
+    // The reviewer's checkout waits until the pass that admitted it has finished.
+    const checkout = yield* Deferred.make<void>();
+    if (boundary === "reviewer verification") {
+      arm("verifyResult b");
+      const move = armed.move;
+      armed.move = move.pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            armed.point = "createWorktree";
+            armed.move = Deferred.await(checkout);
+          }),
+        ),
+      );
+    }
     const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
     const approve = { _tag: "review", review: { result: b, verdict: "approved" } } as const;
     const stale = (refused: { readonly message: string; readonly code?: unknown }) => {
@@ -4207,16 +4222,20 @@ it.live.each([
           reasonCode: "prerequisites",
         });
         break;
-      case "reviewer verification":
-        // The reviewer was admitted before the move and started. The next observation, before its
-        // checkout is confirmed, stops it.
-        assert.exists((yield* team.task("b")).reviewGate?.reviewer?.child);
+      case "reviewer verification": {
+        // The reviewer was admitted before the move. The pass that admitted it then records the
+        // move, so its run fails before its provider starts, and its gate settles nothing.
+        assert.equal(armed.point, "createWorktree");
+        yield* Deferred.succeed(checkout, undefined);
+        const reviewer = (yield* team.task("b")).reviewGate!.reviewer!.child!.threadId;
+        assert.equal((yield* team.preparedChild(reviewer)).runs[0]?.status, "failed");
         yield* execution.reconcile(team.owner);
         assert.deepInclude((yield* team.task("b")).reviewGate, {
           status: "blocked",
           reasonCode: "prerequisites",
         });
         break;
+      }
       case "dependent dispatch":
       case "dependent checkout": {
         yield* team.command(execution, approve, human);
@@ -4677,12 +4696,12 @@ const pausedTeamlead = () => {
     release?: Deferred.Deferred<void> | undefined;
   } = {};
   const { layer } = teamleadLayer(true, false, {
-    afterCreateWorktree: Effect.suspend(() => {
+    afterCreateWorktree: () => {
       const { reached, release } = pause;
       if (!reached || !release) return Effect.void;
       pause.reached = undefined;
       return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release)));
-    }),
+    },
   });
   return { pause, layer };
 };
@@ -4791,6 +4810,152 @@ it.live.each(
     yield* team.command(execution, { _tag: "accept", result });
   }).pipe(Effect.provide(layer), Effect.scoped);
 });
+
+// t48.5: a run that passes its release check and then waits starts after a prerequisite moves.
+// Starting is liveness: the move is detected on the next observation, the result is never
+// accepted, and the task is retried on current inputs with its history kept.
+it.live.each(["dependent", "reviewer"] as const)(
+  "detects and retries a %s that starts after a prerequisite moves during its release",
+  (worker) => {
+    const tap: { released?: Effect.Effect<void> | undefined } = {};
+    const { layer } = teamleadLayer(true, false, {
+      workers: (workers) => ({
+        ...workers,
+        reconcile: (scope, plan, task, attempt, canLaunch, cancel, review, previous, canRelease) =>
+          workers.reconcile(
+            scope,
+            plan,
+            task,
+            attempt,
+            canLaunch,
+            cancel,
+            review,
+            previous,
+            canRelease?.pipe(
+              Effect.tap((allowed) =>
+                Effect.suspend(() => {
+                  const once = allowed ? tap.released : undefined;
+                  if (once) tap.released = undefined;
+                  return once ?? Effect.void;
+                }),
+              ),
+            ),
+          ),
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+        1,
+      );
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      const aCwd = yield* team.worktree("a");
+      const checked = yield* Deferred.make<void>();
+      const go = yield* Deferred.make<void>();
+      const arm = () => {
+        tap.released = Deferred.succeed(checked, undefined).pipe(
+          Effect.andThen(Deferred.await(go)),
+        );
+      };
+      if (worker === "dependent") arm();
+      yield* team.accept(execution, a);
+      if (worker === "reviewer") {
+        yield* team.worktree("b");
+        arm();
+        yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      }
+      // The release check passed; a's worker commits before the run is released.
+      yield* Deferred.await(checked);
+      yield* team.write("later.txt", "later\n")(aCwd);
+      yield* Deferred.succeed(go, undefined);
+      const task = yield* team.task("b");
+      const started = worker === "dependent" ? task.currentAttempt : task.reviewGate!.reviewer!;
+      assert.equal(
+        (yield* team.preparedChild(started!.child!.threadId)).runs[0]?.status,
+        "starting",
+      );
+      // The next observation records the move.
+      yield* execution.reconcile(team.owner);
+      assert.isTrue((yield* team.task("b")).inputsChanged);
+      assert.isNull((yield* team.task("a")).acceptedResult);
+      if (worker === "reviewer") {
+        // The started reviewer finishes; its approval settles nothing.
+        const result = (yield* team.task("b")).currentAttempt!.resultSha!;
+        yield* team.settleReview(execution, "b", result, "approved", "Looks right.");
+        assert.deepInclude((yield* team.task("b")).reviewGate, {
+          status: "blocked",
+          reasonCode: "prerequisites",
+        });
+        assert.isNull((yield* team.task("b")).acceptedResult);
+        return;
+      }
+      const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      const approve = { _tag: "review", review: { result: b, verdict: "approved" } } as const;
+      assert.deepInclude(yield* team.command(execution, approve, human).pipe(Effect.flip), {
+        code: "stale-result",
+      });
+      // Retried on a's current result; the stale attempt stays in history.
+      const a2 = { ...a, resultSha: (yield* team.task("a")).currentAttempt!.resultSha! };
+      yield* team.accept(execution, a2);
+      const stale = (yield* team.task("b")).currentAttempt!;
+      const ref = {
+        planVersion: stale.planVersion,
+        taskId: stale.taskId,
+        attemptId: stale.attemptId,
+      };
+      yield* team.command(execution, { _tag: "retry", attempt: ref });
+      assert.deepEqual((yield* team.task("b")).currentAttempt?.inputs?.results, [a2]);
+      assert.isTrue(yield* team.contains(yield* team.worktree("b"), a2.resultSha));
+      assert.equal((yield* store.getAttempt(team.owner, ref))?.resultSha, b.resultSha);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
+// t48.6: a worker or reviewer starts only from a checkout whose tracked files match its commit.
+it.live.each(["dependent", "reviewer"] as const)(
+  "fails a %s before its provider starts when a tracked file in its new checkout is edited",
+  (worker) => {
+    const edit: { apply?: ((path: string) => Effect.Effect<void>) | undefined } = {};
+    const { layer } = teamleadLayer(true, false, {
+      afterCreateWorktree: (path) =>
+        Effect.suspend(() => {
+          const apply = edit.apply;
+          edit.apply = undefined;
+          return apply ? apply(path) : Effect.void;
+        }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam(
+        [{ taskId: "a" }, { taskId: "b", dependsOn: ["a"], reviewed: worker === "reviewer" }],
+        1,
+      );
+      // An unstaged edit to a tracked file, right after the checkout is created.
+      const arm = (file: string) => {
+        edit.apply = (path) => fs.writeFileString(`${path}/${file}`, "edited\n").pipe(Effect.orDie);
+      };
+      yield* team.start(execution);
+      const a = yield* team.finish(execution, "a", team.write("a.txt", "from a\n"));
+      if (worker === "dependent") arm("a.txt");
+      yield* team.accept(execution, a);
+      if (worker === "reviewer") {
+        yield* team.worktree("b");
+        arm("b.txt");
+        yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+      }
+      const task = yield* team.task("b");
+      const started = worker === "dependent" ? task.currentAttempt : task.reviewGate!.reviewer!;
+      const first = (yield* team.preparedChild(started!.child!.threadId)).runs[0]!;
+      assert.isUndefined(edit.apply);
+      assert.equal(first.status, "failed");
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
 
 it.live("refuses to land a result when a replacement hides a prerequisite's staged change", () =>
   Effect.gen(function* () {

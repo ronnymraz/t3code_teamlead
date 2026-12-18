@@ -62,6 +62,7 @@ import {
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { WORKSPACE_GIT_HARDENED_CONFIG_ARGS } from "../vcs/VcsProcess.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -1113,39 +1114,38 @@ const make = Effect.gen(function* () {
           : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
+      // A TeamLead worker starts from exactly its pinned commit: HEAD, the index and every tracked
+      // file, on a new or reused checkout. Untracked setup output is allowed.
       const verifyBase = Effect.gen(function* () {
         if (input.expectedBaseSha === undefined) return;
+        const expected = input.expectedBaseSha.toLowerCase();
         const fail = mapError(input, "provision-worktree", threadId);
         if (worktreePath === null) return yield* fail("Teamlead worker worktree is missing.");
-        const { commitSha } = yield* gitDriver
-          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
-          .pipe(Effect.mapError(fail));
-        if (commitSha.toLowerCase() !== input.expectedBaseSha.toLowerCase()) {
-          return yield* fail(
-            `Teamlead worker expectedBaseSha ${input.expectedBaseSha} differs from worktree HEAD ${commitSha}.`,
-          );
-        }
-        if (reused !== undefined) return;
-        // A Git replacement can check out other files under the same commit id.
-        const checkout = yield* gitDriver
+        const status = yield* gitDriver
           .execute({
             operation: "ThreadLaunch.verifyBaseCheckout",
             cwd: worktreePath,
             args: [
-              "--no-replace-objects",
-              "diff-index",
-              "--cached",
-              "--quiet",
-              input.expectedBaseSha,
-              "--",
+              ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+              "--no-optional-locks",
+              "status",
+              "--porcelain=v2",
+              "--branch",
+              "--untracked-files=no",
+              "--ignore-submodules=none",
             ],
-            allowNonZeroExit: true,
+            maxOutputBytes: 8192,
           })
           .pipe(Effect.mapError(fail));
-        if (checkout.exitCode !== 0) {
+        const lines = status.stdout.trimEnd().split("\n");
+        const head = lines.find((line) => line.startsWith("# branch.oid "))?.slice(13);
+        if (status.stdoutTruncated || head !== expected) {
           return yield* fail(
-            `Teamlead worker checkout differs from its base commit ${input.expectedBaseSha}.`,
+            `Teamlead worker expectedBaseSha ${expected} differs from worktree HEAD ${head ?? "unknown"}.`,
           );
+        }
+        if (lines.some((line) => !line.startsWith("# "))) {
+          return yield* fail(`Teamlead worker checkout differs from its base commit ${expected}.`);
         }
       });
       yield* verifyBase;
