@@ -237,7 +237,39 @@ type RestartStep =
   | "await start hung"
   | "release start"
   /** Halt while a delivery is in flight; it commits at once, without waiting for the delivery. */
-  | "halt during delivery";
+  | "halt during delivery"
+  /** The provider holds the next replacement of a lost native thread until "release replacement". */
+  | "hold replacement thread"
+  | "await replacement held"
+  | "release replacement"
+  /** The worker's next turn start holds at its final gate, as the gate reads TeamLead control. */
+  | "hold worker gate"
+  | "await worker gate held"
+  | "release worker gate"
+  /** The provider refuses the next answer it receives with a protocol error. */
+  | "reject next answer"
+  /** The worker's next turn reports running, then its start holds until "release worker start". */
+  | "hold worker start running"
+  | "await worker start running"
+  | "release worker start"
+  /** One turns-lane claim in the background, which runs the worker's pending start. */
+  | "start worker in background"
+  /** The worker's running turn ends as Stop's interrupt reports it. */
+  | "await worker interrupted"
+  /** The user sends the worker "Fresh prompt", which starts at once. */
+  | "fresh prompt"
+  /** One turns-lane claim, which must find a start to run. */
+  | "run turns lane"
+  /** The worker's running turn ends while the lead keeps running. */
+  | "complete worker"
+  /** The last lead answer call returns within a few seconds. */
+  | "await answer settled"
+  /** The lead's last answer call is interrupted, as a dropped MCP call is. */
+  | "interrupt lead call"
+  /** The user reserves the worker's question, as the client's Reserve for me does. */
+  | "reserve question"
+  /** The user stops the lead as the client's Stop does; the delegated Stop it queues has not run. */
+  | "stop lead only";
 
 interface RestartRow {
   readonly name: string;
@@ -252,7 +284,7 @@ interface RestartRow {
   readonly starts: readonly [lead: number, worker: number];
   readonly task: TeamleadAttempt["status"];
   /** A lead whose only message is still queued has no turn that ran, so it admits no work. */
-  readonly retry?: "admitted" | "refused" | "unavailable";
+  readonly retry?: "admitted" | "refused" | "unavailable" | "stopped";
   /** Assign reviewer starts a reviewer for the worker's completed result. */
   readonly review?: true;
   /** What reached the provider: `thread: label` per turn, `thread: steer label`, `thread: answer`. */
@@ -1641,6 +1673,348 @@ const restartRows = [
     task: "running",
     provider: ["lead: note"],
   },
+  // t63 B2: Halt commits at once while a lost native session is being replaced, and the
+  // replacement start it came after sends nothing; the put-back run goes once after Resume.
+  {
+    name: "halt during native replacement",
+    steps: [
+      "turns",
+      "complete lead",
+      "worker message",
+      "lose native session lead",
+      "hold replacement thread",
+      "deliver in background",
+      "await replacement held",
+      "halt",
+      "release replacement",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "apply 2 queued"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: [],
+  },
+  {
+    name: "halt during native replacement resumed",
+    steps: [
+      "turns",
+      "complete lead",
+      "worker message",
+      "lose native session lead",
+      "hold replacement thread",
+      "deliver in background",
+      "await replacement held",
+      "halt",
+      "release replacement",
+      "deliver",
+      "release",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "apply 2 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["lead: apply"],
+  },
+  // t63 B3: rebuilt history holds a message inside an accepted run only once its provider
+  // confirmed it: not a lead's answer or a steer Stop ended, a person's answer Stop cancelled, or
+  // an answer the provider refused.
+  {
+    name: "stopped lead answer history",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "hold answer",
+      "lead answer waiting",
+      "deliver in background",
+      "await answer held",
+      "stop worker",
+      "run control lane",
+      "release answer",
+      "deliver",
+      "halt",
+      "lose native session worker",
+      "fresh prompt",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 interrupted", "fresh 2 running"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: assignment", "worker: fresh"],
+    question: "answered",
+    answers: ["Stop ended the delivery before the worker's provider confirmed the answer."],
+    notSent: ["Use the second approach"],
+  },
+  {
+    name: "stopped steer history",
+    steps: [
+      "lead turn",
+      "deliver",
+      "hold steer",
+      "scheduled steer worker",
+      "deliver in background",
+      "await steer held",
+      "stop worker",
+      "run control lane",
+      "release steer",
+      "deliver",
+      "halt",
+      "lose native session worker",
+      "fresh prompt",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 interrupted", "fresh 2 running"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: assignment", "worker: fresh"],
+    notSent: ["Check progress"],
+  },
+  {
+    name: "stopped person answer history",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "hold answer",
+      "person answer",
+      "deliver in background",
+      "await answer held",
+      "stop worker",
+      "run control lane",
+      "release answer",
+      "deliver",
+      "halt",
+      "lose native session worker",
+      "fresh prompt",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 interrupted", "fresh 2 running"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: assignment", "worker: fresh"],
+    question: "answered",
+    notSent: ["Use my approach"],
+  },
+  {
+    name: "refused lead answer history",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "reject next answer",
+      "lead answer",
+      "finish turns",
+      "halt",
+      "lose native session worker",
+      "fresh prompt",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "fresh 2 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: fresh"],
+    question: "answered",
+    answers: ["The answer was recorded, but the worker's provider did not confirm it."],
+    notSent: ["Use the second approach"],
+  },
+  // t63 B4: a person who reserves the question while the lead's answer waits for the worker's
+  // turn keeps it; the answer is refused as it would be recorded.
+  {
+    name: "reserve during message answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "finish turns",
+      "lead answer waiting",
+      "reserve question",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: assignment"],
+    question: "open",
+    answers: [
+      "The question was reserved, answered or closed before the lead's answer reached the worker, so it was not sent.",
+    ],
+  },
+  // t63 B5: a person's reply under the same message id runs once, in its own run.
+  {
+    name: "person answer over lead answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "finish turns",
+      "lead answer waiting",
+      "take control",
+      "person answer",
+      "deliver",
+      "finish turns",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "answer 2 cancelled", "answer 3 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: ["The question was answered before the lead's answer reached the worker."],
+    notSent: ["Use the second approach"],
+  },
+  // t63 B6: Stop ends a turn start whose provider already reported its turn running: the worker
+  // takes the person's next prompt at once, and a lead's answer call returns what reached it.
+  {
+    name: "stop during running start",
+    steps: [
+      "lead turn",
+      "hold worker start running",
+      "start worker in background",
+      "await worker start running",
+      "stop worker",
+      "run control lane",
+      "await worker interrupted",
+      "fresh prompt",
+      "run turns lane",
+      "release worker start",
+      "deliver",
+    ],
+    lead: ["lead 1 running"],
+    worker: ["assignment 1 interrupted", "fresh 2 running"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: assignment", "worker: fresh"],
+  },
+  {
+    name: "stop during running answer start",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "finish turns",
+      "hold worker start running",
+      "lead answer waiting",
+      "deliver in background",
+      "await worker start running",
+      "stop worker",
+      "run control lane",
+      "await answer settled",
+      "release worker start",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "answer 2 interrupted"],
+    starts: [0, 0],
+    task: "interrupted",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    answers: ["delivered"],
+  },
+  // t63 B7: once the lead's Stop commits, before its delegated Stop reaches the worker, the lead
+  // gets nothing new to the worker: no answer, no assignment, no steer decided before it.
+  {
+    name: "lead stop then lead answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "stop lead only",
+      "lead answer",
+      "deliver",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 interrupted"],
+    starts: [0, 0],
+    retry: "refused",
+    task: "interrupted",
+    provider: ["worker: assignment"],
+    answers: [
+      "The lead was stopped, so its answer was not sent. A person must message the lead first.",
+    ],
+  },
+  {
+    name: "lead stop then message answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "complete worker",
+      "stop lead only",
+      "lead answer",
+      "deliver",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed"],
+    starts: [0, 0],
+    retry: "stopped",
+    task: "completed",
+    provider: ["worker: assignment"],
+    question: "open",
+    answers: [
+      "The lead was stopped, so its answer was not sent. A person must message the lead first.",
+    ],
+  },
+  {
+    name: "lead stop before assignment",
+    steps: ["lead turn", "stop lead only", "run turns lane", "deliver", "finish turns"],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 cancelled"],
+    starts: [0, 0],
+    retry: "refused",
+    task: "cancelled",
+    provider: [],
+  },
+  {
+    name: "lead stop then scheduled steer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "scheduled steer worker",
+      "stop lead only",
+      "deliver",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 interrupted", "check 2 queued held"],
+    starts: [0, 0],
+    retry: "stopped",
+    task: "running",
+    provider: ["worker: assignment"],
+  },
+  // t63 S1: a lead's answer call that ends before the worker's turn starts withdraws its answer.
+  {
+    name: "interrupted message answer call",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "finish turns",
+      "lead answer waiting",
+      "hold worker gate",
+      "deliver in background",
+      "await worker gate held",
+      "interrupt lead call",
+      "release worker gate",
+      "deliver",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "answer 2 cancelled"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: assignment"],
+    question: "open",
+    answers: ["interrupted"],
+  },
   {
     name: "lead answer",
     steps: ["lead turn", "deliver", "worker question", "lead answer", "deliver"],
@@ -1692,6 +2066,18 @@ it.live.each([
     const runtimeMode = scenario === "implementation" ? "approval-required" : "full-access";
     const capturedTurns = Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]);
     const providerHooks: CapturingHooks = {};
+    // Holds a worker's turn start at its final TeamLead gate: a start reads its control once per
+    // gate pass, so the second read after arming is the final gate's.
+    const gateReads: {
+      hold?:
+        | {
+            readonly workerId: NodeId;
+            readonly held: Deferred.Deferred<void>;
+            readonly release: Deferred.Deferred<void>;
+            passes: number;
+          }
+        | undefined;
+    } = {};
     let branchNumber = 0;
     const layer = Layer.mergeAll(
       OrchestratorMcpService.layer,
@@ -1723,6 +2109,19 @@ it.live.each([
           settings: {
             continueThreadsAfterServerUpdate: restart?.continueAfterRestart !== false,
           },
+          wrapProjectionStore: (store) => ({
+            ...store,
+            getTeamleadControl: (leadId, workerId) => {
+              const hold = gateReads.hold;
+              if (hold === undefined || workerId !== hold.workerId || ++hold.passes < 2)
+                return store.getTeamleadControl(leadId, workerId);
+              gateReads.hold = undefined;
+              return Deferred.succeed(hold.held, undefined).pipe(
+                Effect.andThen(Deferred.await(hold.release)),
+                Effect.andThen(store.getTeamleadControl(leadId, workerId)),
+              );
+            },
+          }),
           adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(
             [{ instanceId, driver }, reviewer, { ...alias, driver }, unsupported, same].map(
               ({ instanceId: id, driver }) =>
@@ -2416,6 +2815,7 @@ it.live.each([
           ["lead-wait", "wait"],
           ["resume-apply", "resume"],
           ["async-answer:worker-question", "answer"],
+          ["fresh", "fresh"],
         ]);
         const workerScope: McpInvocationScope = {
           ...scope,
@@ -2563,6 +2963,11 @@ it.live.each([
         const steerRelease = Deferred.makeUnsafe<void>();
         const startHung = Deferred.makeUnsafe<void>();
         const startRelease = Deferred.makeUnsafe<void>();
+        const replacementHeld = Deferred.makeUnsafe<void>();
+        const replacementRelease = Deferred.makeUnsafe<void>();
+        const runningHeld = Deferred.makeUnsafe<void>();
+        const runningRelease = Deferred.makeUnsafe<void>();
+        let workerStart: Fiber.Fiber<boolean, unknown> | undefined;
         const answerLead = () =>
           callTool("t3_pending_request", {
             action: "respond",
@@ -3378,25 +3783,178 @@ it.live.each([
             case "release start":
               yield* Deferred.succeed(startRelease, undefined);
               break;
+            case "hold replacement thread":
+              providerHooks.beforeReplacementThread = () => {
+                providerHooks.beforeReplacementThread = undefined;
+                return Deferred.succeed(replacementHeld, undefined).pipe(
+                  Effect.andThen(Deferred.await(replacementRelease)),
+                );
+              };
+              break;
+            case "hold worker gate":
+              gateReads.hold = {
+                workerId: worker.delegationId,
+                held: replacementHeld,
+                release: replacementRelease,
+                passes: 0,
+              };
+              break;
+            case "await replacement held":
+            case "await worker gate held":
+              yield* Deferred.await(replacementHeld).pipe(Effect.timeout("10 seconds"));
+              break;
+            case "release replacement":
+            case "release worker gate":
+              yield* Deferred.succeed(replacementRelease, undefined);
+              break;
+            case "reject next answer":
+              providerHooks.beforeRespond = Effect.suspend(() => {
+                providerHooks.beforeRespond = undefined;
+                return Effect.fail(
+                  new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: "The provider refused the answer.",
+                  }),
+                );
+              });
+              break;
+            case "hold worker start running":
+              providerHooks.afterRunning = (turnInput) => {
+                if (turnInput.threadId !== childThreadId) return Effect.void;
+                providerHooks.afterRunning = undefined;
+                return Deferred.succeed(runningHeld, undefined).pipe(
+                  Effect.andThen(Deferred.await(runningRelease)),
+                );
+              };
+              break;
+            case "await worker start running":
+              yield* Deferred.await(runningHeld).pipe(Effect.timeout("10 seconds"));
+              yield* awaitProviderTurn(childThreadId);
+              break;
+            case "release worker start":
+              yield* Deferred.succeed(runningRelease, undefined);
+              break;
+            case "start worker in background":
+              workerStart = yield* Effect.forkChild(effectWorker.runOnce({ lane: "turns" }));
+              break;
+            case "await worker interrupted": {
+              const running = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+                (run) => run.status === "running",
+              );
+              if (running !== undefined)
+                yield* events
+                  .stream({ threadId: childThreadId, afterSequence: 0, eventType: "run.updated" })
+                  .pipe(
+                    Stream.filter(
+                      ({ event }) =>
+                        event.type === "run.updated" &&
+                        event.payload.id === running.id &&
+                        event.payload.status === "interrupted",
+                    ),
+                    Stream.take(1),
+                    Stream.runDrain,
+                    Effect.timeout("10 seconds"),
+                  );
+              break;
+            }
+            case "fresh prompt":
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("fresh"),
+                threadId: childThreadId,
+                messageId: MessageId.make("fresh"),
+                text: "Fresh prompt",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+              });
+              break;
+            case "run turns lane":
+              // A server runs every lane at once; the capture of a run that ended goes first here.
+              while (yield* effectWorker.runOnce({ lane: "housekeeping" }));
+              assert.isTrue(yield* effectWorker.runOnce({ lane: "turns" }));
+              break;
+            case "complete worker": {
+              const projection = yield* orchestrator.getThreadProjection(childThreadId);
+              const running = projection.runs.find((candidate) => candidate.status === "running")!;
+              const now = yield* DateTime.now;
+              for (const turn of projection.providerTurns.filter(
+                (candidate) =>
+                  candidate.runAttemptId === running.activeAttemptId &&
+                  candidate.completedAt === null,
+              ))
+                yield* projections.apply({
+                  type: "provider-turn.updated",
+                  id: EventId.make("worker-turn-done"),
+                  threadId: childThreadId,
+                  occurredAt: now,
+                  payload: { ...turn, status: "completed", completedAt: now },
+                });
+              yield* projections.apply({
+                type: "run.updated",
+                id: EventId.make("worker-done"),
+                threadId: childThreadId,
+                runId: running.id,
+                occurredAt: now,
+                payload: { ...running, status: "completed", completedAt: now },
+              });
+              break;
+            }
+            case "await answer settled":
+              yield* Fiber.await(answerCalls.at(-1)!).pipe(Effect.timeout("10 seconds"));
+              break;
+            case "interrupt lead call":
+              yield* Fiber.interrupt(answerCalls.at(-1)!);
+              break;
+            case "reserve question":
+              yield* control({
+                _tag: "reserveQuestion",
+                attempt,
+                question: {
+                  child: worker.child!,
+                  requestId: RuntimeRequestId.make("worker-question"),
+                  runId: first.id,
+                },
+              });
+              break;
+            case "stop lead only": {
+              const commandId = CommandId.make("stop-lead-only");
+              yield* orchestrator.dispatch({ type: "thread.stop", commandId, threadId });
+              assert.equal(
+                Option.getOrThrow(yield* outbox.get(`effect:${commandId}:delegated-tasks.stop`))
+                  .status,
+                "pending",
+              );
+              break;
+            }
             case "halt during delivery":
               yield* control({ _tag: "halt", planVersion: 1 }).pipe(Effect.timeout("5 seconds"));
               break;
           }
         }
         for (const fiber of background.splice(0)) yield* Fiber.join(fiber);
+        if (workerStart !== undefined) yield* Fiber.await(workerStart);
         // Each lead answer call reports whether its answer reached the worker's provider.
         const answered = yield* Effect.forEach(answerCalls, (call) =>
-          Fiber.join(call).pipe(
-            Effect.map((result) =>
-              result.isError === true
-                ? (
-                    JSON.parse(
-                      result.content.flatMap((part) =>
-                        part.type === "text" ? [part.text] : [],
-                      )[0]!,
-                    ) as { readonly message: string }
-                  ).message
-                : "delivered",
+          Fiber.await(call).pipe(
+            Effect.timeoutOption("10 seconds"),
+            Effect.map((exit) =>
+              Option.isNone(exit)
+                ? "still waiting"
+                : Exit.hasInterrupts(exit.value)
+                  ? "interrupted"
+                  : Exit.isFailure(exit.value)
+                    ? `failed: ${String(exit.value.cause)}`
+                    : exit.value.value.isError === true
+                      ? (
+                          JSON.parse(
+                            exit.value.value.content.flatMap((part) =>
+                              part.type === "text" ? [part.text] : [],
+                            )[0]!,
+                          ) as { readonly message: string }
+                        ).message
+                      : "delivered",
             ),
           ),
         );
@@ -3546,6 +4104,12 @@ it.live.each([
         if (restart.retry === undefined) {
           // A lead turn a restart cut does not block admission.
           yield* service.workers.validate(owner, plan, "admit");
+          return;
+        }
+        if (restart.retry === "stopped") {
+          // The lead's Stop still holds admission, and the attempt is not one Retry replaces.
+          const refused = yield* service.workers.validate(owner, plan, "admit").pipe(Effect.flip);
+          assert.equal(refused.message, "The lead was stopped. Message the lead first.");
           return;
         }
         if (restart.retry === "refused") {

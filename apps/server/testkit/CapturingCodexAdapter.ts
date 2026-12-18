@@ -37,8 +37,14 @@ export interface CapturingHooks {
         input: ProviderAdapter.ProviderAdapterTurnInput,
       ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>)
     | undefined;
-  beforeRespond?: Effect.Effect<void> | undefined;
+  beforeRespond?: Effect.Effect<void, ProviderAdapter.ProviderAdapterError> | undefined;
   beforeSteer?: Effect.Effect<void> | undefined;
+  /** Before a native thread is created to replace a lost one. */
+  beforeReplacementThread?: ((threadId: ThreadId) => Effect.Effect<void>) | undefined;
+  /** After a held turn reports running and before its startTurn returns. */
+  afterRunning?:
+    | ((input: ProviderAdapter.ProviderAdapterTurnInput) => Effect.Effect<void>)
+    | undefined;
 }
 
 const driver = ProviderDriverKind.make("codex");
@@ -164,6 +170,11 @@ export const makeCapturingCodexAdapter = (
           events: Stream.fromPubSub(events),
           ensureThread: (threadInput) =>
             Effect.gen(function* () {
+              if (
+                threadInput.forceNewNativeThread === true &&
+                options.hooks?.beforeReplacementThread !== undefined
+              )
+                yield* options.hooks.beforeReplacementThread(threadInput.threadId);
               const createdAt = yield* DateTime.now;
               // A forced new native thread replaces a lost one, so it gets a fresh native id.
               const nativeThreadId =
@@ -218,6 +229,8 @@ export const makeCapturingCodexAdapter = (
                   events,
                   providerTurnUpdate(turnInput, "running", yield* DateTime.now, null),
                 );
+                if (options.hooks?.afterRunning !== undefined)
+                  yield* options.hooks.afterRunning(turnInput);
                 yield* Effect.forkDetach(
                   options.holdTurn.pipe(Effect.andThen(finishTurn(turnInput))),
                 );
