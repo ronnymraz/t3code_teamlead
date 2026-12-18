@@ -1187,7 +1187,8 @@ export const layer: Layer.Layer<
         leadThreadId: ThreadId,
       ) {
         const scope = yield* teamleadStore.leadScope(leadThreadId);
-        const owed = scope === null ? [] : yield* teamleadStore.owedDecisions(scope);
+        const { owed, withheld } =
+          scope === null ? { owed: [], withheld: [] } : yield* teamleadStore.owedDecisions(scope);
         const thread = yield* projectionStore.getThreadShell(leadThreadId);
         const others = projection.runs.filter((candidate) => candidate.id !== runId);
         const previous = latestExecutedRun(others);
@@ -1233,6 +1234,7 @@ export const layer: Layer.Layer<
           scope,
           decision: teamleadWakeAtStart({
             owed,
+            withheld,
             planMode: thread?.interactionMode === "plan",
             stopped: stoppedAt.length > 0 && !messagedSince,
             released: run.queueHeld === false,

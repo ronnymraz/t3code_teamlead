@@ -4,9 +4,11 @@ import {
   isReservedChild,
   personFirstPutBack,
   reservedWorker,
+  isLeadWake,
   teamleadControlTarget,
-  wakeWaitsForMode,
+  wakeWaits,
 } from "./TeamleadExecution.ts";
+import { TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -1918,6 +1920,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  const teamleadStore = yield* TeamleadProjectionStore;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -2828,6 +2831,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  // A queued lead wake waits while a hold (takeover, halt) is all that keeps its decisions back.
+  const wakeWithheld = Effect.fn("Orchestrator.wakeWithheld")(
+    function* (projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">) {
+      if (projection.thread.teamleadRole !== "lead") return false;
+      const queuedWake = projection.runs.some(
+        (run) =>
+          run.status === "queued" &&
+          projection.messages.some(
+            (message) => message.id === run.userMessageId && isLeadWake(message),
+          ),
+      );
+      if (!queuedWake) return false;
+      const scope = yield* teamleadStore.leadScope(projection.thread.id);
+      if (scope === null) return false;
+      const { owed, withheld } = yield* teamleadStore.owedDecisions(scope);
+      return owed.length === 0 && withheld.length > 0;
+    },
+    Effect.catch((cause) =>
+      // The turn start decides an unreadable wake.
+      Effect.logWarning("Could not read a TeamLead lead's withheld decisions", cause).pipe(
+        Effect.as(false),
+      ),
+    ),
+  );
+
   const teamleadHold = (thread: OrchestrationV2AppThread) => {
     const target = teamleadControlTarget(thread);
     if (!target) return Effect.undefined;
@@ -2874,13 +2902,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection = yield* readCommandProjection(threadId, recentRuns);
       }
       const hold = yield* teamleadHold(projection.thread);
+      const withheld = yield* wakeWithheld(projection);
       const held = (run: OrchestrationV2Run) => {
         if (!hold) return false;
         const message = projection.messages.find((m) => m.id === run.userMessageId);
         return (
           !message ||
           hold.holds(message.id, message) ||
-          wakeWaitsForMode(projection.thread, message)
+          wakeWaits(projection.thread, message, withheld)
         );
       };
       let storedQueuedRun =
@@ -20490,6 +20519,7 @@ export const layer: Layer.Layer<
   | RuntimePolicyV2
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
+  | TeamleadProjectionStore
   | ThreadForkServiceV2
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.

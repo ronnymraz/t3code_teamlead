@@ -1182,7 +1182,7 @@ it.live.each([
           assert.isAtMost(wakes.filter((run) => run.status === "queued").length, 1);
           for (const run of wakes) assert.isNull(run.startedAt);
           const next = teamleadWakeAtStart({
-            owed: yield* store.owedDecisions(owner),
+            ...(yield* store.owedDecisions(owner)),
             planMode: false,
             stopped: false,
             released: true,

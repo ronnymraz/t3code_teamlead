@@ -76,7 +76,7 @@ const recordingLead = () => {
     bound.deliver = (owner, id) =>
       Effect.gen(function* () {
         const decision = Execution.teamleadWakeAtStart({
-          owed: yield* store.owedDecisions(owner),
+          ...(yield* store.owedDecisions(owner)),
           planMode: false,
           stopped: false,
           released: false,

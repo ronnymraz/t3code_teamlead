@@ -233,6 +233,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       BackgroundCompactionService.layer,
+      TeamleadProjectionStore.layer,
       layerCheckpointServiceProvided,
       CommandPolicy.layer,
       layerStores,

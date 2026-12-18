@@ -232,23 +232,26 @@ export const isLeadWake = (
   message.createdBy === "agent" &&
   message.creationSource === "server";
 
-/** A lead's wake stays queued while its lead is in plan mode. */
-export const wakeWaitsForMode = (
+/** A lead's wake stays queued while its lead is in plan mode or a hold withholds its decisions. */
+export const wakeWaits = (
   thread: Pick<OrchestrationV2AppThread, "interactionMode">,
   message: Pick<OrchestrationV2ConversationMessage, "id" | "createdBy" | "creationSource">,
-) => thread.interactionMode === "plan" && isLeadWake(message);
+  withheld: boolean,
+) => (thread.interactionMode === "plan" || withheld) && isLeadWake(message);
 
 export type WakeAtStart =
   | { readonly _tag: "retire" | "wait" | "hold" }
   | { readonly _tag: "start"; readonly keys: readonly string[]; readonly text: string };
 
 /**
- * What a lead's wake does at turn start, from what the lead owes then: retired when nothing is
- * owed, waiting in plan mode, held after a Stop until a person's message, held after a cut or
- * failed run until a release, as work queued at that cut is, and otherwise naming what is owed.
+ * What a lead's wake does at turn start, from what the lead owes then: retired once nothing is owed
+ * or withheld, waiting while plan mode or a hold withholds it, held after a Stop until a person's
+ * message, held after a cut or failed run until a release, and otherwise naming what is owed.
  */
 export function teamleadWakeAtStart(input: {
   readonly owed: readonly TeamleadLeadDecision[];
+  /** Not owed now only because the team is halted or a person holds the task. */
+  readonly withheld: readonly TeamleadLeadDecision[];
   readonly planMode: boolean;
   /** A person stopped the lead, and no person's message reached it since. */
   readonly stopped: boolean;
@@ -260,7 +263,7 @@ export function teamleadWakeAtStart(input: {
     readonly continued: boolean;
   } | null;
 }): WakeAtStart {
-  if (!input.owed.length) return { _tag: "retire" };
+  if (!input.owed.length) return { _tag: input.withheld.length ? "wait" : "retire" };
   if (input.planMode) return { _tag: "wait" };
   const { previous } = input;
   if (
@@ -974,12 +977,14 @@ const make = Effect.gen(function* () {
     wakeLock.withLock(
       scope.leadThreadId,
       Effect.gen(function* () {
-        if (!(yield* store.owedDecisions(scope)).length) {
+        const { owed, withheld, inFlight } = yield* store.owedDecisions(scope);
+        // Until every decision is told, the lead's run events decide whether a wake is due.
+        if (!owed.length && !withheld.length && !inFlight) {
           waking.delete(scope.leadThreadId);
           return;
         }
         waking.add(scope.leadThreadId);
-        if (yield* store.pendingWake(scope)) return;
+        if (!owed.length || (yield* store.pendingWake(scope))) return;
         yield* workers.wake(scope, yield* Effect.sync(() => SecureRandom.uuidV4Unsafe()));
       }).pipe(boundary),
     );

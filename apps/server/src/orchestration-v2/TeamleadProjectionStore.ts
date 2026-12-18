@@ -78,6 +78,15 @@ export const wakePrefix = "message:teamlead-wake:";
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
   MessageId.make(`${wakePrefix}${leadThreadId}:${wakeId}`);
 
+/** What a lead has not been told of its decisions. */
+export interface LeadOwed {
+  readonly owed: readonly TeamleadLeadDecision[];
+  /** Not owed now only because the team is halted or a person holds the task. */
+  readonly withheld: readonly TeamleadLeadDecision[];
+  /** A wake's run that named some decision is still running, so its delivery is not settled. */
+  readonly inFlight: boolean;
+}
+
 /**
  * Startup recovery reconciles a session when the server has a step to take or follow, or the
  * lead has a decision, because no active attempt row surfaces either. Stored as `launchable`.
@@ -143,11 +152,11 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly leadScope: (leadThreadId: ThreadId) => Read<TeamleadScope | null>;
     /**
      * The lead's decisions it has not been told, from one snapshot. A decision is told once a
-     * provider turn of a wake attempt that named it exists or that attempt's run completed, when
-     * the lead reviewed the task itself, or when a worker's completion reached the lead before
-     * TeamLead sent its own wakes. One a running wake names is not owed while that run lasts.
+     * provider turn of a wake attempt that named it kept the prompt or that attempt's run
+     * completed, when the lead reviewed the task itself, or when a worker's completion reached the
+     * lead before TeamLead sent its own wakes. One a running wake names is not owed while it runs.
      */
-    readonly owedDecisions: (scope: TeamleadScope) => Read<readonly TeamleadLeadDecision[]>;
+    readonly owedDecisions: (scope: TeamleadScope) => Read<LeadOwed>;
     /**
      * Whether exactly these decisions are owed now. Reads in the caller's transaction, so a
      * write that commits only if it holds names nothing a newer commit took away.
@@ -377,32 +386,44 @@ const make = Effect.gen(function* () {
     return plan;
   });
 
-  // A wake attempt's decisions are told once its provider turn exists or its run completed; a
-  // start time is no proof, as the server writes it before calling the provider. While its run
-  // runs they are not owed, and they are owed again if it ends without a provider turn. An empty
-  // attempt marks a decision the lead learned another way.
+  // A wake attempt's decisions are told once a provider turn of it kept the prompt, or its run
+  // completed without one that dropped it; a start time is no proof, as the server writes it
+  // before calling the provider. While the attempt's run runs they are in flight: told, or owed
+  // again if it ends without delivery. An empty attempt marks a decision learned another way.
   const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (scope: TeamleadScope) {
+    const none: LeadOwed = { owed: [], withheld: [], inFlight: false };
     const session = yield* load(scope);
     const plan = session && (yield* getPlan(session));
-    if (!session || !plan) return [];
-    const decisions = teamleadProgress(session, plan).decisions.filter(
-      (d) => d.kind !== "question",
+    if (!session || !plan) return none;
+    const lead = (progress: TeamleadProgress) =>
+      progress.decisions.filter((d) => d.kind !== "question");
+    const current = lead(teamleadProgress(session, plan));
+    const keys = new Set(current.map((d) => d.key));
+    const held = lead(teamleadProgress(session, plan, { ignoreHolds: true })).filter(
+      (d) => !keys.has(d.key),
     );
-    if (!decisions.length) return [];
-    const told = new Set(
-      (yield* sql<{ decision_key: string }>`SELECT w.decision_key FROM teamlead_wakes w
-        WHERE w.environment_id=${scope.environmentId} AND w.lead_id=${scope.leadThreadId}
-          AND w.decision_key IN ${sql.in(decisions.map((d) => d.key))}
-          AND (w.run_attempt_id=''
-            OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
-              WHERE t.run_attempt_id=w.run_attempt_id)
-            OR EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
+    const decisions = [...current, ...held];
+    if (!decisions.length) return none;
+    const rows = yield* sql<{ decision_key: string; told: number; running: number }>`
+      SELECT w.decision_key,
+        w.run_attempt_id=''
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+            WHERE t.run_attempt_id=w.run_attempt_id
+              AND COALESCE(json_extract(t.payload_json,'$.promptDropped'),0)=0)
+          OR (EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
               JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
-              WHERE a.attempt_id=w.run_attempt_id
-                AND r.status IN ('completed','running','waiting')))`).map(
-        (row) => row.decision_key,
-      ),
-    );
+              WHERE a.attempt_id=w.run_attempt_id AND r.status='completed')
+            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+              WHERE t.run_attempt_id=w.run_attempt_id
+                AND json_extract(t.payload_json,'$.promptDropped')=1)) AS told,
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
+          JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+          WHERE a.attempt_id=w.run_attempt_id AND r.status IN ('running','waiting')) AS running
+      FROM teamlead_wakes w
+      WHERE w.environment_id=${scope.environmentId} AND w.lead_id=${scope.leadThreadId}
+        AND w.decision_key IN ${sql.in(decisions.map((d) => d.key))}`;
+    const told = new Set(rows.flatMap((row) => (row.told === 1 ? [row.decision_key] : [])));
+    const running = new Set(rows.flatMap((row) => (row.running === 1 ? [row.decision_key] : [])));
     // Before TeamLead sent its own wakes, a worker's completion reached the lead. Do not ask twice.
     const completions = decisions.flatMap((d) =>
       !told.has(d.key) &&
@@ -420,9 +441,15 @@ const make = Effect.gen(function* () {
           )
         : [],
     );
-    return decisions.filter(
-      (d) => !told.has(d.key) && !("attempt" in d && delivered.has(d.attempt.delegationId)),
-    );
+    const open = (d: TeamleadLeadDecision) =>
+      !told.has(d.key) &&
+      !running.has(d.key) &&
+      !("attempt" in d && delivered.has(d.attempt.delegationId));
+    return {
+      owed: current.filter(open),
+      withheld: held.filter(open),
+      inFlight: decisions.some((d) => running.has(d.key)),
+    } satisfies LeadOwed;
   });
 
   // History is append-only, independent of orchestration event retention. Its command rows double as receipts.
@@ -740,7 +767,7 @@ const make = Effect.gen(function* () {
   const stillOwed = (scope: TeamleadScope, keys: readonly string[]) =>
     owed(scope).pipe(
       Effect.map(
-        (decisions) =>
+        ({ owed: decisions }) =>
           decisions.length === keys.length && decisions.every((d) => keys.includes(d.key)),
       ),
       Effect.catch((error) =>

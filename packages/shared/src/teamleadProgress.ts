@@ -214,6 +214,8 @@ function attemptKey(kind: string, attempt: TeamleadAttempt) {
 export function teamleadProgress(
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
+  /** Derives what the lead would decide if the team were not halted and no person held a task. */
+  options?: { readonly ignoreHolds?: boolean },
 ): TeamleadProgress {
   const tasks = new Map<TeamleadTaskId, TeamleadTaskState>();
   const decisions: TeamleadLeadDecision[] = [];
@@ -221,7 +223,8 @@ export function teamleadProgress(
     session.planVersion === plan.version &&
     session.startApproval?.planVersion === plan.version &&
     session.startApproval.confirmedBaseSha === plan.baseSha;
-  const halted = !!session.halted;
+  const ignoreHolds = options?.ignoreHolds === true;
+  const halted = !!session.halted && !ignoreHolds;
   const limits = plan.limits;
   const rows = new Map(session.tasks.map((task) => [task.taskId, task]));
   const eligible = eligibleTask(session);
@@ -254,7 +257,7 @@ export function teamleadProgress(
     if (outcome) outcomes.set(taskId, outcome);
     const classify = (): TeamleadTaskState => {
       if (spec.cancelled) return { kind: "cancelled" };
-      if (!task || userControlled(task)) return { kind: "user" };
+      if (!task || (!ignoreHolds && userControlled(task))) return { kind: "user" };
       if (accepted(task)) return { kind: "accepted" };
       if (task.inputConflict)
         return decide({
