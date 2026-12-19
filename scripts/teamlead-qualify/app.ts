@@ -367,6 +367,17 @@ const CommandPayload = Schema.Struct({
 const decodeCommandPayload = Schema.decodeOption(Schema.fromJsonString(CommandPayload));
 const QuestionPayload = Schema.Struct({
   requestId: Schema.optional(Schema.String),
+  runId: Schema.optional(Schema.NullOr(Schema.String)),
+  startedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  completedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  questionAnswer: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        requestId: Schema.optional(Schema.String),
+        answers: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+      }),
+    ),
+  ),
   questions: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -379,12 +390,16 @@ const QuestionPayload = Schema.Struct({
 });
 const decodeQuestionPayload = Schema.decodeOption(Schema.fromJsonString(QuestionPayload));
 const MessageRow = Schema.Struct({
+  message_id: Schema.String,
   role: Schema.String,
   created_at: Schema.String,
   payload_json: Schema.String,
 });
 const decodeMessageRow = Schema.decodeUnknownOption(MessageRow);
-const MessagePayload = Schema.Struct({ text: Schema.optional(Schema.NullOr(Schema.String)) });
+const MessagePayload = Schema.Struct({
+  text: Schema.optional(Schema.NullOr(Schema.String)),
+  createdBy: Schema.optional(Schema.NullOr(Schema.String)),
+});
 const decodeMessagePayload = Schema.decodeOption(Schema.fromJsonString(MessagePayload));
 
 export interface RecordedCommand {
@@ -399,6 +414,13 @@ export interface QuestionCard {
   readonly status: string;
   readonly updatedAt: string;
   readonly requestId: string | undefined;
+  readonly runId: string | undefined;
+  readonly startedAt: string | undefined;
+  readonly completedAt: string | undefined;
+  /** The submitted answer: request id and one value per question, as the card recorded them. */
+  readonly answer:
+    | { readonly requestId: string | undefined; readonly values: ReadonlyArray<unknown> }
+    | undefined;
   readonly questions: ReadonlyArray<{
     readonly question: string;
     readonly header: string;
@@ -419,7 +441,7 @@ const turnItems = Effect.fn("qualify.db.turnItems")(function* (
 
 const threadMessages = Effect.fn("qualify.db.messages")(function* (threadId: string) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql`SELECT role, created_at, payload_json
+  const rows = yield* sql`SELECT message_id, role, created_at, payload_json
     FROM orchestration_v2_projection_messages
     WHERE thread_id = ${threadId} ORDER BY created_at, message_id`;
   return rows.flatMap((row) => Option.toArray(decodeMessageRow(row)));
@@ -464,6 +486,15 @@ export function makeDatabase(home: string, path: Path.Path) {
               status: row.status,
               updatedAt: row.updated_at,
               requestId: payload?.requestId,
+              runId: payload?.runId ?? undefined,
+              startedAt: payload?.startedAt ?? undefined,
+              completedAt: payload?.completedAt ?? undefined,
+              answer: payload?.questionAnswer
+                ? {
+                    requestId: payload.questionAnswer.requestId,
+                    values: Object.values(payload.questionAnswer.answers ?? {}),
+                  }
+                : undefined,
               questions: (payload?.questions ?? []).map((q) => ({
                 question: q.question ?? "",
                 header: q.header ?? "",
@@ -478,11 +509,16 @@ export function makeDatabase(home: string, path: Path.Path) {
         Effect.provide(database),
         Effect.mapError(failed),
         Effect.map((rows) =>
-          rows.map((row) => ({
-            role: row.role,
-            createdAt: row.created_at,
-            text: Option.getOrUndefined(decodeMessagePayload(row.payload_json))?.text ?? "",
-          })),
+          rows.map((row) => {
+            const payload = Option.getOrUndefined(decodeMessagePayload(row.payload_json));
+            return {
+              id: row.message_id,
+              role: row.role,
+              createdAt: row.created_at,
+              createdBy: payload?.createdBy ?? undefined,
+              text: payload?.text ?? "",
+            };
+          }),
         ),
       ),
   };

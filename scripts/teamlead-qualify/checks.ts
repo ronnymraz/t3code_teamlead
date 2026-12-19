@@ -11,8 +11,10 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Random from "effect/Random";
+import * as Schema from "effect/Schema";
 
 import type { App, Database, QuestionCard, Rpc } from "./app.ts";
 import type { Ui } from "./browser.ts";
@@ -38,15 +40,18 @@ export interface TeamContext {
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const POLL = "3 seconds";
-const TEST_COMMAND =
-  /\bnode\b[^\n|;&]*--test\b|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bvp\s+test\b/;
-
 const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 const taskOf = (session: TeamleadSession | null, taskId: string) =>
   session?.tasks.find((task) => task.taskId === taskId);
 const threadUrl = (ctx: TeamContext, threadId: string) =>
   `${ctx.webOrigin}/${encodeURIComponent(ctx.scope.environmentId)}/${encodeURIComponent(threadId)}`;
 const describe = (error: { readonly message: string }) => error.message;
+
+/** Mirrors TeamLead's launchConfirmed: a run exists and its checkout is the attempt's start. */
+const launched = (attempt: TeamleadAttempt) =>
+  !!attempt.childRunId &&
+  !!attempt.actualBaseSha &&
+  attempt.actualBaseSha === (attempt.correction?.resultSha ?? attempt.baseSha);
 
 /** What the driver saw and did while the team worked; checks are judged from it afterwards. */
 interface Observed {
@@ -77,6 +82,7 @@ interface Observed {
     newAttemptId?: string;
     newAttemptStatus?: string;
     newAttemptAt?: string;
+    launchedAt?: string;
     needsYouShot?: string;
     afterRetryShot?: string;
     error?: string;
@@ -84,6 +90,7 @@ interface Observed {
   interruptMissed?: string;
   /** Branch and tag tips of the demo repository, read right after approval and on every tick. */
   refs: Array<{ readonly at: string; readonly refs: Map<string, string> }>;
+  refsErrors: Array<string>;
   firstSeen: Map<string, string>;
   /** Checks whose step is stuck, with the reason; they are judged without waiting further. */
   stuck: Map<CheckId, string>;
@@ -93,77 +100,198 @@ const gitRefs = (repo: string) =>
   run("git", ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"], {
     cwd: repo,
   }).pipe(
-    Effect.map(({ stdout }) => {
+    Effect.map(({ stdout, stderr, exitCode }) => {
       const refs = new Map<string, string>();
       for (const line of stdout.split("\n")) {
         const [name, sha] = line.trim().split(" ");
         if (name && sha) refs.set(name, sha);
       }
-      return refs;
+      const error =
+        exitCode === 0 ? undefined : `git for-each-ref exited with ${exitCode}: ${stderr.trim()}`;
+      return { refs, error };
     }),
   );
 
-const ECHO_EXIT = /^echo\s+"?EXIT=\$\?"?$/;
-
-/** Splits a shell line on `;` and newlines outside quotes; undefined when quoting is unclear. */
-function shellSegments(input: string) {
-  const segments: Array<string> = [];
-  let current = "";
-  let quote: string | undefined;
-  for (const char of input) {
-    if (quote) {
-      if (char === quote) quote = undefined;
-      current += char;
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      current += char;
-    } else if (char === ";" || char === "\n") {
-      segments.push(current.trim());
-      current = "";
-    } else {
-      current += char;
-    }
-  }
-  if (quote || /[\\`]|\$\(/.test(input.replaceAll("$?", ""))) return undefined;
-  segments.push(current.trim());
-  return segments.filter((segment) => segment.length > 0);
+interface ShellSegment {
+  /** Its `&&`-joined commands, each as its words with quotes removed. */
+  readonly parts: ReadonlyArray<ReadonlyArray<string>>;
+  /** No `|`, `||` or background `&`, so `$?` after it is the status of its last command. */
+  readonly plain: boolean;
 }
 
 /**
- * A test command's exit code: the recorded one, or else the `EXIT=n` line printed by an
- * `echo EXIT=$?` that directly follows the test in the same command. Undefined when unsure.
+ * Splits a shell script into `;`/newline segments. Undefined when it holds anything this reading
+ * cannot follow: command substitution, unquoted backslashes, subshells or unbalanced quotes.
  */
-function testExit(command: {
+function shellSegments(script: string): ReadonlyArray<ShellSegment> | undefined {
+  const segments: Array<ShellSegment> = [];
+  let parts: Array<Array<string>> = [];
+  let words: Array<string> = [];
+  let word: string | undefined;
+  let plain = true;
+  const endWord = () => {
+    if (word !== undefined) words.push(word);
+    word = undefined;
+  };
+  const endPart = () => {
+    endWord();
+    if (words.length > 0) parts.push(words);
+    words = [];
+  };
+  const endSegment = () => {
+    endPart();
+    if (parts.length > 0) segments.push({ parts, plain });
+    parts = [];
+    plain = true;
+  };
+  for (let i = 0; i < script.length; i++) {
+    const char = script[i]!;
+    const next = script[i + 1];
+    if (char === "'") {
+      const close = script.indexOf("'", i + 1);
+      if (close < 0) return undefined;
+      word = (word ?? "") + script.slice(i + 1, close);
+      i = close;
+    } else if (char === '"') {
+      let text = "";
+      let j = i + 1;
+      for (; j < script.length && script[j] !== '"'; j++) {
+        if (script[j] === "`" || (script[j] === "$" && script[j + 1] === "(")) return undefined;
+        if (script[j] === "\\") j++;
+        text += script[j] ?? "";
+      }
+      if (j >= script.length) return undefined;
+      word = (word ?? "") + text;
+      i = j;
+    } else if ("\\`()".includes(char) || (char === "$" && next === "(")) {
+      return undefined;
+    } else if (char === ";" || char === "\n") {
+      endSegment();
+    } else if (char === "&" && next === "&") {
+      endPart();
+      i++;
+    } else if (char === "|" || (char === "&" && script[i - 1] !== ">" && script[i - 1] !== "<")) {
+      plain = false;
+      endWord();
+      if (next === char) i++;
+    } else if (char === " " || char === "\t") {
+      endWord();
+    } else {
+      word = (word ?? "") + char;
+    }
+  }
+  endSegment();
+  return segments;
+}
+
+const SHELLS = new Set(["sh", "bash", "zsh"]);
+const LABEL = /^[A-Z][A-Z0-9_]*$/;
+
+/** The script a `zsh -lc '…'` wrapper runs, or else the command itself. */
+function unwrapShell(input: string) {
+  const outer = shellSegments(input);
+  const only = outer?.length === 1 && outer[0]!.parts.length === 1 ? outer[0]!.parts[0] : undefined;
+  if (
+    only?.length === 3 &&
+    SHELLS.has(only[0]!.split("/").at(-1) ?? "") &&
+    /^-l?cl?$/.test(only[1]!)
+  ) {
+    return shellSegments(only[2]!);
+  }
+  return outer;
+}
+
+/** A command that runs the tests, rather than one that only mentions them. */
+function isTestInvocation(words: ReadonlyArray<string>) {
+  const [program, first, second] = words;
+  const name = program?.split("/").at(-1);
+  if (name === "node") {
+    const flag = words.indexOf("--test");
+    return flag > 0 && words.slice(1, flag).every((word) => word.startsWith("-"));
+  }
+  if (name === "npm" || name === "pnpm" || name === "yarn") {
+    return first === "test" || (first === "run" && second === "test");
+  }
+  return name === "vp" && first === "test";
+}
+
+/** The label the segment after `index` prints its `$?` under, directly or through a variable. */
+function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
+  const words = (offset: number) => {
+    const segment = segments[index + offset];
+    return segment?.plain && segment.parts.length === 1 ? segment.parts[0]! : undefined;
+  };
+  const labelOf = (word: string, values: ReadonlySet<string>) => {
+    const [label, value, ...rest] = word.split("=");
+    return label && LABEL.test(label) && value && rest.length === 0 && values.has(value)
+      ? label
+      : undefined;
+  };
+  const first = words(1);
+  if (first?.length === 2 && first[0] === "echo") return labelOf(first[1]!, new Set(["$?"]));
+  const capture = first?.length === 1 ? /^([A-Za-z_]\w*)=\$\?$/.exec(first[0]!) : null;
+  const print = words(2);
+  if (!capture || !print) return undefined;
+  const variable = new Set([`$${capture[1]}`, `\${${capture[1]}}`]);
+  if (print.length === 2 && print[0] === "echo") return labelOf(print[1]!, variable);
+  if (print.length === 3 && print[0] === "printf" && variable.has(print[2]!)) {
+    return /^([A-Z][A-Z0-9_]*)=%s(?:\\n)?$/.exec(print[1]!)?.[1];
+  }
+  return undefined;
+}
+
+/**
+ * Whether a command shows the tests passing: a plain test command with a recorded exit code 0,
+ * or a test (alone or ending an `&&` chain) whose `$?` the next segment prints once as LABEL=0,
+ * directly or via `rc=$?`. A longer command's exit code is never credited to its test.
+ */
+function testEvidence(command: {
   readonly input: string;
   readonly exitCode: number | undefined;
   readonly output: string;
-}) {
-  if (!TEST_COMMAND.test(command.input)) return undefined;
-  if (command.exitCode !== undefined) {
-    return { code: command.exitCode, source: "the recorded exit code" };
+}): { readonly passed: boolean; readonly why: string } | undefined {
+  const segments = unwrapShell(command.input);
+  if (!segments) {
+    return /\bnode\b.*--test|\b(?:npm|pnpm|yarn|vp)\b.*\btest\b/.test(command.input)
+      ? { passed: false, why: "its shell syntax is too complex to attribute a status to the test" }
+      : undefined;
   }
-  const segments = shellSegments(command.input);
-  if (!segments) return undefined;
-  const echoes = segments.flatMap((segment, index) => (ECHO_EXIT.test(segment) ? [index] : []));
-  const printed = command.output
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => /^EXIT=\d+$/.test(line));
-  // Each echo prints one line; any other count means the output cannot be attributed.
-  if (echoes.length === 0 || printed.length !== echoes.length) return undefined;
-  const codes = echoes.flatMap((index, n) => {
-    const test = segments[index - 1];
-    return test !== undefined && TEST_COMMAND.test(test) && !/[|&]/.test(test)
-      ? [Number(printed[n]?.slice("EXIT=".length))]
-      : [];
-  });
-  if (codes.length === 0) return undefined;
-  const code = codes.find((value) => value !== 0) ?? 0;
-  const failCounts = [...command.output.matchAll(/^\s*(?:#|ℹ)\s*fail\s+(\d+)\s*$/gm)].map((match) =>
-    Number(match[1]),
+  const tests = segments.flatMap((segment, index) =>
+    segment.parts.some(isTestInvocation) ? [index] : [],
   );
-  if (code === 0 && failCounts.some((count) => count !== 0)) return undefined;
-  return { code, source: "the EXIT= line echoed after the test" };
+  if (tests.length === 0) return undefined;
+  const reported = (name: string) =>
+    [...command.output.matchAll(new RegExp(`^\\s*(?:#|ℹ)\\s*${name}\\s+(\\d+)\\s*$`, "gm"))].map(
+      (match) => Number(match[1]),
+    );
+  if (reported("fail").some((count) => count > 0)) {
+    return { passed: false, why: "the output reports failing tests" };
+  }
+  if (reported("tests").some((count) => count === 0)) {
+    return { passed: false, why: "the output reports zero tests" };
+  }
+  const only = segments.length === 1 && segments[0]!.parts.length === 1 ? segments[0]! : undefined;
+  if (only?.plain && isTestInvocation(only.parts[0]!)) {
+    return command.exitCode === undefined
+      ? { passed: false, why: "no exit code was recorded" }
+      : { passed: command.exitCode === 0, why: `recorded exit code ${command.exitCode}` };
+  }
+  for (const index of tests) {
+    const segment = segments[index]!;
+    if (!segment.plain || !isTestInvocation(segment.parts.at(-1)!)) continue;
+    const label = capturedLabel(segments, index);
+    if (!label) continue;
+    const printed = [...command.output.matchAll(new RegExp(`^${label}=(\\d+)\\s*$`, "gm"))];
+    if (printed.length !== 1) {
+      return { passed: false, why: `${label}= was printed ${printed.length} times` };
+    }
+    const code = Number(printed[0]![1]);
+    return { passed: code === 0, why: `${label}=${code} printed for the test` };
+  }
+  return {
+    passed: false,
+    why: "the test's own status was not printed right after it, and the command's exit code is not the test's",
+  };
 }
 
 /** The branch an attempt's worktree is on, from its result identity or its thread. */
@@ -205,6 +333,8 @@ const refMoves = Effect.fn("qualify.refMoves")(function* (
   const heads = yield* run("git", ["for-each-ref", "--format=%(refname)", "refs/heads"], {
     cwd: repo,
   });
+  const errors: Array<string> = [];
+  if (heads.exitCode !== 0) errors.push(`git for-each-ref exited with ${heads.exitCode}`);
   const logs = new Map<string, Array<{ readonly at: number; readonly sha: string }>>();
   for (const name of heads.stdout.split("\n").map((line) => line.trim())) {
     if (!name) continue;
@@ -215,7 +345,8 @@ const refMoves = Effect.fn("qualify.refMoves")(function* (
       const match = /^([0-9a-f]{40}) \S*@\{(\d+)\}$/.exec(line.trim());
       return match ? [{ sha: match[1]!, at: Number(match[2]) * 1000 }] : [];
     });
-    if (log.exitCode === 0 && entries.length > 0) logs.set(name, entries);
+    if (log.exitCode !== 0) errors.push(`git reflog show ${name} exited with ${log.exitCode}`);
+    else if (entries.length > 0) logs.set(name, entries);
   }
   const moved = new Map<string, string>();
   const notes: Array<string> = [];
@@ -248,7 +379,7 @@ const refMoves = Effect.fn("qualify.refMoves")(function* (
       );
     }
   }
-  return { moved, notes };
+  return { moved, notes, errors };
 });
 
 function statusLine(task: TeamleadTask) {
@@ -359,7 +490,7 @@ const handleInterrupt = Effect.fn("qualify.handleInterrupt")(function* (
     if (stopped._tag === "Failure") started.error = describe(stopped.failure);
     return;
   }
-  if (state.error !== undefined || state.newAttemptId !== undefined) return;
+  if (state.error !== undefined || state.launchedAt !== undefined) return;
   if (state.retryAt === undefined) {
     if (attempt?.attemptId !== state.attemptId) {
       state.retriedByOther = true;
@@ -386,15 +517,26 @@ const handleInterrupt = Effect.fn("qualify.handleInterrupt")(function* (
     }
     return;
   }
-  if (attempt && attempt.attemptId !== state.attemptId) {
+  if (!attempt || attempt.attemptId === state.attemptId) return;
+  if (state.newAttemptId === undefined) {
     state.newAttemptId = attempt.attemptId;
-    state.newAttemptStatus = attempt.status;
     state.newAttemptAt = yield* now;
-    state.afterRetryShot = yield* ctx.ui.shot("after-retry").pipe(Effect.orElseSucceed(() => ""));
     ctx.timeline.push({
       at: state.newAttemptAt,
       text: `slow: new attempt ${attempt.attemptId} ${attempt.status}`,
     });
+  } else if (attempt.attemptId !== state.newAttemptId) {
+    state.error = `slow moved to attempt ${attempt.attemptId} before the retry ${state.newAttemptId} launched`;
+    return;
+  }
+  state.newAttemptStatus = attempt.status;
+  // A reserved attempt has a base but no run yet; only a confirmed checkout is a launch.
+  if (launched(attempt)) {
+    state.launchedAt = yield* now;
+    state.afterRetryShot = yield* ctx.ui.shot("after-retry").pipe(Effect.orElseSucceed(() => ""));
+    ctx.timeline.push({ at: state.launchedAt, text: `slow: retry ${attempt.attemptId} launched` });
+  } else if (TERMINAL.has(attempt.status)) {
+    state.error = `the retry ${attempt.attemptId} ended as ${attempt.status} without a confirmed launch`;
   }
 });
 
@@ -475,20 +617,23 @@ function ready(
       return (
         observed.interruptMissed !== undefined ||
         observed.interrupt?.error !== undefined ||
-        observed.interrupt?.newAttemptId !== undefined
+        observed.interrupt?.launchedAt !== undefined
       );
-    case "C5":
-      return !!readme?.currentAttempt?.baseSha && readme.currentAttempt.status !== "starting";
+    case "C5": {
+      const attempt = readme?.currentAttempt;
+      return !!attempt && (launched(attempt) || TERMINAL.has(attempt.status));
+    }
   }
 }
 
 /** Polls the team, acting where a check needs the harness, until every check can be judged. */
 export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamContext) {
-  const observed: Observed = { refs: [], firstSeen: new Map(), stuck: new Map() };
+  const observed: Observed = { refs: [], refsErrors: [], firstSeen: new Map(), stuck: new Map() };
   const checks = ctx.plan.checks;
   const readRefs = Effect.gen(function* () {
-    const refs = yield* gitRefs(ctx.repo);
-    observed.refs.push({ at: yield* now, refs });
+    const { refs, error } = yield* gitRefs(ctx.repo);
+    if (error) observed.refsErrors.push(`${yield* now}: ${error}`);
+    else observed.refs.push({ at: yield* now, refs });
   });
   // Approval has just happened and no worker has a result yet, so no review can have begun.
   if (checks.includes("C2")) yield* readRefs;
@@ -525,7 +670,7 @@ export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamCont
         }
       }
       if (session) {
-        if (checks.includes("C1") || checks.includes("C3"))
+        if (checks.some((id) => NEEDS_HISTORY_QUESTION.includes(id)))
           yield* handleQuestion(ctx, observed, session);
         if (checks.includes("C4")) yield* handleInterrupt(ctx, observed, session);
       }
@@ -588,35 +733,47 @@ const gatesOf = (history: ReadonlyArray<TeamleadHistoryEntry>, taskId: string) =
       : [],
   );
 
-/** The first revision that accepted a result of the task, by any of the ways TeamLead accepts. */
-function acceptanceRevision(history: ReadonlyArray<TeamleadHistoryEntry>, taskId: string) {
+type ResultRef = NonNullable<TeamleadTask["acceptedResult"]>;
+
+const sameResult = (a: ResultRef | null | undefined, b: ResultRef | null | undefined) =>
+  !!a &&
+  !!b &&
+  a.planVersion === b.planVersion &&
+  a.taskId === b.taskId &&
+  a.attemptId === b.attemptId &&
+  a.resultSha === b.resultSha;
+
+/**
+ * The latest revision that accepted exactly this result: an accept command for it, or an
+ * auto-accept review gate settling with an approval of it. A manual approved review does not
+ * accept. Taking the latest such revision keeps "started after the acceptance" strict.
+ */
+function acceptanceRevision(history: ReadonlyArray<TeamleadHistoryEntry>, accepted: ResultRef) {
+  let found: number | undefined;
   for (const entry of history) {
-    // An auto-accept review gate accepts the result in the revision that settles it.
-    if (entry.change._tag === "reviewGate" && entry.change.taskId === taskId) {
-      const gate = entry.change.gate;
+    const change = entry.change;
+    if (change._tag === "reviewGate" && change.taskId === accepted.taskId) {
+      const { gate } = change;
+      const target = gate.target;
       if (
         gate.status === "settled" &&
         gate.policy.autoAccept &&
+        target &&
         gate.reviewer?.verdict?.verdict === "approved" &&
-        gate.reviewer.verdict.resultSha === gate.target?.resultSha
+        gate.reviewer.verdict.resultSha === target.resultSha &&
+        sameResult(target, accepted)
       ) {
-        return entry.revision;
+        found = entry.revision;
       }
-      continue;
-    }
-    if (entry.change._tag !== "command") continue;
-    const action = entry.change.action;
-    if (
-      ((action._tag === "accept" || action._tag === "acceptWithoutReview") &&
-        action.result.taskId === taskId) ||
-      (action._tag === "review" &&
-        action.review.result.taskId === taskId &&
-        action.review.verdict === "approved")
+    } else if (
+      change._tag === "command" &&
+      (change.action._tag === "accept" || change.action._tag === "acceptWithoutReview") &&
+      sameResult(change.action.result, accepted)
     ) {
-      return entry.revision;
+      found = entry.revision;
     }
   }
-  return undefined;
+  return found;
 }
 
 const latestAttempt = (history: ReadonlyArray<TeamleadHistoryEntry>, attemptId: string) =>
@@ -628,6 +785,49 @@ const latestAttempt = (history: ReadonlyArray<TeamleadHistoryEntry>, attemptId: 
     )
     .at(-1);
 
+/** Whether TeamLead's history shows this attempt launched, by its run and actual checkout. */
+const launchRecorded = (history: ReadonlyArray<TeamleadHistoryEntry>, attemptId: string) =>
+  history.some(
+    (entry) =>
+      entry.change._tag === "attempt" &&
+      entry.change.attempt.attemptId === attemptId &&
+      launched(entry.change.attempt),
+  );
+
+/**
+ * Whether an attempt ran on the expected provider and model, as TeamLead recorded it. The
+ * provider reports the model it ran only once a turn has gone far enough, so a running attempt
+ * may not have it yet; when it is there, it must match.
+ */
+function ranOn(
+  check: CheckBuilder,
+  attempt: TeamleadAttempt,
+  expected: ModelChoice,
+  who: string,
+  mustReport: boolean,
+) {
+  check.note(
+    `${who} model`,
+    `${attempt.providerInstanceId}/${attempt.model ?? "?"} (provider reported ${attempt.executedModel ?? "nothing"})`,
+  );
+  check.expect(
+    attempt.providerInstanceId === expected.provider && attempt.model === expected.model,
+    `${who} was assigned ${expected.provider}/${expected.model}`,
+  );
+  if (mustReport || attempt.executedModel) {
+    check.expect(
+      attempt.executedModel === expected.model,
+      `the provider reported running ${expected.model} for ${who}`,
+    );
+  }
+}
+
+const TESTS_REPORTED = /^\s*(?:#|ℹ)\s*tests\s+(\d+)\s*$/m;
+
+/**
+ * Exports the commit to a fresh directory and runs its tests there. Returns the directory, or
+ * undefined when the export failed; every failed step is a failure of the check.
+ */
 const verifyTree = Effect.fn("qualify.verifyTree")(function* (
   ctx: TeamContext,
   check: CheckBuilder,
@@ -645,14 +845,29 @@ const verifyTree = Effect.fn("qualify.verifyTree")(function* (
     cwd: ctx.repo,
   });
   check.command(exported.record);
+  if (exported.exitCode !== 0) {
+    check.fail(`git archive of ${sha.slice(0, 10)} exited with ${exported.exitCode}`);
+    return undefined;
+  }
   const unpacked = yield* record("tar", ["-xf", archive, "-C", dir], { cwd: ctx.verifyDir });
   check.command(unpacked.record);
+  if (unpacked.exitCode !== 0) {
+    check.fail(`extracting ${sha.slice(0, 10)} exited with ${unpacked.exitCode}`);
+    return undefined;
+  }
   const tests = yield* record(yield* HostProcess.ExecutablePath, ["--test"], {
     cwd: dir,
     timeout: "3 minutes",
   });
   check.command(tests.record);
-  return tests.exitCode;
+  const output = `${tests.stdout}\n${tests.stderr}`;
+  const evidence = testEvidence({ input: "node --test", exitCode: tests.exitCode, output });
+  const count = Number(TESTS_REPORTED.exec(output)?.[1] ?? 0);
+  check.expect(
+    evidence?.passed === true && count > 0,
+    `node --test passes on a copy of ${sha.slice(0, 10)} and runs at least one test (${evidence?.why ?? "no result"}, ${count} tests)`,
+  );
+  return dir;
 });
 
 const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
@@ -662,96 +877,173 @@ const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
   history,
 }: Judged) {
   const check = new CheckBuilder("C1");
+  const subject = ctx.plan.subject;
   const task = taskOf(session, TASKS.history);
-  const attempt = task?.currentAttempt;
-  check.note("subject", `${ctx.plan.subject.provider}/${ctx.plan.subject.model}`);
+  check.note("subject", `${subject.provider}/${subject.model}`);
   const question = observed.question;
   if (!question) {
     check.fail("the history worker never had a pending question while the harness watched");
+    return check.result("");
+  }
+  check.note("question request", question.requestId);
+  check.note("asked by attempt", question.attemptId);
+  check.note("question seen at", question.seenAt);
+  check.note("reserved for the person", question.reserved ?? false);
+  check.note("harness answer", question.chosen ?? "(none)");
+  check.note("answer step", question.submittedHow ?? "(not finished)");
+  check.screenshot(question.screenshot);
+  if (question.error) check.fail(`answering the question failed: ${question.error}`);
+
+  // TeamLead's own records of the question: the attempt that asked it and when it resolved.
+  const records = attemptsOf(history, TASKS.history).filter(
+    ({ attempt }) => attempt.attemptId === question.attemptId,
+  );
+  const recorded = records
+    .flatMap(({ attempt }) => attempt.questions)
+    .find((q) => q.requestId === question.requestId);
+  const resolution = records.find(({ attempt }) =>
+    attempt.questions.some((q) => q.requestId === question.requestId && q.status === "resolved"),
+  );
+  check.note(
+    "question resolved (TeamLead history)",
+    resolution ? `revision ${resolution.revision} at ${resolution.at}` : "(not recorded)",
+  );
+  if (!recorded || !resolution) {
+    check.fail("TeamLead's history does not record this attempt asking and resolving the question");
+  }
+
+  // The app's records of the answer: the card's submitted value and the answer message's author.
+  const threadId = recorded?.child.threadId ?? question.childThreadId;
+  const card = (yield* ctx.db.questionCards(threadId)).find(
+    (entry) =>
+      entry.requestId === question.requestId &&
+      (recorded === undefined || entry.runId === recorded.runId),
+  );
+  if (!card) {
+    check.fail("no question card was recorded for the request and run");
   } else {
-    check.note("question request", question.requestId);
-    check.note("question seen at", question.seenAt);
-    if (question.card) {
-      const first = question.card.questions[0];
-      check.note("prompt", first?.question ?? "(none)");
-      check.note("options", (first?.options ?? []).join(" | "));
-      check.expect(
-        question.card.questions.length === 1 && first?.options.length === 2,
-        "one structured question with exactly two options",
-      );
-    } else {
-      check.fail("no question card was recorded for the request");
-    }
-    check.note("reserved for the person", question.reserved ?? false);
-    check.screenshot(question.screenshot);
-    if (question.error) check.fail(`answering the question failed: ${question.error}`);
+    const first = card.questions[0];
+    check.note("prompt", first?.question ?? "(none)");
+    check.note("options", (first?.options ?? []).join(" | "));
     check.expect(
-      question.clickedAt !== undefined && question.resolvedBeforeAnswer !== true,
-      "the harness answered the question (nobody answered first)",
+      card.questions.length === 1 && first?.options.length === 2,
+      "one structured question with exactly two options",
     );
-    check.note("harness answer", question.chosen ?? "(none)");
-    check.note("answer step", question.submittedHow ?? "(not finished)");
+    check.note("card answered at", card.completedAt ?? "(not recorded)");
+    check.note("card answer", (card.answer?.values ?? []).map(String).join(" | ") || "(none)");
     check.expect(
-      question.resolvedAt !== undefined,
-      "the question resolved after the harness submitted its answer",
+      card.status === "completed" &&
+        card.answer?.requestId === question.requestId &&
+        card.answer.values.length === 1 &&
+        question.chosen !== undefined &&
+        card.answer.values[0] === question.chosen,
+      `the card recorded the harness's answer "${question.chosen ?? ""}" as its only value`,
+    );
+    check.expect(
+      card.completedAt !== undefined && Date.parse(card.completedAt) >= Date.parse(question.seenAt),
+      "the card was answered after the harness saw the question",
     );
   }
-  const sha = task?.acceptedResult?.resultSha ?? attempt?.resultSha;
-  if (!sha) {
+  const answer = (yield* ctx.db.messages(threadId)).find(
+    (message) => message.id === `async-answer:${question.requestId}`,
+  );
+  check.note("answer message author", answer?.createdBy ?? "(no answer message)");
+  check.expect(
+    answer?.createdBy === "user",
+    "the answer was submitted by the user (the harness), not the lead",
+  );
+
+  // The result must be the asking attempt's own, as TeamLead recorded it.
+  const current = task?.currentAttempt;
+  const attempt =
+    current?.attemptId === question.attemptId
+      ? current
+      : latestAttempt(history, question.attemptId);
+  const sha = attempt?.resultSha;
+  check.note("result TeamLead recorded for the attempt", sha ?? "(none)");
+  if (task?.acceptedResult) {
+    check.note(
+      "accepted result",
+      `attempt ${task.acceptedResult.attemptId} at ${task.acceptedResult.resultSha}`,
+    );
+    check.expect(
+      task.acceptedResult.attemptId === question.attemptId && task.acceptedResult.resultSha === sha,
+      "the accepted result is the asking attempt's result",
+    );
+  } else {
+    check.expect(
+      current?.attemptId === question.attemptId,
+      `history's current attempt (${current?.attemptId ?? "none"}) is the one that asked`,
+    );
+  }
+  if (!attempt || !sha) {
     check.fail(`no result commit (task state: ${task ? statusLine(task) : "missing"})`);
     return check.result("");
   }
-  check.note("result commit", sha);
-  const attemptId = task?.acceptedResult?.attemptId ?? attempt?.attemptId;
-  const resultAttempt = attemptId === undefined ? undefined : latestAttempt(history, attemptId);
-  const child = resultAttempt?.child ?? attempt?.child;
-  const body = yield* record("git", ["log", "-1", "--format=%B%n---%n%cI", sha], { cwd: ctx.repo });
+  ranOn(check, attempt, subject, "the asking attempt", true);
+
+  const body = yield* record("git", ["log", "-1", "--format=%B%n---%n%ct %cI", sha], {
+    cwd: ctx.repo,
+  });
   check.command(body.record);
   check.expect(
-    /^co-authored-by:\s*\S/im.test(body.stdout),
+    body.exitCode === 0 && /^co-authored-by:\s*\S/im.test(body.stdout),
     "the commit carries a Co-Authored-By trailer",
   );
-  const committedAt = body.stdout.trim().split("\n").at(-1) ?? "";
-  if (question?.resolvedAt) {
+  const [seconds, committedAt] = (body.stdout.trim().split("\n").at(-1) ?? "").split(" ");
+  if (resolution) {
+    // Git keeps whole seconds, so a commit in the second of the answer counts as after it.
+    const answeredSecond = Math.floor(Date.parse(resolution.at) / 1000);
     check.expect(
-      Date.parse(committedAt) >= Date.parse(question.seenAt),
-      `the commit (${committedAt}) was made after the question was asked (${question.seenAt})`,
+      body.exitCode === 0 && Number(seconds) >= answeredSecond,
+      `the commit (${committedAt ?? "?"}) was made after TeamLead recorded the answer (${resolution.at})`,
     );
   }
-  const file = yield* record("git", ["show", `${sha}:history.mjs`], { cwd: ctx.repo });
-  check.command(file.record);
-  const limit = /limit\s*=\s*(\d+)/.exec(file.stdout)?.[1];
-  check.note("limit in the commit", limit ?? "(not found)");
-  check.expect(
-    question?.chosen !== undefined && limit === question.chosen.replaceAll(/\D/g, ""),
-    "history.mjs sets limit to the harness's answer",
-  );
-  check.expect(
-    (yield* verifyTree(ctx, check, sha, "history")) === 0,
-    "node --test exits 0 on the commit",
-  );
-  if (!child) {
+  const dir = yield* verifyTree(ctx, check, sha, "history");
+  if (dir !== undefined) {
+    const read = yield* record(
+      yield* HostProcess.ExecutablePath,
+      [
+        "--input-type=module",
+        "--eval",
+        'const { limit } = await import("./history.mjs"); console.log(JSON.stringify(limit));',
+      ],
+      { cwd: dir, timeout: "30 seconds" },
+    );
+    check.command(read.record);
+    const limit = read.exitCode === 0 ? read.stdout.trim() : undefined;
+    check.note("limit exported by the commit", limit ?? "(not readable)");
+    check.expect(
+      question.chosen !== undefined && limit === question.chosen,
+      `history.mjs exports limit = ${question.chosen ?? "?"}`,
+    );
+  }
+
+  if (!attempt.child) {
     check.fail("the worker thread of the result is unknown");
     return check.result("");
   }
-  const thread = yield* ctx.app.thread(child.threadId);
+  const thread = yield* ctx.app.thread(attempt.child.threadId);
   check.note("worker thread", `${thread.threadId} (${thread.providerInstanceId}/${thread.model})`);
+  check.expect(
+    thread.providerInstanceId === subject.provider && thread.model === subject.model,
+    `the worker thread runs ${subject.provider}/${subject.model}`,
+  );
   if (!thread.worktreePath) {
     check.fail("the worker thread has no worktree");
     return check.result("");
   }
   const head = yield* record("git", ["rev-parse", "HEAD"], { cwd: thread.worktreePath });
   check.command(head.record);
-  check.expect(head.stdout.trim() === sha, "the worker worktree is at the result commit");
+  check.expect(
+    head.exitCode === 0 && head.stdout.trim() === sha,
+    "the worker worktree is at the result commit",
+  );
   const status = yield* record("git", ["status", "--porcelain"], { cwd: thread.worktreePath });
   check.command(status.record);
   check.expect(
     status.exitCode === 0 && status.stdout.trim() === "",
     "the worker worktree is clean",
-  );
-  check.expect(
-    thread.providerInstanceId === ctx.plan.subject.provider,
-    `the worker ran on ${ctx.plan.subject.provider}`,
   );
   return check.result(
     "the worker asked, took the harness's answer and committed it with passing tests",
@@ -791,27 +1083,33 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
   );
   const commands = yield* ctx.db.commands(reviewer.child.threadId);
   for (const command of commands) {
-    const exit = testExit(command);
+    const evidence = testEvidence(command);
     check.note(
       "reviewer command",
       `${command.input.slice(0, 300)} → exit ${command.exitCode ?? "?"} (${command.status})${
-        exit && command.exitCode === undefined ? `; test exit ${exit.code} from ${exit.source}` : ""
+        evidence
+          ? `; tests ${evidence.passed ? "passed" : "not shown passing"}: ${evidence.why}`
+          : ""
       }`,
     );
   }
   check.expect(
-    commands.some((command) => testExit(command)?.code === 0),
-    "the reviewer ran a test command that exited 0",
+    commands.some((command) => testEvidence(command)?.passed === true),
+    "the reviewer ran a test command whose own status shows it passed",
   );
   const thread = yield* ctx.app.thread(reviewer.child.threadId);
   check.note("reviewer worktree", thread.worktreePath ?? "(none)");
   const reviewBranch = reviewer.resultIdentity?.branch ?? thread.branch;
   check.note("reviewer's own review branch", reviewBranch ?? "(none)");
-  if (thread.worktreePath && gate.target) {
+  if (!thread.worktreePath || !gate.target) {
+    check.fail(
+      `the reviewer's checkout cannot be confirmed (worktree ${thread.worktreePath ?? "none"}, review target ${gate.target ? "recorded" : "none"})`,
+    );
+  } else {
     const head = yield* record("git", ["rev-parse", "HEAD"], { cwd: thread.worktreePath });
     check.command(head.record);
     check.expect(
-      head.stdout.trim() === gate.target.resultSha,
+      head.exitCode === 0 && head.stdout.trim() === gate.target.resultSha,
       "the reviewer worktree still holds the reviewed commit",
     );
   }
@@ -832,6 +1130,7 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
   check.note("review started (history)", startedAt ?? "(not in retained history)");
   check.note("review ended (history)", endedAt ?? "(not in retained history)");
   check.note("refs readings", observed.refs.length);
+  for (const error of observed.refsErrors) check.fail(`a refs reading failed at ${error}`);
   if (!startedAt || !endedAt) {
     check.fail("the review's start and end were not both in TeamLead's retained history");
   } else if (!before || !after) {
@@ -871,6 +1170,8 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
       reviewed: reviewed && gate.target ? { ref: reviewed, sha: gate.target.resultSha } : undefined,
     });
     for (const line of moves.notes) check.note("reviewed branch", line);
+    for (const error of moves.errors)
+      check.fail(`reading the demo repository's refs failed: ${error}`);
     const moved = [...moves.moved.keys()];
     const unexpected = moved.filter((name) => !allowed.has(name));
     check.note(
@@ -901,6 +1202,40 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
 });
 
 const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/;
+const JSON_TEXT = /"(?:[^"\\]|\\.)*"/;
+const decodeText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
+const RECORD_HEADING = "Recorded worker questions and answers";
+
+/** The reviewer brief's account of the worker's questions, decoded from TeamLead's format. */
+function briefQuestions(brief: string) {
+  const start = brief.indexOf(RECORD_HEADING);
+  if (start < 0) return undefined;
+  const end = brief.indexOf("\nDiff from ", start);
+  const record = brief.slice(start, end < 0 ? undefined : end);
+  const text = (value: string | undefined) =>
+    value === undefined ? undefined : Option.getOrUndefined(decodeText(value));
+  const json = `(${JSON_TEXT.source})`;
+  const asked = new RegExp(`^Question 1, asked at (${ISO.source})$`, "m").exec(record);
+  const prompt = new RegExp(`^  Prompt ${json} \\(header ${json}\\), options: (.*)$`, "m").exec(
+    record,
+  );
+  const answered = new RegExp(`^  Answered by (\\S+) at (${ISO.source}): ${json}$`, "m").exec(
+    record,
+  );
+  return {
+    record,
+    questions: record.match(/^Question \d+/gm)?.length ?? 0,
+    askedAt: asked?.[1],
+    prompt: text(prompt?.[1]),
+    options: [...(prompt?.[3] ?? "").matchAll(new RegExp(json, "g"))].map((m) => text(m[1])),
+    by: answered?.[1],
+    answeredAt: answered?.[2],
+    answer: text(answered?.[3]),
+  };
+}
+
+const sameTime = (a: string | undefined, b: string | undefined) =>
+  a !== undefined && b !== undefined && Date.parse(a) === Date.parse(b);
 
 const judgeC3 = Effect.fn("qualify.judgeC3")(function* ({
   ctx,
@@ -916,76 +1251,119 @@ const judgeC3 = Effect.fn("qualify.judgeC3")(function* ({
     "review",
     review ? `${review.verdict} of ${review.result.resultSha}: ${review.summary ?? ""}` : "(none)",
   );
-  check.note("accepted", accepted ? accepted.resultSha : "(none)");
-  const sha = accepted?.resultSha ?? review?.result.resultSha;
-  const gates = gatesOf(history, TASKS.history).filter(({ gate }) => gate.reviewer?.child);
-  const gate =
-    gates.filter(({ gate }) => gate.target?.resultSha === sha).at(-1)?.gate ??
-    gates.at(-1)?.gate ??
-    task?.reviewGate;
-  const reviewer = gate?.reviewer;
-  if (!gate || !reviewer?.child) {
+  check.note(
+    "accepted",
+    accepted ? `attempt ${accepted.attemptId} at ${accepted.resultSha}` : "(none)",
+  );
+  if (!accepted) {
     check.fail(
-      `no reviewer started on history (task state: ${task ? statusLine(task) : "missing"})`,
+      `history's result was not accepted (task state: ${task ? statusLine(task) : "missing"})`,
     );
     return check.result("");
   }
-  check.note(
-    "reviewer",
-    `${reviewer.providerInstanceId}/${reviewer.model ?? "?"} attempt ${reviewer.attemptId}`,
+  // The review gate that approved exactly the accepted result, and its reviewer.
+  const gate = gatesOf(history, TASKS.history)
+    .map(({ gate: entry }) => entry)
+    .filter(
+      (entry) =>
+        entry.status === "settled" &&
+        !!entry.target &&
+        sameResult(entry.target, accepted) &&
+        !!entry.reviewer?.child &&
+        entry.reviewer.verdict?.verdict === "approved" &&
+        entry.reviewer.verdict.resultSha === entry.target.resultSha,
+    )
+    .at(-1);
+  const reviewer = gate?.reviewer;
+  if (!gate?.target || !reviewer?.child) {
+    check.fail(
+      `no review gate settled with an approval of the accepted result (task state: ${statusLine(task)})`,
+    );
+    return check.result("");
+  }
+  check.note("review target", `${gate.target.branch} at ${gate.target.resultSha}`);
+  check.note("reviewer", `attempt ${reviewer.attemptId}`);
+  ranOn(check, reviewer, ctx.plan.partner, "the reviewer", true);
+  check.expect(
+    !!reviewer.childRunId && reviewer.actualBaseSha === gate.target.resultSha,
+    "the reviewer's run checked out the reviewed commit",
   );
   check.expect(
-    reviewer.providerInstanceId === ctx.plan.partner.provider,
-    `the reviewer ran on the partner ${ctx.plan.partner.provider}`,
+    review?.verdict === "approved" &&
+      sameResult(review.result, accepted) &&
+      review.reviewerDelegationId === reviewer.delegationId,
+    "the recorded approval is this reviewer's verdict on the accepted result",
+  );
+  const acceptedAt = acceptanceRevision(history, accepted);
+  check.note("acceptance revision", acceptedAt ?? "(not in retained history)");
+  check.expect(
+    acceptedAt !== undefined,
+    "TeamLead's history records the approval accepting exactly this result",
+  );
+
+  // The brief must carry the harness's own question and answer, with the app's times.
+  const question = observed.question;
+  const card =
+    question === undefined
+      ? undefined
+      : (yield* ctx.db.questionCards(question.childThreadId)).find(
+          (entry) => entry.requestId === question.requestId,
+        );
+  const prompt = card?.questions[0]?.question;
+  check.expect(
+    question !== undefined && card !== undefined && question.chosen !== undefined,
+    "the harness answered a question card on history",
+  );
+  check.expect(
+    question?.attemptId === accepted.attemptId,
+    `the question was asked by the accepted attempt (${question?.attemptId ?? "none"})`,
   );
   const messages = yield* ctx.db.messages(reviewer.child.threadId);
   const brief = messages.find((message) => message.role === "user")?.text ?? "";
-  const questionRecord = brief.slice(brief.indexOf("Recorded worker questions and answers"));
-  check.note(
-    "question record in the brief",
-    brief.includes("Recorded worker questions and answers")
-      ? questionRecord.slice(0, 1500)
-      : "(missing)",
+  const recorded = briefQuestions(brief);
+  check.note("question record in the brief", recorded?.record.slice(0, 1500) ?? "(missing)");
+  if (!recorded) {
+    check.fail("the reviewer brief holds no question record");
+    return check.result("");
+  }
+  check.note("recorded answer", recorded.answer ?? "(not decoded)");
+  check.note("recorded actor", recorded.by ?? "(none)");
+  check.expect(recorded.questions === 1, "the record holds exactly one question");
+  check.expect(
+    prompt !== undefined && recorded.prompt === prompt,
+    "the recorded prompt is the worker's question",
   );
   check.expect(
-    brief.includes("Recorded worker questions and answers"),
-    "the reviewer brief holds the question record",
-  );
-  const asked = new RegExp(`Question 1, asked at (${ISO.source})`).exec(questionRecord);
-  check.expect(asked !== null, "the record states when the question was asked");
-  check.expect(
-    HISTORY_OPTIONS.every((value) =>
-      new RegExp(`options:[^\\n]*\\b${value}\\b`).test(questionRecord),
-    ),
+    recorded.options.length === HISTORY_OPTIONS.length &&
+      HISTORY_OPTIONS.every((value, index) => recorded.options[index] === value),
     `the record lists the options ${HISTORY_OPTIONS.join(" and ")}`,
   );
-  const answered = new RegExp(`Answered by [^\\n]* at (${ISO.source}): ([^\\n]*)`).exec(
-    questionRecord,
-  );
-  check.expect(answered !== null, "the record states who answered and when");
-  const chosen = observed.question?.chosen;
-  if (chosen !== undefined) {
-    check.expect(
-      answered?.[2]?.includes(chosen) === true,
-      `the recorded answer is the harness's "${chosen}"`,
-    );
-  }
   check.expect(
-    review?.verdict === "approved" && review.result.resultSha === sha,
-    "the reviewer approved the result",
+    sameTime(recorded.askedAt, card?.startedAt),
+    `the recorded ask time (${recorded.askedAt ?? "none"}) is the card's (${card?.startedAt ?? "none"})`,
+  );
+  check.expect(recorded.by === "user", "the record says the user answered, not the lead");
+  check.expect(
+    sameTime(recorded.answeredAt, card?.completedAt),
+    `the recorded answer time (${recorded.answeredAt ?? "none"}) is the card's (${card?.completedAt ?? "none"})`,
   );
   check.expect(
-    !!accepted && accepted.resultSha === review?.result.resultSha,
-    "the approved commit was accepted",
+    prompt !== undefined &&
+      question?.chosen !== undefined &&
+      recorded.answer === `${prompt}\n${question.chosen}`,
+    `the recorded answer selects exactly the harness's "${question?.chosen ?? ""}"`,
   );
-  const approvedAt = acceptanceRevision(history, TASKS.history);
-  check.note("acceptance revision", approvedAt ?? "(not in retained history)");
   return check.result(
     "the partner reviewed with the question record and the approval accepted the result",
   );
 });
 
-const judgeC4 = Effect.fn("qualify.judgeC4")(function* ({ ctx, observed, session }: Judged) {
+const judgeC4 = Effect.fn("qualify.judgeC4")(function* ({
+  ctx,
+  observed,
+  session,
+  history,
+}: Judged) {
   const check = new CheckBuilder("C4");
   const state = observed.interrupt;
   if (!state) {
@@ -997,26 +1375,43 @@ const judgeC4 = Effect.fn("qualify.judgeC4")(function* ({ ctx, observed, session
   check.note("stop chosen at", state.stopRequestedAt ?? "(not chosen)");
   check.note("interrupted seen at", state.interruptedAt ?? "(not seen)");
   check.note("retry chosen at", state.retryAt ?? "(not chosen)");
+  check.note("retry attempt", state.newAttemptId ?? "(none)");
+  check.note("retry launch seen at", state.launchedAt ?? "(not seen)");
   check.screenshot(state.needsYouShot);
   check.screenshot(state.afterRetryShot);
   if (state.error) check.fail(state.error);
   check.expect(state.interruptedAt !== undefined, "the stopped attempt became interrupted");
   check.expect(state.needsYouShot !== undefined, "Needs you listed the task as Interrupted");
-  check.expect(
-    state.newAttemptId !== undefined && !TERMINAL.has(state.newAttemptStatus ?? "completed"),
-    `Retry started a new attempt (${state.newAttemptId ?? "none"}, ${state.newAttemptStatus ?? "no status"})`,
-  );
-  const attempt = taskOf(session, TASKS.slow)?.currentAttempt;
-  if (attempt) check.note("slow now", `${attempt.attemptId} ${attempt.status}`);
-  if (attempt?.child) {
-    const thread = yield* ctx.app.thread(attempt.child.threadId);
-    check.expect(
-      thread.providerInstanceId === ctx.plan.subject.provider,
-      `the new attempt runs on ${ctx.plan.subject.provider}`,
-    );
+  const current = taskOf(session, TASKS.slow)?.currentAttempt;
+  const retry =
+    state.newAttemptId === undefined
+      ? undefined
+      : current?.attemptId === state.newAttemptId
+        ? current
+        : latestAttempt(history, state.newAttemptId);
+  if (!retry) {
+    check.fail("Retry started no new attempt");
+    return check.result("");
   }
+  check.note("retry now", `${retry.attemptId} ${retry.status}`);
+  check.expect(
+    launchRecorded(history, retry.attemptId) || launched(retry),
+    "TeamLead recorded the retry's launch: a run checked out at its start commit",
+  );
+  ranOn(check, retry, ctx.plan.subject, "the retry", false);
+  if (!retry.child) {
+    check.fail("the retry has no worker thread");
+    return check.result("");
+  }
+  const thread = yield* ctx.app.thread(retry.child.threadId);
+  check.note("retry thread", `${thread.threadId} (${thread.providerInstanceId}/${thread.model})`);
+  check.expect(
+    thread.providerInstanceId === ctx.plan.subject.provider &&
+      thread.model === ctx.plan.subject.model,
+    `the retry's thread runs ${ctx.plan.subject.provider}/${ctx.plan.subject.model}`,
+  );
   return check.result(
-    "Stop interrupted the worker, Needs you showed it and Retry started a new attempt",
+    "Stop interrupted the worker, Needs you showed it and Retry launched a new attempt",
   );
 });
 
@@ -1034,6 +1429,15 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
     check.fail(`readme did not start (task state: ${readme ? statusLine(readme) : "missing"})`);
     return check.result("");
   }
+  check.note(
+    "readme attempt",
+    `${attempt.attemptId} ${attempt.status} from ${attempt.baseSha} (checked out ${attempt.actualBaseSha ?? "not yet"})`,
+  );
+  check.expect(
+    launchRecorded(history, attempt.attemptId) || launched(attempt),
+    "TeamLead recorded readme's launch: a run checked out at its start commit",
+  );
+  ranOn(check, attempt, ctx.plan.subject, "readme's attempt", false);
   const prerequisites = [TASKS.history, TASKS.label];
   const accepted = prerequisites.map((taskId) => ({
     taskId,
@@ -1042,7 +1446,6 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
   for (const { taskId, result } of accepted) {
     check.note(`${taskId} accepted`, result ? result.resultSha : "(not accepted)");
   }
-  check.note("readme attempt", `${attempt.attemptId} ${attempt.status} from ${attempt.baseSha}`);
   check.note(
     "readme inputs",
     attempt.inputs?.results.map((r) => `${r.taskId}@${r.resultSha}`).join(", ") ?? "(none)",
@@ -1057,24 +1460,23 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
   );
   const started = attempts[0]?.revision;
   check.note("readme first attempt at revision", started ?? "(not in retained history)");
-  for (const taskId of prerequisites) {
-    const acceptedAt = acceptanceRevision(history, taskId);
-    const accepted_ = accepted.find((entry) => entry.taskId === taskId)?.result;
+  for (const { taskId, result } of accepted) {
+    const acceptedAt = result ? acceptanceRevision(history, result) : undefined;
     check.note(`${taskId} accepted at revision`, acceptedAt ?? "(not in retained history)");
     if (started !== undefined && acceptedAt !== undefined) {
       check.expect(
         started > acceptedAt,
-        `readme's first attempt (revision ${started}) came after ${taskId} was accepted (revision ${acceptedAt})`,
+        `readme's first attempt (revision ${started}) came after ${taskId}'s result was accepted (revision ${acceptedAt})`,
       );
     } else {
       // TeamLead records an attempt's inputs from accepted results only, so naming the accepted
       // commit as an input shows the attempt started after the acceptance.
       check.expect(
-        !!accepted_ &&
+        !!result &&
           attempts.length > 0 &&
           attempts.every(({ attempt: recorded }) =>
             recorded.inputs?.results.some(
-              (input) => input.taskId === taskId && input.resultSha === accepted_.resultSha,
+              (input) => input.taskId === taskId && input.resultSha === result.resultSha,
             ),
           ),
         `every retained readme attempt names ${taskId}'s accepted result as an input (ordering without the acceptance revision)`,
@@ -1089,15 +1491,14 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
     "readme attempt first seen",
     observed.firstSeen.get(`attempt:${TASKS.readme}`) ?? "(not seen)",
   );
-  for (const target of [attempt.baseSha, attempt.resultSha].filter((sha) => sha !== undefined)) {
+  const commits = [attempt.actualBaseSha, attempt.resultSha].filter((sha) => sha !== undefined);
+  for (const target of commits) {
     for (const { taskId, result } of accepted) {
       if (!result) continue;
       const ancestor = yield* record(
         "git",
         ["merge-base", "--is-ancestor", result.resultSha, target],
-        {
-          cwd: ctx.repo,
-        },
+        { cwd: ctx.repo },
       );
       check.command(ancestor.record);
       check.expect(
@@ -1134,6 +1535,19 @@ export const judgeTeam = Effect.fn("qualify.judgeTeam")(function* (
 ) {
   const history = yield* ctx.rpc.history(ctx.scope).pipe(Effect.orElseSucceed(() => []));
   const judged: Judged = { ctx, ...driven, history };
+  // The plan in force when judging must still be the requested one, after any revision.
+  const version = driven.session?.planVersion;
+  const active =
+    version === undefined
+      ? undefined
+      : yield* ctx.rpc.plan(ctx.scope, version).pipe(
+          Effect.map((plan) => planMismatches(plan, ctx.plan.subject, ctx.plan.partner)),
+          Effect.orElseSucceed(() => ["the plan could not be read"]),
+        );
+  const planProblem =
+    active && active.length > 0
+      ? `the active plan v${version} does not match the request: ${active.join("; ")}`
+      : undefined;
   const results: Array<CheckResult> = [];
   for (const id of ctx.plan.checks) {
     const result = yield* judge(id, judged).pipe(
@@ -1146,11 +1560,15 @@ export const judgeTeam = Effect.fn("qualify.judgeTeam")(function* (
     );
     const stuck = driven.observed.stuck.get(id);
     const prefix = stuck ? `${stuck}; ` : driven.timedOut ? "team timeout reached; " : "";
-    results.push(
-      result.status === "FAIL" && prefix
-        ? { ...result, reason: `${prefix}${result.reason}` }
-        : result,
-    );
+    if (planProblem) {
+      results.push({ ...result, status: "FAIL", reason: `${planProblem}; ${result.reason}` });
+    } else {
+      results.push(
+        result.status === "FAIL" && prefix
+          ? { ...result, reason: `${prefix}${result.reason}` }
+          : result,
+      );
+    }
   }
   return results;
 });
@@ -1163,12 +1581,21 @@ export function planMismatches(
   partner: ModelChoice,
 ) {
   const problems: Array<string> = [];
-  const task = (id: string) => plan.tasks.find((t) => t.taskId === id && !t.cancelled);
+  const active = plan.tasks.filter((t) => !t.cancelled);
+  const task = (id: string) => active.find((t) => t.taskId === id);
   const same = (a: { providerInstanceId: string; model: string } | undefined, b: ModelChoice) =>
     a?.providerInstanceId === b.provider && a.model === b.model;
+  const requested = new Set<string>(Object.values(TASKS));
+  for (const extra of active.filter((t) => !requested.has(t.taskId))) {
+    problems.push(
+      `unrequested task ${extra.taskId} (${extra.worker.providerInstanceId}/${extra.worker.model})`,
+    );
+  }
   const expect = (id: string, worker: ModelChoice, reviewer: ModelChoice) => {
-    const spec = task(id);
+    const specs = active.filter((t) => t.taskId === id);
+    const spec = specs[0];
     if (!spec) return problems.push(`no task ${id}`);
+    if (specs.length > 1) problems.push(`${specs.length} active tasks named ${id}`);
     if (!same(spec.worker, worker)) {
       problems.push(
         `${id} worker is ${spec.worker.providerInstanceId}/${spec.worker.model}, expected ${worker.provider}/${worker.model}`,
