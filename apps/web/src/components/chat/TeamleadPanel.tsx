@@ -68,7 +68,8 @@ const Panel = createContext<{
   openChild: (id: ThreadId) => void;
   setup: TeamleadUnimportedSetup | undefined;
   openSetup: (() => void) | undefined;
-  submit: (input: TeamleadCommand) => Promise<boolean>;
+  /** Resolves to the receipt's revision, or undefined when the command failed. */
+  submit: (input: TeamleadCommand) => Promise<number | undefined>;
 } | null>(null);
 type Drafts = Readonly<Record<string, string>>;
 const ReviewNotes = createContext<{
@@ -76,6 +77,10 @@ const ReviewNotes = createContext<{
   setDraft: (result: TeamleadResultRef, text: string) => void;
   /** Clears the notes only if they are still the submitted text. */
   clearDraft: (result: TeamleadResultRef, submitted: string) => void;
+  /** Whether an acceptance of this result is sent and not yet in the snapshot. */
+  accepting: (result: TeamleadResultRef) => boolean;
+  /** Marks an acceptance sent, then received at a revision, or failed when undefined. */
+  markAccepting: (result: TeamleadResultRef, revision: number | undefined) => void;
 } | null>(null);
 const resultKey = (r: TeamleadResultRef) =>
   JSON.stringify([r.planVersion, r.taskId, r.attemptId, r.resultSha]);
@@ -87,12 +92,16 @@ function Command({
   action,
   children,
   disabled,
+  onSettled,
+  onSubmit,
   onSuccess,
   primary,
 }: {
   action: Action;
   children: ReactNode;
   disabled?: boolean;
+  onSubmit?: () => void;
+  onSettled?: (revision: number | undefined) => void;
   onSuccess?: () => void;
   primary?: boolean;
 }) {
@@ -107,7 +116,10 @@ function Command({
       title={!permitted ? gt`Read only` : undefined}
       disabled={locked || disabled || !permitted}
       onClick={async () => {
-        if (await submit({ ...input, commandId: CommandId.make(randomUUID()) })) onSuccess?.();
+        onSubmit?.();
+        const revision = await submit({ ...input, commandId: CommandId.make(randomUUID()) });
+        onSettled?.(revision);
+        if (revision !== undefined) onSuccess?.();
       }}
     >
       {children}
@@ -840,9 +852,24 @@ function Reviewer({ row }: { row: Task }) {
   );
 }
 
+/** Accepts the exact result, holding it while the task's own review notes are unsaved. */
+function AcceptResult({ result, row }: { result: TeamleadResultRef; row: Task | undefined }) {
+  const gt = useGT();
+  const { drafts, markAccepting } = use(ReviewNotes)!;
+  return (
+    <Command
+      primary
+      disabled={heldByNotes(drafts, row, result)}
+      action={{ _tag: "accept", result }}
+      onSubmit={() => markAccepting(result, Infinity)}
+      onSettled={(revision) => markAccepting(result, revision)}
+    >{gt`Accept result`}</Command>
+  );
+}
+
 function Review({ row }: { row: Task }) {
   const gt = useGT();
-  const { drafts, setDraft, clearDraft } = use(ReviewNotes)!;
+  const { drafts, setDraft, clearDraft, accepting } = use(ReviewNotes)!;
   const { result, review, accepted, unchecked } = row;
   if (!result) return null;
   const summary = drafts[resultKey(result)] ?? "";
@@ -858,9 +885,7 @@ function Review({ row }: { row: Task }) {
       {!accepted &&
         !row.task.inputsChanged &&
         row.task.reviewGate &&
-        review?.verdict === "approved" && (
-          <Command primary action={{ _tag: "accept", result }}>{gt`Accept result`}</Command>
-        )}
+        review?.verdict === "approved" && <AcceptResult result={result} row={row} />}
       {!accepted && !row.task.reviewGate && (
         <>
           <Textarea
@@ -869,6 +894,7 @@ function Review({ row }: { row: Task }) {
             aria-label={gt`Review notes`}
             placeholder={gt`Review notes`}
             maxLength={16384}
+            disabled={accepting(result)}
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
           />
@@ -884,11 +910,7 @@ function Review({ row }: { row: Task }) {
               >{gt`Approve review`}</Command>
             )}
             {review?.verdict === "approved" && !row.task.inputsChanged && (
-              <Command
-                primary
-                disabled={heldByNotes(drafts, row, result)}
-                action={{ _tag: "accept", result }}
-              >{gt`Accept result`}</Command>
+              <AcceptResult result={result} row={row} />
             )}
           </div>
         </>
@@ -1194,11 +1216,11 @@ function Attention({
   prefix,
   titles,
   proposal,
-  held,
+  row,
 }: {
   proposal: boolean;
-  /** Unsaved review notes hold this item's acceptance. */
-  held: boolean;
+  /** The task an item's result belongs to. */
+  row: Task | undefined;
   item: TeamleadAttention;
   prefix: string;
   titles: ReadonlyMap<string, string | undefined>;
@@ -1288,11 +1310,7 @@ function Attention({
       {(item.kind === "accept" || (item.kind === "review" && item.unchecked)) && (
         <div className="w-full space-y-1">
           <ResultField result={item.result} />
-          <Command
-            primary
-            disabled={held}
-            action={{ _tag: "accept", result: item.result }}
-          >{gt`Accept result`}</Command>
+          <AcceptResult result={item.result} row={row} />
         </div>
       )}
       {item.kind === "requested" && (
@@ -1513,6 +1531,7 @@ function Session() {
   const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
   const [drafts, setDrafts] = useState<Drafts>({});
+  const [acceptances, setAcceptances] = useState<Readonly<Record<string, number>>>({});
   const prefix = useId();
   if (!stored) return null;
   const updateDraft = (result: TeamleadResultRef, text: string, expected?: string) =>
@@ -1527,6 +1546,16 @@ function Session() {
   const setDraft = (result: TeamleadResultRef, text: string) => updateDraft(result, text);
   const clearDraft = (result: TeamleadResultRef, submitted: string) =>
     updateDraft(result, "", submitted);
+  // Sent acceptances lock their notes until the snapshot reaches their receipt.
+  const accepting = (result: TeamleadResultRef) =>
+    stored.session.revision < (acceptances[resultKey(result)] ?? 0);
+  const markAccepting = (result: TeamleadResultRef, revision: number | undefined) =>
+    setAcceptances((current) => {
+      const next = { ...current };
+      if (revision === undefined) delete next[resultKey(result)];
+      else next[resultKey(result)] = revision;
+      return next;
+    });
   const team =
     lead || setup ? selectTeamlead(stored.session, stored.plan, lead, stored.owed, setup) : stored;
   const attention = team.needsYou;
@@ -1546,7 +1575,7 @@ function Session() {
     }[team.progress.status];
   const count = team.tasks.filter(({ state }) => state?.kind === "accepted").length;
   return (
-    <ReviewNotes value={{ drafts, setDraft, clearDraft }}>
+    <ReviewNotes value={{ drafts, setDraft, clearDraft, accepting, markAccepting }}>
       {team.progress?.status === "complete" && (
         <p role="status" className="flex items-center gap-1.5 pb-2 font-semibold">
           <CircleCheckIcon aria-hidden className="size-3.5 shrink-0 text-success" />
@@ -1574,9 +1603,7 @@ function Session() {
                     ? item.planVersion === team.proposal?.planVersion
                     : item.kind === "unimported-setup" && !!team.proposal && !team.proposal.stale
                 }
-                held={
-                  "result" in item && heldByNotes(drafts, rows.get(item.result.taskId), item.result)
-                }
+                row={"result" in item ? rows.get(item.result.taskId) : undefined}
                 prefix={prefix}
                 titles={titles}
               />
@@ -1684,9 +1711,9 @@ export function TeamleadPanel({
         errorDisplayMessage(Cause.squash(result.cause), m) ??
           gt`Action failed. Check the current team state.`,
       );
-      return false;
+      return undefined;
     }
-    return true;
+    return result.value.revision;
   };
   return (
     <Panel

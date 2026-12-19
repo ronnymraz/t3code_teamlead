@@ -25,7 +25,7 @@ import * as Stream from "effect/Stream";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { serverEnvironment } from "~/state/server";
 import { render } from "../../../test/render";
 import { TeamleadPanel } from "./TeamleadPanel";
@@ -64,11 +64,11 @@ const permission = Atom.make(false);
 function setup() {
   const calls: TeamleadCommand[] = [];
   let receipt: Promise<void> | undefined;
-  /** Holds the next command's receipt until the returned function is called. */
+  /** Holds the next command's receipt until the returned function delivers or fails it. */
   const deferReceipt = () => {
-    const { promise, resolve } = Promise.withResolvers<void>();
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
     receipt = promise;
-    return resolve;
+    return (failed = false) => (failed ? reject(new Error("Owner unavailable")) : resolve());
   };
   const atoms = createTeamleadAtoms({
     registrationAtom: () => registration,
@@ -313,8 +313,28 @@ it("gates a versioned start and exact landing target on live owner state", async
   expect(calls).toHaveLength(4);
   await notes.fill("  ");
   for (const accept of accepts) await expect.element(accept).toBeEnabled();
-  await accepts[0]!.click();
+  // Notes are locked from acceptance until its outcome, so nothing typed meanwhile is lost.
+  const typeLate = async () => {
+    await expect.element(notes).toBeDisabled();
+    (notes.element() as HTMLTextAreaElement).focus();
+    await userEvent.keyboard("Late note");
+    await expect.element(notes).toHaveValue("  ");
+  };
+  const refuse = deferReceipt();
+  await accepts[1]!.click();
   expect(calls[4]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
+  await typeLate();
+  refuse(true);
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  await expect.element(notes).toBeEnabled();
+  await expect.element(button("Approve review")).toBeEnabled();
+  const receiveAccept = deferReceipt();
+  await accepts[0]!.click();
+  expect(calls[5]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
+  await typeLate();
+  receiveAccept();
+  await expect.element(screen.getByText("Syncing…")).toBeVisible();
+  await typeLate();
   publish(6, [task]);
   // The exact target is authorized from Needs you; the task keeps the same control.
   const authorizeRow = row("Build UI · Ready for authorization");
@@ -330,7 +350,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   const authorize = button("Authorize target").first();
   await authorizeRow.getByRole("button", { name: "Authorize target", exact: true }).click();
   await expect.element(authorize).toBeDisabled();
-  expect(calls[5]).toMatchObject({
+  expect(calls[6]).toMatchObject({
     scope,
     expectedRevision: 6,
     action: { _tag: "authorizeLanding", target },
@@ -346,7 +366,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   const revoke = button("Revoke authorization");
   await expect.element(revoke).toBeEnabled();
   await revoke.click();
-  expect(calls[6]).toMatchObject({
+  expect(calls[7]).toMatchObject({
     scope,
     expectedRevision: 7,
     action: { _tag: "revokeLanding", target },
@@ -363,7 +383,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await row("Build UI · Ready for authorization")
     .getByRole("button", { name: "Authorize once", exact: true })
     .click();
-  expect(calls[7]).toMatchObject({
+  expect(calls[8]).toMatchObject({
     scope,
     expectedRevision: 8,
     action: { _tag: "authorizeLanding", target: firstPush },
@@ -390,7 +410,7 @@ it("gates a versioned start and exact landing target on live owner state", async
     model: "claude-opus-5-5",
     autoAccept: false,
   } as const;
-  expect(calls[8]).toMatchObject({
+  expect(calls[9]).toMatchObject({
     expectedRevision: 10,
     action: { _tag: "attachReviewer", result, policy },
   });
@@ -398,7 +418,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(button("Approve review")).not.toBeInTheDocument();
   await expect.element(button("Accept result")).not.toBeInTheDocument();
   await button("Revoke review").click();
-  expect(calls[9]).toMatchObject({
+  expect(calls[10]).toMatchObject({
     expectedRevision: 11,
     action: { _tag: "revokeReviewer", attempt: { attemptId: "a1" } },
   });
@@ -419,7 +439,7 @@ it("gates a versioned start and exact landing target on live owner state", async
     .element(screen.getByText("The reviewer did not submit a valid verdict for this commit."))
     .toBeVisible();
   await waive.click();
-  expect(calls[10]).toMatchObject({
+  expect(calls[11]).toMatchObject({
     expectedRevision: 13,
     action: { _tag: "acceptWithoutReview", result },
   });
@@ -443,7 +463,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await notes.fill("Recheck after the waiver.");
   const receiveChanges = deferReceipt();
   await button("Request changes").click();
-  expect(calls[11]).toMatchObject({
+  expect(calls[12]).toMatchObject({
     expectedRevision: 15,
     action: {
       _tag: "review",
@@ -459,7 +479,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   registry.set(readerAtom, null);
   await expect.element(assign).toBeDisabled();
   await expect.element(waive).toBeDisabled();
-  expect(calls).toHaveLength(12);
+  expect(calls).toHaveLength(13);
   await screen.unmount();
   registry.dispose();
 });
