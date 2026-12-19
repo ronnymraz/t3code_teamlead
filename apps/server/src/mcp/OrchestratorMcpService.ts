@@ -97,7 +97,11 @@ import {
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
-import { resolveProjectScripts, setupProjectScript } from "@t3tools/shared/projectScripts";
+import {
+  resolveProjectScripts,
+  setupProjectScript,
+  unimportedSetupScript,
+} from "@t3tools/shared/projectScripts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -1742,15 +1746,7 @@ const make = Effect.gen(function* () {
     const scripts = resolveProjectScripts(settings, project);
     if (setupProjectScript(scripts)) return;
     const file = Option.getOrUndefined(yield* projectFiles.load(project.workspaceRoot));
-    const action = file?.scripts?.find(
-      (candidate) =>
-        candidate.runOnWorktreeCreate &&
-        !scripts.some(
-          (saved) =>
-            saved.command === candidate.command ||
-            saved.name.toLowerCase() === candidate.name.toLowerCase(),
-        ),
-    );
+    const action = unimportedSetupScript(scripts, file?.scripts);
     if (!file || !action) return;
     return {
       status: "not-configured",
