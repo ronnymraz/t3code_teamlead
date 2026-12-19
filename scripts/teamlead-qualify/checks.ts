@@ -293,10 +293,18 @@ function markerLine(segments: ReadonlyArray<ShellSegment>, index: number) {
     if (program === "echo") text = args.join(" ");
     if (program === "printf" && args.length > 0) {
       const rest = args.slice(1);
-      text = args[0]!.replace(/\\n$/, "").replace(/%[sd]/g, () => rest.shift() ?? "");
+      text = args[0]!.replace(/%[sd]/g, () => rest.shift() ?? "");
     }
     const value = values.find((candidate) => text?.includes(candidate));
-    return text !== undefined && value ? text.split(value).join(STATUS) : undefined;
+    // printf (and zsh's echo) print `\n` as a line break: the marker is the line holding the status.
+    const line = value
+      ? text
+          ?.split(value)
+          .join(STATUS)
+          .split(/\\n|\n/)
+          .find((part) => part.includes(STATUS))
+      : undefined;
+    return line;
   };
   const first = words(1);
   const direct = first ? printed(first, ["$?"]) : undefined;
@@ -311,9 +319,9 @@ const ANSI_ESCAPE = /\u001b\[[0-9;]*m/g;
 const plainOutput = (output: string) => output.replace(ANSI_ESCAPE, "");
 
 /**
- * Whether a command shows the tests passing: the test ends the command (alone, after `;`, or at
- * the end of an `&&` chain) and the recorded exit code is 0, or the next segment prints the
- * test's `$?` and its line shows 0. Pipes, `||`, later commands and failing output never pass.
+ * Whether a command that runs the tests shows them passing: a runner summary in its output with
+ * at least one test and no failures (and no contrary status), or, without a summary, the test's
+ * recorded exit code or printed `$?`. Failing or zero-test output never passes.
  */
 function testEvidence(command: {
   readonly input: string;
@@ -344,6 +352,7 @@ function testEvidence(command: {
   // The status line printed after each segment; the k-th such line is the k-th printer's.
   const printers = segments.map((_, index) => markerLine(segments, index));
   const results: Array<{ readonly passed: boolean; readonly why: string }> = [];
+  const statuses: Array<{ readonly code: number; readonly line: string }> = [];
   for (const index of tests) {
     const segment = segments[index]!;
     if (!segment.plain) continue;
@@ -375,7 +384,22 @@ function testEvidence(command: {
     }
     const match = printed[printers.slice(0, index).filter((other) => other === line).length]!;
     const code = Number(match.slice(1).at(-1));
+    statuses.push({ code, line: match[0].trim() });
     results.push({ passed: code === 0, why: `"${match[0].trim()}" printed for the test` });
+  }
+  // The runner's own summary from this run decides, whatever shell surrounds the test; the
+  // status markers above decide only output without one, or veto with a nonzero status.
+  const counted = reported("tests");
+  if (counted.length > 0) {
+    if (!reported("fail").includes(0)) {
+      return { passed: false, why: "the output's test summary has no fail count" };
+    }
+    const contrary = statuses.find((status) => status.code !== 0);
+    if (contrary) return { passed: false, why: `"${contrary.line}" printed for the test` };
+    if (command.exitCode !== undefined && command.exitCode !== 0) {
+      return { passed: false, why: `recorded exit code ${command.exitCode}` };
+    }
+    return { passed: true, why: `the output reports ${counted.join(", ")} tests and 0 failures` };
   }
   return (
     results.find((result) => !result.passed) ??
