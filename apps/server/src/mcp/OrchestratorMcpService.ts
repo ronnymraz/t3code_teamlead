@@ -3576,35 +3576,41 @@ const make = Effect.gen(function* () {
       return { controls, result };
     }).pipe(Effect.mapError(workerFailure));
     let { controls, result } = yield* readWorker;
-    // A question asked by message stays open for an idle worker. When the worker's result comes
-    // from its answer to another question of the same run, such as a duplicate, it went on
-    // without the others, so the lead's ones are closed.
+    // A question asked by message stays open for an idle worker. Once the result run took the
+    // answer to another question of the same run, such as a duplicate, the worker went on
+    // without the others, so the lead's ones are closed. On a TeamLead thread an answer resolves
+    // its question only when a provider accepts it, as the next turn or a steer of the running one.
     const ownedBy = (runs: typeof controls.runs) =>
       runs.filter((r) => r.id === run.id || r.delegatedTaskId === attempt.delegationId);
-    const askedIn = (requestId: string) =>
-      controls.nodes.find(
-        (n) => n.id === controls.runtimeRequests.find((r) => r.id === requestId)?.nodeId,
-      )?.runId;
+    const askedIn = (request: (typeof controls.runtimeRequests)[number]) =>
+      controls.nodes.find((n) => n.id === request.nodeId)?.runId;
     const resultRun = delegatedTaskResultRun(ownedBy(controls.runs));
-    const answeredRun =
+    const answeredIn = new Set(
       !cancelRequested &&
-      result.status === "completed" &&
-      result.workState === "result_available" &&
-      resultRun?.status === "completed" &&
-      resultRun.userMessageId.startsWith("async-answer:")
-        ? askedIn(resultRun.userMessageId.slice("async-answer:".length))
-        : undefined;
-    const superseded = answeredRun
-      ? controls.runtimeRequests.filter(
-          (request) =>
-            request.kind === "user_input" &&
-            request.status === "pending" &&
-            request.responseCapability.type === "message" &&
-            askedIn(request.id) === answeredRun &&
-            attempt.questions.find((q) => q.requestId === request.id)?.ownership !==
-              "human-reserved",
-        )
-      : [];
+        result.status === "completed" &&
+        result.workState === "result_available" &&
+        resultRun?.status === "completed"
+        ? controls.runtimeRequests.flatMap((request) => {
+            const answer = MessageId.make(`async-answer:${request.id}`);
+            return request.kind === "user_input" &&
+              request.status === "resolved" &&
+              request.responseCapability.type === "message" &&
+              (resultRun.userMessageId === answer ||
+                controls.messages.some((m) => m.id === answer && m.runId === resultRun.id))
+              ? [askedIn(request)]
+              : [];
+          })
+        : [],
+    );
+    const superseded = controls.runtimeRequests.filter(
+      (request) =>
+        request.kind === "user_input" &&
+        request.status === "pending" &&
+        request.responseCapability.type === "message" &&
+        answeredIn.has(askedIn(request)) &&
+        askedIn(request) !== undefined &&
+        attempt.questions.find((q) => q.requestId === request.id)?.ownership !== "human-reserved",
+    );
     if (superseded.length > 0) {
       yield* Effect.forEach(
         superseded,

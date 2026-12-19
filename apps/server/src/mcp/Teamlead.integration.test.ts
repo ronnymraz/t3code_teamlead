@@ -715,7 +715,8 @@ const restartRows = [
     starts: [0, 1],
     task: "starting",
   },
-  // t95: a question the worker finished a later run without no longer holds back its result.
+  // t95: once the worker's result run took the answer to one of its questions, the other
+  // questions it asked in that run no longer hold back its result.
   {
     name: "leftover duplicate question",
     steps: [
@@ -734,6 +735,28 @@ const restartRows = [
     starts: [0, 0],
     task: "completed",
     provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    secondQuestion: "dismissed",
+    review: true,
+  },
+  // The same when the person answers while the assignment runs: the answer steers its turn.
+  {
+    name: "leftover duplicate question steered",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "worker message question again",
+      "person answer",
+      "deliver",
+      "commit result",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: assignment", "worker: steer answer"],
     question: "answered",
     secondQuestion: "dismissed",
     review: true,
