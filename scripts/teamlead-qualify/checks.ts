@@ -1077,9 +1077,10 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
     "review target",
     gate.target ? `${gate.target.branch} at ${gate.target.resultSha}` : "(none)",
   );
+  ranOn(check, reviewer, ctx.plan.subject, "the reviewer", true);
   check.expect(
-    reviewer.providerInstanceId === ctx.plan.subject.provider,
-    `the reviewer ran on ${ctx.plan.subject.provider}`,
+    !!reviewer.childRunId && !!gate.target && reviewer.actualBaseSha === gate.target.resultSha,
+    "the reviewer's run checked out the reviewed commit",
   );
   const commands = yield* ctx.db.commands(reviewer.child.threadId);
   for (const command of commands) {
