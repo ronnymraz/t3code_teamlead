@@ -70,6 +70,16 @@ const Panel = createContext<{
   openSetup: (() => void) | undefined;
   submit: (input: TeamleadCommand) => Promise<boolean>;
 } | null>(null);
+type Drafts = Readonly<Record<string, string>>;
+const ReviewNotes = createContext<{
+  drafts: Drafts;
+  setDraft: (result: TeamleadResultRef, text: string) => void;
+} | null>(null);
+const resultKey = (r: TeamleadResultRef) =>
+  JSON.stringify([r.planVersion, r.taskId, r.attemptId, r.resultSha]);
+/** Unsaved notes in a task's own review hold the acceptance of that exact result. */
+const heldByNotes = (drafts: Drafts, row: Task | undefined, result: TeamleadResultRef) =>
+  !!row && !row.task.reviewGate && !!drafts[resultKey(result)]?.trim();
 
 function Command({
   action,
@@ -830,9 +840,11 @@ function Reviewer({ row }: { row: Task }) {
 
 function Review({ row }: { row: Task }) {
   const gt = useGT();
-  const [summary, setSummary] = useState("");
+  const { drafts, setDraft } = use(ReviewNotes)!;
   const { result, review, accepted, unchecked } = row;
   if (!result) return null;
+  const summary = drafts[resultKey(result)] ?? "";
+  const setSummary = (text: string) => setDraft(result, text);
   const details = { result, ...(summary.trim() && { summary: summary.trim() }) };
   return (
     <>
@@ -872,7 +884,7 @@ function Review({ row }: { row: Task }) {
             {review?.verdict === "approved" && !row.task.inputsChanged && (
               <Command
                 primary
-                disabled={!!summary.trim()}
+                disabled={heldByNotes(drafts, row, result)}
                 action={{ _tag: "accept", result }}
               >{gt`Accept result`}</Command>
             )}
@@ -1180,8 +1192,11 @@ function Attention({
   prefix,
   titles,
   proposal,
+  held,
 }: {
   proposal: boolean;
+  /** Unsaved review notes hold this item's acceptance. */
+  held: boolean;
   item: TeamleadAttention;
   prefix: string;
   titles: ReadonlyMap<string, string | undefined>;
@@ -1273,6 +1288,7 @@ function Attention({
           <ResultField result={item.result} />
           <Command
             primary
+            disabled={held}
             action={{ _tag: "accept", result: item.result }}
           >{gt`Accept result`}</Command>
         </div>
@@ -1494,12 +1510,21 @@ function Session() {
   const { leads, scope, lead, setup } = use(Panel)!;
   const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
+  const [drafts, setDrafts] = useState<Drafts>({});
   const prefix = useId();
   if (!stored) return null;
+  const setDraft = (result: TeamleadResultRef, text: string) =>
+    setDrafts((current) => {
+      const next = { ...current };
+      if (text) next[resultKey(result)] = text;
+      else delete next[resultKey(result)];
+      return next;
+    });
   const team =
     lead || setup ? selectTeamlead(stored.session, stored.plan, lead, stored.owed, setup) : stored;
   const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
+  const rows = new Map(team.tasks.map((row) => [row.task.taskId, row]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
   const progress =
     team.progress &&
@@ -1514,7 +1539,7 @@ function Session() {
     }[team.progress.status];
   const count = team.tasks.filter(({ state }) => state?.kind === "accepted").length;
   return (
-    <>
+    <ReviewNotes value={{ drafts, setDraft }}>
       {team.progress?.status === "complete" && (
         <p role="status" className="flex items-center gap-1.5 pb-2 font-semibold">
           <CircleCheckIcon aria-hidden className="size-3.5 shrink-0 text-success" />
@@ -1541,6 +1566,9 @@ function Session() {
                   item.kind === "plan"
                     ? item.planVersion === team.proposal?.planVersion
                     : item.kind === "unimported-setup" && !!team.proposal && !team.proposal.stale
+                }
+                held={
+                  "result" in item && heldByNotes(drafts, rows.get(item.result.taskId), item.result)
                 }
                 prefix={prefix}
                 titles={titles}
@@ -1594,7 +1622,7 @@ function Session() {
           {history && <History />}
         </details>
       </div>
-    </>
+    </ReviewNotes>
   );
 }
 

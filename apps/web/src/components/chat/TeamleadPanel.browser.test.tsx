@@ -250,15 +250,46 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(screen.getByText("Build UI · Finished · Waiting for you")).toBeVisible();
   await screen.rerender(panel());
   await expect.element(button("Accept result")).not.toBeInTheDocument();
+  const notes = screen.getByRole("textbox", { name: "Review notes" });
+  await notes.fill("Checked keyboard focus.");
   await button("Approve review").click();
   expect(calls[3]).toMatchObject({
     expectedRevision: 4,
-    action: { _tag: "review", review: { result, verdict: "approved" } },
+    action: {
+      _tag: "review",
+      review: { result, verdict: "approved", summary: "Checked keyboard focus." },
+    },
   });
   publish(5, [{ ...finished, review: task.review }]);
   const acceptRow = row("Build UI · Accept result");
   await expect.element(acceptRow.getByText(result.resultSha, { exact: false })).toBeVisible();
-  await acceptRow.getByRole("button", { name: "Accept result", exact: true }).click();
+  // Submitted notes are cleared, so the result can be accepted.
+  await expect.element(notes).toHaveValue("");
+  const accepts = [
+    acceptRow.getByRole("button", { name: "Accept result", exact: true }),
+    button("Accept result").last(),
+  ];
+  for (const accept of accepts) await expect.element(accept).toBeEnabled();
+  // Unsaved notes hold this result's acceptance wherever it is offered, so no draft is lost.
+  for (const draft of ["Recheck the focus order.", "Long notes. ".repeat(1001) + "End"]) {
+    await notes.fill(draft);
+    for (const accept of accepts) {
+      await expect.element(accept).toBeDisabled();
+      (accept.element() as HTMLButtonElement).click();
+    }
+    await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+    await expect.element(notes).toHaveValue(draft);
+    await screen.getByText("Build UI · Reviewed").click();
+    await expect.element(notes).not.toBeInTheDocument();
+    await expect.element(accepts[0]!).toBeDisabled();
+    await screen.getByText("Build UI · Reviewed").click();
+    await expect.element(notes).toHaveValue(draft);
+    expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  }
+  expect(calls).toHaveLength(4);
+  await notes.fill("  ");
+  for (const accept of accepts) await expect.element(accept).toBeEnabled();
+  await accepts[0]!.click();
   expect(calls[4]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
   publish(6, [task]);
   // The exact target is authorized from Needs you; the task keeps the same control.
