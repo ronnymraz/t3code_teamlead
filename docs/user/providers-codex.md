@@ -4,7 +4,7 @@ T3 Code runs OpenAI's Codex CLI on your environment and uses the CLI's own sign-
 
 ## Set up Codex
 
-Click **Set up** next to Codex on the Welcome page, or **Add provider → Codex → Sign in to Codex** in **Settings → Providers**. T3 Code installs the Codex CLI if it is missing, then signs you in.
+Click **Set up** next to Codex on the Welcome page to use the default CLI login. To create a separate login, open **Settings → Providers → Add provider → Codex → Sign in to Codex**, name the account, then continue to sign-in. T3 Code installs the Codex CLI if it is missing.
 
 - **Same computer**: OpenAI's sign-in page opens in your browser. Sign in with your ChatGPT account and T3 Code updates.
 - **Another device**: T3 Code shows a code. Open the link, enter the code, and sign in. The first time, turn on device code sign-in in your ChatGPT security settings.
@@ -15,7 +15,9 @@ If provider status checks time out on a slower machine, set `T3CODE_CODEX_PROBE_
 
 ## Use multiple accounts
 
-On web or desktop, open **Settings → Providers**, choose the device and select Codex. Click **Add account**, give it a name such as Work, then sign in with the other ChatGPT account. T3 Code creates a separate sign-in for the Codex CLI. It shares session history with the standard Codex home on that device.
+On web or desktop, open **Settings → Providers**, choose the device and select Codex. Click **Add account**, give it a name such as Work, then sign in with the other ChatGPT account. The new account uses the selected CLI installation with a separate sign-in.
+
+On macOS and Linux the new account shares session history with the selected Codex home. On Windows it gets a separate Codex home so setup works without symbolic links. Start a new thread to switch between separate homes. If setup fails before sign-in, choose **Remove** to discard the incomplete entry.
 
 Select a named account to see its [usage limits](./usage.md#subscription-limits). Choose **Set as default** to use that account for new threads on the device. **Automatic** clears the device default. New threads can then use the current thread's account or the last account you used. A project's own default takes priority.
 

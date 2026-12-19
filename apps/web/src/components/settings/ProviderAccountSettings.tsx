@@ -135,23 +135,17 @@ export function ProviderAccountSettings({
           </div>
         }
       />
-      <AccountUsage
-        denied={settings.providerInstances[instanceId]?.usageAccess === "denied"}
-        environmentId={environmentId}
-        instanceId={instanceId}
-      />
+      <AccountUsage environmentId={environmentId} instanceId={instanceId} />
     </>
   );
 }
 
 function AccountUsage({
-  denied,
   environmentId,
   instanceId,
 }: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
-  readonly denied: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -180,7 +174,8 @@ function AccountUsage({
   const limits = provider?.usageLimits;
   const signedIn = provider?.enabled && provider.auth.status === "authenticated";
   const unsupported = usesChatGptSharing(provider) || limits?.unavailable?.reason === "unsupported";
-  const needsAccess = denied || limits?.needsUsageAccess;
+  // The server gates history and credential reads separately from CLI-reported limits.
+  const needsAccess = limits?.needsUsageAccess;
   const notice = !provider?.enabled
     ? gt`Unavailable`
     : provider.auth.status === "unauthenticated"

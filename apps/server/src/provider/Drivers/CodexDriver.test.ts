@@ -5,7 +5,15 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  type CodexSettings,
+  EnvironmentId,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { providerAccountConfig } from "@t3tools/shared/providerAccount";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -116,6 +124,7 @@ const pathDelimiter = windowsHost ? ";" : ":";
 const noSpawn = ChildProcessSpawner.make(() =>
   Effect.die("Disabled Codex must not spawn a process"),
 );
+const decodeCodex = Schema.decodeEffect(CodexDriver.configSchema);
 const encodeCredentials = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 // An adjust waits for the work its timers wake, so an event sent from a timer reaches the
@@ -466,66 +475,129 @@ it.layer(layerTest)("CodexDriver", (it) => {
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn)),
   );
 
-  it.effect("points a shadow home's bundled marketplace at the shadow CODEX_HOME", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-driver-" });
-      const sharedHome = path.join(tempDir, "codex home");
-      const shadowHome = path.join(tempDir, "codex shadow");
-      const launches: Array<
-        Parameters<CodexAdapterSupport.CodexAppServerClientFactoryShape["open"]>[0]
-      > = [];
-      const instance = yield* CodexDriver.create({
-        instanceId: ProviderInstanceId.make("codex-shadow"),
-        displayName: "Codex test",
-        enabled: false,
-        environment: [],
-        config: {
-          ...CodexDriver.defaultConfig(),
-          homePath: sharedHome,
-          shadowHomePath: shadowHome,
-          launchArgs: "-c model_auto_compact_token_limit=250000",
-        },
-      }).pipe(
-        Effect.provideService(
-          CodexAdapterSupport.CodexAppServerClientFactory,
-          CodexAdapterSupport.CodexAppServerClientFactory.of({
-            open: (launch) =>
-              Effect.sync(() => launches.push(launch)).pipe(
-                Effect.andThen(Effect.die("The fixture stops after recording the launch")),
-              ),
-          }),
+  const captureLaunch = Effect.fn("CodexDriver.test.captureLaunch")(function* (
+    instanceId: ProviderInstanceId,
+    config: CodexSettings,
+    tempDir: string,
+  ) {
+    const launches: Array<
+      Parameters<CodexAdapterSupport.CodexAppServerClientFactoryShape["open"]>[0]
+    > = [];
+    const instance = yield* CodexDriver.create({
+      instanceId,
+      displayName: "Codex test",
+      enabled: false,
+      environment: [],
+      config,
+    }).pipe(
+      Effect.provideService(
+        CodexAdapterSupport.CodexAppServerClientFactory,
+        CodexAdapterSupport.CodexAppServerClientFactory.of({
+          open: (launch) =>
+            Effect.sync(() => launches.push(launch)).pipe(
+              Effect.andThen(Effect.die("The fixture stops after recording the launch")),
+            ),
+        }),
+      ),
+    );
+
+    yield* instance.orchestrationAdapter
+      .openSession({
+        threadId: ThreadId.make("shadow-home-thread"),
+        providerSessionId: ProviderSessionId.make("shadow-home-session"),
+        modelSelection: { instanceId: instance.instanceId, model: "gpt-5.4" },
+        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        }),
+      })
+      .pipe(Effect.scoped, Effect.exit);
+
+    expect(launches).toHaveLength(1);
+    return { instance, settings: launches[0]!.settings };
+  });
+
+  for (const os of ["windows", "linux"] as const) {
+    it.effect.skipIf(os === "linux" && !symlinksSupported)(
+      `isolates two ${os} CLI accounts through credential binding and app-server launch`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-accounts-" });
+          const environment = { CODEX_HOME: path.join(tempDir, "shared") };
+          for (const name of ["work", "personal"]) {
+            const id = ProviderInstanceId.make(`codex_${name}`);
+            const config = yield* decodeCodex(providerAccountConfig("codex", id, os));
+            const { instance, settings } = yield* captureLaunch(id, config, tempDir).pipe(
+              Effect.provideService(HostProcess.HomeDirectory, tempDir),
+              Effect.provideService(HostProcess.Environment, environment),
+            );
+            const home = path.join(tempDir, ".t3-provider-accounts", id);
+            expect(settings.homePath).toBe(home);
+            expect(instance.auth?.credentialBinding?.key).toBe(`codex:${home}`);
+            expect(instance.continuationIdentity.continuationKey).toBe(
+              `codex:home:${os === "windows" ? home : environment.CODEX_HOME}`,
+            );
+            expect(codexAppServerArgs(settings.launchArgs).slice(-2)).toEqual([
+              "-c",
+              'cli_auth_credentials_store="file"',
+            ]);
+            if (os === "windows") expect(yield* fs.readDirectory(home)).toEqual([]);
+            yield* fs.writeFileString(path.join(home, "auth.json"), name);
+          }
+          expect(
+            yield* fs.readFileString(
+              path.join(tempDir, ".t3-provider-accounts", "codex_work", "auth.json"),
+            ),
+          ).toBe("work");
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
         ),
-      );
+    );
+  }
 
-      yield* instance.orchestrationAdapter
-        .openSession({
-          threadId: ThreadId.make("shadow-home-thread"),
-          providerSessionId: ProviderSessionId.make("shadow-home-session"),
-          modelSelection: { instanceId: instance.instanceId, model: "gpt-5.4" },
-          runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            cwd: tempDir,
-          }),
-        })
-        .pipe(Effect.scoped, Effect.exit);
-
-      expect(launches).toHaveLength(1);
-      const settings = launches[0]!.settings;
-      expect(settings.homePath).toBe(shadowHome);
-      const bundledSource = path.join(shadowHome, ".tmp", "bundled-marketplaces", "openai-bundled");
-      expect(codexAppServerArgs(settings.launchArgs)).toEqual([
-        "app-server",
-        "-c",
-        "thread_unload_delay_secs=0",
-        "-c",
-        `marketplaces.openai-bundled.source=${JSON.stringify(bundledSource)}`,
-        "-c",
-        "model_auto_compact_token_limit=250000",
-      ]);
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
+  it.effect.skipIf(!symlinksSupported)(
+    "points a shadow home's bundled marketplace at the shadow CODEX_HOME",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-driver-" });
+        const sharedHome = path.join(tempDir, "codex home");
+        const shadowHome = path.join(tempDir, "codex shadow");
+        const { settings } = yield* captureLaunch(
+          ProviderInstanceId.make("codex-shadow"),
+          {
+            ...CodexDriver.defaultConfig(),
+            homePath: sharedHome,
+            shadowHomePath: shadowHome,
+            launchArgs: "-c model_auto_compact_token_limit=250000",
+          },
+          tempDir,
+        );
+        expect(settings.homePath).toBe(shadowHome);
+        const bundledSource = path.join(
+          shadowHome,
+          ".tmp",
+          "bundled-marketplaces",
+          "openai-bundled",
+        );
+        expect(codexAppServerArgs(settings.launchArgs)).toEqual([
+          "app-server",
+          "-c",
+          "thread_unload_delay_secs=0",
+          "-c",
+          `marketplaces.openai-bundled.source=${JSON.stringify(bundledSource)}`,
+          "-c",
+          "model_auto_compact_token_limit=250000",
+        ]);
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        Effect.scoped,
+      ),
   );
 
   it.effect("uses each instance's environment CODEX_HOME for continuation", () =>

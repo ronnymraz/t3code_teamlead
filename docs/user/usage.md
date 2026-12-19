@@ -31,7 +31,7 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 ## Subscription limits
 
-On web and desktop, select a device and a named Claude or Codex account in **Settings → Providers** to see its remaining allowances, reset times and last check. Use the refresh button beside **Usage limits** to check just that account. Turn on **Usage access** if prompted. Two entries for the same sign-in may share a limit. A missing or expired window does not mean the full allowance is available. [Managed ChatGPT connections](./providers-codex.md#connect-a-chatgpt-account) show usage in ChatGPT.
+On web and desktop, select a device and a named Claude or Codex account in **Settings → Providers** to see its remaining allowances, reset times and last check. Use the refresh button beside **Usage limits** to check just that account. Codex and Claude Code can report basic limits even with **Usage access** off. Turn it on if prompted for additional data. Two entries for the same sign-in may share a limit. A missing or expired window does not mean the full allowance is available. [Managed ChatGPT connections](./providers-codex.md#connect-a-chatgpt-account) show usage in ChatGPT.
 
 **Usage → Limits** pools subscription quotas per provider across connected environments and hubs (deduplicating the same account signed in on multiple machines).
 

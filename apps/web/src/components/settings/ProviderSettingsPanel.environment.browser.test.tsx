@@ -6,6 +6,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderAuthState,
+  type ProviderInstanceMutation,
   type ServerProvider,
   type UnifiedSettings,
 } from "@t3tools/contracts";
@@ -47,7 +48,10 @@ vi.mock(import("../../state/server"), async (original) => {
   const providers = Atom.make<ReadonlyArray<ServerProvider>>([]).pipe(Atom.keepAlive);
   state.providers = providers;
   const config = Atom.make({
-    environment: { capabilities: { projectProviderInstanceOverrides: true } },
+    environment: {
+      platform: { os: "linux" },
+      capabilities: { projectProviderInstanceOverrides: true },
+    },
   });
   const providerAuth = Atom.make(null);
   state.providerAuthQuery = providerAuth;
@@ -293,8 +297,8 @@ describe("EnvironmentProviderSettings routing", () => {
         ...DEFAULT_UNIFIED_SETTINGS,
         defaultModelSelection: { instanceId: first, model: "chosen" },
         providerInstances: {
-          [first]: { driver, enabled: true, displayName: "Personal", usageAccess: "allowed" },
-          [second]: { driver, enabled: true, displayName: "Work", usageAccess: "allowed" },
+          [first]: { driver, enabled: true, displayName: "Personal", usageAccess: "denied" },
+          [second]: { driver, enabled: true, displayName: "Work" },
         },
       };
       state.providerAuth = {
@@ -384,6 +388,53 @@ describe("EnvironmentProviderSettings routing", () => {
       expect(document.body.textContent).not.toContain("33% left");
     },
   );
+
+  it("adds an account using the selected CLI and shared home without copying its profile or environment", async () => {
+    await setup();
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [customId]: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          displayName: "Work",
+          config: {
+            binaryPath: "/opt/work/codex",
+            shadowHomePath: "/work/login",
+            launchArgs: "--profile work",
+          },
+          environment: [
+            { name: "CODEX_HOME", value: "/work/shared", sensitive: false },
+            { name: "WORK_PROFILE", value: "work", sensitive: false },
+          ],
+        },
+      },
+    };
+    state.mutateProviderInstance.mockImplementationOnce(
+      async (mutation: ProviderInstanceMutation) => {
+        if (mutation.operation !== "create") throw new Error("Expected a new account");
+        return AsyncResult.success({
+          providerInstances: { [mutation.instanceId]: mutation.instance },
+        });
+      },
+    );
+    await setProviders([provider(), { ...provider(), instanceId: customId, displayName: "Work" }]);
+    await using screen = await render(panel({ targetInstanceId: customId }));
+    await userEvent.click(screen.getByRole("button", { name: "Add account" }));
+    await userEvent.fill(page.getByRole("textbox", { name: "Account name" }), "Second");
+    await userEvent.click(page.getByRole("button", { name: "Continue", exact: true }));
+    expect(state.mutateProviderInstance).toHaveBeenCalledOnce();
+    const creation = state.mutateProviderInstance.mock.calls[0]![0] as ProviderInstanceMutation;
+    if (creation.operation !== "create") throw new Error("Expected a new account");
+    expect(creation.instance.config).toEqual({
+      binaryPath: "/opt/work/codex",
+      homePath: "/work/shared",
+      shadowHomePath: `~/.t3-provider-accounts/${creation.instanceId}`,
+      setupMode: "existing",
+      launchArgs: `-c 'cli_auth_credentials_store="file"'`,
+    });
+    expect(creation.instance.environment).toBeUndefined();
+  });
 
   it("does not offer account management or default changes on a read-only device", async () => {
     await setup();

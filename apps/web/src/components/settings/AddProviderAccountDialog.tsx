@@ -2,6 +2,8 @@ import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthProvidersManageScope,
+  defaultInstanceIdForDriver,
+  isProviderAvailable,
   isManagedDriverAllowed,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -10,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useState, type ReactNode } from "react";
+import { canShareCodexHome, providerAccountConfig } from "@t3tools/shared/providerAccount";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 
 import {
@@ -46,6 +49,7 @@ type AccountSetup =
 
 export function AddProviderAccountDialog({
   driver,
+  sourceId,
   environmentLabel,
   environmentId,
   onClose,
@@ -53,6 +57,7 @@ export function AddProviderAccountDialog({
   onAccountCreated,
 }: AccountSetup & {
   readonly environmentId: EnvironmentId;
+  readonly sourceId?: ProviderInstanceId;
   readonly onClose: () => void;
   // Told when the account is created; the dialog then runs its own sign-in.
   readonly onAccountCreated?:
@@ -67,6 +72,11 @@ export function AddProviderAccountDialog({
   const policy = useManagedPolicy(environmentId);
   const kind = ProviderDriverKind.make(driver);
   const locks = managedInstanceLocks(policy, kind);
+  const os = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.platform?.os,
+  );
+  const source = settings.providerInstances[sourceId ?? defaultInstanceIdForDriver(kind)];
   const managed = renderSetup !== undefined;
   const allowed =
     canManageProviders &&
@@ -74,7 +84,9 @@ export function AddProviderAccountDialog({
     !locks?.configKeys.has(driver === "claudeAgent" ? "homePath" : "setupMode") &&
     (managed ||
       driver !== "codex" ||
-      (!locks?.configKeys.has("shadowHomePath") && !locks?.configKeys.has("launchArgs")));
+      (!locks?.configKeys.has("shadowHomePath") &&
+        !locks?.configKeys.has("launchArgs") &&
+        (canShareCodexHome(os) || !locks?.configKeys.has("homePath"))));
   const product = managed ? "ChatGPT" : driver === "codex" ? "Codex" : "Claude Code";
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState(() =>
@@ -89,6 +101,16 @@ export function AddProviderAccountDialog({
   const [instanceId, setInstanceId] = useState<ProviderInstanceId | null>(null);
   const [pending, setPending] = useState(false);
   const provider = providers?.find((candidate) => candidate.instanceId === instanceId);
+  const unavailable = provider && !isProviderAvailable(provider);
+  const removeFailedAccount = async () => {
+    if (!instanceId || pending || !readEnvironmentScope(environmentId, AuthProvidersManageScope))
+      return;
+    setPending(true);
+    const result = await mutate({ operation: "remove", instanceId });
+    if (result._tag === "Failure") setError(gt`Could not delete provider instance`);
+    else onClose();
+    setPending(false);
+  };
   // Closes itself once the new account connects; the owner unmounts it after
   // the close animation.
   const connected = managed && usesChatGptSharing(provider);
@@ -106,17 +128,9 @@ export function AddProviderAccountDialog({
     setError(null);
     // Never reuse a removed login's files, even if the user reuses its name.
     const id = ProviderInstanceId.make(`${driver}_${randomUUID()}`);
-    const home = `~/.t3-provider-accounts/${id}`;
     const config = managed
       ? { setupMode: "managed" }
-      : driver === "codex"
-        ? {
-            setupMode: "existing",
-            shadowHomePath: home,
-            // The shadow home keeps auth.json private even when the shared config prefers a keyring.
-            launchArgs: `-c 'cli_auth_credentials_store="file"'`,
-          }
-        : { homePath: home };
+      : providerAccountConfig(driver, id, os, source);
     const result = await mutate({
       operation: "create",
       instanceId: id,
@@ -129,6 +143,10 @@ export function AddProviderAccountDialog({
       saved?.driver === driver &&
       stored &&
       typeof stored === "object" &&
+      (driver !== "codex" ||
+        managed ||
+        "shadowHomePath" in config ||
+        !Reflect.get(stored, "shadowHomePath")) &&
       Object.entries(config).every(([key, value]) => Reflect.get(stored, key) === value)
     ) {
       onAccountCreated?.(id, displayName);
@@ -171,7 +189,7 @@ export function AddProviderAccountDialog({
               : gt`Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.`
           }
         />
-        {instanceId && !managed && allowed ? (
+        {instanceId && !managed && allowed && provider && !unavailable ? (
           <ProviderWizardAuthenticationStep
             environmentId={environmentId}
             environmentLabel={environmentLabel}
@@ -184,6 +202,13 @@ export function AddProviderAccountDialog({
               {instanceId ? (
                 !allowed ? (
                   <SettingsRow title={gt`Limited permissions`} />
+                ) : unavailable ? (
+                  <SettingsRow
+                    title={gt`Could not add provider instance`}
+                    description={error ?? provider.unavailableReason}
+                  />
+                ) : !managed ? (
+                  <SettingsRow title={gt`Account`} description={gt`Preparing sign-in.`} />
                 ) : provider?.setup && renderSetup ? (
                   renderSetup(instanceId, provider)
                 ) : (
@@ -230,6 +255,15 @@ export function AddProviderAccountDialog({
               )}
             </WizardPanel>
             <WizardFooter>
+              {instanceId && unavailable && allowed ? (
+                <Button
+                  variant="outline"
+                  disabled={pending}
+                  onClick={() => void removeFailedAccount()}
+                >
+                  <T>Remove</T>
+                </Button>
+              ) : null}
               {instanceId ? (
                 <Button variant="outline" onClick={onClose}>
                   <T>Finish later</T>

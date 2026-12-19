@@ -623,7 +623,10 @@ export function EnvironmentProviderSettings({
     reportFailure: false,
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
-  const [accountDriver, setAccountDriver] = useState<AccountDriver | null>(null);
+  const [accountSource, setAccountSource] = useState<{
+    driver: AccountDriver;
+    instanceId: ProviderInstanceId;
+  } | null>(null);
   const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | null>(
     targetInstanceId ?? null,
@@ -1031,7 +1034,7 @@ export function EnvironmentProviderSettings({
               canWriteSettings={canWriteSettings}
               onAdd={
                 canAddProvider && isManagedDriverAllowed(managedPolicy, driver)
-                  ? () => setAccountDriver(driver)
+                  ? () => setAccountSource({ driver, instanceId: row.instanceId })
                   : undefined
               }
             />
@@ -1303,13 +1306,14 @@ export function EnvironmentProviderSettings({
         <CompactIdleThreadsRow />
       </SettingsSection>
 
-      {accountDriver && canManageProviders ? (
+      {accountSource && canManageProviders ? (
         <AddProviderAccountDialog
-          driver={accountDriver}
+          driver={accountSource.driver}
+          sourceId={accountSource.instanceId}
           environmentId={environmentId}
           environmentLabel={environmentLabel}
           onAccountCreated={setSelectedInstanceId}
-          onClose={() => setAccountDriver(null)}
+          onClose={() => setAccountSource(null)}
         />
       ) : null}
       {isAddInstanceDialogOpen && canManageProviders ? (
