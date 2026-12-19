@@ -110,10 +110,14 @@ export interface Report {
   readonly teardown: Teardown | "kept running" | undefined;
 }
 
-/** A run that left a process of its server tree or a port behind fails, whatever its checks said. */
+/**
+ * A run fails, whatever its checks said, when a process of its server tree outlived the stop
+ * and a 10s wait, or a port stayed in use.
+ */
 export const teardownClean = (teardown: Report["teardown"]) =>
   teardown === "kept running" ||
   (teardown !== undefined &&
+    teardown.survivorsAfterStop.length === 0 &&
     teardown.leftAfterKill.length === 0 &&
     teardown.ports.every((port) => port.free));
 
@@ -171,7 +175,8 @@ export function renderReport(report: Report) {
     const t = report.teardown;
     lines.push(
       `- Server root PID ${t.rootPid}, ${t.treePids.length} descendants: ${t.treePids.join(", ") || "none"}`,
-      `- Still running after the stop signal: ${t.survivorsAfterStop.join(", ") || "none"}`,
+      `- Exited during the 10s wait after the stop signal: ${t.exitedDuringWait.join(", ") || "none"}`,
+      `- Still running 10s after the stop signal: ${t.survivorsAfterStop.join(", ") || "none"}`,
       `- Still running after SIGKILL of those: ${t.leftAfterKill.join(", ") || "none"}`,
       ...t.ports.map((p) => `- Port ${p.port}: ${p.free ? "free" : "in use"}`),
       `- Processes still naming the scratch home: ${t.strays.length === 0 ? "none" : t.strays.join("; ")}`,

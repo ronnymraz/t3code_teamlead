@@ -64,6 +64,13 @@ function step<A>(
 const panelOf = (page: Page) => page.getByRole("region", { name: "TeamLead", exact: true });
 const attrValue = (value: string) => value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 
+/** Prompt text without inline markdown marks, as a card's rendered label reads. */
+const plainText = (text: string) =>
+  text
+    .replaceAll(/[`*_~]/g, "")
+    .replaceAll(/\s+/g, " ")
+    .trim();
+
 function makeUi(page: Page, shot: (name: string) => Effect.Effect<string, QualifyError>) {
   const run = <A>(name: string, action: () => Promise<A>) => step(page, shot, name, action);
 
@@ -170,33 +177,59 @@ function makeUi(page: Page, shot: (name: string) => Effect.Effect<string, Qualif
      * after the click, and leaving the page first cancels that, so the step stays until the
      * card closes and presses Submit itself if it does not.
      */
-    answerQuestion: (threadUrl: string, prompt: string | undefined, option: string) =>
+    answerQuestion: (input: {
+      readonly threadUrl: string;
+      readonly prompt: string | undefined;
+      readonly options: ReadonlyArray<string>;
+      readonly option: string;
+    }) =>
       run("answer question", async () => {
-        await page.goto(threadUrl);
-        const group = prompt
-          ? page.getByRole("group", { name: prompt.trim() })
-          : page.getByRole("group");
-        const button = group
-          .getByRole("button")
-          .filter({ has: page.getByText(option, { exact: true }) })
-          .first();
-        await button.waitFor({ timeout: 60_000 });
-        await button.click();
-        const closed = await group
-          .first()
-          .waitFor({ state: "detached", timeout: 5_000 })
-          .then(
-            () => true,
-            () => false,
+        await page.goto(input.threadUrl);
+        // The card renders the prompt as markdown, so its accessible name can differ from the
+        // recorded text; the card is found by its options and confirmed by its prompt.
+        let groups = page.getByRole("group");
+        for (const label of new Set([...input.options, input.option])) {
+          groups = groups.filter({
+            has: page.getByRole("button").filter({ has: page.getByText(label, { exact: true }) }),
+          });
+        }
+        await groups.first().waitFor({ timeout: 60_000 });
+        const names = await groups.evaluateAll((elements) =>
+          elements.map((element) => {
+            const id = element.getAttribute("aria-labelledby");
+            const label = id ? element.ownerDocument.getElementById(id) : null;
+            return label?.textContent ?? "";
+          }),
+        );
+        const wanted = input.prompt === undefined ? undefined : plainText(input.prompt);
+        const named = names.findIndex((name) => plainText(name) === wanted);
+        if (named < 0 && names.length !== 1) {
+          throw new Error(
+            `${names.length} question cards offer these options and none reads "${input.prompt ?? ""}"`,
           );
-        if (closed) return "selected the option; the card submitted it";
+        }
+        const group = groups.nth(Math.max(named, 0));
+        const matched =
+          named >= 0
+            ? "matched the card by its options and prompt"
+            : "matched the only card with these options";
+        await group
+          .getByRole("button")
+          .filter({ has: page.getByText(input.option, { exact: true }) })
+          .first()
+          .click();
+        const closed = await group.waitFor({ state: "detached", timeout: 5_000 }).then(
+          () => true,
+          () => false,
+        );
+        if (closed) return `${matched}; selected the option; the card submitted it`;
         const submit = page
           .locator("main")
           .getByRole("button", { name: /^Submit(?: answers?)?$/ })
           .first();
         await submit.click({ timeout: 10_000 });
-        await group.first().waitFor({ state: "detached", timeout: 30_000 });
-        return "selected the option and pressed Submit";
+        await group.waitFor({ state: "detached", timeout: 30_000 });
+        return `${matched}; selected the option and pressed Submit`;
       }),
 
     stopWorker: (threadUrl: string) =>

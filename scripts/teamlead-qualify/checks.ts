@@ -103,6 +103,154 @@ const gitRefs = (repo: string) =>
     }),
   );
 
+const ECHO_EXIT = /^echo\s+"?EXIT=\$\?"?$/;
+
+/** Splits a shell line on `;` and newlines outside quotes; undefined when quoting is unclear. */
+function shellSegments(input: string) {
+  const segments: Array<string> = [];
+  let current = "";
+  let quote: string | undefined;
+  for (const char of input) {
+    if (quote) {
+      if (char === quote) quote = undefined;
+      current += char;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+    } else if (char === ";" || char === "\n") {
+      segments.push(current.trim());
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (quote || /[\\`]|\$\(/.test(input.replaceAll("$?", ""))) return undefined;
+  segments.push(current.trim());
+  return segments.filter((segment) => segment.length > 0);
+}
+
+/**
+ * A test command's exit code: the recorded one, or else the `EXIT=n` line printed by an
+ * `echo EXIT=$?` that directly follows the test in the same command. Undefined when unsure.
+ */
+function testExit(command: {
+  readonly input: string;
+  readonly exitCode: number | undefined;
+  readonly output: string;
+}) {
+  if (!TEST_COMMAND.test(command.input)) return undefined;
+  if (command.exitCode !== undefined) {
+    return { code: command.exitCode, source: "the recorded exit code" };
+  }
+  const segments = shellSegments(command.input);
+  if (!segments) return undefined;
+  const echoes = segments.flatMap((segment, index) => (ECHO_EXIT.test(segment) ? [index] : []));
+  const printed = command.output
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^EXIT=\d+$/.test(line));
+  // Each echo prints one line; any other count means the output cannot be attributed.
+  if (echoes.length === 0 || printed.length !== echoes.length) return undefined;
+  const codes = echoes.flatMap((index, n) => {
+    const test = segments[index - 1];
+    return test !== undefined && TEST_COMMAND.test(test) && !/[|&]/.test(test)
+      ? [Number(printed[n]?.slice("EXIT=".length))]
+      : [];
+  });
+  if (codes.length === 0) return undefined;
+  const code = codes.find((value) => value !== 0) ?? 0;
+  const failCounts = [...command.output.matchAll(/^\s*(?:#|ℹ)\s*fail\s+(\d+)\s*$/gm)].map((match) =>
+    Number(match[1]),
+  );
+  if (code === 0 && failCounts.some((count) => count !== 0)) return undefined;
+  return { code, source: "the EXIT= line echoed after the test" };
+}
+
+/** The branch an attempt's worktree is on, from its result identity or its thread. */
+const attemptBranch = Effect.fn("qualify.attemptBranch")(function* (
+  ctx: TeamContext,
+  attempt: TeamleadAttempt,
+) {
+  if (attempt.resultIdentity?.branch) return attempt.resultIdentity.branch;
+  if (!attempt.child) return null;
+  return (yield* ctx.app.thread(attempt.child.threadId)).branch;
+});
+
+/** Every reviewer attempt the session's review gates recorded for a task. */
+const reviewersOf = (history: ReadonlyArray<TeamleadHistoryEntry>, taskId: string) => {
+  const byId = new Map<string, TeamleadAttempt>();
+  for (const entry of history) {
+    if (entry.change._tag !== "reviewGate" || entry.change.taskId !== taskId) continue;
+    const reviewer = entry.change.gate.reviewer;
+    if (reviewer) byId.set(reviewer.attemptId, reviewer);
+  }
+  return [...byId.values()];
+};
+
+/**
+ * Branches that moved while a review ran, from the demo repository's reflogs (whole seconds).
+ * An entry in the same second as an edge counts as inside. Refs without a reflog (tags, or a
+ * branch deleted since) fall back to the readings taken before and after.
+ */
+const refMoves = Effect.fn("qualify.refMoves")(function* (
+  repo: string,
+  input: {
+    readonly startMs: number;
+    readonly endMs: number;
+    readonly before: ReadonlyMap<string, string>;
+    readonly after: ReadonlyMap<string, string>;
+    readonly reviewed: { readonly ref: string; readonly sha: string } | undefined;
+  },
+) {
+  const heads = yield* run("git", ["for-each-ref", "--format=%(refname)", "refs/heads"], {
+    cwd: repo,
+  });
+  const logs = new Map<string, Array<{ readonly at: number; readonly sha: string }>>();
+  for (const name of heads.stdout.split("\n").map((line) => line.trim())) {
+    if (!name) continue;
+    const log = yield* run("git", ["reflog", "show", "--date=unix", "--format=%H %gd", name], {
+      cwd: repo,
+    });
+    const entries = log.stdout.split("\n").flatMap((line) => {
+      const match = /^([0-9a-f]{40}) \S*@\{(\d+)\}$/.exec(line.trim());
+      return match ? [{ sha: match[1]!, at: Number(match[2]) * 1000 }] : [];
+    });
+    if (log.exitCode === 0 && entries.length > 0) logs.set(name, entries);
+  }
+  const moved = new Map<string, string>();
+  const notes: Array<string> = [];
+  const inside = (at: number) => at + 1000 > input.startMs && at <= input.endMs;
+  const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+  for (const name of new Set([...logs.keys(), ...input.before.keys(), ...input.after.keys()])) {
+    const log = logs.get(name);
+    if (!log) {
+      if (input.before.get(name) !== input.after.get(name))
+        moved.set(name, "changed between readings");
+      continue;
+    }
+    let during = log.filter((entry) => inside(entry.at));
+    if (name === input.reviewed?.ref) {
+      // The reviewed commit exists before its review starts, so reaching it then is expected.
+      const reached = during.filter(
+        (entry) => entry.sha === input.reviewed?.sha && entry.at <= input.startMs,
+      );
+      for (const entry of reached) {
+        notes.push(
+          `${name} reached the reviewed ${entry.sha.slice(0, 10)} at ${iso(entry.at)} (second of the review start)`,
+        );
+      }
+      during = during.filter((entry) => !reached.includes(entry));
+    }
+    if (during.length > 0) {
+      moved.set(
+        name,
+        during.map((entry) => `${entry.sha.slice(0, 10)} at ${iso(entry.at)}`).join(", "),
+      );
+    }
+  }
+  return { moved, notes };
+});
+
 function statusLine(task: TeamleadTask) {
   const attempt = task.currentAttempt;
   return [
@@ -161,11 +309,12 @@ const handleQuestion = Effect.fn("qualify.handleQuestion")(function* (
     );
     const pick = offered.length > 0 ? offered : options.length > 0 ? options : HISTORY_OPTIONS;
     seen.chosen = pick[yield* Random.nextIntBetween(0, pick.length)] ?? pick[0];
-    seen.submittedHow = yield* ctx.ui.answerQuestion(
-      threadUrl(ctx, seen.childThreadId),
-      seen.card?.questions[0]?.question,
-      seen.chosen ?? "",
-    );
+    seen.submittedHow = yield* ctx.ui.answerQuestion({
+      threadUrl: threadUrl(ctx, seen.childThreadId),
+      prompt: seen.card?.questions[0]?.question,
+      options,
+      option: seen.chosen ?? "",
+    });
     seen.clickedAt = yield* now;
     seen.screenshot = yield* ctx.ui.shot("question-answered");
     ctx.timeline.push({
@@ -642,13 +791,16 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
   );
   const commands = yield* ctx.db.commands(reviewer.child.threadId);
   for (const command of commands) {
+    const exit = testExit(command);
     check.note(
       "reviewer command",
-      `${command.input.slice(0, 300)} → exit ${command.exitCode ?? "?"} (${command.status})`,
+      `${command.input.slice(0, 300)} → exit ${command.exitCode ?? "?"} (${command.status})${
+        exit && command.exitCode === undefined ? `; test exit ${exit.code} from ${exit.source}` : ""
+      }`,
     );
   }
   check.expect(
-    commands.some((command) => TEST_COMMAND.test(command.input) && command.exitCode === 0),
+    commands.some((command) => testExit(command)?.code === 0),
     "the reviewer ran a test command that exited 0",
   );
   const thread = yield* ctx.app.thread(reviewer.child.threadId);
@@ -691,27 +843,42 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
     const refsAfter = after.refs;
     check.note("refs read before", before.at);
     check.note("refs read after", after.at);
-    // Other tasks' workers commit during the review; only their own branches may move.
-    const allowed = new Set<string>();
     const asRef = (branch: string) =>
       branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
-    // TeamLead creates the review worktree's branch when the review starts.
+    // Other tasks' workers commit and other reviews start during the review; their branches
+    // may move, as may this review's own branch, which TeamLead creates when it starts.
+    const allowed = new Set<string>();
     if (reviewBranch) allowed.add(asRef(reviewBranch));
     for (const taskId of Object.values(TASKS)) {
-      if (taskId === TASKS.label) continue;
-      for (const { attempt } of attemptsOf(history, taskId)) {
-        const branch =
-          attempt.resultIdentity?.branch ??
-          (attempt.child ? (yield* ctx.app.thread(attempt.child.threadId)).branch : null);
+      if (taskId !== TASKS.label) {
+        for (const { attempt } of attemptsOf(history, taskId)) {
+          const branch = yield* attemptBranch(ctx, attempt);
+          if (branch) allowed.add(asRef(branch));
+        }
+      }
+      for (const other of reviewersOf(history, taskId)) {
+        if (other.attemptId === reviewer.attemptId) continue;
+        const branch = yield* attemptBranch(ctx, other);
         if (branch) allowed.add(asRef(branch));
       }
     }
-    const names = new Set([...refsBefore.keys(), ...refsAfter.keys()]);
-    const moved = [...names].filter((name) => refsBefore.get(name) !== refsAfter.get(name));
+    const reviewed = gate.target ? asRef(gate.target.branch) : undefined;
+    const moves = yield* refMoves(ctx.repo, {
+      startMs: Date.parse(startedAt),
+      endMs: Date.parse(endedAt),
+      before: refsBefore,
+      after: refsAfter,
+      reviewed: reviewed && gate.target ? { ref: reviewed, sha: gate.target.resultSha } : undefined,
+    });
+    for (const line of moves.notes) check.note("reviewed branch", line);
+    const moved = [...moves.moved.keys()];
     const unexpected = moved.filter((name) => !allowed.has(name));
-    check.note("refs moved during the review", moved.join(", ") || "none");
     check.note(
-      "refs allowed to move (review branch and other tasks' worker branches)",
+      "refs moved during the review",
+      moved.map((name) => `${name} (${moves.moved.get(name)})`).join(", ") || "none",
+    );
+    check.note(
+      "refs allowed to move (this review's branch, other reviews' branches, other tasks' worker branches)",
       [...allowed].join(", ") || "none",
     );
     check.expect(

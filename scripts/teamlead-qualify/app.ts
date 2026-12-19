@@ -49,6 +49,8 @@ export interface Teardown {
   readonly rootPid: number;
   readonly treePids: ReadonlyArray<number>;
   readonly survivorsAfterStop: ReadonlyArray<number>;
+  /** Still running when the root exited, gone within the wait. */
+  readonly exitedDuringWait: ReadonlyArray<number>;
   readonly leftAfterKill: ReadonlyArray<number>;
   readonly ports: ReadonlyArray<{ readonly port: number; readonly free: boolean }>;
   /** Processes outside the tree whose command line names the scratch home: reported, never killed. */
@@ -140,7 +142,13 @@ export const startServer = Effect.fn("qualify.startServer")(function* (input: {
       yield* child
         .kill({ killSignal: "SIGTERM", forceKillAfter: "15 seconds" })
         .pipe(Effect.ignore);
-      const survivorsAfterStop = yield* alive([rootPid, ...treePids]);
+      // Children can still be exiting when the root has gone; give them a bounded wait.
+      const runningAtStop = yield* alive([rootPid, ...treePids]);
+      let survivorsAfterStop = runningAtStop;
+      for (let waits = 0; waits < 40 && survivorsAfterStop.length > 0; waits++) {
+        yield* Effect.sleep("250 millis");
+        survivorsAfterStop = yield* alive(survivorsAfterStop);
+      }
       yield* killPids(survivorsAfterStop);
       const leftAfterKill = yield* alive(survivorsAfterStop).pipe(Effect.delay("1 second"));
       const strays = yield* processesNaming(input.home).pipe(Effect.orElseSucceed(() => []));
@@ -151,13 +159,14 @@ export const startServer = Effect.fn("qualify.startServer")(function* (input: {
         rootPid,
         treePids,
         survivorsAfterStop,
+        exitedDuringWait: runningAtStop.filter((pid) => !survivorsAfterStop.includes(pid)),
         leftAfterKill,
         ports: portStates,
         strays,
       };
       yield* Ref.set(input.teardown, teardown);
       yield* Console.log(
-        `Stopped the server tree of PID ${rootPid} (${treePids.length} descendants). Still running after stop: ${
+        `Stopped the server tree of PID ${rootPid} (${treePids.length} descendants). Still running 10s after stop: ${
           survivorsAfterStop.join(", ") || "none"
         }. Processes naming the home: ${strays.length}. Ports: ${portStates.map((p) => `${p.port} ${p.free ? "free" : "IN USE"}`).join(", ")}.`,
       );
@@ -352,7 +361,8 @@ const Row = Schema.Struct({
 const decodeRow = Schema.decodeUnknownOption(Row);
 const CommandPayload = Schema.Struct({
   input: Schema.optional(Schema.String),
-  exitCode: Schema.optional(Schema.Number),
+  exitCode: Schema.optional(Schema.NullOr(Schema.Number)),
+  output: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const decodeCommandPayload = Schema.decodeOption(Schema.fromJsonString(CommandPayload));
 const QuestionPayload = Schema.Struct({
@@ -382,6 +392,7 @@ export interface RecordedCommand {
   readonly updatedAt: string;
   readonly input: string;
   readonly exitCode: number | undefined;
+  readonly output: string;
 }
 
 export interface QuestionCard {
@@ -436,7 +447,8 @@ export function makeDatabase(home: string, path: Path.Path) {
               status: row.status,
               updatedAt: row.updated_at,
               input: payload?.input ?? "",
-              exitCode: payload?.exitCode,
+              exitCode: payload?.exitCode ?? undefined,
+              output: payload?.output ?? "",
             };
           }),
         ),
