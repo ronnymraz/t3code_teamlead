@@ -12299,6 +12299,17 @@
   "a069b8e067b76254": "Waiting for you",
   "a0bd7ab02b3ff689": "Complete",
   "a5767a106d3016c8": "No task can continue",
+  "440433c9f1bb3d33": [
+    "Team complete · ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " task accepted"],
+        "other": [["count"], " tasks accepted"]
+      }
+    ]
+  ],
   "f514e4bdbb7087ce": "Proposal",
   "bf1eaad21319e24e": "Team",
   "297f415036fbc412": "History",

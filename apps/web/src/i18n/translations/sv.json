@@ -12437,6 +12437,17 @@
   "a069b8e067b76254": "Väntar på dig",
   "a0bd7ab02b3ff689": "Klar",
   "a5767a106d3016c8": "Ingen uppgift kan fortsätta",
+  "440433c9f1bb3d33": [
+    "Teamet klart · ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " uppgift godkänd"],
+        "other": [["count"], " uppgifter godkända"]
+      }
+    ]
+  ],
   "f514e4bdbb7087ce": "Förslag",
   "bf1eaad21319e24e": "Team",
   "297f415036fbc412": "Historik",

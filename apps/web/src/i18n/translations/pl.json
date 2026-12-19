@@ -13576,6 +13576,19 @@
   "a069b8e067b76254": "Czeka na Ciebie",
   "a0bd7ab02b3ff689": "Ukończony",
   "a5767a106d3016c8": "Żadne zadanie nie może być kontynuowane",
+  "440433c9f1bb3d33": [
+    "Zespół ukończony · ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " zadanie zaakceptowane"],
+        "few": [["count"], " zadania zaakceptowane"],
+        "many": [["count"], " zadań zaakceptowanych"],
+        "other": [["count"], " zadania zaakceptowanego"]
+      }
+    ]
+  ],
   "f514e4bdbb7087ce": "Propozycja",
   "bf1eaad21319e24e": "Zespół",
   "297f415036fbc412": "Historia",

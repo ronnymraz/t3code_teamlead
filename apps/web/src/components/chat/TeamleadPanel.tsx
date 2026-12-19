@@ -35,7 +35,7 @@ import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { part, plural, useGT, useMessages } from "gt-react";
-import { ArrowUpRightIcon } from "lucide-react";
+import { ArrowUpRightIcon, CircleCheckIcon } from "lucide-react";
 import { createContext, use, useId, useState, type ReactNode } from "react";
 import { randomUUID } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
@@ -1405,8 +1405,21 @@ function Session() {
       complete: gt({ context: "team status" })`Complete`,
       stranded: gt`No task can continue`,
     }[team.progress.status];
+  const count = team.tasks.filter(({ state }) => state?.kind === "accepted").length;
   return (
     <>
+      {team.progress?.status === "complete" && (
+        <p role="status" className="flex items-center gap-1.5 pb-2 font-semibold">
+          <CircleCheckIcon aria-hidden className="size-3.5 shrink-0 text-success" />
+          {gt`Team complete · ${plural(
+            { count },
+            {
+              one: part`${{ count }} task accepted`,
+              other: part`${{ count }} tasks accepted`,
+            },
+          )}`}
+        </p>
+      )}
       <div className="space-y-2 pb-2">
         <h3 className="font-semibold" aria-live="polite">
           {gt`Needs you`} · {attention.length}

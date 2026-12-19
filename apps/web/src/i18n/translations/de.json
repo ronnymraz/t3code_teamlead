@@ -12614,6 +12614,17 @@
   "a069b8e067b76254": "Wartet auf dich",
   "a0bd7ab02b3ff689": "Abgeschlossen",
   "a5767a106d3016c8": "Keine Aufgabe kann fortgesetzt werden",
+  "440433c9f1bb3d33": [
+    "Team abgeschlossen · ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Aufgabe akzeptiert"],
+        "other": [["count"], " Aufgaben akzeptiert"]
+      }
+    ]
+  ],
   "f514e4bdbb7087ce": "Vorschlag",
   "bf1eaad21319e24e": "Team",
   "297f415036fbc412": "Verlauf",
