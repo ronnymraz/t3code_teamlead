@@ -85,15 +85,20 @@ export function AddProviderAccountDialog({
         !locks?.configKeys.has("homePath")));
   const product = managed ? "ChatGPT" : driver === "codex" ? "Codex" : "Claude Code";
   const [error, setError] = useState<string | null>(null);
-  const [name, setName] = useState(() =>
-    managed ? gt({ context: "default name for a ChatGPT account" })`Personal` : "",
-  );
-  const displayName = `${product} - ${name.trim()}`;
-  const duplicate = Object.values(settings.providerInstances).some(
-    (instance) =>
-      instance.driver === driver &&
-      instance.displayName?.trim().toLowerCase() === displayName.toLowerCase(),
-  );
+  const accountLabel = (name: string) => `${product} - ${name.trim()}`;
+  const isTaken = (label: string) =>
+    Object.values(settings.providerInstances).some(
+      (instance) =>
+        instance.driver === driver &&
+        instance.displayName?.trim().toLowerCase() === label.toLowerCase(),
+    );
+  const [name, setName] = useState(() => {
+    if (!managed) return "";
+    const suggested = gt({ context: "default name for a ChatGPT account" })`Personal`;
+    return isTaken(accountLabel(suggested)) ? "" : suggested;
+  });
+  const displayName = accountLabel(name);
+  const duplicate = !!name.trim() && isTaken(displayName);
   const [instanceId, setInstanceId] = useState<ProviderInstanceId | null>(null);
   const [pending, setPending] = useState(false);
   const provider = providers?.find((candidate) => candidate.instanceId === instanceId);

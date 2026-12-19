@@ -234,6 +234,29 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(signInStep()?.textContent).toContain(`remote-device/${mutation.instanceId}`);
   });
 
+  it("asks for a fresh name when a managed ChatGPT account already uses Personal", async () => {
+    setup();
+    settingsHooks.read.mockReturnValue({
+      providerInstances: {
+        codex_personal: {
+          driver: "codex",
+          enabled: true,
+          displayName: "ChatGPT - Personal",
+          config: { setupMode: "managed" },
+        },
+      },
+    });
+    await using _screen = await render(dialog());
+    await click("Connect a ChatGPT account instead");
+    const name = '[aria-label="Account name"]';
+    expect(document.querySelector('#add-provider-account [role="alert"]')).toBeNull();
+    expect(input(name).value).toBe("");
+    await type(name, " personal ");
+    expect(button("Continue").disabled).toBe(true);
+    await type(name, "Work");
+    expect(button("Continue").disabled).toBe(false);
+  });
+
   it("offers to remove a saved account when the driver fails before sign-in", async () => {
     setup();
     settingsHooks.mutate.mockImplementationOnce((mutation: ProviderInstanceMutation) => {
