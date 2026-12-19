@@ -63,6 +63,13 @@ const registration = Atom.make({ readerAtom });
 const permission = Atom.make(false);
 function setup() {
   const calls: TeamleadCommand[] = [];
+  let receipt: Promise<void> | undefined;
+  /** Holds the next command's receipt until the returned function is called. */
+  const deferReceipt = () => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    receipt = promise;
+    return resolve;
+  };
   const atoms = createTeamleadAtoms({
     registrationAtom: () => registration,
     command: {
@@ -70,6 +77,9 @@ function setup() {
       permissionAtom: () => permission,
       run: Effect.fn("test.command")(function* (_, { input }) {
         calls.push(input);
+        const held = receipt;
+        receipt = undefined;
+        if (held) yield* Effect.promise(() => held);
         return yield* Effect.succeed({
           scope,
           commandId: input.commandId,
@@ -79,11 +89,11 @@ function setup() {
     },
   });
 
-  return { atoms, calls };
+  return { atoms, calls, deferReceipt };
 }
 
 it("gates a versioned start and exact landing target on live owner state", async () => {
-  const { atoms, calls } = setup();
+  const { atoms, calls, deferReceipt } = setup();
   const providers = ["codex", "codex-2", "opus", "backup", "disabled"].map((instanceId) =>
     decodeProvider({
       instanceId,
@@ -252,6 +262,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(button("Accept result")).not.toBeInTheDocument();
   const notes = screen.getByRole("textbox", { name: "Review notes" });
   await notes.fill("Checked keyboard focus.");
+  const receive = deferReceipt();
   await button("Approve review").click();
   expect(calls[3]).toMatchObject({
     expectedRevision: 4,
@@ -260,15 +271,28 @@ it("gates a versioned start and exact landing target on live owner state", async
       review: { result, verdict: "approved", summary: "Checked keyboard focus." },
     },
   });
+  // Notes edited while the review is saving are not the submitted notes, so they are kept.
+  const saving = screen.getByText("Saving…");
+  await expect.element(saving).toBeVisible();
+  await notes.fill("Also check the tab order.");
+  const finishedTask = screen.getByText("Build UI · Finished", { exact: false });
+  await finishedTask.click();
+  await expect.element(notes).not.toBeInTheDocument();
+  await finishedTask.click();
+  receive();
+  await expect.element(saving).not.toBeInTheDocument();
   publish(5, [{ ...finished, review: task.review }]);
   const acceptRow = row("Build UI · Accept result");
   await expect.element(acceptRow.getByText(result.resultSha, { exact: false })).toBeVisible();
-  // Submitted notes are cleared, so the result can be accepted.
-  await expect.element(notes).toHaveValue("");
   const accepts = [
     acceptRow.getByRole("button", { name: "Accept result", exact: true }),
     button("Accept result").last(),
   ];
+  // The panel is unlocked, so only the kept notes hold acceptance.
+  await expect.element(button("Approve review")).toBeEnabled();
+  for (const accept of accepts) await expect.element(accept).toBeDisabled();
+  await expect.element(notes).toHaveValue("Also check the tab order.");
+  await notes.fill("");
   for (const accept of accepts) await expect.element(accept).toBeEnabled();
   // Unsaved notes hold this result's acceptance wherever it is offered, so no draft is lost.
   for (const draft of ["Recheck the focus order.", "Long notes. ".repeat(1001) + "End"]) {
@@ -415,13 +439,27 @@ it("gates a versioned start and exact landing target on live owner state", async
     .toBeVisible();
   await expect.element(screen.getByText(held)).not.toBeInTheDocument();
   await screen.rerender(panel());
+  // Notes left unchanged until their review is saved are cleared.
+  await notes.fill("Recheck after the waiver.");
+  const receiveChanges = deferReceipt();
+  await button("Request changes").click();
+  expect(calls[11]).toMatchObject({
+    expectedRevision: 15,
+    action: {
+      _tag: "review",
+      review: { result, verdict: "changes-requested", summary: "Recheck after the waiver." },
+    },
+  });
+  receiveChanges();
+  await expect.element(screen.getByText("Saving…")).not.toBeInTheDocument();
+  await expect.element(notes).toHaveValue("");
   publish(16, [decodeTask({ ...finished, reviewGate: { policy, status: "revoked" } })]);
   await screen.getByText("Assign reviewer").click();
   await expect.element(assign).toBeEnabled();
   registry.set(readerAtom, null);
   await expect.element(assign).toBeDisabled();
   await expect.element(waive).toBeDisabled();
-  expect(calls).toHaveLength(11);
+  expect(calls).toHaveLength(12);
   await screen.unmount();
   registry.dispose();
 });

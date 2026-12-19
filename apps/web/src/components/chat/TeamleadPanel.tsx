@@ -74,6 +74,8 @@ type Drafts = Readonly<Record<string, string>>;
 const ReviewNotes = createContext<{
   drafts: Drafts;
   setDraft: (result: TeamleadResultRef, text: string) => void;
+  /** Clears the notes only if they are still the submitted text. */
+  clearDraft: (result: TeamleadResultRef, submitted: string) => void;
 } | null>(null);
 const resultKey = (r: TeamleadResultRef) =>
   JSON.stringify([r.planVersion, r.taskId, r.attemptId, r.resultSha]);
@@ -840,7 +842,7 @@ function Reviewer({ row }: { row: Task }) {
 
 function Review({ row }: { row: Task }) {
   const gt = useGT();
-  const { drafts, setDraft } = use(ReviewNotes)!;
+  const { drafts, setDraft, clearDraft } = use(ReviewNotes)!;
   const { result, review, accepted, unchecked } = row;
   if (!result) return null;
   const summary = drafts[resultKey(result)] ?? "";
@@ -873,12 +875,12 @@ function Review({ row }: { row: Task }) {
           <div className={controls}>
             <Command
               action={{ _tag: "review", review: { ...details, verdict: "changes-requested" } }}
-              onSuccess={() => setSummary("")}
+              onSuccess={() => clearDraft(result, summary)}
             >{gt`Request changes`}</Command>
             {!row.task.inputsChanged && (
               <Command
                 action={{ _tag: "review", review: { ...details, verdict: "approved" } }}
-                onSuccess={() => setSummary("")}
+                onSuccess={() => clearDraft(result, summary)}
               >{gt`Approve review`}</Command>
             )}
             {review?.verdict === "approved" && !row.task.inputsChanged && (
@@ -1513,13 +1515,18 @@ function Session() {
   const [drafts, setDrafts] = useState<Drafts>({});
   const prefix = useId();
   if (!stored) return null;
-  const setDraft = (result: TeamleadResultRef, text: string) =>
+  const updateDraft = (result: TeamleadResultRef, text: string, expected?: string) =>
     setDrafts((current) => {
+      const key = resultKey(result);
+      if (expected !== undefined && (current[key] ?? "") !== expected) return current;
       const next = { ...current };
-      if (text) next[resultKey(result)] = text;
-      else delete next[resultKey(result)];
+      if (text) next[key] = text;
+      else delete next[key];
       return next;
     });
+  const setDraft = (result: TeamleadResultRef, text: string) => updateDraft(result, text);
+  const clearDraft = (result: TeamleadResultRef, submitted: string) =>
+    updateDraft(result, "", submitted);
   const team =
     lead || setup ? selectTeamlead(stored.session, stored.plan, lead, stored.owed, setup) : stored;
   const attention = team.needsYou;
@@ -1539,7 +1546,7 @@ function Session() {
     }[team.progress.status];
   const count = team.tasks.filter(({ state }) => state?.kind === "accepted").length;
   return (
-    <ReviewNotes value={{ drafts, setDraft }}>
+    <ReviewNotes value={{ drafts, setDraft, clearDraft }}>
       {team.progress?.status === "complete" && (
         <p role="status" className="flex items-center gap-1.5 pb-2 font-semibold">
           <CircleCheckIcon aria-hidden className="size-3.5 shrink-0 text-success" />
