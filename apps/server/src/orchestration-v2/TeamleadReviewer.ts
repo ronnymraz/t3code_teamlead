@@ -1,4 +1,9 @@
-import { CommandId, TeamleadVerdict, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  TeamleadChecksNotRun,
+  TeamleadVerdict,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Schema from "effect/Schema";
 
@@ -14,6 +19,7 @@ export function verdictSchema(resultSha: string) {
       Schema.Struct({
         ...TeamleadVerdict.fields,
         resultSha: Schema.Literal(resultSha),
+        checksNotRun: TeamleadChecksNotRun,
       }),
     ).schema,
     additionalProperties: false,

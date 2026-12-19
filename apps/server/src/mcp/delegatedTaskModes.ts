@@ -156,7 +156,8 @@ Verify the done criteria and commit locally. Report the branch, commit SHA, clea
 const reviewAgreement = `Teamlead review agreement
 Work read-only in your assigned worktree. Use shared Git refs to inspect the named branch at the requested SHA. Make no edits or commits. Do not delegate, push, merge or remove the worktree.
 Use your provider's structured question tool for blockers. Leave permission prompts to the user.
-Start your final response with APPROVE or CHANGES REQUESTED. Give the reviewed branch and SHA, findings with file:line references, checks you ran with actual exit codes, and any gaps.`;
+Start your final response with APPROVE or CHANGES REQUESTED. Give the reviewed branch and SHA, findings with file:line references, checks you ran with actual exit codes, and any gaps.
+In your verdict, set checksNotRun to null only if every check the task requires ran to completion. If one could not run or stopped before checking the change, name it and why. The user then accepts an approval instead of TeamLead.`;
 
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput, parentRole?: "lead"): string {

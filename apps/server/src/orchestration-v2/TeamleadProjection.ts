@@ -1156,6 +1156,10 @@ export function projectGate(
       summary: verdict.summary,
       revision: next.revision,
     },
-    acceptedResult: verdict.verdict === "approved" && gate.policy.autoAccept ? result : null,
+    // An approval that reports a required check did not run, or does not say, waits for a person.
+    acceptedResult:
+      verdict.verdict === "approved" && gate.policy.autoAccept && verdict.checksNotRun === null
+        ? result
+        : null,
   });
 }
