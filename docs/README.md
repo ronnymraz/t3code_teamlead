@@ -70,3 +70,4 @@ anything.
 - [03 · Release](./operations/03_release.md)
 - [04 · Observability](./operations/04_observability.md)
 - [05 · Relay observability](./operations/05_relay-observability.md)
+- [07 · TeamLead provider qualification](./operations/07_teamlead-provider-qualification.md)
