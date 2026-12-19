@@ -351,8 +351,14 @@ function testEvidence(command: {
   }
   // The status line printed after each segment; the k-th such line is the k-th printer's.
   const printers = segments.map((_, index) => markerLine(segments, index));
+  const printedLines = (line: string) => {
+    const pattern = line
+      .split(STATUS)
+      .map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("(-?\\d+)");
+    return [...output.matchAll(new RegExp(`^\\s*${pattern}\\s*$`, "gm"))];
+  };
   const results: Array<{ readonly passed: boolean; readonly why: string }> = [];
-  const statuses: Array<{ readonly code: number; readonly line: string }> = [];
   for (const index of tests) {
     const segment = segments[index]!;
     if (!segment.plain) continue;
@@ -369,11 +375,7 @@ function testEvidence(command: {
     const line = printers[index];
     if (!line || !isTestInvocation(segment.parts.at(-1)!)) continue;
     const shown = line.replace(STATUS, "$?");
-    const pattern = line
-      .split(STATUS)
-      .map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-      .join("(-?\\d+)");
-    const printed = [...output.matchAll(new RegExp(`^\\s*${pattern}\\s*$`, "gm"))];
+    const printed = printedLines(line);
     const expected = printers.filter((other) => other === line).length;
     if (printed.length !== expected) {
       results.push({
@@ -384,18 +386,36 @@ function testEvidence(command: {
     }
     const match = printed[printers.slice(0, index).filter((other) => other === line).length]!;
     const code = Number(match.slice(1).at(-1));
-    statuses.push({ code, line: match[0].trim() });
     results.push({ passed: code === 0, why: `"${match[0].trim()}" printed for the test` });
   }
   // The runner's own summary from this run decides, whatever shell surrounds the test; the
   // status markers above decide only output without one, or veto with a nonzero status.
+  // A nonzero status printed for the test vetoes in every command shape; when the test's marker
+  // cannot be bound in order, any nonzero line that marker prints vetoes.
+  const contrary = tests.flatMap((index) => {
+    const line = printers[index];
+    if (!line || !isTestInvocation(segments[index]!.parts.at(-1)!)) return [];
+    const printed = printedLines(line);
+    const same = printers.filter((other) => other === line).length;
+    const bound =
+      printed.length === same
+        ? [printed[printers.slice(0, index).filter((other) => other === line).length]!]
+        : printed;
+    return bound.filter((match) => Number(match.slice(1).at(-1)) !== 0).map((m) => m[0].trim());
+  });
   const counted = reported("tests");
   if (counted.length > 0) {
-    if (!reported("fail").includes(0)) {
-      return { passed: false, why: "the output's test summary has no fail count" };
+    const passes = reported("pass");
+    if (!reported("fail").includes(0) || passes.length === 0) {
+      return { passed: false, why: "the output's test summary has no fail or pass count" };
     }
-    const contrary = statuses.find((status) => status.code !== 0);
-    if (contrary) return { passed: false, why: `"${contrary.line}" printed for the test` };
+    if (reported("cancelled").some((count) => count > 0)) {
+      return { passed: false, why: "the output reports cancelled tests" };
+    }
+    if (!passes.some((count) => count >= 1)) {
+      return { passed: false, why: "the output reports no passing test" };
+    }
+    if (contrary.length > 0) return { passed: false, why: `"${contrary[0]}" printed for the test` };
     if (command.exitCode !== undefined && command.exitCode !== 0) {
       return { passed: false, why: `recorded exit code ${command.exitCode}` };
     }
