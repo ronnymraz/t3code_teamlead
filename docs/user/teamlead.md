@@ -9,7 +9,7 @@ Open **Settings → TeamLead** on desktop or web and choose an environment. The 
 - **Concurrent workers per team** starts on **Auto**, which leaves parallelism to the plan. Enter a positive whole number for a hard ceiling per team. Workers and reviewers count together, and the lead doesn’t count. Clear the field or use its reset button to return to Auto.
 - **Models and effort** lets you choose a provider and model separately for the lead, workers and reviewers. Choose an effort level if the model offers one. Reset a role to clear both choices.
 - **Retries and reviews** records a retry limit from 0 to 100 and how independent a reviewer should be. Zero means you want to handle retries yourself. Saving preferences never grants permission to retry, approve, publish or merge.
-- **Worktree setup** links to project actions and worktree settings. Review setup actions before importing them.
+- **Worktree setup** links to project actions and worktree settings. Open project actions and select a project to review and import its setup scripts. Automatic setup requires Full access.
 
 ## Start a team
 

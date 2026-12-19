@@ -2,7 +2,7 @@ import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
 import { TeamleadIndependence, type TeamleadPreferences } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
-import { ArrowUpRightIcon, ChevronDownIcon } from "lucide-react";
+import { ArrowUpRightIcon, ChevronDownIcon, InfoIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import {
@@ -12,6 +12,7 @@ import {
 import { useEnvironmentProviders } from "../../state/environments";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -104,7 +105,11 @@ function LimitInput({
             if (next !== value) update({ teamlead: { [field]: next } });
           }}
           onKeyDown={(event) => {
-            if (event.key === "Escape") {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) {
+              if (event.key === "Escape") event.stopPropagation();
+              return;
+            }
+            if (event.key === "Escape" && draft !== saved) {
               event.preventDefault();
               event.stopPropagation();
               setDraft(saved);
@@ -181,7 +186,7 @@ function RoleModelsSection() {
       description={
         !initial
           ? gt`No providers available`
-          : gt`Auto lets TeamLead choose the model. Select a model to see its supported effort levels.`
+          : gt`Auto means no model preference. Select a model to see its supported effort levels.`
       }
       headerAction={
         <Button
@@ -311,10 +316,11 @@ export function TeamleadSettingsPanel() {
   };
   return (
     <SettingsPageContainer>
-      <SettingsSection
-        title={gt`Parallelism`}
-        description={gt`Preferences are saved for all teams on this environment. Scheduling and assignments don’t use them yet. Saving grants no permissions.`}
-      >
+      <Alert variant="info" role="note">
+        <InfoIcon aria-hidden />
+        <AlertDescription>{gt`Preferences are saved for all teams on this environment. Scheduling and assignments don’t use them yet. Saving grants no permissions.`}</AlertDescription>
+      </Alert>
+      <SettingsSection title={gt`Parallelism`}>
         <PreferenceRow
           {...workers}
           field="maxWorkers"
@@ -334,7 +340,7 @@ export function TeamleadSettingsPanel() {
         <PreferenceRow
           {...retries}
           field="retries"
-          description={gt`Choose 0 to handle retries yourself. Automatic retries still require permission.`}
+          description={gt`Enter 0 if you prefer to retry manually. Automatic retries still require permission.`}
           control={
             <LimitInput
               key={prefs.retries}
@@ -368,7 +374,7 @@ export function TeamleadSettingsPanel() {
       <SettingsSection {...searchable("teamlead-worktrees")}>
         <SettingsRow
           title={gt`Project actions`}
-          description={gt`Review and import setup actions before running them in new worker worktrees. Automatic setup requires Full access.`}
+          description={gt`Select a project to review and import setup scripts for new worker worktrees. Automatic setup requires Full access.`}
           control={
             <Button
               size="sm-multiline"
