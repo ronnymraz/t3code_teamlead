@@ -12471,10 +12471,10 @@ it.live("refuses to land a result when a replacement hides a prerequisite's stag
     const target = landingTarget(team, b);
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-    // a's commit is replaced with the plan base, and its index and files follow the replacement.
     const aCwd = yield* team.worktree("a");
     yield* team.git(team.workspaceRoot, "replace", a.resultSha, team.plan.baseSha);
-    yield* team.git(aCwd, "read-tree", "--reset", "-u", "HEAD");
+    // Stage the replacement tree explicitly even when the review runner sets GIT_NO_REPLACE_OBJECTS.
+    yield* team.git(aCwd, "read-tree", "--reset", "-u", team.plan.baseSha);
     assert.equal(yield* team.head(aCwd), a.resultSha);
     const standalone = yield* Landing.TeamleadLanding.pipe(Effect.provide(Landing.layer));
     assert.deepInclude(yield* standalone.verify(team.owner, target).pipe(Effect.flip), {
