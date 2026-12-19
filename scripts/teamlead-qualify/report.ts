@@ -98,6 +98,7 @@ export interface Report {
   readonly model: string;
   readonly partner: ModelChoice;
   readonly lead: ModelChoice;
+  readonly titles: string;
   readonly appSha: string;
   readonly startedAt: string;
   readonly finishedAt: string;
@@ -135,6 +136,7 @@ export function renderReport(report: Report) {
     `- Result: **${reportPassed(report) ? "PASS" : "FAIL"}**`,
     `- Partner: ${report.partner.provider}/${report.partner.model}`,
     `- Lead: ${report.lead.provider}/${report.lead.model}`,
+    `- Titles and branch names: ${report.titles}`,
     `- App commit: ${report.appSha}`,
     `- Started: ${report.startedAt}`,
     `- Finished: ${report.finishedAt}`,

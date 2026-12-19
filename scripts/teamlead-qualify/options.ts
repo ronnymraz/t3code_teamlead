@@ -1,3 +1,5 @@
+import { type ModelSelection, ProviderInstanceId, type ServerSettings } from "@t3tools/contracts";
+import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -147,13 +149,52 @@ export function validateModels(plan: {
   return undefined;
 }
 
+/**
+ * The models the server's title and branch-name fallback can pick among the printed providers
+ * when the lead's model is unusable or out of usage, found with the server's own selection.
+ */
+export function textGenerationFallbacks(
+  plan: QualifyPlan,
+  providerInstances: ServerSettings["providerInstances"] = {},
+) {
+  const printed = new Set([plan.lead.provider, plan.subject.provider, plan.partner.provider]);
+  const found: Array<ModelSelection> = [];
+  for (;;) {
+    const next = fallbackTextGenerationModelSelection(
+      providerInstances,
+      (instanceId, _driver, model) =>
+        printed.has(instanceId) &&
+        !(instanceId === plan.lead.provider && model === plan.lead.model) &&
+        !found.some(
+          (selection) => selection.instanceId === instanceId && selection.model === model,
+        ),
+      {
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make(plan.lead.provider),
+          model: plan.lead.model,
+        },
+      },
+    );
+    if (!next) return found;
+    found.push(next);
+  }
+}
+
+/** The plan line for titles and branch names, including the models their fallback can bill. */
+export function titlesLine(plan: QualifyPlan, fallbacks: ReadonlyArray<ModelSelection>) {
+  const lead = `${plan.lead.provider}/${plan.lead.model}`;
+  return fallbacks.length === 0
+    ? lead
+    : `${lead}; if its usage runs out or it is unusable: ${fallbacks.map((selection) => `${selection.instanceId}/${selection.model}`).join(", ")}`;
+}
+
 export function describePlan(plan: QualifyPlan) {
   const label = (choice: ModelChoice) => `${choice.provider}/${choice.model}`;
   const lines = [
     `Provider under test: ${label(plan.subject)}`,
     `Partner:             ${label(plan.partner)}`,
     `Lead:                ${label(plan.lead)}`,
-    `Titles and branch names: ${label(plan.lead)} (providers the plan does not print are disabled for the run)`,
+    `Titles and branch names: ${titlesLine(plan, textGenerationFallbacks(plan))} (providers the plan does not print are disabled for the run)`,
     `Ports:               web ${plan.webPort}, server ${plan.serverPort} (offset ${plan.portOffset}; the dev runner may move to the next free pair)`,
     `Output:              ${plan.out}`,
     `Checks:              ${plan.checks.length === 0 ? "none (setup and teardown only)" : plan.checks.join(", ")}`,
@@ -169,6 +210,10 @@ export function describePlan(plan: QualifyPlan) {
       `  ${label(plan.lead)}: lead, plans and coordinates the team; writes thread titles and branch names`,
       `  ${label(plan.subject)}: workers for tasks history, readme and slow; reviewer of label`,
       `  ${label(plan.partner)}: worker for task label; reviewer of history, readme and slow`,
+      ...textGenerationFallbacks(plan).map(
+        (selection) =>
+          `  ${selection.instanceId}/${selection.model}: thread titles and branch names when the lead's model is unusable or out of usage`,
+      ),
     );
   }
   return lines.join("\n");

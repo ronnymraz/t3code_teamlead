@@ -40,6 +40,8 @@ import {
   DEFAULT_LEAD,
   defaultPartner,
   describePlan,
+  textGenerationFallbacks,
+  titlesLine,
   parseChecks,
   type QualifyPlan,
   QualifyUsageError,
@@ -271,7 +273,7 @@ const session = Effect.fn("qualify.session")(function* (
     }
     note(
       "titles and branch names",
-      `${plan.lead.provider}/${plan.lead.model}; disabled for the run: ${unprinted.map((provider) => provider.instanceId).join(", ") || "none"}`,
+      `${titlesLine(plan, textGenerationFallbacks(plan, config.settings.providerInstances))}; disabled for the run: ${unprinted.map((provider) => provider.instanceId).join(", ") || "none"}`,
     );
     // The composer falls back to another model when the printed one is unknown, so check
     // its selection before anything is sent rather than only the thread afterwards.
@@ -403,6 +405,7 @@ const qualify = Effect.fn("qualify")(function* (input: Flags) {
       model: plan.subject.model,
       partner: plan.partner,
       lead: plan.lead,
+      titles: titlesLine(plan, textGenerationFallbacks(plan)),
       appSha,
       startedAt,
       finishedAt,
