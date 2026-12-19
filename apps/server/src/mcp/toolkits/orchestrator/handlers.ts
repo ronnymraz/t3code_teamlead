@@ -77,6 +77,19 @@ const handlers = {
       return yield* service.capabilities(scope, input);
     }),
   ),
+  teamlead_chat_decision: McpToolAccess.actsAsCaller(({ messageId, ...input }) =>
+    Effect.gen(function* () {
+      const { execution, scope, caller } = yield* leadContext;
+      if (caller.interactionMode === "plan" || caller.linkOrigin)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "An active local lead in default mode is required.",
+        });
+      return yield* execution
+        .chat({ ...input, scope }, messageId)
+        .pipe(Effect.mapError(leadFailure));
+    }),
+  ),
   teamlead_propose: McpToolAccess.actsAsCaller(({ commandId, expectedRevision, plan }) =>
     leadCommand({ commandId, expectedRevision, action: { _tag: "propose", plan } }),
   ),

@@ -1,3 +1,4 @@
+import { allowsStanding, changePermissions, canPublish } from "./TeamleadPermissions.ts";
 import {
   TeamleadError,
   teamleadIndependence,
@@ -14,6 +15,7 @@ import {
   type TeamleadCommand,
   type TeamleadLandingCheck,
   TeamleadPlan,
+  TeamleadProposedPlan,
   type TeamleadStoredPlan,
   teamleadModelAllowed,
   type TeamleadQuestionRef,
@@ -27,6 +29,7 @@ import {
 import {
   accepted,
   active,
+  coversPlan,
   correctionLimitReached,
   dependencyInputs,
   eligibleTask,
@@ -120,6 +123,8 @@ export function permits(
   actor: TeamleadActor,
   scope: TeamleadSession["scope"],
 ) {
+  if (actor.kind === "system" && actor.grant && actor.id === "teamlead")
+    return ["approveAndStart", "retry", "attachReviewer", "authorizeLanding"].includes(action._tag);
   const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
   if (action._tag === "propose" || action._tag === "revise") return lead;
   if (actor.kind === "user") return true;
@@ -173,6 +178,7 @@ export function authorityError(
 }
 
 const isPlan = Schema.is(TeamleadPlan);
+const isProposal = Schema.is(TeamleadProposedPlan);
 
 export function applyEdits(
   current: TeamleadStoredPlan,
@@ -213,7 +219,7 @@ export function applyEdits(
     tasks.splice(target, 0, next);
   }
   const plan = { ...current, tasks, version };
-  return isPlan(plan)
+  return isProposal(plan)
     ? plan
     : invalid("Tasks must fit the approved limits and have valid dependencies.");
 }
@@ -279,6 +285,7 @@ function resetTask(task: TeamleadTask): TeamleadTask {
     ...emptyTask(task.taskId),
     ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
     ...(task.failureCount && { failureCount: task.failureCount }),
+    ...(task.landingRevoked && { landingRevoked: true }),
     ...(task.counted && { counted: task.counted }),
     ...(pendingLanding(task) && { landingCheck: task.landingCheck }),
   };
@@ -355,6 +362,11 @@ export function projectCommand(
   const blocked = controlError(previous, command.action, actor);
   if (blocked) return blocked;
   const { action, scope } = command;
+  if (actor.grant && (!previous || !allowsStanding(previous, plan, actor, action)))
+    return new TeamleadError({
+      code: "forbidden",
+      message: "The standing permission no longer covers this action.",
+    });
   const denied = authorityError(action, actor, previous, currentPlan);
   if (denied) return denied;
   if (action._tag === "propose") {
@@ -366,6 +378,7 @@ export function projectCommand(
       );
     }
     return {
+      ...(previous && { ...previous }),
       scope,
       revision: command.expectedRevision + 1,
       planVersion: plan.version,
@@ -377,6 +390,27 @@ export function projectCommand(
   if (!previous) return invalid("Propose a plan first.");
   const session = { ...previous, revision: previous.revision + 1 };
   switch (action._tag) {
+    case "setPermissions": {
+      if (actor.kind !== "user") return invalid("Only a person can set permissions.");
+      if (!plan.limits && action.mode !== "supervised")
+        return invalid("Approve limits before granting standing permissions.");
+      const { _tag, ...settings } = action;
+      return changePermissions(
+        session,
+        action.level,
+        action.mode === "supervised"
+          ? undefined
+          : {
+              ...settings,
+              limits: plan.limits!,
+              maxParallelism: plan.maxParallelism,
+              commandId: command.commandId,
+              grantedBy: actor.id,
+              leadThreadId: scope.leadThreadId,
+            },
+        true,
+      );
+    }
     case "halt":
     case "resume": {
       if (!session.startApproval || session.planVersion !== action.planVersion)
@@ -390,8 +424,10 @@ export function projectCommand(
         return invalid("A revision must keep the approved scope.");
       const error = validateRevision(currentPlan, plan, session);
       if (error) return error;
+      if (!session.permissions || !coversPlan(session.permissions, plan))
+        return { ...session, proposedPlanVersion: plan.version };
       return {
-        ...session,
+        ...Struct.omit(session, ["proposedPlanVersion"]),
         planVersion: plan.version,
         startApproval: { ...session.startApproval!, planVersion: plan.version },
         tasks: tasksForPlan(plan, session),
@@ -452,8 +488,9 @@ export function projectCommand(
       )
         return invalid("Attach a separate reviewer to an unaccepted implementation result.");
       return replace(session, {
-        ...task,
+        ...Struct.omit(task, ["retryHeld"]),
         review: null,
+        ...(actor.grant && { reviewRetries: (task.reviewRetries ?? 0) + 1 }),
         reviewGate: { policy: action.policy, status: "pending" },
       });
     }
@@ -523,6 +560,7 @@ export function projectCommand(
     }
     case "cancel":
     case "retry":
+    case "answerQuestion":
     case "reserveQuestion":
     case "releaseQuestion": {
       const task = session.tasks.find((t) => t.taskId === action.attempt.taskId);
@@ -543,7 +581,12 @@ export function projectCommand(
         if (by === "lead") {
           if (!correction && !failed(attempt) && !task.inputsChanged)
             return invalid("Retry requires a failure, a rejected result or changed prerequisites.");
-          if (correctionLimitReached(task, plan.limits!.correctionCycles))
+          if (
+            !actor.grant &&
+            (correctionLimitReached(task, plan.limits!.correctionCycles) ||
+              (typeof session.permissions?.retries === "number" &&
+                correctionLimitReached(task, session.permissions.retries)))
+          )
             return invalid("Correction limit reached. Ask the user to retry.");
         }
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
@@ -587,8 +630,13 @@ export function projectCommand(
       const question = attempt.questions.find((q) => sameQuestion(q, action.question));
       if (!question || question.status !== "pending")
         return invalid("Question is no longer pending.");
+      if (action._tag === "answerQuestion") {
+        if (!actor.citation || session.halted || userControlled(task))
+          return invalid("Release the worker before answering in lead chat.");
+      }
       const ownership = action._tag === "reserveQuestion" ? "human-reserved" : "lead-answerable";
-      if (question.ownership === ownership) return invalid("Question already has this owner.");
+      if (action._tag !== "answerQuestion" && question.ownership === ownership)
+        return invalid("Question already has this owner.");
       return replace(session, {
         ...task,
         currentAttempt: {
@@ -657,7 +705,11 @@ export function projectCommand(
       if (action._tag === "revokeLanding") {
         if (!Equal.equals(task.landingAuthorization, action.target))
           return invalid("Authorization does not match this target.");
-        return replace(session, { ...task, landingAuthorization: null });
+        return replace(session, {
+          ...Struct.omit(task, ["standingLanding"]),
+          landingAuthorization: null,
+          landingRevoked: true,
+        });
       }
       if (
         !Equal.equals(task.acceptedResult, action.target.result) ||
@@ -669,7 +721,11 @@ export function projectCommand(
           message: "Authorization requires the accepted result and matching ready check.",
         });
       }
-      return replace(session, { ...task, landingAuthorization: action.target });
+      return replace(session, {
+        ...Struct.omit(task, ["standingLanding", "landingRevoked"]),
+        ...(actor.grant && { standingLanding: actor.grant.commandId }),
+        landingAuthorization: action.target,
+      });
     }
   }
 }
@@ -680,7 +736,9 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
   return replace(
     { ...session, revision: session.revision + 1 },
     {
-      ...task,
+      ...(check.status === "ready" && Equal.equals(task.landingAuthorization, check.target)
+        ? task
+        : Struct.omit(task, ["standingLanding"])),
       landingCheck: check,
       landingAuthorization:
         check.status === "ready" && Equal.equals(task.landingAuthorization, check.target)
@@ -711,7 +769,9 @@ export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLan
   if (
     task.landingCheck?.status !== "ready" ||
     !Equal.equals(task.landingCheck.target, target) ||
-    !Equal.equals(task.landingAuthorization, target)
+    !Equal.equals(task.landingAuthorization, target) ||
+    (task.standingLanding &&
+      (task.standingLanding !== session.permissions?.commandId || !canPublish(session, target)))
   )
     return new TeamleadError({
       code: "landing-blocked",
@@ -719,7 +779,7 @@ export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLan
     });
   return replace(
     { ...session, revision: session.revision + 1 },
-    { ...task, landingCheck: claim, landingAuthorization: null },
+    { ...Struct.omit(task, ["standingLanding"]), landingCheck: claim, landingAuthorization: null },
   );
 }
 

@@ -1005,6 +1005,59 @@ it.effect("re-reads checks after a rerun instead of serving the failed ones", ()
   }),
 );
 
+it.effect("rechecks standing merge eligibility at the current head and rejects incomplete CI", () =>
+  Effect.gen(function* () {
+    const head = "a".repeat(40);
+    const pass = { name: "suite", status: "success", description: null, url: null } as const;
+    let latest = head;
+    let checks: readonly import("@t3tools/contracts").PullRequestCheck[] = [];
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          pinnedMergeMethods: ["merge"],
+          getChangeRequest: () =>
+            Effect.sync(() => ({ ...hostedChangeRequest("Body"), headSha: latest, checks })),
+          runAction: () => Effect.die("Expected a guard refusal"),
+        }),
+      ],
+    });
+    for (const state of ["missing", "placeholder", "pending", "failure", "success"] as const) {
+      checks =
+        state === "missing"
+          ? []
+          : state === "placeholder"
+            ? [{ ...pass, placeholder: true }]
+            : [{ ...pass, status: state }];
+      latest = head;
+      const result = yield* service
+        .runAction({
+          projectId: ProjectId.make("p1"),
+          number: 1,
+          repository: "acme/web",
+          action: "merge",
+        })
+        .pipe(
+          Effect.provideService(beforeMerge, ({ read }) =>
+            Effect.gen(function* () {
+              const pr = yield* read;
+              assert.equal(pr.passing, state === "success");
+              assert.equal(yield* pr.confirmPassing!, state === "success");
+              latest = "b".repeat(40);
+              assert.isFalse(yield* pr.confirmPassing!);
+              return yield* new TeamleadError({
+                code: "landing-blocked",
+                message: "Held by guard",
+              });
+            }),
+          ),
+          Effect.flip,
+        );
+      assert.include(result.message, "Held by guard");
+    }
+  }),
+);
+
 it.effect("refuses a merge or review whose head moved past expectedHeadSha and pins the host", () =>
   Effect.gen(function* () {
     const head = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";

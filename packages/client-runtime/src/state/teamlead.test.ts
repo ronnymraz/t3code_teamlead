@@ -6,6 +6,7 @@ import {
   MessageId,
   TEAMLEAD_HISTORY_MAX_ROWS,
   TeamleadHistoryPage,
+  TeamleadPermissions,
   TeamleadStoredPlan,
   TeamleadScope,
   TeamleadTask,
@@ -46,6 +47,7 @@ const scope = Schema.decodeSync(TeamleadScope)({
   leadThreadId: "lead",
 });
 const baseSha = "a".repeat(40);
+const decodePermissions = Schema.decodeSync(TeamleadPermissions);
 const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
 const plan = decodePlan({
   version: 1,
@@ -630,6 +632,32 @@ describe("Teamlead attention", () => {
         correctionCycles: 1,
       },
     });
+    const permissions = decodePermissions({
+      level: "team",
+      projectId: "project",
+      mode: "autonomous",
+      retries: 2,
+      grantedBy: "owner",
+      commandId: "grant",
+      leadThreadId: scope.leadThreadId,
+      limits: bounded.limits!,
+      maxParallelism: bounded.maxParallelism,
+    });
+    const automatic = (failureCount: number, retryHeld?: string) =>
+      selectTeamlead(
+        {
+          ...view({
+            currentAttempt: { ...attempt, status: "failed" },
+            failureCount,
+            ...(retryHeld && { retryHeld }),
+          }).session,
+          permissions,
+        },
+        bounded,
+      ).needsYou.map((i) => i.kind);
+    expect(automatic(2)).toEqual([]);
+    expect(automatic(3)).toEqual(["limit"]);
+    expect(automatic(1, "Worker unavailable")).toEqual(["failure"]);
     const kinds = (changes: Parameters<typeof view>[0]) =>
       selectTeamlead(view(changes).session, bounded).needsYou.map((i) => i.kind);
     for (const status of ["failed", "interrupted", "cancelled"]) {

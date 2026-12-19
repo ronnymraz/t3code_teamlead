@@ -8,6 +8,8 @@ import {
   CommandId,
   EnvironmentId,
   NodeId,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
@@ -38,7 +40,9 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as TeamleadSync from "./TeamleadSync.ts";
 import { applyEdits, permits, projectCommand, settleInputs } from "./TeamleadProjection.ts";
+import { automaticRetry } from "@t3tools/shared/teamleadProgress";
 import * as Store from "./TeamleadProjectionStore.ts";
+import { canPublish, allowsStanding, standingActor } from "./TeamleadPermissions.ts";
 
 const actor = { kind: "user", id: "owner" } as const;
 const scope = { environmentId: EnvironmentId.make("owner"), leadThreadId: ThreadId.make("lead") };
@@ -115,6 +119,119 @@ const ready = Effect.gen(function* () {
 });
 const memory = Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
 const validPage = Schema.is(TeamleadHistoryPage);
+
+it.effect("binds standing actions to the reviewed result, scope and human holds", () =>
+  Effect.gen(function* () {
+    const store = yield* ready;
+    const session = (yield* store.getSession(scope))!;
+    const policy = {
+      providerInstanceId: ProviderInstanceId.make("claude"),
+      model: "other",
+      autoAccept: true,
+    };
+    const repositoryId = "github.com/acme/app";
+    const publication = { repositoryId, mergeRef: "refs/heads/main" };
+    const permissions = {
+      level: "team",
+      mode: "autonomous",
+      projectId: ProjectId.make("one"),
+      leadThreadId: scope.leadThreadId,
+      commandId: CommandId.make("allow"),
+      grantedBy: actor.id,
+      retries: 1,
+      maxParallelism: 1,
+      publication,
+      limits: { ...plan.limits, reviewers: [policy] },
+    } as const;
+    const resultIdentity = { runId, branch: "topic", driver: ProviderDriverKind.make("codex") };
+    const verdict = {
+      resultSha: result.resultSha,
+      verdict: "approved",
+      checksNotRun: null,
+      summary: "Verified",
+    } as const;
+    const reviewer = { ...done, delegationId: NodeId.make("independent"), verdict };
+    const gate = {
+      policy,
+      reviewer,
+      status: "settled",
+      target: { ...result, ...resultIdentity },
+      independence: "cross-provider",
+    } as const;
+    const task = {
+      ...session.tasks[0]!,
+      currentAttempt: { ...done, resultIdentity },
+      reviewGate: gate,
+      review: { result, verdict: "approved", reviewerDelegationId: reviewer.delegationId },
+      acceptedResult: result,
+    } as const;
+    const team = { ...session, permissions, tasks: [task] };
+    const full = { ...team, permissions: { ...permissions, mode: "full-trust" as const } };
+    const push = {
+      result,
+      operation: "push",
+      repositoryId,
+      destinationRef: "refs/heads/topic",
+      destinationTipSha: null,
+    } as const;
+    const merge = {
+      result,
+      operation: "merge",
+      repositoryId,
+      destinationRef: publication.mergeRef,
+      destinationTipSha: baseSha,
+    } as const;
+    assert.isTrue(canPublish(team, push));
+    assert.isFalse(canPublish(team, merge));
+    assert.isTrue(canPublish(full, merge));
+    for (const wrong of [
+      { ...merge, repositoryId: "github.com/acme/other" },
+      { ...merge, destinationRef: "refs/heads/other" },
+      { ...merge, result: { ...result, resultSha: "c".repeat(40) } },
+      { ...push, destinationRef: merge.destinationRef },
+    ]) {
+      assert.isFalse(canPublish(full, wrong));
+    }
+    const action = { _tag: "authorizeLanding", target: push } as const;
+    const grant = standingActor(permissions);
+    assert.isTrue(allowsStanding(team, plan, grant, action));
+    assert.isFalse(allowsStanding(team, { ...plan, maxParallelism: 2 }, grant, action));
+    assert.isFalse(allowsStanding({ ...team, halted: true }, plan, grant, action));
+    assert.isFalse(
+      allowsStanding(
+        team,
+        plan,
+        standingActor({ ...permissions, commandId: CommandId.make("old") }),
+        action,
+      ),
+    );
+    for (const held of [
+      { ...task, landingRevoked: true as const },
+      { ...task, currentAttempt: { ...task.currentAttempt, control: "user" as const } },
+      { ...task, reviewGate: { ...gate, status: "waived" as const } },
+      {
+        ...task,
+        reviewGate: {
+          ...gate,
+          reviewer: { ...reviewer, verdict: { ...verdict, checksNotRun: "CI unavailable" } },
+        },
+      },
+      { ...task, reviewGate: { ...gate, target: { ...gate.target, resultSha: "c".repeat(40) } } },
+    ])
+      assert.isFalse(canPublish({ ...team, tasks: [held] }, push));
+    const blocked = {
+      ...task,
+      acceptedResult: null,
+      review: null,
+      reviewGate: { policy, status: "blocked" as const },
+    };
+    assert.equal(automaticRetry(team, plan, blocked)?.action._tag, "attachReviewer");
+    assert.isUndefined(automaticRetry(team, plan, { ...blocked, reviewRetries: 1 }));
+    assert.isUndefined(
+      automaticRetry(team, plan, { ...blocked, reviewGate: { policy, status: "revoked" } }),
+    );
+  }).pipe(Effect.provide(memory)),
+);
 
 it.effect(
   "upgrades M1 without inferring supervision, then reopens queued work and receipts after event pruning",
@@ -1117,13 +1234,21 @@ it.effect("preserves approval but prevents acceptance of a cancelled task until 
         lead,
       );
     yield* revise(5, "cancel");
+    yield* store.commitCommand(
+      command(6, { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: baseSha }),
+      actor,
+    );
     const accept = (revision: number) =>
       store.commitCommand(command(revision, { _tag: "accept", result }), lead);
-    assert.include((yield* accept(6).pipe(Effect.flip)).message, "Restore the task");
-    yield* revise(6, "restore");
-    yield* accept(7);
+    assert.include((yield* accept(7).pipe(Effect.flip)).message, "Restore the task");
+    yield* revise(7, "restore");
+    yield* store.commitCommand(
+      command(8, { _tag: "approveAndStart", planVersion: 3, confirmedBaseSha: baseSha }),
+      actor,
+    );
+    yield* accept(9);
     assert.deepEqual((yield* store.getSession(scope))?.tasks[0]?.acceptedResult, result);
-    assert.include((yield* revise(8, "cancel").pipe(Effect.flip)).message, "accepted");
+    assert.include((yield* revise(10, "cancel").pipe(Effect.flip)).message, "accepted");
   }).pipe(Effect.provide(memory)),
 );
 
@@ -1234,14 +1359,29 @@ it.effect.each(editCases)(
             held === "control" ? "Release worker control first." : "Resume the team first.",
           );
       } else {
-        if (isTeamleadError(projected)) return assert.fail(projected.message);
-        assert.equal(projected.startApproval?.planVersion, 2);
+        if (isTeamleadError(projected) || isTeamleadError(next))
+          return assert.fail("Expected a valid proposal.");
+        assert.equal(projected.startApproval?.planVersion, 1);
+        assert.equal(projected.proposedPlanVersion, 2);
+        const approved = projectCommand(
+          projected,
+          command(projected.revision, {
+            _tag: "approveAndStart",
+            planVersion: 2,
+            confirmedBaseSha: baseSha,
+          }),
+          next,
+          actor,
+          current,
+        );
+        if (isTeamleadError(approved)) return assert.fail(approved.message);
+        assert.equal(approved.startApproval?.planVersion, 2);
         assert.deepEqual(
-          projected.tasks.map((t) => t.taskId),
+          approved.tasks.map((t) => t.taskId),
           expected,
         );
         assert.deepEqual(
-          projected.tasks.find((t) => t.taskId === first!.taskId)?.currentAttempt,
+          approved.tasks.find((t) => t.taskId === first!.taskId)?.currentAttempt,
           queued,
         );
       }
@@ -1343,12 +1483,16 @@ it.effect(
       };
       yield* review(8, thirdResult, "changes-requested");
       yield* dependsOn(9, "third", ["first"]);
+      yield* store.commitCommand(
+        command(10, { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: baseSha }),
+        actor,
+      );
       assert.isTrue((yield* task("third")).inputsChanged);
-      assert.deepInclude(yield* review(10, thirdResult, "approved").pipe(Effect.flip), {
+      assert.deepInclude(yield* review(11, thirdResult, "approved").pipe(Effect.flip), {
         code: "stale-result",
       });
       yield* store.commitCommand(
-        command(10, {
+        command(11, {
           _tag: "retry",
           attempt: { planVersion: 1, taskId: independent.taskId, attemptId: independent.attemptId },
         }),
@@ -1363,17 +1507,17 @@ it.effect(
       // rejected commit once its dependencies are removed.
       const inputs = { results: [result], planBaseSha: baseSha, digest: "d".repeat(64) };
       const dependent = { ...start("second", "second-1", 2), baseSha: "c".repeat(40), inputs };
-      yield* store.reserveLaunch(scope, 11, dependent);
-      yield* finish(12, dependent, "4".repeat(40));
+      yield* store.reserveLaunch(scope, 12, dependent);
+      yield* finish(13, dependent, "4".repeat(40));
       const secondResult = {
         planVersion: 2,
         taskId: dependent.taskId,
         attemptId: dependent.attemptId,
         resultSha: "4".repeat(40),
       };
-      yield* review(13, secondResult, "changes-requested");
+      yield* review(14, secondResult, "changes-requested");
       yield* store.commitCommand(
-        command(14, {
+        command(15, {
           _tag: "retry",
           attempt: { planVersion: 2, taskId: dependent.taskId, attemptId: dependent.attemptId },
         }),
@@ -1381,14 +1525,18 @@ it.effect(
       );
       const continued = (yield* task("second")).correction!;
       assert.deepInclude(continued, { resultSha: "4".repeat(40), inputs: [result] });
-      yield* dependsOn(15, "second", []);
+      yield* dependsOn(16, "second", []);
+      yield* store.commitCommand(
+        command(17, { _tag: "approveAndStart", planVersion: 3, confirmedBaseSha: baseSha }),
+        actor,
+      );
       const retried = start("second", "second-2", 3);
       const refused = yield* store
-        .reserveLaunch(scope, 16, { ...retried, correction: continued })
+        .reserveLaunch(scope, 18, { ...retried, correction: continued })
         .pipe(Effect.flip);
       assert.include(refused.message, "does not match the approved task");
       const { resultSha: _sha, inputs: _inputs, ...fresh } = continued;
-      yield* store.reserveLaunch(scope, 16, { ...retried, correction: fresh });
+      yield* store.reserveLaunch(scope, 18, { ...retried, correction: fresh });
       assert.deepEqual((yield* task("second")).currentAttempt?.correction, fresh);
     }).pipe(Effect.provide(memory)),
 );

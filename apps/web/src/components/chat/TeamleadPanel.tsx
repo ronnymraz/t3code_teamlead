@@ -13,6 +13,9 @@ import {
   CommandId,
   isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
+  type ProjectId,
+  type TeamleadPermissions,
+  type TeamleadSession,
   type TeamleadIndependence,
   type TeamleadModelChoice,
   type TeamleadReviewGate,
@@ -33,6 +36,7 @@ import {
   type TeamleadScope,
   type ThreadId,
 } from "@t3tools/contracts";
+import { coversPlan } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
@@ -325,8 +329,8 @@ function ScopeDetails({
   plan,
   current,
 }: {
-  plan: TeamleadStoredPlan;
-  current: TeamleadStoredPlan | undefined;
+  plan: TeamleadStoredPlan | TeamleadPermissions;
+  current?: TeamleadStoredPlan | undefined;
 }) {
   const gt = useGT();
   const { limits } = plan;
@@ -343,7 +347,7 @@ function ScopeDetails({
     reviewers: gt`Allowed reviewers`,
   };
   const changed =
-    current && !sameScope(plan, current)
+    current && "brief" in plan && !sameScope(plan, current)
       ? [
           ...(["brief", "baseSha", "maxParallelism"] as const).filter(
             (key) => current[key] !== plan[key],
@@ -370,12 +374,16 @@ function ScopeDetails({
           <strong>{gt`Changed limits`}</strong> · {changed.map((key) => labels[key]).join(", ")}
         </p>
       )}
-      {limits && <strong>{labels.brief}</strong>}
-      <p dir="auto" className="whitespace-pre-wrap">
-        {plan.brief}
-      </p>
+      {"brief" in plan && (
+        <>
+          {limits && <strong>{labels.brief}</strong>}
+          <p dir="auto" className="whitespace-pre-wrap">
+            {plan.brief}
+          </p>
+          <Field label={labels.baseSha}>{plan.baseSha}</Field>
+        </>
+      )}
       <div>
-        <Field label={labels.baseSha}>{plan.baseSha}</Field>
         <Field label={labels.maxParallelism}>{plan.maxParallelism}</Field>
         {limits && (
           <>
@@ -1060,27 +1068,31 @@ function TeamTask({
       attempt.workState !== "result_available" ||
       attempt.pendingApproval ||
       attempt.questions.some((q) => q.status === "pending"));
-  const verdict = task.inputConflict
-    ? gt({ context: "task status" })`Prerequisites conflict`
-    : task.inputsChanged
-      ? gt({ context: "task status" })`Prerequisites changed`
-      : accepted
-        ? row.landed
-          ? gt({ context: "landing status" })`Landed`
-          : task.reviewGate?.status === "waived"
-            ? gt`Accepted without review`
-            : gt`Accepted`
-        : task.reviewGate?.status === "running"
-          ? gt`Reviewing`
-          : task.reviewGate?.status === "blocked"
-            ? gt`Review blocked`
-            : row.unchecked
-              ? gt`Reviewed, checks not confirmed`
-              : review?.verdict === "approved"
-                ? gt`Reviewed`
-                : review?.verdict === "changes-requested"
-                  ? gt`Changes requested`
-                  : (waiting ?? status);
+  const verdict = task.retryHeld
+    ? gt`Automatic retry blocked`
+    : state?.kind === "retrying"
+      ? gt`Retry scheduled`
+      : task.inputConflict
+        ? gt({ context: "task status" })`Prerequisites conflict`
+        : task.inputsChanged
+          ? gt({ context: "task status" })`Prerequisites changed`
+          : accepted
+            ? row.landed
+              ? gt({ context: "landing status" })`Landed`
+              : task.reviewGate?.status === "waived"
+                ? gt`Accepted without review`
+                : gt`Accepted`
+            : task.reviewGate?.status === "running"
+              ? gt`Reviewing`
+              : task.reviewGate?.status === "blocked"
+                ? gt`Review blocked`
+                : row.unchecked
+                  ? gt`Reviewed, checks not confirmed`
+                  : review?.verdict === "approved"
+                    ? gt`Reviewed`
+                    : review?.verdict === "changes-requested"
+                      ? gt`Changes requested`
+                      : (waiting ?? status);
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
@@ -1134,6 +1146,7 @@ function TeamTask({
               )}
             </>
           )}
+          {task.retryHeld && <p className="text-warning-foreground">{task.retryHeld}</p>}
           {task.inputsChanged && (
             <p className="text-warning-foreground">{gt`Its prerequisite results changed after this attempt started. Retry it to start from the current results.`}</p>
           )}
@@ -1331,6 +1344,236 @@ function Attention({
   );
 }
 
+type Settings = Extract<Action, { _tag: "setPermissions" }>;
+function usePermissionLabels() {
+  const gt = useGT();
+  return {
+    team: gt`This team`,
+    project: gt`Project default`,
+    supervised: gt`Supervised`,
+    autonomous: gt`Autonomous`,
+    "full-trust": gt`Full trust`,
+  };
+}
+
+function PermissionSummary({ settings }: { settings: Settings | TeamleadPermissions }) {
+  const gt = useGT();
+  const labels = usePermissionLabels();
+  return (
+    <div>
+      <strong>
+        {labels[settings.level]} · {labels[settings.mode]}
+      </strong>
+      {settings.mode !== "supervised" && (
+        <p>
+          {gt`Automatic retries`} ·{" "}
+          {settings.retries === "unlimited" ? gt`Unlimited` : settings.retries}
+        </p>
+      )}
+      {"limits" in settings && (
+        <details>
+          <summary className={summaryClass}>
+            {gt`Max tasks`} · {settings.limits.maxTasks} · {gt`Parallel workers`} ·{" "}
+            {settings.maxParallelism}
+          </summary>
+          <ScopeDetails plan={settings} />
+        </details>
+      )}
+      {settings.publication && (
+        <code>
+          {settings.publication.repositoryId} · {settings.publication.mergeRef}
+        </code>
+      )}
+    </div>
+  );
+}
+
+function PermissionEditor({
+  projectId,
+  level,
+  grant,
+  plan,
+}: {
+  projectId: ProjectId;
+  level: Settings["level"];
+  grant: TeamleadPermissions | undefined;
+  plan: TeamleadStoredPlan | undefined;
+}) {
+  const gt = useGT();
+  const labels = usePermissionLabels();
+  const [mode, setMode] = useState<Settings["mode"]>(grant?.mode ?? "supervised");
+  const [count, setCount] = useState(
+    typeof grant?.retries === "number" ? String(grant.retries) : "1",
+  );
+  const [unlimited, setUnlimited] = useState(grant?.retries === "unlimited");
+  const [publish, setPublish] = useState(!!grant?.publication);
+  const [repository, setRepository] = useState(grant?.publication?.repositoryId ?? "");
+  const [branch, setBranch] = useState(
+    grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "",
+  );
+  const supervised = mode === "supervised";
+  const repositoryId = repository.trim().toLowerCase();
+  const mergeRef = "refs/heads/" + branch.trim();
+  const action: Settings = {
+    _tag: "setPermissions",
+    level,
+    projectId,
+    mode,
+    retries: supervised ? 0 : unlimited ? "unlimited" : Number(count),
+    ...(!supervised && publish && { publication: { repositoryId, mergeRef } }),
+  };
+  const invalid = supervised
+    ? !grant
+    : !plan?.limits ||
+      (grant?.level === level &&
+        grant.mode === action.mode &&
+        grant.retries === action.retries &&
+        grant.maxParallelism === plan.maxParallelism &&
+        Equal.equals(grant.limits, plan.limits) &&
+        Equal.equals(grant.publication, action.publication)) ||
+      (!unlimited && (!/^\d{1,3}$/u.test(count) || Number(count) > 100)) ||
+      (publish && (!/^[^\s/:]+\/[^\s/]+\/\S+$/u.test(repositoryId) || !branch.trim()));
+  return (
+    <div className="space-y-2">
+      <Select
+        value={mode}
+        onValueChange={(value) => {
+          if (value) setMode(value);
+        }}
+      >
+        <SelectTrigger size="compact" aria-label={gt`TeamLead permissions`}>
+          <SelectValue>{labels[mode]}</SelectValue>
+        </SelectTrigger>
+        <SelectPopup>
+          {(["supervised", "autonomous", "full-trust"] as const).map((key) => (
+            <SelectItem key={key} value={key}>
+              {labels[key]}
+            </SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+      {!supervised && (
+        <>
+          <p>{gt`Allow automatic starts, plan edits, review recovery and retries within the plan limits.`}</p>
+          <div className={controls}>
+            <label className="min-w-0 flex-1 space-y-1">
+              {gt`Automatic retries`}
+              <Input
+                size="compact"
+                type="number"
+                min={0}
+                max={100}
+                disabled={unlimited}
+                value={count}
+                onChange={(event) => setCount(event.target.value)}
+              />
+            </label>
+            <label className={controls}>
+              <Checkbox checked={unlimited} onCheckedChange={setUnlimited} />
+              {gt`Unlimited`}
+            </label>
+          </div>
+          <label className={controls}>
+            <Checkbox checked={publish} onCheckedChange={setPublish} />
+            {gt`Push reviewed branches and open pull requests`}
+          </label>
+          {publish && (
+            <>
+              <label className="block space-y-1">
+                {gt`Repository`}
+                <Input
+                  size="compact"
+                  placeholder="github.com/owner/repo"
+                  value={repository}
+                  onChange={(event) => setRepository(event.target.value)}
+                />
+              </label>
+              <label className="block space-y-1">
+                {gt`Target branch`}
+                <Input
+                  size="compact"
+                  placeholder="main"
+                  value={branch}
+                  onChange={(event) => setBranch(event.target.value)}
+                />
+              </label>
+              <p>
+                {mode === "full-trust"
+                  ? gt`Allow merges into this branch when all checks pass.`
+                  : gt`Merges require your approval.`}
+              </p>
+            </>
+          )}
+          <p className="text-muted-foreground">{gt`Saving can start this plan immediately. Changing an active grant halts the team.`}</p>
+        </>
+      )}
+      <div className={controls}>
+        {!supervised && (
+          <Command action={action} primary disabled={invalid}>{gt`Save permissions`}</Command>
+        )}
+        {grant && (
+          <Command
+            action={{ _tag: "setPermissions", projectId, level, mode: "supervised", retries: 0 }}
+          >{gt`Revoke permissions`}</Command>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Permissions({
+  projectId,
+  session,
+  plan,
+}: {
+  projectId: ProjectId;
+  session: TeamleadSession;
+  plan: TeamleadStoredPlan | undefined;
+}) {
+  const gt = useGT();
+  const labels = usePermissionLabels();
+  const active = session.permissions;
+  const [level, setLevel] = useState<Settings["level"]>(active?.level ?? "team");
+  const grant = level === "project" ? session.projectPermissions : active;
+  const effective = active && plan && coversPlan(active, plan) ? active : undefined;
+  return (
+    <details>
+      <summary className={summaryClass}>
+        {gt`TeamLead permissions`} · {labels[effective?.mode ?? "supervised"]}
+        {effective && <> · {labels[effective.level]}</>}
+      </summary>
+      <div className="space-y-2 pb-2">
+        {active && !effective && <p className="text-warning-foreground">{gt`Changed limits`}</p>}
+        {active && <PermissionSummary settings={active} />}
+        <div className={controls}>
+          {(["team", "project"] as const).map((key) => (
+            <Button
+              key={key}
+              aria-pressed={key === level}
+              variant={level === key ? "secondary" : "outline"}
+              size="xs-multiline"
+              onClick={() => setLevel(key)}
+            >
+              {labels[key]}
+            </Button>
+          ))}
+        </div>
+        {level === "project" && (
+          <p className="text-muted-foreground">{gt`Applies to this team and new teams in the project. Team settings take priority.`}</p>
+        )}
+        {grant !== active && grant && <PermissionSummary settings={grant} />}
+        <PermissionEditor
+          key={JSON.stringify([level, grant?.commandId, session.planVersion])}
+          projectId={projectId}
+          level={level}
+          grant={grant}
+          plan={plan}
+        />
+      </div>
+    </details>
+  );
+}
+
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
@@ -1404,8 +1647,26 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
         {change.check.reason}
       </>
     );
+  if (change._tag === "retryHeld")
+    return (
+      <p>
+        {gt`Automatic retry blocked`} · {change.attempt.taskId} · {change.attempt.attemptId} ·{" "}
+        {change.actor.grant?.commandId} · {change.reason}
+      </p>
+    );
+  if (change._tag === "projectPermissions")
+    return (
+      <>
+        <p>
+          {gt`Project default`} · {change.actor.id} · {change.source}
+        </p>
+        {change.grant ? <PermissionSummary settings={change.grant} /> : gt`Supervised`}
+      </>
+    );
   const { action, actor } = change;
   const title = {
+    answerQuestion: gt`Answer question`,
+    setPermissions: gt`TeamLead permissions`,
     propose: gt`Plan`,
     revise: gt`Task list revised`,
     declineProposal: gt`Proposal declined`,
@@ -1432,6 +1693,25 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   return (
     <>
       <strong>{title}</strong> · {actor.id}
+      {actor.citation && (
+        <blockquote className="whitespace-pre-wrap border-l pl-2" dir="auto">
+          {actor.citation.quote} · {actor.citation.messageId}
+        </blockquote>
+      )}
+      {actor.grant && (
+        <p>
+          {actor.grant.level === "team" ? gt`This team` : gt`Project default`} ·{" "}
+          {actor.grant.projectId} · {actor.grant.commandId}
+        </p>
+      )}
+      {action._tag === "setPermissions" && (
+        <>
+          <PermissionSummary settings={action} />
+          <code>
+            {action.projectId} · {change.commandId}
+          </code>
+        </>
+      )}
       {"policy" in action && <ReviewerPolicy policy={action.policy} />}
       {"target" in action && <Target target={action.target} />}
       {"planVersion" in action && <> · v{action.planVersion}</>}
@@ -1533,7 +1813,7 @@ function History() {
   );
 }
 
-function Session() {
+function Session({ projectId }: { projectId: ProjectId | undefined }) {
   const gt = useGT();
   const { leads, scope, lead, setup } = use(Panel)!;
   const stored = useAtomValue(leads.teamAtom(scope));
@@ -1623,6 +1903,10 @@ function Session() {
         )}
       </div>
       <div className="divide-y divide-border/60">
+        {projectId &&
+          (team.limits || team.session.permissions || team.session.projectPermissions) && (
+            <Permissions projectId={projectId} session={team.session} plan={team.plan} />
+          )}
         <details id={prefix} key={approved ? "approved" : "proposal"} open={!approved}>
           <summary className={summaryClass}>
             {gt`Plan`} · v{team.session.planVersion}
@@ -1655,7 +1939,11 @@ function Session() {
                 key={row.task.taskId}
                 id={prefix + row.task.taskId}
                 row={row}
-                limit={team.limits?.correctionCycles}
+                limit={
+                  team.session.permissions?.retries === "unlimited"
+                    ? undefined
+                    : (team.session.permissions?.retries ?? team.limits?.correctionCycles)
+                }
                 halted={!!team.session.halted}
               />
             ))}
@@ -1689,6 +1977,7 @@ function PlanContent({
 }
 
 export function TeamleadPanel({
+  projectId,
   leads,
   scope,
   lead,
@@ -1698,6 +1987,7 @@ export function TeamleadPanel({
 }: {
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
+  projectId?: ProjectId | undefined;
   /** The lead's own thread, whose queue and mode can hold the lead's decisions. */
   lead?: TeamleadLeadThread | undefined;
   openChild: (id: ThreadId) => void;
@@ -1768,7 +2058,10 @@ export function TeamleadPanel({
           </p>
         )}
         {session ? (
-          <Session key={JSON.stringify([scope.environmentId, scope.leadThreadId])} />
+          <Session
+            projectId={projectId}
+            key={JSON.stringify([scope.environmentId, scope.leadThreadId])}
+          />
         ) : (
           state.status === "live" && (
             <p className="text-muted-foreground">{gt`Waiting for a plan`}</p>

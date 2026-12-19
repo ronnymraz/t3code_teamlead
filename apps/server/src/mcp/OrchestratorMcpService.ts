@@ -3828,6 +3828,52 @@ const make = Effect.gen(function* () {
   return OrchestratorMcpService.of({
     workers: {
       leadStopped,
+      assignReviewers: Effect.fn("OrchestratorMcpService.assignReviewers")(
+        function* (plan, started) {
+          const limits = plan.limits;
+          if (!limits?.reviewers.length) return plan;
+          const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
+          const drivers = new Map(providers.map((p) => [p.instanceId, p.driver]));
+          return {
+            ...plan,
+            tasks: plan.tasks.map((task) => {
+              const driver = drivers.get(task.worker.providerInstanceId);
+              if (
+                !driver ||
+                started.has(task.taskId) ||
+                task.cancelled ||
+                task.reviewer ||
+                task.worker.role !== "implementation"
+              )
+                return task;
+              const choice = limits.reviewers.find((review) => {
+                const other = drivers.get(review.providerInstanceId);
+                return (
+                  other &&
+                  independenceAllows(
+                    limits.reviewIndependence,
+                    teamleadIndependence(
+                      { driver, model: task.worker.model },
+                      { driver: other, model: review.model },
+                    ),
+                  )
+                );
+              });
+              return choice
+                ? { ...task, reviewer: { ...choice, autoAccept: limits.autoAccept } }
+                : task;
+            }),
+          };
+        },
+      ),
+      answer: (answer) =>
+        threadManagement
+          .dispatch(answer)
+          .pipe(
+            Effect.asVoid,
+            Effect.mapError(threadManagementFailure),
+            Effect.mapError(workerFailure),
+          ),
       validate: (...args) => asStored(validate(...args)),
       reconcile: (...args) => asStored(reconcile(...args)),
       retire: (...args) => asStored(retire(...args)),

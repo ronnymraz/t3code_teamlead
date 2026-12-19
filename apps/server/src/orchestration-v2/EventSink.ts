@@ -47,6 +47,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import { type Answer, stageAnswer } from "./TeamleadAnswers.ts";
+import * as TeamleadChat from "./TeamleadChat.ts";
 import { recordLeadHolds } from "./TeamleadProjectionStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
@@ -1181,6 +1182,19 @@ const layerBase: Layer.Layer<
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
 
+          if (input.commandType === "runtime-request.respond") {
+            const chat = yield* TeamleadChat.answerCommit;
+            if (chat && chat.commandId === input.commandId) {
+              if (
+                !input.teamleadAnswer?.scope ||
+                input.teamleadAnswer.requestId !== chat.requestId ||
+                input.stageAnswer?.answer?.author !== "lead" ||
+                input.threadId !== chat.threadId
+              )
+                return yield* TeamleadChat.invalidCitation();
+              yield* chat.record;
+            }
+          }
           // Serialize with human reservations in the same transaction that resolves the request.
           if (input.teamleadAnswer) {
             const { requestId, scope } = input.teamleadAnswer;
@@ -1193,6 +1207,8 @@ const layerBase: Layer.Layer<
                 requestId,
               }));
             if (!allowed) {
+              if ((yield* TeamleadChat.answerCommit)?.commandId === input.commandId)
+                return yield* TeamleadChat.invalidCitation();
               const receipt: CommandReceiptStore.CommandReceiptV2 = {
                 commandId: input.commandId,
                 threadId: input.threadId,
@@ -1274,7 +1290,10 @@ const layerBase: Layer.Layer<
           );
           yield* raiseEpochs(sql, input.deliveryStops ?? [], "stop");
           if (input.stageAnswer !== undefined) yield* stageAnswer(sql, input.stageAnswer);
-          if (input.liftsStop !== undefined) yield* liftStop(sql, input.liftsStop);
+          if (input.liftsStop !== undefined) {
+            yield* liftStop(sql, input.liftsStop);
+            yield* TeamleadChat.recordSubmission(sql, input.liftsStop, input.commandId);
+          }
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,

@@ -8,6 +8,9 @@ import {
   type TeamleadAttemptRef,
   type TeamleadInputConflict,
   type TeamleadLimits,
+  type TeamleadPermissions,
+  independenceAllows,
+  teamleadModelAllowed,
   type TeamleadResultRef,
   type TeamleadSession,
   type TeamleadStoredPlan,
@@ -148,6 +151,85 @@ export function uncheckedApproval(
   return { reason: verdict.checksNotRun };
 }
 
+export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
+  const limits = plan.limits;
+  const granted = permissions.limits;
+  return (
+    !!limits &&
+    permissions.mode !== "supervised" &&
+    plan.maxParallelism <= permissions.maxParallelism &&
+    limits.maxTasks <= granted.maxTasks &&
+    limits.correctionCycles <= granted.correctionCycles &&
+    (!granted.requireReview || limits.requireReview) &&
+    (granted.autoAccept || !limits.autoAccept) &&
+    independenceAllows(granted.reviewIndependence, limits.reviewIndependence) &&
+    limits.workers.every((choice) => teamleadModelAllowed(granted.workers, choice)) &&
+    limits.reviewers.every((choice) => teamleadModelAllowed(granted.reviewers, choice))
+  );
+}
+
+export function canRetry(task: TeamleadTask, p: TeamleadPermissions) {
+  const a = task.currentAttempt;
+  if (
+    !a ||
+    occupied(task) ||
+    userControlled(task) ||
+    task.acceptedResult ||
+    task.reviewGate?.status === "revoked"
+  )
+    return false;
+  const count =
+    a.status === "failed" ? task.failureCount : rejected(task, a) ? task.rejectionCount : undefined;
+  return count !== undefined && (p.retries === "unlimited" || count <= p.retries);
+}
+
+export function automaticRetry(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  task: TeamleadTask,
+) {
+  const p = session.permissions;
+  const attempt = task.currentAttempt;
+  if (
+    !p ||
+    !attempt ||
+    task.retryHeld ||
+    !session.startApproval ||
+    session.halted ||
+    task.inputsChanged ||
+    userControlled(task) ||
+    occupied(task) ||
+    task.acceptedResult ||
+    !plan.tasks.some((spec) => spec.taskId === task.taskId && !spec.cancelled) ||
+    !coversPlan(p, plan)
+  )
+    return;
+  const { taskId, attemptId, planVersion } = attempt;
+  const ref = { taskId, attemptId, planVersion };
+  if (canRetry(task, p))
+    return {
+      action: { _tag: "retry", attempt: ref } as const,
+      count: attempt.status === "failed" ? (task.failureCount ?? 1) : (task.rejectionCount ?? 1),
+    };
+  const gate = task.reviewGate;
+  if (
+    gate?.status !== "blocked" ||
+    gate.stopFailed ||
+    !attempt.resultSha ||
+    attempt.status !== "completed" ||
+    (p.retries !== "unlimited" && (task.reviewRetries ?? 0) >= p.retries)
+  )
+    return;
+  return {
+    action: {
+      _tag: "attachReviewer",
+      policy: gate.policy,
+      result: { ...ref, resultSha: attempt.resultSha },
+    } as const,
+    count: (task.reviewRetries ?? 0) + 1,
+  };
+}
+
 export function correctionLimitReached(task: TeamleadTask, cycles: number) {
   const attempt = task.currentAttempt;
   if (!attempt) return false;
@@ -246,6 +328,7 @@ export type TeamleadMilestone = { readonly key: string } & (
       readonly kind: "complete";
       readonly planVersion: number;
       readonly accepted: readonly TeamleadResultRef[];
+      readonly publication?: TeamleadPermissions["publication"];
     }
 );
 
@@ -260,7 +343,16 @@ export const isTeamleadMilestone = (message: TeamleadLeadMessage): message is Te
  * a dependent's preparation or a reviewer dispatch, now or once a worker slot frees up.
  */
 export type TeamleadTaskState =
-  | { readonly kind: "accepted" | "cancelled" | "working" | "starting" | "queued" | "user" }
+  | {
+      readonly kind:
+        | "accepted"
+        | "cancelled"
+        | "working"
+        | "starting"
+        | "queued"
+        | "user"
+        | "retrying";
+    }
   | { readonly kind: "blocked"; readonly on: readonly TeamleadTaskId[] }
   | { readonly kind: "lead"; readonly decision: TeamleadLeadDecision["kind"] };
 
@@ -361,6 +453,14 @@ export function teamleadProgress(
           });
         return { kind: "working" };
       }
+      if (task.retryHeld) return { kind: "user" };
+      if (!halted && approved && automaticRetry(session, plan, task))
+        return step({ kind: "retrying" });
+      if (
+        typeof session.permissions?.retries === "number" &&
+        correctionLimitReached(task, session.permissions.retries)
+      )
+        return { kind: "user" };
       const lead = (kind: "correct" | "retry" | "limit" | "inputs-changed" | "review") =>
         decide({
           // A correction answers one recorded rejection of one commit, so a later rejection,
@@ -418,7 +518,7 @@ export function teamleadProgress(
     ? "unapproved"
     : halted
       ? "halted"
-      : any("working", "starting", "queued")
+      : any("working", "starting", "queued", "retrying")
         ? "working"
         : any("lead")
           ? "lead"
@@ -457,6 +557,8 @@ export function teamleadProgress(
       kind: "complete",
       planVersion: plan.version,
       accepted: results,
+      ...(session.permissions?.publication &&
+        coversPlan(session.permissions, plan) && { publication: session.permissions.publication }),
     });
   const live = approved && !halted;
   return {

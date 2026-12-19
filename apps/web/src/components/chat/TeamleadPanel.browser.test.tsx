@@ -7,6 +7,8 @@ import {
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   MessageId,
+  ProjectId,
+  TeamleadPermissions,
   ServerProvider,
   TeamleadHistoryPage,
   TeamleadStoredPlan,
@@ -41,6 +43,7 @@ const otherLead = Schema.decodeSync(TeamleadScope)({
   leadThreadId: "other",
 });
 const baseSha = "a".repeat(40);
+const decodePermissions = Schema.decodeSync(TeamleadPermissions);
 const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
 const plan = decodePlan({
   version: 3,
@@ -96,6 +99,94 @@ function setup() {
 
   return { atoms, calls, deferReceipt };
 }
+
+it("saves and revokes a project grant at the displayed revision with live owner permission", async () => {
+  const { atoms, calls } = setup();
+  const registry = AtomRegistry.make();
+  const bounded = decodePlan({
+    ...plan,
+    limits: {
+      workers: [{ providerInstanceId: "codex", model: "model" }],
+      reviewers: [],
+      maxTasks: 4,
+      requireReview: false,
+    },
+  });
+  const projectId = ProjectId.make("project");
+  const publish = (revision: number, permissions?: TeamleadPermissions) =>
+    registry.set(readerAtom, {
+      snapshot: () => Effect.never,
+      plan: () => Effect.succeed(bounded),
+      history: () => Effect.succeed({ scope, entries: [], nextBeforeRevision: null }),
+      subscribe: () =>
+        Stream.concat(
+          Stream.succeed<TeamleadUpdate>({
+            _tag: "snapshot",
+            scope,
+            owed: [],
+            session: {
+              scope,
+              revision,
+              planVersion: 3,
+              tasks: [],
+              startApproval: null,
+              ...(permissions && { permissions, projectPermissions: permissions }),
+            },
+          }),
+          Stream.never,
+        ),
+    });
+  publish(1);
+  const container = document.createElement("div");
+  container.style.width = "260px";
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={scope} projectId={projectId} openChild={vi.fn()} />
+    </RegistryContext>,
+    { container },
+  );
+  await screen.getByText(/TeamLead permissions · Supervised/).click();
+  await screen.getByRole("button", { name: "Project default" }).click();
+  await screen.getByRole("combobox", { name: "TeamLead permissions" }).click();
+  await page.getByRole("option", { name: "Autonomous" }).click();
+  await screen.getByRole("checkbox", { name: "Unlimited" }).click();
+  const save = screen.getByRole("button", { name: "Save permissions" });
+  await expect.element(save).toBeDisabled();
+  registry.set(permission, true);
+  await expect.element(save).toBeEnabled();
+  await save.click();
+  const settings = {
+    projectId,
+    level: "project",
+    mode: "autonomous",
+    retries: "unlimited",
+  } as const;
+  expect(calls[0]).toMatchObject({
+    scope,
+    expectedRevision: 1,
+    action: { _tag: "setPermissions", ...settings },
+  });
+  publish(
+    2,
+    decodePermissions({
+      ...settings,
+      limits: bounded.limits!,
+      maxParallelism: 2,
+      grantedBy: "owner",
+      commandId: "grant",
+      leadThreadId: scope.leadThreadId,
+    }),
+  );
+  await expect
+    .element(screen.getByText(/TeamLead permissions · Autonomous · Project default/))
+    .toBeVisible();
+  await screen.getByRole("button", { name: "Revoke permissions" }).click();
+  expect(calls[1]).toMatchObject({
+    scope,
+    expectedRevision: 2,
+    action: { _tag: "setPermissions", projectId, level: "project", mode: "supervised", retries: 0 },
+  });
+});
 
 it("gates a versioned start and exact landing target on live owner state", async () => {
   const { atoms, calls, deferReceipt } = setup();
