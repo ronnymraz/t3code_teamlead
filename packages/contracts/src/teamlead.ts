@@ -314,10 +314,17 @@ const TeamleadResultIdentity = Schema.Struct({
   model: Schema.optionalKey(TeamleadWorker.fields.model),
 });
 
+export const TeamleadChecksNotRun = Schema.NullOr(Text).annotate({
+  description:
+    "null only if every required check ran to completion. Otherwise name each required check that could not run or finish, and why.",
+});
+// A reviewer must report checksNotRun. It is optional here only so verdicts recorded before it
+// existed still read; such a verdict, like a reported check that could not run, is not auto-accepted.
 export const TeamleadVerdict = Schema.Struct({
   resultSha: TeamleadSha,
   verdict: Schema.Literals(["approved", "changes-requested"]),
   summary: Text,
+  checksNotRun: Schema.optionalKey(TeamleadChecksNotRun),
 });
 
 const delegate = OrchestratorMcpDelegateTaskResult.fields;

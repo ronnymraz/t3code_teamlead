@@ -88,6 +88,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
+import { isReviewer, reviewerVerdictProblem } from "./TeamleadReviewer.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -1231,6 +1232,15 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         problem: checked.failure.problem,
         ...(checked.failure.cause === undefined ? {} : { cause: checked.failure.cause }),
+      });
+    }
+    const verdictProblem = isReviewer(input.threadId)
+      ? reviewerVerdictProblem(checked.success)
+      : undefined;
+    if (verdictProblem !== undefined) {
+      return yield* new ThreadManagementRunOutputRejectedError({
+        threadId: input.threadId,
+        problem: verdictProblem,
       });
     }
     yield* dispatch({

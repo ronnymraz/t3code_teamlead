@@ -10558,6 +10558,16 @@
   "a520d2aeb4737f3f": "TeamLead-Lead: plant die Arbeit mit dir und führt Aufgaben in Worker-Threads aus.",
   "7bde58ccb12946d1": "TeamLead-Lead",
   "f24edee7f15d476e": "TeamLead",
+  "639b492826912aec": [
+    "Die Worktree-Einrichtungsaktion „",
+    ["actionName"],
+    "“ in ",
+    ["fileName"],
+    " ist nicht importiert. Die Worktrees der Worker überspringen die Einrichtung, bis sie unter Einstellungen → Projekte → Aktionen importiert ist."
+  ],
+  "0705de2f58dd19db": "Projektaktionen öffnen",
+  "ceca82b7341c54b5": "Der Prüfer hat zugestimmt, aber nicht angegeben, ob die erforderlichen Prüfungen gelaufen sind. Das Ergebnis wurde daher nicht automatisch angenommen.",
+  "93a79572a1ad8e8e": "Der Prüfer hat zugestimmt, aber erforderliche Prüfungen gemeldet, die nicht gelaufen sind. Das Ergebnis wurde daher nicht automatisch angenommen.",
   "7e4b7f5f69052b00": [
     "Git kann das angenommene Ergebnis von ",
     ["inputTaskId"],
@@ -18438,6 +18448,7 @@
   "9cd256a649ccf009": "Nutzungszugriff",
   "8b47a54db7cec7b7": ["Nutzungszugriff für ", ["provider"]],
   "35ec87449559ba42": "Einrichtung",
+  "3e7d0e11fb073537": "Einrichtung nicht importiert",
   "e08e4b7b6a81417a": "Korrekturlimit erreicht",
   "b9a61d06383cb30b": "Gestoppt",
   "a739a60d5a3259d8": "Ohne Commit abgeschlossen",
@@ -19069,6 +19080,7 @@
   "c2e1e09c7624e5d1": "Vom Benutzer ohne unabhängige Prüfung akzeptiert",
   "0dc8cfedcec14553": "Prüfer öffnen",
   "97fb28ed50c6dc34": "Prüfung blockiert",
+  "7b6693ee53944e72": "Geprüft, Prüfungen nicht bestätigt",
   "c819c59e538178ee": "Prüfung wurde widerrufen",
   "965a5708731b7a8e": "Prüfung widerrufen",
   "638f736034fd91fa": "Prüfer",
