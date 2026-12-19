@@ -8,15 +8,17 @@ import {
   type TeamleadTask,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { restartOf } from "./TeamleadProjection.ts";
 import { decideTeamleadRetry } from "./TeamleadRetry.ts";
 
+const assignmentRunId = RunId.make("run");
 const worker = Schema.decodeSync(TeamleadAttempt)({
   planVersion: 1,
   taskId: "task",
   attemptId: "worker",
   delegationId: "delegation",
   child: { environmentId: "local", threadId: "thread" },
-  childRunId: "run",
+  childRunId: assignmentRunId,
   providerInstanceId: "primary",
   model: "model",
   status: "failed",
@@ -42,7 +44,8 @@ const failure = {
   message: "Connection interrupted",
   retryable: null,
 } as const;
-const error = { runId: worker.childRunId, failure };
+const error = { runId: assignmentRunId, failure };
+const failedWorker = { ...input, failedRunId: assignmentRunId, error };
 const result = {
   planVersion: worker.planVersion,
   taskId: worker.taskId,
@@ -51,30 +54,51 @@ const result = {
 };
 const done = { ...worker, status: "completed", resultSha: result.resultSha } as const;
 
+const policy = {
+  providerInstanceId: ProviderInstanceId.make("reviewer"),
+  model: "other",
+  autoAccept: true,
+};
+const resultIdentity = {
+  runId: assignmentRunId,
+  branch: "topic",
+  driver: ProviderDriverKind.make("driver"),
+};
+const target = { ...result, ...resultIdentity };
+const reviewGate = { policy, target, status: "blocked", reasonCode: "missing-verdict" } as const;
+const blocked = { ...task, currentAttempt: { ...done, resultIdentity }, reviewGate };
+const reviewer = {
+  ...worker,
+  attemptId: TeamleadAttemptId.make("reviewer"),
+  providerInstanceId: policy.providerInstanceId,
+  childRunId: RunId.make("review-run"),
+};
+
 it("keeps a retry anchored to the terminal outcome on restart and rechecks stops", () => {
-  const waiting = { ...input, error };
   const decision = { action: "retry", reason: "transient", retryAtMs: outcomeAtMs + 1000 };
-  expect(decideTeamleadRetry(waiting)).toEqual(decision);
-  expect(decideTeamleadRetry(structuredClone(waiting))).toEqual(decision);
-  expect(decideTeamleadRetry({ ...waiting, stopped: true }).reason).toBe("stopped");
+  expect(decideTeamleadRetry(failedWorker)).toEqual(decision);
+  expect(decideTeamleadRetry(structuredClone(failedWorker))).toEqual(decision);
+  expect(decideTeamleadRetry({ ...failedWorker, stopped: true }).reason).toBe("stopped");
   const resumed = { ...worker, workState: "working", status: "running" } as const;
   expect(
-    decideTeamleadRetry({ ...waiting, task: { ...task, currentAttempt: resumed } }).reason,
+    decideTeamleadRetry({ ...failedWorker, task: { ...task, currentAttempt: resumed } }).reason,
   ).toBe("active");
   expect(
-    decideTeamleadRetry({ ...waiting, task: { ...task, retryHeld: "Manual hold" } }).reason,
+    decideTeamleadRetry({ ...failedWorker, task: { ...task, retryHeld: "Manual hold" } }).reason,
   ).toBe("stopped");
   for (const status of ["cancelled", "interrupted"] as const) {
     expect(
-      decideTeamleadRetry({ ...waiting, task: { ...task, currentAttempt: { ...worker, status } } })
-        .action,
+      decideTeamleadRetry({
+        ...failedWorker,
+        task: { ...task, currentAttempt: { ...worker, status } },
+      }).action,
     ).toBe("none");
   }
 });
 
 it("backs off on transient errors and stops when only the attempt and diagnostic text change", () => {
   const next = {
-    ...input,
+    ...failedWorker,
     task: {
       ...task,
       currentAttempt: { ...worker, attemptId: TeamleadAttemptId.make("new") },
@@ -105,11 +129,11 @@ it("leaves legacy scheduling alone and respects disabled and finite limits even 
     action: "none",
     reason: "legacy",
   });
-  expect(decideTeamleadRetry({ ...input, error, adaptiveLimit: 0 })).toEqual({
+  expect(decideTeamleadRetry({ ...failedWorker, adaptiveLimit: 0 })).toEqual({
     action: "none",
     reason: "disabled",
   });
-  const once = { ...input, error, adaptiveLimit: 1 };
+  const once = { ...failedWorker, adaptiveLimit: 1 };
   expect(decideTeamleadRetry(once).action).toBe("retry");
   expect(decideTeamleadRetry({ ...once, task: { ...task, failureCount: 2 } }).reason).toBe("limit");
 });
@@ -117,7 +141,7 @@ it("leaves legacy scheduling alone and respects disabled and finite limits even 
 it("waits for a known provider reset even if the provider exhausted its own retries", () => {
   const decide = (resetAt: string | null) =>
     decideTeamleadRetry({
-      ...input,
+      ...failedWorker,
       error: { ...error, failure: { ...failure, class: "usage_limit", retryable: false, resetAt } },
     });
   expect(decide("2026-01-01T01:00:00Z")).toEqual({
@@ -132,32 +156,31 @@ it("waits for a known provider reset even if the provider exhausted its own retr
 
 it("does not infer retryability from stale errors, missing credentials or human decisions", () => {
   expect(
-    decideTeamleadRetry({ ...input, error: { ...error, runId: RunId.make("old") } }).reason,
+    decideTeamleadRetry({ ...failedWorker, error: { ...error, runId: RunId.make("old") } }).reason,
   ).toBe("missing-evidence");
-  expect(decideTeamleadRetry({ ...input, error, authStatus: "unauthenticated" })).toEqual({
+  expect(decideTeamleadRetry({ ...failedWorker, authStatus: "unauthenticated" })).toEqual({
     action: "hold",
     reason: "credentials",
   });
   expect(
     decideTeamleadRetry({
-      ...input,
-      error,
+      ...failedWorker,
       task: { ...task, currentAttempt: { ...worker, control: "user" } },
     }).reason,
   ).toBe("human-input");
   const provider = { ...failure, class: "provider_error", retryable: true } as const;
-  expect(decideTeamleadRetry({ ...input, error: { ...error, failure: provider } }).action).toBe(
-    "retry",
-  );
+  expect(
+    decideTeamleadRetry({ ...failedWorker, error: { ...error, failure: provider } }).action,
+  ).toBe("retry");
   for (const reason of [
     { ...provider, class: "permission_error" },
     { ...provider, class: "validation_error" },
     { ...provider, retryable: null },
     { ...failure, retryable: false },
   ] as const)
-    expect(decideTeamleadRetry({ ...input, error: { ...error, failure: reason } }).action).toBe(
-      "hold",
-    );
+    expect(
+      decideTeamleadRetry({ ...failedWorker, error: { ...error, failure: reason } }).action,
+    ).toBe("hold");
 });
 
 it("requires new findings on a changed result for further corrections, independently of failure count", () => {
@@ -179,6 +202,14 @@ it("requires new findings on a changed result for further corrections, independe
   const changed = { ...next, review: { ...review, summary: "Handle empty responses" } };
   expect(decideTeamleadRetry({ ...input, task: changed }).reason).toBe("correction");
   expect(decideTeamleadRetry({ ...input, task: changed, adaptiveLimit: 1 }).reason).toBe("limit");
+  const restarted = { ...next, currentAttempt: { ...done, correction: restartOf(prior) } };
+  expect(decideTeamleadRetry({ ...input, task: restarted }).reason).toBe("repeated-findings");
+  expect(decideTeamleadRetry({ ...input, task: { ...restarted, review: changed.review } })).toEqual(
+    { action: "retry", reason: "correction", retryAtMs: outcomeAtMs + 2000 },
+  );
+  expect(decideTeamleadRetry({ ...input, task: { ...changed, currentAttempt: done } }).reason).toBe(
+    "missing-evidence",
+  );
   const unchanged = { ...done, correction: { ...prior, resultSha: result.resultSha } };
   expect(
     decideTeamleadRetry({ ...input, task: { ...changed, currentAttempt: unchanged } }).reason,
@@ -196,19 +227,6 @@ it("requires new findings on a changed result for further corrections, independe
 });
 
 it("restores only the blocked reviewer on its exact result and respects review-specific stops and limits", () => {
-  const policy = {
-    providerInstanceId: ProviderInstanceId.make("reviewer"),
-    model: "other",
-    autoAccept: true,
-  };
-  const resultIdentity = {
-    runId: RunId.make("run"),
-    branch: "topic",
-    driver: ProviderDriverKind.make("driver"),
-  };
-  const target = { ...result, ...resultIdentity };
-  const reviewGate = { policy, target, status: "blocked", reasonCode: "missing-verdict" } as const;
-  const blocked = { ...task, currentAttempt: { ...done, resultIdentity }, reviewGate };
   const decide = (changes: Partial<TeamleadTask>) =>
     decideTeamleadRetry({ ...input, adaptiveLimit: 1, task: { ...blocked, ...changes } });
   expect(decide({})).toEqual({
@@ -226,18 +244,78 @@ it("restores only the blocked reviewer on its exact result and respects review-s
       .action,
   ).toBe("hold");
   expect(decide({ reviewGate: { ...reviewGate, status: "revoked" } }).reason).toBe("stopped");
-  const reviewer = {
-    ...worker,
-    providerInstanceId: policy.providerInstanceId,
-    childRunId: RunId.make("review-run"),
-  };
   const failed = {
     ...blocked,
     reviewGate: { ...reviewGate, reviewer, reasonCode: "review-failed" as const },
   };
-  expect(decideTeamleadRetry({ ...input, task: failed, error }).action).toBe("hold");
+  const failedReview = { ...input, task: failed, failedRunId: reviewer.childRunId };
+  expect(decideTeamleadRetry({ ...failedReview, error }).action).toBe("hold");
   expect(
-    decideTeamleadRetry({ ...input, task: failed, error: { ...error, runId: reviewer.childRunId } })
+    decideTeamleadRetry({ ...failedReview, error: { ...error, runId: reviewer.childRunId } })
       .action,
   ).toBe("attachReviewer");
+});
+
+it("recovers a cancelled dispatch reservation while respecting explicit reviewer stops", () => {
+  const cancelled = { ...reviewer, status: "cancelled" } as const;
+  const gate = { ...reviewGate, reasonCode: "dispatch", reviewer: cancelled } as const;
+  const dispatch = { ...input, task: { ...blocked, reviewGate: gate } };
+  expect(decideTeamleadRetry(dispatch)).toEqual({
+    action: "attachReviewer",
+    reason: "review-recovery",
+    retryAtMs: outcomeAtMs + 1000,
+  });
+  expect(decideTeamleadRetry({ ...dispatch, stopped: true }).reason).toBe("stopped");
+  expect(
+    decideTeamleadRetry({ ...dispatch, task: { ...dispatch.task, retryHeld: "Manual hold" } })
+      .reason,
+  ).toBe("stopped");
+  expect(
+    decideTeamleadRetry({
+      ...input,
+      task: { ...blocked, reviewGate: { ...gate, reasonCode: "review-failed" } },
+    }).reason,
+  ).toBe("stopped");
+});
+
+it("uses the failed worker's budget when its previous review target went stale", () => {
+  const failedRunId = RunId.make("rerun");
+  const stale = {
+    ...input,
+    task: {
+      ...task,
+      reviewGate: { ...reviewGate, reasonCode: "result-changed" },
+      failureCount: 2,
+    },
+    failedRunId,
+    error: { runId: failedRunId, failure },
+  } as const;
+  expect(decideTeamleadRetry(stale)).toEqual({
+    action: "retry",
+    reason: "transient",
+    retryAtMs: outcomeAtMs + 2000,
+  });
+  expect(decideTeamleadRetry({ ...stale, adaptiveLimit: 1 }).reason).toBe("limit");
+  const cancelled = { ...reviewer, status: "cancelled" } as const;
+  expect(
+    decideTeamleadRetry({
+      ...stale,
+      task: { ...stale.task, reviewGate: { ...stale.task.reviewGate, reviewer: cancelled } },
+    }).action,
+  ).toBe("retry");
+});
+
+it("matches errors to the failed result run even when the assignment run differs", () => {
+  const failedRunId = RunId.make("follow-up");
+  const latest = { ...input, failedRunId };
+  const current = { ...error, runId: failedRunId };
+  expect(decideTeamleadRetry({ ...latest, error: current }).action).toBe("retry");
+  expect(decideTeamleadRetry({ ...latest, error }).reason).toBe("missing-evidence");
+  expect(decideTeamleadRetry({ ...input, error }).reason).toBe("missing-evidence");
+  expect(
+    decideTeamleadRetry({
+      ...latest,
+      error: { ...current, failure: { ...failure, class: "permission_error" } },
+    }).reason,
+  ).toBe("human-input");
 });

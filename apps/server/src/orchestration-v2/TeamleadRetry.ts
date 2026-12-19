@@ -1,6 +1,7 @@
 import type {
   OrchestrationV2ProviderFailure,
   OrchestrationV2TurnItem,
+  RunId,
   ServerProviderAuthStatus,
   TeamleadPermissions,
   TeamleadTask,
@@ -18,6 +19,8 @@ type RetryInput = {
   /** Persisted terminal outcome time, never the time of reconciliation. */
   readonly outcomeAtMs: number;
   readonly authStatus?: ServerProviderAuthStatus;
+  /** The failed worker or reviewer result run. childRunId stays pinned to the assignment. */
+  readonly failedRunId?: RunId;
   readonly error?: Pick<Extract<OrchestrationV2TurnItem, { type: "error" }>, "runId" | "failure">;
   readonly previousFailure?: Pick<OrchestrationV2ProviderFailure, "class" | "code">;
 };
@@ -37,12 +40,19 @@ export function decideTeamleadRetry(input: RetryInput) {
   if (adaptiveLimit === 0) return { action: "none", reason: "disabled" } as const;
   if (!worker || worker.taskId !== task.taskId || worker.supersededBy || task.acceptedResult)
     return { action: "none", reason: "inactive" } as const;
+  // Reconciliation cancels the reserved reviewer when dispatch fails or its target changes.
+  const reviewerCleanup =
+    gate?.status === "blocked" &&
+    (gate.reasonCode === "dispatch" || gate.reasonCode === "result-changed");
   if (
     input.stopped ||
     task.retryHeld ||
     gate?.status === "revoked" ||
     gate?.stopFailed ||
-    [worker, reviewer].some((a) => a?.status === "cancelled" || a?.status === "interrupted")
+    worker.status === "cancelled" ||
+    worker.status === "interrupted" ||
+    reviewer?.status === "interrupted" ||
+    (reviewer?.status === "cancelled" && !reviewerCleanup)
   )
     return { action: "none", reason: "stopped" } as const;
   if (
@@ -56,7 +66,7 @@ export function decideTeamleadRetry(input: RetryInput) {
     return { action: "hold", reason: "human-input" } as const;
   if (occupied(task)) return { action: "none", reason: "active" } as const;
 
-  const review = gate?.status === "blocked";
+  const review = worker.status === "completed" && gate?.status === "blocked";
   const correction = rejected(task, worker);
   if (!review && !correction && worker.status !== "failed")
     return { action: "none", reason: "no-retry" } as const;
@@ -88,9 +98,11 @@ export function decideTeamleadRetry(input: RetryInput) {
     const findings = normalize(task.review?.summary ?? reviewer?.verdict?.summary);
     const prior = worker.correction;
     if (!findings) return { action: "hold", reason: "missing-findings" } as const;
-    if (findings === normalize(prior?.findings))
-      return { action: "hold", reason: "repeated-findings" } as const;
-    if (prior?.resultSha === worker.resultSha || (count > 1 && !prior?.resultSha))
+    const priorFindings = normalize(prior?.findings);
+    if (findings === priorFindings) return { action: "hold", reason: "repeated-findings" } as const;
+    if (count > 1 && !prior?.resultSha && !priorFindings)
+      return { action: "hold", reason: "missing-evidence" } as const;
+    if (prior?.resultSha === worker.resultSha)
       return { action: "hold", reason: "no-progress" } as const;
     return { action: "retry", reason: "correction", retryAtMs } as const;
   }
@@ -100,7 +112,7 @@ export function decideTeamleadRetry(input: RetryInput) {
     if (count > 1) return { action: "hold", reason: "no-progress" } as const;
     return { action, reason: "review-recovery", retryAtMs } as const;
   }
-  if (!error?.runId || error.runId !== (review ? reviewer : worker)?.childRunId)
+  if (!error?.runId || error.runId !== input.failedRunId)
     return { action: "hold", reason: "missing-evidence" } as const;
 
   const { failure } = error;
