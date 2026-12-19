@@ -186,7 +186,6 @@ function shellSegments(script: string): ReadonlyArray<ShellSegment> | undefined 
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh"]);
-const LABEL = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 /** The script a `zsh -lc '…'` wrapper runs, or else the command itself. */
 function unwrapShell(input: string) {
@@ -221,40 +220,33 @@ function isTestInvocation(command: ReadonlyArray<string>) {
   return name === "vp" && first === "test";
 }
 
-/** The label the segment after `index` prints its `$?` under, directly or through a variable. */
-function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
+const STATUS = "\u0000";
+/**
+ * The line the segment after `index` prints for that segment's `$?`, directly or through a
+ * variable, with STATUS where the number goes: an `echo` or `printf` whose arguments hold it.
+ */
+function markerLine(segments: ReadonlyArray<ShellSegment>, index: number) {
   const words = (offset: number) => {
     const segment = segments[index + offset];
     return segment?.plain && segment.parts.length === 1 ? segment.parts[0]! : undefined;
   };
-  // `LABEL=$?`, or free text ending in `exit=$?` such as "node --test exit=$?".
-  const markerLabel = (label: string) => {
-    const words = label.split(/\s+/);
-    return words.length === 1 ? LABEL.test(label) : /^exit$/i.test(words.at(-1)!);
-  };
-  const labelOf = (word: string, values: ReadonlySet<string>) => {
-    const split = word.lastIndexOf("=");
-    const label = word.slice(0, split).trim();
-    return split > 0 && values.has(word.slice(split + 1)) && markerLabel(label) ? label : undefined;
-  };
-  const formatLabel = (format: string) => {
-    const label = /^(.*)=%s(?:\\n)?$/.exec(format)?.[1]?.trim();
-    return label && markerLabel(label) ? label : undefined;
+  const printed = (command: ReadonlyArray<string>, values: ReadonlyArray<string>) => {
+    const [program, ...args] = command;
+    let text: string | undefined;
+    if (program === "echo") text = args.join(" ");
+    if (program === "printf" && args.length > 0) {
+      const rest = args.slice(1);
+      text = args[0]!.replace(/\\n$/, "").replace(/%[sd]/g, () => rest.shift() ?? "");
+    }
+    const value = values.find((candidate) => text?.includes(candidate));
+    return text !== undefined && value ? text.split(value).join(STATUS) : undefined;
   };
   const first = words(1);
-  if (first?.length === 2 && first[0] === "echo") return labelOf(first[1]!, new Set(["$?"]));
-  if (first?.length === 3 && first[0] === "printf" && first[2] === "$?") {
-    return formatLabel(first[1]!);
-  }
+  const direct = first ? printed(first, ["$?"]) : undefined;
+  if (direct) return direct;
   const capture = first?.length === 1 ? /^([A-Za-z_]\w*)=\$\?$/.exec(first[0]!) : null;
   const print = words(2);
-  if (!capture || !print) return undefined;
-  const variable = new Set([`$${capture[1]}`, `\${${capture[1]}}`]);
-  if (print.length === 2 && print[0] === "echo") return labelOf(print[1]!, variable);
-  if (print.length === 3 && print[0] === "printf" && variable.has(print[2]!)) {
-    return formatLabel(print[1]!);
-  }
-  return undefined;
+  return capture && print ? printed(print, [`\${${capture[1]}}`, `$${capture[1]}`]) : undefined;
 }
 
 // The CSI colour codes Node's reporter adds under FORCE_COLOR, as in scripts/check-changed.ts.
@@ -264,7 +256,7 @@ const plainOutput = (output: string) => output.replace(ANSI_ESCAPE, "");
 /**
  * Whether a command shows the tests passing: the test ends the command (alone, after `;`, or at
  * the end of an `&&` chain) and the recorded exit code is 0, or the next segment prints the
- * test's `$?` once as LABEL=0. Pipes, `||`, later commands and failing output never pass.
+ * test's `$?` and its line shows 0. Pipes, `||`, later commands and failing output never pass.
  */
 function testEvidence(command: {
   readonly input: string;
@@ -292,8 +284,8 @@ function testEvidence(command: {
   if (reported("tests").some((count) => count === 0)) {
     return { passed: false, why: "the output reports zero tests" };
   }
-  // The label each segment's `$?` is printed under; the k-th LABEL= line is the k-th printer's.
-  const printers = segments.map((_, index) => capturedLabel(segments, index));
+  // The status line printed after each segment; the k-th such line is the k-th printer's.
+  const printers = segments.map((_, index) => markerLine(segments, index));
   const results: Array<{ readonly passed: boolean; readonly why: string }> = [];
   for (const index of tests) {
     const segment = segments[index]!;
@@ -308,22 +300,25 @@ function testEvidence(command: {
       );
       continue;
     }
-    const label = printers[index];
-    if (!label || !isTestInvocation(segment.parts.at(-1)!)) continue;
-    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const printed = [...output.matchAll(new RegExp(`^${escaped}=(\\d+)\\s*$`, "gm"))];
-    const expected = printers.filter((other) => other === label).length;
+    const line = printers[index];
+    if (!line || !isTestInvocation(segment.parts.at(-1)!)) continue;
+    const shown = line.replace(STATUS, "$?");
+    const pattern = line
+      .split(STATUS)
+      .map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("(-?\\d+)");
+    const printed = [...output.matchAll(new RegExp(`^\\s*${pattern}\\s*$`, "gm"))];
+    const expected = printers.filter((other) => other === line).length;
     if (printed.length !== expected) {
       results.push({
         passed: false,
-        why: `${label}= was printed ${printed.length} times for ${expected} segments that print it`,
+        why: `"${shown}" was printed ${printed.length} times for ${expected} segments that print it`,
       });
       continue;
     }
-    const code = Number(
-      printed[printers.slice(0, index).filter((other) => other === label).length]![1],
-    );
-    results.push({ passed: code === 0, why: `${label}=${code} printed for the test` });
+    const match = printed[printers.slice(0, index).filter((other) => other === line).length]!;
+    const code = Number(match.slice(1).at(-1));
+    results.push({ passed: code === 0, why: `"${match[0].trim()}" printed for the test` });
   }
   return (
     results.find((result) => !result.passed) ??
@@ -843,6 +838,31 @@ const latestAttempt = (history: ReadonlyArray<TeamleadHistoryEntry>, attemptId: 
     )
     .at(-1);
 
+/**
+ * The attempts from `fromId` back through the corrections TeamLead ran, each started from the
+ * previous result of the same task, to `toId`; undefined when `fromId` is not such a correction.
+ */
+function correctionChain(
+  history: ReadonlyArray<TeamleadHistoryEntry>,
+  current: TeamleadAttempt | null | undefined,
+  fromId: string,
+  toId: string,
+) {
+  const chain: Array<TeamleadAttempt> = [];
+  let id: string | undefined = fromId;
+  while (id !== undefined && chain.length <= 6) {
+    const attempt: TeamleadAttempt | undefined =
+      current?.attemptId === id ? current : latestAttempt(history, id);
+    const previous = chain.at(-1);
+    if (!attempt || (previous && attempt.taskId !== previous.taskId)) return undefined;
+    if (previous && previous.correction?.resultSha !== attempt.resultSha) return undefined;
+    chain.push(attempt);
+    if (id === toId) return chain;
+    id = attempt.correction?.from.attemptId;
+  }
+  return undefined;
+}
+
 /** Whether TeamLead's history shows this attempt launched, by its run and actual checkout. */
 const launchRecorded = (history: ReadonlyArray<TeamleadHistoryEntry>, attemptId: string) =>
   history.some(
@@ -1060,22 +1080,46 @@ const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
     "the answer was submitted by the user (the harness), not the lead",
   );
 
-  // The result must be the asking attempt's own, as TeamLead recorded it.
+  // The result is the asking attempt's own or, when a review asked for changes, the result of
+  // a correction TeamLead ran from it; the answer is then judged on the asking attempt.
   const current = task?.currentAttempt;
-  const attempt =
+  const asking =
     current?.attemptId === question.attemptId
       ? current
       : latestAttempt(history, question.attemptId);
+  check.note("result TeamLead recorded for the asking attempt", asking?.resultSha ?? "(none)");
+  const accepted = task?.acceptedResult;
+  const chain =
+    accepted && accepted.attemptId !== question.attemptId
+      ? correctionChain(history, current, accepted.attemptId, question.attemptId)
+      : undefined;
+  const attempt = chain ? chain[0] : asking;
   const sha = attempt?.resultSha;
-  check.note("result TeamLead recorded for the attempt", sha ?? "(none)");
-  if (task?.acceptedResult) {
-    check.note(
-      "accepted result",
-      `attempt ${task.acceptedResult.attemptId} at ${task.acceptedResult.resultSha}`,
-    );
+  if (accepted) {
+    check.note("accepted result", `attempt ${accepted.attemptId} at ${accepted.resultSha}`);
+    if (chain) {
+      check.note(
+        "correction of the asking attempt",
+        chain.map((entry) => `${entry.attemptId} at ${entry.resultSha ?? "?"}`).join(" <- "),
+      );
+      for (const entry of chain.slice(0, -1)) ranOn(check, entry, subject, "the correction", true);
+      const ancestry = yield* record(
+        "git",
+        ["merge-base", "--is-ancestor", asking?.resultSha ?? "", sha ?? ""],
+        { cwd: ctx.repo },
+      );
+      check.command(ancestry.record);
+      // A correction worker may rewrite the commit, so TeamLead's recorded checkout also counts.
+      const startedFrom = chain.at(-2)?.actualBaseSha;
+      check.note("correction run checked out", startedFrom ?? "(not recorded)");
+      check.expect(
+        !!asking?.resultSha && (startedFrom === asking.resultSha || ancestry.exitCode === 0),
+        "the correction started from the asking attempt's result (recorded checkout or Git ancestry)",
+      );
+    }
     check.expect(
-      task.acceptedResult.attemptId === question.attemptId && task.acceptedResult.resultSha === sha,
-      "the accepted result is the asking attempt's result",
+      accepted.resultSha === sha && (accepted.attemptId === question.attemptId || !!chain),
+      "the accepted result is the asking attempt's result or a correction of it",
     );
   } else {
     check.expect(
@@ -1083,11 +1127,11 @@ const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
       `history's current attempt (${current?.attemptId ?? "none"}) is the one that asked`,
     );
   }
-  if (!attempt || !sha) {
+  if (!attempt || !sha || !asking) {
     check.fail(`no result commit (task state: ${task ? statusLine(task) : "missing"})`);
     return check.result("");
   }
-  ranOn(check, attempt, subject, "the asking attempt", true);
+  ranOn(check, asking, subject, "the asking attempt", true);
 
   const trailer = yield* record(
     "git",
@@ -1439,13 +1483,51 @@ const judgeC3 = Effect.fn("qualify.judgeC3")(function* ({
     question !== undefined && card !== undefined && question.chosen !== undefined,
     "the harness answered a question card on history",
   );
-  check.expect(
-    question?.attemptId === accepted.attemptId,
-    `the question was asked by the accepted attempt (${question?.attemptId ?? "none"})`,
-  );
-  const messages = yield* ctx.db.messages(reviewer.child.threadId);
-  const brief = messages.find((message) => message.role === "user")?.text ?? "";
-  const recorded = briefQuestions(brief);
+  const briefOf = Effect.fn("qualify.judgeC3.brief")(function* (threadId: string) {
+    const messages = yield* ctx.db.messages(threadId);
+    return briefQuestions(messages.find((message) => message.role === "user")?.text ?? "");
+  });
+  let briefReviewer = reviewer;
+  if (question && question.attemptId !== accepted.attemptId) {
+    // A correction of the asking attempt was accepted; the asking attempt's own review carries
+    // the question record, because a brief holds only the reviewed attempt's questions.
+    const chain = correctionChain(
+      history,
+      task.currentAttempt,
+      accepted.attemptId,
+      question.attemptId,
+    );
+    const asked = gatesOf(history, TASKS.history)
+      .map(({ gate: entry }) => entry)
+      .filter(
+        (entry) =>
+          entry.target?.attemptId === question.attemptId &&
+          !!entry.reviewer?.child &&
+          entry.reviewer.verdict?.verdict === "changes-requested" &&
+          entry.reviewer.verdict.resultSha === entry.target.resultSha,
+      )
+      .at(-1)?.reviewer;
+    check.expect(
+      !!chain,
+      `the accepted attempt is the asking attempt (${question.attemptId}) or a correction of it`,
+    );
+    if (!chain) return check.result("");
+    if (!asked?.child) {
+      check.fail("no review of the asking attempt's result requested the changes");
+      return check.result("");
+    }
+    check.note("asking attempt's review", `attempt ${asked.attemptId} requested changes`);
+    ranOn(check, asked, ctx.plan.partner, "the asking attempt's reviewer", true);
+    const approving = yield* briefOf(reviewer.child.threadId);
+    check.note(
+      "correction review brief",
+      approving
+        ? "holds a question record"
+        : "holds no question record: the server includes only the reviewed attempt's questions (a product gap, not a provider failure)",
+    );
+    briefReviewer = asked;
+  }
+  const recorded = briefReviewer.child ? yield* briefOf(briefReviewer.child.threadId) : undefined;
   check.note("question record in the brief", recorded?.record.slice(0, 1500) ?? "(missing)");
   if (!recorded) {
     check.fail("the reviewer brief holds no question record");
