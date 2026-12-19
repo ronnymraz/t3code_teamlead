@@ -93,6 +93,12 @@ function taskView(task: TeamleadTask) {
       ? ({ _tag: "authorizeLanding", target: check.target } as const)
       : null;
   const unchecked = accepted ? undefined : uncheckedApproval(task);
+  /** TeamLead recorded its landing of this accepted result. */
+  const landed = !!(
+    accepted &&
+    check?.landing?.state === "landed" &&
+    sameResult(result, check.target.result)
+  );
   return {
     task,
     attempt,
@@ -101,6 +107,7 @@ function taskView(task: TeamleadTask) {
     review,
     accepted,
     unchecked,
+    landed,
     signoff,
     revoke,
     authorize,
