@@ -15687,7 +15687,11 @@
   "6a2ffa44596f88ca": "Personal",
   "ec1861cb511607a6": "Add ChatGPT account",
   "23ec79921fa6875c": ["Add ", ["product"], " account"],
-  "9c937a712a652d01": ["This account has its own sign-in on ", ["environment"], "."],
+  "65c605a62f331cf3": [
+    "This account has its own sign-in and session history on ",
+    ["environment"],
+    ". Start a new thread to use it."
+  ],
   "2586a4f199e1b2ab": "Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.",
   "0708395b968a9c69": "Codex runtime",
   "67aa733858141cde": "Preparing managed setup.",

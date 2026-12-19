@@ -15877,7 +15877,11 @@
   "6a2ffa44596f88ca": "Personal",
   "ec1861cb511607a6": "Añadir cuenta de ChatGPT",
   "23ec79921fa6875c": ["Añadir cuenta de ", ["product"]],
-  "9c937a712a652d01": ["Esta cuenta tiene su propio inicio de sesión en ", ["environment"], "."],
+  "65c605a62f331cf3": [
+    "Esta cuenta tiene su propio inicio de sesión e historial de sesiones en ",
+    ["environment"],
+    ". Inicia un hilo nuevo para usarla."
+  ],
   "2586a4f199e1b2ab": "Cada cuenta tiene su propia instancia de Codex y su propio inicio de sesión. Elige la otra cuenta en la página de inicio de sesión.",
   "0708395b968a9c69": "Runtime de Codex",
   "67aa733858141cde": "Preparando la configuración gestionada.",

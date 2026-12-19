@@ -49,9 +49,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           return yield* Effect.die("Expected Claude transcripts");
         for (const name of ["work", "personal"]) {
           const instanceId = ProviderInstanceId.make(`claudeAgent_${name}`);
-          const config = yield* decodeClaude(
-            providerAccountConfig("claudeAgent", instanceId, "darwin"),
-          );
+          const config = yield* decodeClaude(providerAccountConfig("claudeAgent", instanceId));
           const home = path.join(root, ".t3-provider-accounts", instanceId);
           const [env, key, dirs] = yield* Effect.all([
             makeClaudeEnvironment(config, environment),

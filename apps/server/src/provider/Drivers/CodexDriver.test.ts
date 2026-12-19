@@ -38,6 +38,7 @@ import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "../../background/HostPowerMonitor.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -48,6 +49,7 @@ import {
   resolveLatestProviderVersion,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import { codexAppServerArgs } from "../codexLaunchArgs.ts";
+import { codexUsageReader } from "./codexUsage.ts";
 import { CodexDriver, CodexHomeParentWatcher } from "./CodexDriver.ts";
 import * as CodexAdapterSupport from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -518,46 +520,74 @@ it.layer(layerTest)("CodexDriver", (it) => {
     return { instance, settings: launches[0]!.settings };
   });
 
-  for (const os of ["windows", "linux"] as const) {
-    it.effect.skipIf(os === "linux" && !symlinksSupported)(
-      `isolates two ${os} CLI accounts through credential binding and app-server launch`,
-      () =>
-        Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-accounts-" });
-          const environment = { CODEX_HOME: path.join(tempDir, "shared") };
-          for (const name of ["work", "personal"]) {
-            const id = ProviderInstanceId.make(`codex_${name}`);
-            const config = yield* decodeCodex(providerAccountConfig("codex", id, os));
-            const { instance, settings } = yield* captureLaunch(id, config, tempDir).pipe(
-              Effect.provideService(HostProcess.HomeDirectory, tempDir),
-              Effect.provideService(HostProcess.Environment, environment),
-            );
-            const home = path.join(tempDir, ".t3-provider-accounts", id);
-            expect(settings.homePath).toBe(home);
-            expect(instance.auth?.credentialBinding?.key).toBe(`codex:${home}`);
-            expect(instance.continuationIdentity.continuationKey).toBe(
-              `codex:home:${os === "windows" ? home : environment.CODEX_HOME}`,
-            );
-            expect(codexAppServerArgs(settings.launchArgs).slice(-2)).toEqual([
-              "-c",
-              'cli_auth_credentials_store="file"',
-            ]);
-            if (os === "windows") expect(yield* fs.readDirectory(home)).toEqual([]);
-            yield* fs.writeFileString(path.join(home, "auth.json"), name);
-          }
-          expect(
-            yield* fs.readFileString(
-              path.join(tempDir, ".t3-provider-accounts", "codex_work", "auth.json"),
-            ),
-          ).toBe("work");
-        }).pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
-          Effect.scoped,
-        ),
-    );
-  }
+  it.effect(
+    "keeps two CLI accounts isolated after Codex initializes both accounts and the source home",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-accounts-" });
+        const environment = { CODEX_HOME: path.join(tempDir, "source") };
+        if (codexUsageReader.kind !== "transcripts")
+          return yield* Effect.die("Expected Codex transcripts");
+        const accounts = yield* Effect.forEach(["work", "personal"], (name) => {
+          const id = ProviderInstanceId.make(`codex_${name}`);
+          const home = path.join(tempDir, ".t3-provider-accounts", id);
+          return decodeCodex(providerAccountConfig("codex", id)).pipe(
+            Effect.map((config) => ({ id, name, home, config })),
+          );
+        });
+        for (const { id, name, home, config } of accounts) {
+          const { settings } = yield* captureLaunch(id, config, tempDir).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, tempDir),
+            Effect.provideService(HostProcess.Environment, environment),
+            Effect.scoped,
+          );
+          expect(settings.homePath).toBe(home);
+          expect(codexAppServerArgs(settings.launchArgs).slice(-2)).toEqual([
+            "-c",
+            'cli_auth_credentials_store="file"',
+          ]);
+          yield* fs.writeFileString(path.join(home, "auth.json"), name);
+        }
+        // Codex can initialize the default home after a named account has already started.
+        for (const { home, name } of [
+          ...accounts,
+          { home: environment.CODEX_HOME, name: "source" },
+        ]) {
+          yield* fs.makeDirectory(path.join(home, ".tmp"), { recursive: true });
+          yield* fs.writeFileString(path.join(home, "state_5.sqlite"), name);
+        }
+        for (const { id, name, home, config } of accounts) {
+          const [{ instance, settings }, dirs] = yield* Effect.all([
+            captureLaunch(id, config, tempDir),
+            codexUsageReader
+              .directories(
+                { instanceId: id, config, environment, configured: true },
+                { awaitRefresh: false },
+              )
+              .pipe(
+                Effect.provideService(CodexUsageHistory.CodexUsageHistory, {
+                  resolve: () => Effect.die("Locating transcripts must not read usage history"),
+                }),
+              ),
+          ]).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, tempDir),
+            Effect.provideService(HostProcess.Environment, environment),
+            Effect.scoped,
+          );
+          expect(settings.homePath).toBe(home);
+          expect(instance.auth?.credentialBinding?.key).toBe(`codex:${home}`);
+          expect(instance.continuationIdentity.continuationKey).toBe(`codex:home:${home}`);
+          expect(dirs).toMatchObject([{ dir: path.join(home, "sessions") }]);
+          expect(yield* fs.readFileString(path.join(home, "auth.json"))).toBe(name);
+          expect(yield* fs.readFileString(path.join(home, "state_5.sqlite"))).toBe(name);
+        }
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        Effect.scoped,
+      ),
+  );
 
   it.effect.skipIf(!symlinksSupported)(
     "points a shadow home's bundled marketplace at the shadow CODEX_HOME",

@@ -17252,7 +17252,11 @@
   "6a2ffa44596f88ca": "Osobiste",
   "ec1861cb511607a6": "Dodaj konto ChatGPT",
   "23ec79921fa6875c": ["Dodaj konto ", ["product"]],
-  "9c937a712a652d01": ["To konto ma osobne logowanie w środowisku ", ["environment"], "."],
+  "65c605a62f331cf3": [
+    "To konto ma osobne dane logowania i własną historię sesji na urządzeniu ",
+    ["environment"],
+    ". Aby go użyć, rozpocznij nowy wątek."
+  ],
   "2586a4f199e1b2ab": "Każde konto ma własną instancję Codex i własne logowanie. Wybierz inne konto na stronie logowania.",
   "0708395b968a9c69": "Środowisko uruchomieniowe Codex",
   "67aa733858141cde": "Przygotowywanie konfiguracji zarządzanej.",

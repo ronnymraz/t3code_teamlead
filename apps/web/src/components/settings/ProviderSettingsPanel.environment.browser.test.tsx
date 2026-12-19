@@ -389,7 +389,7 @@ describe("EnvironmentProviderSettings routing", () => {
     },
   );
 
-  it("adds an account using the selected CLI and shared home without copying its profile or environment", async () => {
+  it("reuses only the selected CLI when the source Codex home is redacted", async () => {
     await setup();
     state.settings = {
       ...DEFAULT_UNIFIED_SETTINGS,
@@ -404,7 +404,7 @@ describe("EnvironmentProviderSettings routing", () => {
             launchArgs: "--profile work",
           },
           environment: [
-            { name: "CODEX_HOME", value: "/work/shared", sensitive: false },
+            { name: "CODEX_HOME", value: "", sensitive: true, valueRedacted: true },
             { name: "WORK_PROFILE", value: "work", sensitive: false },
           ],
         },
@@ -428,8 +428,7 @@ describe("EnvironmentProviderSettings routing", () => {
     if (creation.operation !== "create") throw new Error("Expected a new account");
     expect(creation.instance.config).toEqual({
       binaryPath: "/opt/work/codex",
-      homePath: "/work/shared",
-      shadowHomePath: `~/.t3-provider-accounts/${creation.instanceId}`,
+      homePath: `~/.t3-provider-accounts/${creation.instanceId}`,
       setupMode: "existing",
       launchArgs: `-c 'cli_auth_credentials_store="file"'`,
     });

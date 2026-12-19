@@ -170,10 +170,9 @@ function setup() {
 
 describe("AddProviderInstanceDialog environment routing", () => {
   it.each([
-    ["codex", "Codex", "shadowHomePath", "linux"],
-    ["codex", "Codex", "homePath", "windows"],
-    ["claudeAgent", "Claude", "homePath", "darwin"],
-  ])("creates a private %s login for %s with %s on %s", async (driver, label, field, os) => {
+    ["codex", "Codex", "windows"],
+    ["claudeAgent", "Claude", "darwin"],
+  ])("creates a private %s login for %s on %s", async (driver, label, os) => {
     setup();
     actions.os = os;
     settingsHooks.read.mockReturnValue({
@@ -218,15 +217,14 @@ describe("AddProviderInstanceDialog environment routing", () => {
         displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Home`,
         config: {
           binaryPath: "/custom/cli",
-          ...(field === "shadowHomePath" ? { homePath: "/custom/home" } : {}),
-          [field]: `~/.t3-provider-accounts/${mutation.instanceId}`,
+          homePath: `~/.t3-provider-accounts/${mutation.instanceId}`,
           ...(driver === "codex"
             ? { setupMode: "existing", launchArgs: `-c 'cli_auth_credentials_store="file"'` }
             : {}),
         },
       },
     });
-    if (field === "homePath") expect(mutation).not.toHaveProperty("instance.config.shadowHomePath");
+    expect(mutation).not.toHaveProperty("instance.config.shadowHomePath");
     expect(signInStep()).toBeNull();
     await act(async () =>
       appAtomRegistry.set(actions.providers, [

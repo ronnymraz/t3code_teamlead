@@ -15954,7 +15954,11 @@
   "6a2ffa44596f88ca": "Personnel",
   "ec1861cb511607a6": "Ajouter un compte ChatGPT",
   "23ec79921fa6875c": ["Ajouter un compte ", ["product"]],
-  "9c937a712a652d01": ["Ce compte dispose de sa propre connexion sur ", ["environment"], "."],
+  "65c605a62f331cf3": [
+    "Ce compte dispose de ses propres identifiants et de son propre historique de sessions sur ",
+    ["environment"],
+    ". Démarrez un nouveau fil pour l’utiliser."
+  ],
   "2586a4f199e1b2ab": "Chaque compte a sa propre instance Codex et sa propre connexion. Choisissez l’autre compte sur la page de connexion.",
   "0708395b968a9c69": "Runtime Codex",
   "67aa733858141cde": "Préparation de la configuration gérée.",

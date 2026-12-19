@@ -15802,7 +15802,11 @@
   "6a2ffa44596f88ca": "Personligt",
   "ec1861cb511607a6": "Lägg till ChatGPT-konto",
   "23ec79921fa6875c": ["Lägg till ett konto för ", ["product"]],
-  "9c937a712a652d01": ["Det här kontot har en egen inloggning på ", ["environment"], "."],
+  "65c605a62f331cf3": [
+    "Det här kontot har en egen inloggning och sessionshistorik på ",
+    ["environment"],
+    ". Starta en ny tråd för att använda det."
+  ],
   "2586a4f199e1b2ab": "Varje konto har sin egen Codex-instans och inloggning. Välj det andra kontot på inloggningssidan.",
   "0708395b968a9c69": "Codex-körmiljö",
   "67aa733858141cde": "Förbereder hanterad konfiguration.",

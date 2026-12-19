@@ -12,7 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useState, type ReactNode } from "react";
-import { canShareCodexHome, providerAccountConfig } from "@t3tools/shared/providerAccount";
+import { providerAccountConfig } from "@t3tools/shared/providerAccount";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 
 import {
@@ -72,10 +72,6 @@ export function AddProviderAccountDialog({
   const policy = useManagedPolicy(environmentId);
   const kind = ProviderDriverKind.make(driver);
   const locks = managedInstanceLocks(policy, kind);
-  const os = useAtomValue(
-    serverEnvironment.configValueAtom(environmentId),
-    (config) => config?.environment.platform?.os,
-  );
   const source = settings.providerInstances[sourceId ?? defaultInstanceIdForDriver(kind)];
   const managed = renderSetup !== undefined;
   const allowed =
@@ -86,7 +82,7 @@ export function AddProviderAccountDialog({
       driver !== "codex" ||
       (!locks?.configKeys.has("shadowHomePath") &&
         !locks?.configKeys.has("launchArgs") &&
-        (canShareCodexHome(os) || !locks?.configKeys.has("homePath"))));
+        !locks?.configKeys.has("homePath")));
   const product = managed ? "ChatGPT" : driver === "codex" ? "Codex" : "Claude Code";
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState(() =>
@@ -128,9 +124,7 @@ export function AddProviderAccountDialog({
     setError(null);
     // Never reuse a removed login's files, even if the user reuses its name.
     const id = ProviderInstanceId.make(`${driver}_${randomUUID()}`);
-    const config = managed
-      ? { setupMode: "managed" }
-      : providerAccountConfig(driver, id, os, source);
+    const config = managed ? { setupMode: "managed" } : providerAccountConfig(driver, id, source);
     const result = await mutate({
       operation: "create",
       instanceId: id,
@@ -143,10 +137,7 @@ export function AddProviderAccountDialog({
       saved?.driver === driver &&
       stored &&
       typeof stored === "object" &&
-      (driver !== "codex" ||
-        managed ||
-        "shadowHomePath" in config ||
-        !Reflect.get(stored, "shadowHomePath")) &&
+      (driver !== "codex" || managed || !Reflect.get(stored, "shadowHomePath")) &&
       Object.entries(config).every(([key, value]) => Reflect.get(stored, key) === value)
     ) {
       onAccountCreated?.(id, displayName);
@@ -185,7 +176,7 @@ export function AddProviderAccountDialog({
           }
           description={
             !managed
-              ? gt`This account has its own sign-in on ${{ environment: environmentLabel }}.`
+              ? gt`This account has its own sign-in and session history on ${{ environment: environmentLabel }}. Start a new thread to use it.`
               : gt`Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.`
           }
         />

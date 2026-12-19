@@ -15939,7 +15939,11 @@
   "6a2ffa44596f88ca": "Privat",
   "ec1861cb511607a6": "ChatGPT-Konto hinzufügen",
   "23ec79921fa6875c": ["Konto für ", ["product"], " hinzufügen"],
-  "9c937a712a652d01": ["Dieses Konto hat eine eigene Anmeldung auf ", ["environment"], "."],
+  "65c605a62f331cf3": [
+    "Dieses Konto hat auf ",
+    ["environment"],
+    " eigene Anmeldedaten und einen eigenen Sitzungsverlauf. Starte einen neuen Thread, um es zu verwenden."
+  ],
   "2586a4f199e1b2ab": "Jedes Konto hat eine eigene Codex-Instanz und Anmeldung. Wähle auf der Anmeldeseite das andere Konto.",
   "0708395b968a9c69": "Codex-Laufzeit",
   "67aa733858141cde": "Verwaltete Einrichtung wird vorbereitet.",
