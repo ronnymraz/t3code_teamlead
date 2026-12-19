@@ -4269,15 +4269,15 @@ it.live.each([
             );
           return messageId;
         });
-        const decision = (messageId?: MessageId) =>
+        const decision = (messageId?: MessageId, command: TeamleadCommand = approval) =>
           server
             .callTool({
               name: "teamlead_chat_decision",
               arguments: {
                 ...(messageId && { messageId }),
-                commandId: approval.commandId,
-                action: approval.action,
-                expectedRevision: 1,
+                commandId: command.commandId,
+                action: command.action,
+                expectedRevision: command.expectedRevision,
               },
             })
             .pipe(
@@ -4303,6 +4303,13 @@ it.live.each([
             ["assent", "yes", true, "Start plan 1?"],
             ["unrelated", "go ahead", true, "Should I explain the tests?"],
             ["competing", "go ahead", true, "Retry the worker? Start plan 1?"],
+            ["choice", "go ahead", true, "Should I explain the tests first, or\nstart plan 1?"],
+            [
+              "negated prompt",
+              "go ahead",
+              true,
+              "Do you want me to wait, or would you rather I not\nstart plan 1?",
+            ],
             ["stale", "looks good, start it", true, "Start plan 2?"],
           ] as const) {
             const source = yield* send(id, text, client, prompt);
@@ -4408,6 +4415,51 @@ it.live.each([
           ),
           [{ messageId: source, quote: reply }],
         );
+        if (scenario === "chat decision short") {
+          const worker = session.tasks[0]!.currentAttempt!;
+          yield* execution.command(
+            {
+              scope: owner,
+              commandId: CommandId.make("propose-revision"),
+              expectedRevision: session.revision,
+              action: {
+                _tag: "propose",
+                plan: { ...plan, version: 2, limits: { ...limits, reviewers: [] } },
+              },
+            },
+            { kind: "agent", id: threadId },
+          );
+          const revision = Effect.map(store.getSession(owner), (current) => current!.revision);
+          const approveRevision = (expectedRevision: number) => ({
+            ...approval,
+            commandId: CommandId.make("approve-revision"),
+            expectedRevision,
+            action: { ...approval.action, planVersion: 2 },
+          });
+          yield* store.recordAttempt(owner, yield* revision, {
+            ...worker,
+            pendingApproval: {
+              kind: "command",
+              requestId: RuntimeRequestId.make("worker-approval"),
+              runId: worker.childRunId!,
+            },
+          });
+          const prompt = "The new plan changes parallelism.\nApprove and start plan 2?";
+          const ambiguous = yield* send("held", reply, true, prompt);
+          const held = approveRevision(yield* revision);
+          assert.isUndefined((yield* execution.chat(held)).messageId);
+          assert.isTrue((yield* decision(ambiguous, held)).isError);
+          assert.equal((yield* store.getSession(owner))!.proposedPlanVersion, 2);
+
+          yield* store.recordAttempt(owner, yield* revision, worker);
+          const clear = approveRevision(yield* revision);
+          assert.isTrue((yield* decision(ambiguous, clear)).isError);
+          const fresh = yield* send("clear", reply, true, prompt);
+          assert.equal((yield* execution.chat(clear)).messageId, fresh);
+          const recorded = yield* decision(fresh, clear);
+          assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+          assert.equal((yield* store.getSession(owner))!.startApproval?.planVersion, 2);
+        }
         return;
       }
       if (scenario === "implementation") {

@@ -302,9 +302,9 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
       AND m.created_at <= reply.created_at
     ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`;
   if (prior?.role !== "assistant" || prior.streaming || prior.edited) return false;
-  const question = prior.text.trim().toLowerCase();
+  const question = prior.text.trim().toLowerCase().replace(/\s+/gu, " ");
   const match =
-    /(?:^|[.!]\s+|\n)(?:(?:shall|should) i |(?:do you want|would you like) me to )?(?:approve and start|start|go ahead with) plan (\d+)\?$/u.exec(
+    /(?:^|[.!] )(?:(?:shall|should) i |(?:do you want|would you like) me to )?(?:approve and start|start|go ahead with) plan (\d+)\?$/u.exec(
       question,
     );
   return match?.[1] === String(action.planVersion) && question.indexOf("?") === question.length - 1;
