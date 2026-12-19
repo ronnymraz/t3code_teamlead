@@ -130,6 +130,32 @@ function shellSegments(script: string): ReadonlyArray<ShellSegment> | undefined 
   let words: Array<string> = [];
   let word: string | undefined;
   let plain = true;
+  // Here-documents opened on the current line; their bodies follow its newline.
+  let heredocs: Array<{
+    readonly delimiter: string;
+    readonly quoted: boolean;
+    readonly tabs: boolean;
+  }> = [];
+  /** Skips the pending bodies from `start`, or undefined when one never ends or may run code. */
+  const skipBodies = (start: number) => {
+    let at = start;
+    for (const doc of heredocs) {
+      for (;;) {
+        const end = script.indexOf("\n", at);
+        const line = script.slice(at, end < 0 ? script.length : end);
+        if ((doc.tabs ? line.replace(/^\t+/, "") : line) === doc.delimiter) {
+          at = end < 0 ? script.length : end + 1;
+          break;
+        }
+        // An unquoted delimiter lets the shell expand the body, so `$(…)` and backticks run.
+        if (!doc.quoted && (line.includes("$(") || line.includes("`"))) return undefined;
+        if (end < 0) return undefined;
+        at = end + 1;
+      }
+    }
+    heredocs = [];
+    return at;
+  };
   const endWord = () => {
     if (word !== undefined) words.push(word);
     word = undefined;
@@ -158,16 +184,47 @@ function shellSegments(script: string): ReadonlyArray<ShellSegment> | undefined 
       let j = i + 1;
       for (; j < script.length && script[j] !== '"'; j++) {
         if (script[j] === "`" || (script[j] === "$" && script[j + 1] === "(")) return undefined;
-        if (script[j] === "\\") j++;
+        // As in the shell, a backslash in double quotes escapes only $ ` " \ and newline.
+        if (script[j] === "\\" && '$`"\\\n'.includes(script[j + 1] ?? "")) j++;
         text += script[j] ?? "";
       }
       if (j >= script.length) return undefined;
       word = (word ?? "") + text;
       i = j;
+    } else if (char === "<" && next === "<" && script[i + 2] !== "<") {
+      endWord();
+      let j = i + 2;
+      const tabs = script[j] === "-";
+      if (tabs) j++;
+      while (script[j] === " " || script[j] === "\t") j++;
+      let delimiter = "";
+      let quoted = false;
+      for (; j < script.length && !" \t\n;&|<>()".includes(script[j]!); j++) {
+        const quote = script[j]!;
+        if (quote === "'" || quote === '"') {
+          const close = script.indexOf(quote, j + 1);
+          if (close < 0) return undefined;
+          delimiter += script.slice(j + 1, close);
+          quoted = true;
+          j = close;
+        } else if (quote === "\\") {
+          quoted = true;
+        } else {
+          delimiter += quote;
+        }
+      }
+      if (delimiter === "") return undefined;
+      heredocs.push({ delimiter, quoted, tabs });
+      i = j - 1;
     } else if ("\\`()".includes(char) || (char === "$" && next === "(")) {
       return undefined;
     } else if (char === ";" || char === "\n") {
       endSegment();
+      if (char === "\n" && heredocs.length > 0) {
+        const after = skipBodies(i + 1);
+        if (after === undefined) return undefined;
+        i = after - 1;
+      }
     } else if (char === "&" && next === "&") {
       endPart();
       i++;
@@ -182,7 +239,7 @@ function shellSegments(script: string): ReadonlyArray<ShellSegment> | undefined 
     }
   }
   endSegment();
-  return segments;
+  return heredocs.length > 0 ? undefined : segments;
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh"]);
