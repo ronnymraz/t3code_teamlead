@@ -46,6 +46,8 @@
         "sign-macos.ts",
         "prepare-server-compile-cache.cjs",
         "smoke-desktop-app.ts",
+        // A maintainer runs it through the root teamlead:qualify script.
+        "teamlead-qualify/qualify.ts",
         "verify-windows-desktop-artifact.ts",
       ],
       // The `t3` npm package's files: copied into the package, never imported.

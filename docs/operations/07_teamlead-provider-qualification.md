@@ -1,6 +1,6 @@
 # Qualify a provider for TeamLead
 
-Run the qualification harness before TeamLead offers a provider or model as a worker or reviewer, and again after a change to that provider's adapter, its sandbox or TeamLead's worker and review flow. It drives the real app with real models and is not part of CI.
+Run the qualification harness ([`scripts/teamlead-qualify`](../../scripts/teamlead-qualify/qualify.ts)) before TeamLead offers a provider or model as a worker or reviewer, and again after a change to that provider's adapter, its sandbox or TeamLead's worker and review flow. It drives the real app with real models and is not part of CI.
 
 ## Prerequisites
 
@@ -14,13 +14,13 @@ Run the qualification harness before TeamLead offers a provider or model as a wo
 Print the plan and the models it will call first:
 
 ```sh
-node scripts/teamlead-qualify/qualify.ts --provider opencode --model <cheapest-model> --port-offset 640 --dry-run
+vp run teamlead:qualify --provider opencode --model <cheapest-model> --port-offset 640 --dry-run
 ```
 
 Then run it with an output directory:
 
 ```sh
-node scripts/teamlead-qualify/qualify.ts --provider opencode --model <cheapest-model> \
+vp run teamlead:qualify --provider opencode --model <cheapest-model> \
   --port-offset 640 --out ../qualify-opencode
 ```
 
