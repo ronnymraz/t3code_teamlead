@@ -165,16 +165,38 @@ function makeUi(page: Page, shot: (name: string) => Effect.Effect<string, Qualif
       ),
 
     /** Picks an option of the open question card in a worker thread. */
-    answerQuestion: (threadUrl: string, option: string) =>
+    /**
+     * Selects the option and returns once the card is gone. A single-choice card submits 200ms
+     * after the click, and leaving the page first cancels that, so the step stays until the
+     * card closes and presses Submit itself if it does not.
+     */
+    answerQuestion: (threadUrl: string, prompt: string | undefined, option: string) =>
       run("answer question", async () => {
         await page.goto(threadUrl);
-        const button = page
-          .getByRole("group")
+        const group = prompt
+          ? page.getByRole("group", { name: prompt.trim() })
+          : page.getByRole("group");
+        const button = group
           .getByRole("button")
           .filter({ has: page.getByText(option, { exact: true }) })
           .first();
         await button.waitFor({ timeout: 60_000 });
         await button.click();
+        const closed = await group
+          .first()
+          .waitFor({ state: "detached", timeout: 5_000 })
+          .then(
+            () => true,
+            () => false,
+          );
+        if (closed) return "selected the option; the card submitted it";
+        const submit = page
+          .locator("main")
+          .getByRole("button", { name: /^Submit(?: answers?)?$/ })
+          .first();
+        await submit.click({ timeout: 10_000 });
+        await group.first().waitFor({ state: "detached", timeout: 30_000 });
+        return "selected the option and pressed Submit";
       }),
 
     stopWorker: (threadUrl: string) =>

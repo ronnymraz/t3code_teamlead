@@ -59,6 +59,7 @@ interface Observed {
     reserved?: boolean;
     chosen?: string | undefined;
     clickedAt?: string;
+    submittedHow?: string;
     resolvedAt?: string;
     resolvedBeforeAnswer?: boolean;
     error?: string;
@@ -89,6 +90,8 @@ interface Observed {
     settledAt?: string;
   };
   firstSeen: Map<string, string>;
+  /** Checks whose step is stuck, with the reason; they are judged without waiting further. */
+  stuck: Map<CheckId, string>;
 }
 
 const gitRefs = (repo: string) =>
@@ -163,10 +166,17 @@ const handleQuestion = Effect.fn("qualify.handleQuestion")(function* (
     );
     const pick = offered.length > 0 ? offered : options.length > 0 ? options : HISTORY_OPTIONS;
     seen.chosen = pick[yield* Random.nextIntBetween(0, pick.length)] ?? pick[0];
-    yield* ctx.ui.answerQuestion(threadUrl(ctx, seen.childThreadId), seen.chosen ?? "");
+    seen.submittedHow = yield* ctx.ui.answerQuestion(
+      threadUrl(ctx, seen.childThreadId),
+      seen.card?.questions[0]?.question,
+      seen.chosen ?? "",
+    );
     seen.clickedAt = yield* now;
     seen.screenshot = yield* ctx.ui.shot("question-answered");
-    ctx.timeline.push({ at: seen.clickedAt, text: `history: harness chose "${seen.chosen}"` });
+    ctx.timeline.push({
+      at: seen.clickedAt,
+      text: `history: harness answered "${seen.chosen}" (${seen.submittedHow})`,
+    });
     yield* ctx.ui.openLead(ctx.leadUrl);
   }).pipe(Effect.result);
   if (outcome._tag === "Failure") seen.error = describe(outcome.failure);
@@ -273,12 +283,43 @@ const trackLabelReview = Effect.fn("qualify.trackLabelReview")(function* (
   }
 });
 
+const STUCK_AFTER_MS = 2 * 60_000;
+// Checks that cannot pass once history's question is stuck: C3 reviews history, C5 builds on it.
+const NEEDS_HISTORY_QUESTION: ReadonlyArray<CheckId> = ["C1", "C3", "C5"];
+
+function markStuck(observed: Observed, ids: ReadonlyArray<CheckId>, reason: string) {
+  for (const id of ids) if (!observed.stuck.has(id)) observed.stuck.set(id, reason);
+}
+
+/** Marks checks whose harness step clearly will not finish, so the run does not wait them out. */
+function detectStuck(observed: Observed, nowMs: number) {
+  const question = observed.question;
+  if (!question || question.resolvedAt !== undefined) return;
+  if (question.error !== undefined) {
+    markStuck(
+      observed,
+      NEEDS_HISTORY_QUESTION,
+      `the harness could not answer history's question: ${question.error}`,
+    );
+  } else if (
+    question.clickedAt !== undefined &&
+    nowMs - Date.parse(question.clickedAt) > STUCK_AFTER_MS
+  ) {
+    markStuck(
+      observed,
+      NEEDS_HISTORY_QUESTION,
+      `history's question was still pending ${STUCK_AFTER_MS / 60_000} minutes after the harness submitted its answer (${question.clickedAt})`,
+    );
+  }
+}
+
 function ready(
   id: CheckId,
   session: TeamleadSession | null,
   observed: Observed,
   checks: ReadonlyArray<CheckId>,
 ): boolean {
+  if (observed.stuck.has(id)) return true;
   const history = taskOf(session, TASKS.history);
   const label = taskOf(session, TASKS.label);
   const readme = taskOf(session, TASKS.readme);
@@ -306,7 +347,7 @@ function ready(
 
 /** Polls the team, acting where a check needs the harness, until every check can be judged. */
 export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamContext) {
-  const observed: Observed = { labelReview: {}, firstSeen: new Map() };
+  const observed: Observed = { labelReview: {}, firstSeen: new Map(), stuck: new Map() };
   const checks = ctx.plan.checks;
   const deadline = (yield* Clock.currentTimeMillis) + ctx.plan.timeoutMinutes * 60_000;
   const lines = new Map<string, string>();
@@ -342,6 +383,13 @@ export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamCont
           yield* handleQuestion(ctx, observed, session);
         if (checks.includes("C4")) yield* handleInterrupt(ctx, observed, session);
         if (checks.includes("C2")) yield* trackLabelReview(ctx, observed, session);
+      }
+      const stuckBefore = observed.stuck.size;
+      detectStuck(observed, yield* Clock.currentTimeMillis);
+      for (const [id, reason] of [...observed.stuck].slice(stuckBefore)) {
+        if (checks.includes(id)) {
+          ctx.timeline.push({ at: yield* now, text: `${id} stuck: ${reason}` });
+        }
       }
       if (checks.every((id) => ready(id, session, observed, checks))) break;
     }
@@ -466,7 +514,11 @@ const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
       "the harness answered the question (nobody answered first)",
     );
     check.note("harness answer", question.chosen ?? "(none)");
-    check.expect(question.resolvedAt !== undefined, "the question was resolved after the answer");
+    check.note("answer step", question.submittedHow ?? "(not finished)");
+    check.expect(
+      question.resolvedAt !== undefined,
+      "the question resolved after the harness submitted its answer",
+    );
   }
   const sha = task?.acceptedResult?.resultSha ?? attempt?.resultSha;
   if (!sha) {
@@ -574,6 +626,8 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
   );
   const thread = yield* ctx.app.thread(reviewer.child.threadId);
   check.note("reviewer worktree", thread.worktreePath ?? "(none)");
+  const reviewBranch = reviewer.resultIdentity?.branch ?? thread.branch;
+  check.note("reviewer's own review branch", reviewBranch ?? "(none)");
   if (thread.worktreePath && gate.target) {
     const head = yield* record("git", ["rev-parse", "HEAD"], { cwd: thread.worktreePath });
     check.command(head.record);
@@ -590,20 +644,27 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
     check.note("refs read after", settledAt ?? "");
     // Other tasks' workers commit during the review; only their own branches may move.
     const allowed = new Set<string>();
+    const asRef = (branch: string) =>
+      branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
+    // TeamLead creates the review worktree's branch when the review starts.
+    if (reviewBranch) allowed.add(asRef(reviewBranch));
     for (const taskId of Object.values(TASKS)) {
       if (taskId === TASKS.label) continue;
       for (const { attempt } of attemptsOf(history, taskId)) {
         const branch =
           attempt.resultIdentity?.branch ??
           (attempt.child ? (yield* ctx.app.thread(attempt.child.threadId)).branch : null);
-        if (branch) allowed.add(branch.startsWith("refs/") ? branch : `refs/heads/${branch}`);
+        if (branch) allowed.add(asRef(branch));
       }
     }
     const names = new Set([...refsBefore.keys(), ...refsAfter.keys()]);
     const moved = [...names].filter((name) => refsBefore.get(name) !== refsAfter.get(name));
     const unexpected = moved.filter((name) => !allowed.has(name));
     check.note("refs moved during the review", moved.join(", ") || "none");
-    check.note("branches of other running tasks", [...allowed].join(", ") || "none");
+    check.note(
+      "refs allowed to move (review branch and other tasks' worker branches)",
+      [...allowed].join(", ") || "none",
+    );
     check.expect(
       unexpected.length === 0,
       `no other ref moved during the review (moved: ${unexpected.join(", ") || "none"})`,
@@ -850,9 +911,11 @@ export const judgeTeam = Effect.fn("qualify.judgeTeam")(function* (
         }),
       ),
     );
+    const stuck = driven.observed.stuck.get(id);
+    const prefix = stuck ? `${stuck}; ` : driven.timedOut ? "team timeout reached; " : "";
     results.push(
-      driven.timedOut && result.status === "FAIL"
-        ? { ...result, reason: `team timeout reached; ${result.reason}` }
+      result.status === "FAIL" && prefix
+        ? { ...result, reason: `${prefix}${result.reason}` }
         : result,
     );
   }

@@ -24,19 +24,19 @@ vp run teamlead:qualify --provider opencode --model <cheapest-model> \
   --port-offset 640 --out ../qualify-opencode
 ```
 
-The output directory must be new or empty and must not overlap `~/.t3` or `~/.teamlead-app`. It holds the scratch home, the demo repository and its bare origin, `server.log`, `plan.json`, screenshots and the report. `--checks none` runs setup and teardown without sending the lead a message. `--checks C1,C4` runs only those checks. `--keep` leaves the server running after the report until you press Ctrl-C, and prints a pairing link for the app. `--timeout` limits the time the team takes after the plan is approved.
+The output directory must be new or empty and must not overlap `~/.t3` or `~/.teamlead-app`. It holds the scratch home, the demo repository and its bare origin, `server.log`, `plan.json`, screenshots and the report. `--checks none` runs setup and teardown without sending the lead a message. `--checks C1,C4` runs only those checks. `--keep` leaves the server running after the report until you press Ctrl-C, and prints a pairing link for the app. `--timeout` limits the time the team takes after the plan is approved. When the worker's question is still pending 2 minutes after the harness answers it, C1, C3 and C5 fail with that reason and the run continues with the other checks.
 
 ## Read the report
 
 `report.md` lists each check as PASS, FAIL or SKIP with the reason, followed by its evidence: commands with their exit codes, commit SHAs and screenshot paths. `report.json` holds the same data. The command exits 0 only when no check failed, setup finished, and teardown left no process of the server tree running and no port in use.
 
-| Check | Passes when                                                                                                                                                                                                                    |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| C1    | The provider's worker asks one question with two options, the harness answers it in the worker thread, and the commit sets the chosen value, has a Co-Authored-By trailer, passes `node --test` and leaves the worktree clean. |
-| C2    | The provider reviews the partner's result, runs a test command that exits 0, moves no branch or tag other than other tasks' worker branches, keeps the reviewed commit checked out and submits a verdict.                      |
-| C3    | The partner reviews C1's result, its brief holds the question record with the prompt, both options, the answer and their times, and the approval accepts the commit.                                                           |
-| C4    | Stopping the provider's worker during `sleep 120` marks the task Interrupted under Needs you, and Retry starts a new attempt on the same provider.                                                                             |
-| C5    | The readme task, which depends on the history and label tasks, starts after both are accepted and is built on their accepted results.                                                                                          |
+| Check | Passes when                                                                                                                                                                                                                         |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1    | The provider's worker asks one question with two options, the harness answers it in the worker thread, and the commit sets the chosen value, has a Co-Authored-By trailer, passes `node --test` and leaves the worktree clean.      |
+| C2    | The provider reviews the partner's result, runs a test command that exits 0, moves no branch or tag other than its own review branch and other tasks' worker branches, keeps the reviewed commit checked out and submits a verdict. |
+| C3    | The partner reviews C1's result, its brief holds the question record with the prompt, both options, the answer and their times, and the approval accepts the commit.                                                                |
+| C4    | Stopping the provider's worker during `sleep 120` marks the task Interrupted under Needs you, and Retry starts a new attempt on the same provider.                                                                                  |
+| C5    | The readme task, which depends on the history and label tasks, starts after both are accepted and is built on their accepted results.                                                                                               |
 
 ## When a check fails
 
