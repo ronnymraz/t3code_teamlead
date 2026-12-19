@@ -15,6 +15,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   type ProjectId,
   type ModelSelection,
+  type OrchestrationV2Subagent,
   type TeamleadPermissions,
   type TeamleadSession,
   type TeamleadIndependence,
@@ -61,6 +62,9 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 
+type Lead = TeamleadLeadThread & {
+  subagents?: readonly Pick<OrchestrationV2Subagent, "id" | "modelSelection">[];
+};
 type Task = ReturnType<typeof selectTeamlead>["tasks"][number];
 type Action = TeamleadCommand["action"];
 type Child = NonNullable<TeamleadAttempt["child"]>;
@@ -74,7 +78,7 @@ const Panel = createContext<{
   selection: ModelSelection | undefined;
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
-  lead: TeamleadLeadThread | undefined;
+  lead: Lead | undefined;
   revision: number;
   disabled: boolean;
   openChild: (id: ThreadId) => void;
@@ -418,7 +422,7 @@ function Proposal({
   state: PlanState;
   current: TeamleadStoredPlan | undefined;
 }) {
-  const { scope, setup, selection, leads, chat } = use(Panel)!;
+  const { scope, setup, selection, lead, leads, chat } = use(Panel)!;
   const tasks = useAtomValue(leads.teamAtom(scope), (team) => team?.tasks);
   const rows = new Map(tasks?.map((row) => [row.task.taskId, row]));
   const names = new Map(plan.tasks.map((task, i) => [task.taskId, `${i + 1}. ${task.title}`]));
@@ -496,7 +500,13 @@ function Proposal({
           );
         })}
       </ol>
-      <TeamleadModels plan={plan} providers={providers} selection={selection} />
+      <TeamleadModels
+        plan={plan}
+        providers={providers}
+        selection={selection}
+        rows={rows}
+        launches={new Map(lead?.subagents?.map((agent) => [agent.id, agent.modelSelection]))}
+      />
       {setup && (state === "initial" || state === "pending") && <UnimportedSetup setup={setup} />}
       <div
         className={
@@ -1572,14 +1582,12 @@ function PermissionEditor({
 }) {
   const gt = useGT();
   const labels = usePermissionLabels();
-  const {
-    mode = grant?.mode ?? "supervised",
-    count = typeof grant?.retries === "number" ? String(grant.retries) : "1",
-    unlimited = grant?.retries === "unlimited",
-    publish = !!grant?.publication,
-    repository = grant?.publication?.repositoryId ?? "",
-    branch = grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "",
-  } = draft;
+  const mode = draft.mode ?? grant?.mode ?? "supervised";
+  const count = draft.count ?? (typeof grant?.retries === "number" ? String(grant.retries) : "1");
+  const unlimited = draft.unlimited ?? grant?.retries === "unlimited";
+  const publish = draft.publish ?? !!grant?.publication;
+  const repository = draft.repository ?? grant?.publication?.repositoryId ?? "";
+  const branch = draft.branch ?? grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "";
   const supervised = mode === "supervised";
   const repositoryId = repository.trim().toLowerCase();
   const mergeRef = "refs/heads/" + branch.trim();
@@ -2368,7 +2376,7 @@ export function TeamleadPanel({
   selection?: ModelSelection | undefined;
   projectId?: ProjectId | undefined;
   /** The lead's own thread, whose queue and mode can hold the lead's decisions. */
-  lead?: TeamleadLeadThread | undefined;
+  lead?: Lead | undefined;
   openChild: (id: ThreadId) => void;
   /** A worktree setup action the project file declares and the project's actions lack. */
   setup?: TeamleadUnimportedSetup | undefined;

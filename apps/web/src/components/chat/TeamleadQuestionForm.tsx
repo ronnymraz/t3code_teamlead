@@ -25,9 +25,11 @@ import {
   usePendingUserInputAnswers,
   useQuestionAttachmentPreparation,
 } from "~/questionAttachments";
+import { useProject, useThreadWorkspace } from "~/state/entities";
 import { useEnvironmentScope } from "~/state/session";
 import { environmentThreadDetails, threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
+import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 
@@ -48,6 +50,8 @@ export function TeamleadQuestionForm({
   const gt = useGT();
   const { child, requestId } = question;
   const { environmentId, threadId } = child;
+  const workspace = useThreadWorkspace(child);
+  const project = useProject(workspace ? { environmentId, projectId: workspace.projectId } : null);
   const allowed = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const pending = useAtomValue(environmentThreadDetails.pendingRequestsAtom(child));
   const live = useAtomValue(
@@ -107,24 +111,37 @@ export function TeamleadQuestionForm({
         const draft = values[q.id];
         return (
           <fieldset key={q.id} disabled={locked} className="min-w-0 space-y-1">
-            <legend className="whitespace-pre-wrap">{q.question}</legend>
+            <legend className="whitespace-pre-wrap">
+              {q.header && q.header !== q.question && <strong className="block">{q.header}</strong>}
+              {q.question}
+            </legend>
             <div className="flex flex-wrap gap-1">
               {q.options.map((option) => {
                 const value = option.value ?? option.label;
                 const selected = isPendingUserInputOptionSelected(q, draft, value);
                 return (
-                  <Button
-                    key={value}
-                    size="xs-multiline"
-                    variant={selected ? "default" : "outline"}
-                    aria-pressed={selected}
-                    onClick={() =>
-                      edit(q.id, togglePendingUserInputOptionSelection(q, draft, value))
-                    }
-                  >
-                    {option.label}
-                    {option.description && <> · {option.description}</>}
-                  </Button>
+                  <div key={value} className="min-w-0">
+                    <Button
+                      size="xs-multiline"
+                      variant={selected ? "default" : "outline"}
+                      aria-pressed={selected}
+                      onClick={() =>
+                        edit(q.id, togglePendingUserInputOptionSelection(q, draft, value))
+                      }
+                    >
+                      {option.label}
+                      {option.description && <> · {option.description}</>}
+                    </Button>
+                    {option.preview && (
+                      <ChatMarkdown
+                        text={option.preview}
+                        cwd={workspace?.worktreePath ?? project?.workspaceRoot}
+                        threadRef={child}
+                        lineBreaks
+                        className="py-1 text-xs text-foreground/70"
+                      />
+                    )}
+                  </div>
                 );
               })}
             </div>

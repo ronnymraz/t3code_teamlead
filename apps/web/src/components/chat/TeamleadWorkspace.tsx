@@ -41,6 +41,7 @@ export function TeamleadWorkspace({
         projection && {
           interactionMode: projection.thread.interactionMode,
           runs: projection.runs,
+          subagents: projection.subagents,
           messages: projection.messages,
           turnItems: projection.turnItems,
         }

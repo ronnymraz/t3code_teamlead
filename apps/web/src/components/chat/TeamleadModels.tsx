@@ -2,9 +2,13 @@ import { isReasoningControl } from "@t3tools/client-runtime/model-traits";
 import { formatSelectedEffort } from "@t3tools/client-runtime/state/thread-execution";
 import type {
   ModelSelection,
+  NodeId,
   ServerProvider,
+  TeamleadAttempt,
   TeamleadModelChoice,
   TeamleadStoredPlan,
+  TeamleadTask,
+  TeamleadTaskId,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { useGT } from "gt-react";
@@ -86,14 +90,32 @@ function ModelRow({
 
 export function TeamleadModels({
   plan,
+  rows,
+  launches,
   selection,
   providers,
 }: {
   plan: TeamleadStoredPlan;
+  rows: ReadonlyMap<TeamleadTaskId, { task: TeamleadTask }>;
+  launches: ReadonlyMap<NodeId, ModelSelection | undefined>;
   selection: ModelSelection | undefined;
   providers: readonly ServerProvider[] | null;
 }) {
   const gt = useGT();
+  // A proposed reassignment has no launch yet. A missing launch record cannot be
+  // reconstructed from the lead's current options.
+  const memberSelection = (
+    choice: TeamleadModelChoice,
+    attempt: TeamleadAttempt | null | undefined,
+  ) => {
+    if (
+      !attempt ||
+      attempt.providerInstanceId !== choice.providerInstanceId ||
+      (attempt.model !== null && attempt.model !== choice.model)
+    )
+      return selection;
+    return launches.get(attempt.delegationId);
+  };
   return (
     <table className="w-full table-fixed text-start wrap-anywhere [&_th]:text-start">
       <caption className="pb-1 text-start font-semibold">{gt`Models`}</caption>
@@ -121,12 +143,17 @@ export function TeamleadModels({
               {cancelled && <> · {gt`Cancelled`}</>}
             </th>
           </tr>
-          <ModelRow role={gt`Worker`} choice={worker} selection={selection} providers={providers} />
+          <ModelRow
+            role={gt`Worker`}
+            choice={worker}
+            selection={memberSelection(worker, rows.get(taskId)?.task.currentAttempt)}
+            providers={providers}
+          />
           {reviewer && (
             <ModelRow
               role={gt`Reviewer`}
               choice={reviewer}
-              selection={selection}
+              selection={memberSelection(reviewer, rows.get(taskId)?.task.reviewGate?.reviewer)}
               providers={providers}
             />
           )}

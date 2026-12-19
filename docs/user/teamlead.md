@@ -11,7 +11,7 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 3. The TeamLead panel opens once when you start a team or first visit a new lead started on another device. Use **TeamLead** in the thread header to close or reopen it. You can keep working in chat with the panel closed.
 4. Review the versioned **Plan** in chat. Check the objective, starting commit, steps, dependencies, parallelism and limits on tasks and corrections. Expand **Details** for long task briefs. Check the allowed workers, reviewers and required review independence. Ask for changes in chat or choose **Approve and start**.
 
-**Models** lists the lead and each task’s planned worker and reviewer. Effort can come from the lead’s configured choice, inheritance by the same model on the same provider instance, or an advertised model default. If TeamLead cannot identify the effort, it shows **Unavailable**.
+**Models** lists the lead and each task’s planned worker and reviewer. Effort can come from the lead’s configured choice, inheritance by the same model on the same provider instance, or an advertised model default. Once a worker or reviewer starts, the table uses the effort recorded at launch. Changing the lead’s effort leaves that entry unchanged. If TeamLead cannot identify the effort, it shows **Unavailable**.
 
 Follow progress and **Needs you** at the top of chat. If the lead’s turn ends without resolving a decision, you can pick it up there. Select a task to review a result, retry an attempt or inspect a landing target. **Halt** pauses the team and **Resume** lets it continue.
 

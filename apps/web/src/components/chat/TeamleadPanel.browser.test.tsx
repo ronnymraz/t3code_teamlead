@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   MessageId,
+  NodeId,
   ProjectId,
   TeamleadPermissions,
   ServerProvider,
@@ -690,6 +691,29 @@ it("keeps the current plan available while reviewing revisions and team controls
       },
     ],
   });
+  const worker = {
+    planVersion: 4,
+    taskId: "web",
+    attemptId: "worker",
+    delegationId: "worker",
+    child: { environmentId: "owner", threadId: "child" },
+    childRunId: "run",
+    providerInstanceId: "codex",
+    model: "model",
+    status: "running",
+    workState: "working",
+    hasPendingChildRuns: false,
+    pendingApproval: null,
+    questions: [],
+  } as const;
+  const started = decodeTask({
+    taskId: "web",
+    currentAttempt: worker,
+    review: null,
+    acceptedResult: null,
+    landingCheck: null,
+    landingAuthorization: null,
+  });
   const publish = (version: number, step: number, halted = false) =>
     registry.set(readerAtom, {
       snapshot: () => Effect.never,
@@ -706,7 +730,7 @@ it("keeps the current plan available while reviewing revisions and team controls
               planVersion: version,
               halted,
               ...(version === 3 && { proposedPlanVersion: 4 }),
-              tasks: [],
+              tasks: version === 4 ? [started] : [],
               startApproval: { planVersion: version, confirmedBaseSha: baseSha },
             },
           }),
@@ -717,22 +741,38 @@ it("keeps the current plan available while reviewing revisions and team controls
   registry.set(permission, true);
   const container = document.createElement("div");
   container.style.width = "270px";
-  await using screen = await render(
+  const panel = (effort: string) => (
     <RegistryContext value={registry}>
       <TeamleadPanel
         chat
         leads={atoms}
         scope={scope}
+        lead={{
+          interactionMode: "default",
+          runs: [],
+          messages: [],
+          turnItems: [],
+          subagents: [
+            {
+              id: NodeId.make("worker"),
+              modelSelection: {
+                instanceId: provider.instanceId,
+                model: "model",
+                options: [{ id: "depth", value: "high" }],
+              },
+            },
+          ],
+        }}
         selection={{
           instanceId: provider.instanceId,
           model: "model",
-          options: [{ id: "depth", value: "high" }],
+          options: [{ id: "depth", value: effort }],
         }}
         openChild={vi.fn()}
       />
-    </RegistryContext>,
-    { container },
+    </RegistryContext>
   );
+  await using screen = await render(panel("high"), { container });
   const button = (name: string) => screen.getByRole("button", { name, exact: true });
   await expect.element(screen.getByText("Update keyboard support")).toBeVisible();
   await expect.element(screen.getByText("Plan · v3")).toBeVisible();
@@ -751,6 +791,9 @@ it("keeps the current plan available while reviewing revisions and team controls
   await expect.element(button("Review proposal")).not.toBeInTheDocument();
   await screen.getByText("Plan · v4").click();
   await expect.element(screen.getByText("Update keyboard support")).toBeVisible();
+  await screen.rerender(panel("low"));
+  await expect.element(models.getByText("Low · Configured")).toBeVisible();
+  await expect.element(models.getByText("High · Inherited")).toBeVisible();
   await button("Halt").click();
   expect(calls[1]).toMatchObject({ expectedRevision: 7, action: { _tag: "halt", planVersion: 4 } });
   publish(4, 8, true);

@@ -578,8 +578,12 @@ it("opens a newly received lead once when another client launched it", async () 
 
 const decodeTeamTask = Schema.decodeSync(TeamleadTask);
 
-it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed", async (role) => {
-  const lead = { ...threadWithHistory(`existing-lead-${role}`, 1), teamleadRole: "lead" as const };
+const promptRoles = ["worker", "reviewer", "cancelled-worker"];
+it.each(promptRoles)("answers live %s prompts with the panel closed", async (role) => {
+  const lead = {
+    ...threadWithHistory(`existing-lead-${role}`, 1),
+    teamleadRole: "lead" as const,
+  };
   const member = threadWithHistory(`nav-${role}`, 1);
   const requestId = RuntimeRequestId.make("choice");
   const approvalId = RuntimeRequestId.make("command");
@@ -612,7 +616,14 @@ it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed",
                 id: "theme",
                 header: "Theme",
                 question: "Choose a palette",
-                options: [{ label: "Dark", description: "Dark theme", value: "dark" }],
+                options: [
+                  {
+                    label: "Dark",
+                    description: "Dark theme",
+                    value: "dark",
+                    preview: "**Graphite** background",
+                  },
+                ],
               },
               {
                 id: "notes",
@@ -656,6 +667,7 @@ it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed",
         brief: "Build navigation",
         dependsOn: [],
         ...(role === "reviewer" && { reviewer: policy }),
+        ...(role === "cancelled-worker" && { cancelled: true }),
         worker: {
           environmentId: ENVIRONMENT_ID,
           providerInstanceId: "codex",
@@ -696,7 +708,7 @@ it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed",
     landingCheck: null,
     landingAuthorization: null,
     currentAttempt:
-      role === "worker"
+      role !== "reviewer"
         ? promptAttempt
         : {
             ...promptAttempt,
@@ -739,6 +751,20 @@ it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed",
   const chat = page.getByRole("region", { name: "TeamLead progress" });
   await expect.element(chat.getByText("Run keyboard tests")).toBeVisible();
   await expect.element(page.getByTestId("thread-subagents-panel")).not.toBeInTheDocument();
+  const responses = () => dispatchedCommands().filter((c) => c.type === "runtime-request.respond");
+  if (role === "cancelled-worker") {
+    await expect.element(chat.getByText("Navigation · Needs approval")).toBeVisible();
+    expect(responses()).toHaveLength(0);
+    await chat.getByRole("button", { name: "Approve", exact: true }).click();
+    await vi.waitFor(() =>
+      expect(responses()).toMatchObject([
+        { threadId: member.id, requestId: approvalId, decision: "accept" },
+      ]),
+    );
+    return;
+  }
+  await expect.element(chat.getByText("Theme", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("Graphite", { exact: true })).toBeVisible();
   await expect.element(chat.getByText("Needs you · 2")).toBeVisible();
   if (role === "reviewer") {
     await expect.element(chat.getByText("Navigation · Reviewer · Question")).toBeVisible();
@@ -773,7 +799,6 @@ it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed",
   await expect
     .element(chat.getByRole("button", { name: /Dark theme/ }))
     .toHaveAttribute("aria-pressed", "true");
-  const responses = () => dispatchedCommands().filter((c) => c.type === "runtime-request.respond");
   expect(responses()).toHaveLength(0);
   await send.click();
   await vi.waitFor(() =>
