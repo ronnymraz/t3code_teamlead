@@ -1,0 +1,221 @@
+import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
+import { chromium, type Browser, type Page } from "playwright-core";
+
+import { QualifyError } from "./process.ts";
+
+const describe = (cause: unknown) =>
+  cause instanceof Error ? cause.message.split("\n").slice(0, 4).join(" ") : String(cause);
+
+/** Launches playwright-core's bundled Chromium in the caller's scope. */
+export const launchBrowser = Effect.fn("qualify.launchBrowser")(function* (input: {
+  readonly headed: boolean;
+  readonly shots: string;
+}) {
+  const path = yield* Path.Path;
+  const browser = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => chromium.launch({ headless: !input.headed }),
+      catch: (cause) =>
+        new QualifyError({
+          message: `Could not launch Chromium (run \`npx playwright-core install chromium-headless-shell\` from scripts/ if it is missing): ${describe(cause)}`,
+        }),
+    }),
+    (launched: Browser) => Effect.promise(() => launched.close()).pipe(Effect.ignore),
+  );
+  const page = yield* Effect.tryPromise({
+    try: async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      return context.newPage();
+    },
+    catch: (cause) => new QualifyError({ message: `Could not open a page: ${describe(cause)}` }),
+  });
+  let count = 0;
+  const shot = (name: string) =>
+    Effect.tryPromise({
+      try: async () => {
+        count += 1;
+        const file = path.join(input.shots, `${String(count).padStart(2, "0")}-${name}.png`);
+        await page.screenshot({ path: file });
+        return file;
+      },
+      catch: (cause) => new QualifyError({ message: `screenshot ${name}: ${describe(cause)}` }),
+    });
+  return makeUi(page, shot);
+});
+
+/** One UI step: a failure keeps a screenshot of where it stopped. */
+function step<A>(
+  page: Page,
+  shot: (name: string) => Effect.Effect<string, QualifyError>,
+  name: string,
+  action: () => Promise<A>,
+) {
+  return Effect.tryPromise({
+    try: action,
+    catch: (cause) => new QualifyError({ message: `${name}: ${describe(cause)}` }),
+  }).pipe(
+    Effect.tapError(() =>
+      shot(`failed-${name.replaceAll(/[^a-z0-9]+/gi, "-")}`).pipe(Effect.ignore),
+    ),
+  );
+}
+
+const panelOf = (page: Page) => page.getByRole("region", { name: "TeamLead", exact: true });
+const attrValue = (value: string) => value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+
+function makeUi(page: Page, shot: (name: string) => Effect.Effect<string, QualifyError>) {
+  const run = <A>(name: string, action: () => Promise<A>) => step(page, shot, name, action);
+
+  const openLead = (leadUrl: string) =>
+    run("open lead thread", async () => {
+      if (page.url() !== leadUrl) await page.goto(leadUrl);
+      const panel = panelOf(page);
+      const open = page.getByRole("button", { name: "Open TeamLead", exact: true });
+      await panel.or(open).first().waitFor({ timeout: 60_000 });
+      if (!(await panel.isVisible())) await open.click();
+      await panel.waitFor({ timeout: 30_000 });
+    });
+
+  return {
+    shot,
+    url: () => page.url(),
+
+    pair: (pairUrl: string) =>
+      run("pair browser", async () => {
+        await page.goto(pairUrl);
+        await page.waitForURL((url) => !url.pathname.startsWith("/pair"), { timeout: 60_000 });
+      }),
+
+    /** Opens a TeamLead draft and returns the composer's model label. */
+    openTeamleadDraft: (webOrigin: string) =>
+      run("open TeamLead draft", async () => {
+        await page.goto(`${webOrigin}/`);
+        await page.getByRole("button", { name: "New TeamLead", exact: true }).click();
+        await page.getByText("Sends as a TeamLead lead").waitFor({ timeout: 30_000 });
+        await page
+          .getByRole("button", { name: "Start voice input", exact: true })
+          .waitFor({ timeout: 30_000 });
+        // The model picker sits right before the voice button in the composer.
+        const labels = await page
+          .locator("main")
+          .getByRole("button")
+          .evaluateAll((buttons) =>
+            buttons.map((b) => (b.getAttribute("aria-label") ?? b.textContent ?? "").trim()),
+          );
+        return labels[labels.indexOf("Start voice input") - 1] ?? "(model button not found)";
+      }),
+
+    /** Sends the lead request and returns the lead thread's URL once the draft becomes a thread. */
+    sendLeadRequest: (text: string) =>
+      run("send lead request", async () => {
+        await page.locator("main [contenteditable=true]").first().click();
+        await page.keyboard.insertText(text);
+        await page.getByRole("button", { name: "Submit message", exact: true }).click();
+        await page.waitForURL(
+          (url) => !url.pathname.startsWith("/draft/") && url.pathname.split("/").length === 3,
+          { timeout: 120_000 },
+        );
+        return page.url();
+      }),
+
+    openLead,
+
+    waitForApproveButton: (leadUrl: string, timeoutMs: number) =>
+      Effect.andThen(
+        openLead(leadUrl),
+        run("wait for the plan", () =>
+          panelOf(page)
+            .getByRole("button", { name: "Approve and start", exact: true })
+            .waitFor({ timeout: timeoutMs }),
+        ),
+      ),
+
+    approve: () =>
+      run("approve and start", async () => {
+        const button = panelOf(page).getByRole("button", {
+          name: "Approve and start",
+          exact: true,
+        });
+        await button.scrollIntoViewIfNeeded();
+        await button.click();
+        await button.waitFor({ state: "detached", timeout: 60_000 });
+      }),
+
+    /** Reserves a question for the person under Needs you; false when the panel offers no reserve. */
+    reserveQuestion: (leadUrl: string, requestId: string) =>
+      Effect.andThen(
+        openLead(leadUrl),
+        run("reserve question", async () => {
+          const item = panelOf(page).locator("li", {
+            has: page.locator(`button[data-request-id="${attrValue(requestId)}"]`),
+          });
+          const reserve = item.getByRole("button", { name: "Reserve for me", exact: true });
+          try {
+            await reserve.waitFor({ timeout: 20_000 });
+          } catch {
+            return false;
+          }
+          await reserve.click();
+          await item
+            .getByRole("button", { name: "Release to lead", exact: true })
+            .waitFor({ timeout: 20_000 });
+          return true;
+        }),
+      ),
+
+    /** Picks an option of the open question card in a worker thread. */
+    answerQuestion: (threadUrl: string, option: string) =>
+      run("answer question", async () => {
+        await page.goto(threadUrl);
+        const button = page
+          .getByRole("group")
+          .getByRole("button")
+          .filter({ has: page.getByText(option, { exact: true }) })
+          .first();
+        await button.waitFor({ timeout: 60_000 });
+        await button.click();
+      }),
+
+    stopWorker: (threadUrl: string) =>
+      run("stop worker", async () => {
+        await page.goto(threadUrl);
+        const stop = page.getByRole("button", { name: "Stop generation", exact: true });
+        await stop.waitFor({ timeout: 60_000 });
+        await stop.click();
+      }),
+
+    /** Finds "<title> · Interrupted" under Needs you, then chooses Retry in that task's row. */
+    retryInterrupted: (leadUrl: string, title: string, timeoutMs: number) =>
+      Effect.andThen(
+        openLead(leadUrl),
+        Effect.gen(function* () {
+          const item = panelOf(page).getByRole("button", {
+            name: `${title} · Interrupted`,
+            exact: true,
+          });
+          yield* run("find Interrupted under Needs you", () =>
+            item.waitFor({ timeout: timeoutMs }),
+          );
+          const needsYou = yield* shot("needs-you-interrupted");
+          const target = yield* run("open interrupted task", async () => {
+            const id = await item.getAttribute("aria-controls");
+            await item.click();
+            return id;
+          });
+          if (target === null) {
+            return yield* new QualifyError({ message: "The Interrupted item names no task row." });
+          }
+          yield* run("choose Retry", async () => {
+            const retry = page
+              .locator(`[id="${attrValue(target)}"]`)
+              .getByRole("button", { name: "Retry", exact: true });
+            await retry.waitFor({ timeout: 30_000 });
+            await retry.click();
+          });
+          return needsYou;
+        }),
+      ),
+  };
+}
+export type Ui = Effect.Success<ReturnType<typeof launchBrowser>>;
