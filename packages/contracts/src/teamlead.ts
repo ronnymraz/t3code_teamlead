@@ -10,6 +10,7 @@ import {
   MessageId,
   ProjectId,
   NodeId,
+  NonBlankString,
   NonNegativeInt,
   PositiveInt,
   RunId,
@@ -610,7 +611,12 @@ export type TeamleadHistoryInput = typeof TeamleadHistoryInput.Type;
 
 export const TeamleadActor = Schema.Struct({
   kind: OrchestrationV2Actor,
-  citation: Schema.optionalKey(Schema.Struct({ messageId: MessageId, quote: Text })),
+  citation: Schema.optionalKey(
+    Schema.Struct({
+      messageId: MessageId,
+      quote: NonBlankString.check(Schema.isMaxLength(16_384)),
+    }),
+  ),
   grant: Schema.optionalKey(
     Schema.Struct({
       commandId: CommandId,

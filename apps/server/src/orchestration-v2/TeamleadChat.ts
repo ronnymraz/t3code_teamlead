@@ -7,6 +7,8 @@ import {
   type TeamleadCommand,
   TeamleadError,
   type TeamleadScope,
+  type TeamleadSession,
+  type TeamleadStoredPlan,
   type ThreadId,
 } from "@t3tools/contracts";
 import { canApproveTeamlead } from "../auth/EnvironmentAuth.ts";
@@ -14,7 +16,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
-import { teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
+import { teamleadProgress, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 
 type Submission = {
   sessionId: string;
@@ -215,11 +217,103 @@ export function decisionWords(action: TeamleadCommand["action"]) {
   }
 }
 
-export function confirms(quote: string, words: string) {
+const spokenVersions = [
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
+];
+
+function planReply(body: string, version: number) {
+  const reply = body
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/gu, " ")
+    .replace(/(?:\.|!{1,3})$/u, "")
+    .trimEnd()
+    .replace(/^(?:yes|ok|okay|looks good|sounds good)(?: ?[,.!] ?| )/u, "")
+    .replace(/^please /u, "")
+    .replace(/,? please$/u, "");
+  const named =
+    /^(?:(?:i )?approve|(?:approve and |go ahead and )?start|go ahead with|proceed with) (?:the )?plan (?:version |v|# ?)?(\d+|[a-z]+)$/u.exec(
+      reply,
+    );
+  if (named) {
+    return named[1] === String(version) || named[1] === spokenVersions[version - 1]
+      ? "named"
+      : undefined;
+  }
+  return /^(?:go ahead|start it|(?:approve|start|go ahead with|proceed with) the plan)$/u.test(
+    reply,
+  )
+    ? "short"
+    : undefined;
+}
+
+// A short reply needs a question about this version in the conversation itself.
+// A pending plan alone cannot tell us what the person is saying "go ahead" to.
+export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
+  sql: SqlClient.SqlClient,
+  command: TeamleadCommand,
+  message: { messageId: MessageId; body: string },
+  session: TeamleadSession | null,
+  currentPlan: TeamleadStoredPlan | null,
+) {
+  const { action } = command;
+  if (
+    action._tag !== "approveAndStart" ||
+    !session ||
+    session.halted ||
+    session.revision !== command.expectedRevision ||
+    action.planVersion !==
+      (session.startApproval ? session.proposedPlanVersion : session.planVersion)
+  )
+    return false;
+  const reply = planReply(message.body, action.planVersion);
+  if (reply !== "short") return reply === "named";
+  if (session.startApproval) {
+    if (!currentPlan) return false;
+    const progress = teamleadProgress(session, currentPlan);
+    if (
+      session.tasks.some((task) => {
+        const state = progress.tasks.get(task.taskId);
+        return (
+          state?.kind === "lead" ||
+          state?.kind === "user" ||
+          (task.landingCheck?.status === "ready" && !task.landingCheck.landing) ||
+          task.currentAttempt?.questions.some((q) => q.status === "pending")
+        );
+      })
+    )
+      return false;
+  }
+  const [prior] = yield* sql<{ role: string; text: string; streaming: number; edited: number }>`
+    SELECT m.role, json_extract(m.payload_json,'$.text') AS text, m.streaming,
+      m.updated_at > reply.created_at AS edited
+    FROM orchestration_v2_projection_messages reply
+    JOIN orchestration_v2_projection_messages m ON m.thread_id=reply.thread_id
+    WHERE reply.message_id=${message.messageId} AND m.rowid < reply.rowid
+      AND m.created_at <= reply.created_at
+    ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`;
+  if (prior?.role !== "assistant" || prior.streaming || prior.edited) return false;
+  const question = prior.text.trim().toLowerCase();
+  const match =
+    /(?:^|[.!]\s+|\n)(?:(?:shall|should) i |(?:do you want|would you like) me to )?(?:approve and start|start|go ahead with) plan (\d+)\?$/u.exec(
+      question,
+    );
+  return match?.[1] === String(action.planVersion) && question.indexOf("?") === question.length - 1;
+});
+
+export function confirmsExact(quote: string, words: string) {
   return (
     quote === words ||
-    (/^(?:(?:Approve|Decline) plan [0-9]+|(?:Halt|Resume) team)$/u.test(words) &&
-      quote === words + ".")
+    (/^(?:Decline plan [0-9]+|(?:Halt|Resume) team)$/u.test(words) && quote === words + ".")
   );
 }
 
@@ -233,6 +327,8 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
   sql: SqlClient.SqlClient,
   command: TeamleadCommand,
   actor: TeamleadActor,
+  session: TeamleadSession | null,
+  currentPlan: TeamleadStoredPlan,
 ) {
   const citation = actor.citation;
   if (!citation) return;
@@ -244,9 +340,11 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
     actor.kind !== "user" ||
     actor.id !== message.sessionId ||
     citation.messageId !== message.messageId ||
-    citation.quote !== message.body.trim() ||
     !words ||
-    !confirms(citation.quote, words)
+    (command.action._tag === "approveAndStart"
+      ? citation.quote !== message.body ||
+        !(yield* confirmsPlan(sql, command, message, session, currentPlan))
+      : citation.quote !== message.body.trim() || !confirmsExact(citation.quote, words))
   )
     return yield* invalidCitation();
   yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId} WHERE message_id=${message.messageId}`;
