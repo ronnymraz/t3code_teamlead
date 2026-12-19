@@ -6225,7 +6225,12 @@ it.live.each([
               (yield* run("-C", policy.cwd!, "log", "-1", "--format=%H")).stdout.trim(),
               result.resultSha,
             );
+            const plainChecks = "Run checks in plain forms such as `node --test; echo EXIT=$?`.";
+            const reviewPrompt = reviewChild.messages.find(
+              (m) => m.id === reviewRun.userMessageId,
+            )!.text;
             if (selected === reviewer) {
+              assert.include(reviewPrompt, plainChecks);
               const query = claudeRuntimeQueryPolicyForRuntimePolicy(policy);
               const options = makeClaudeQueryOptions({
                 ...query,
@@ -6252,7 +6257,10 @@ it.live.each([
                 excludedCommands: [],
                 filesystem: { disabled: false, denyWrite: [policy.cwd!, workspaceRoot + "/.git"] },
               });
-            } else assert.deepEqual(policy.sandboxPolicy, { type: "readOnly" });
+            } else {
+              assert.deepEqual(policy.sandboxPolicy, { type: "readOnly" });
+              assert.notInclude(reviewPrompt, plainChecks);
+            }
             return;
           }
           if (scenario === "review same-provider") {
