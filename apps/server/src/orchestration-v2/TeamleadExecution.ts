@@ -490,11 +490,16 @@ function wakeLine(decision: TeamleadLeadDecision) {
 function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete")
     return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
-  const { taskId, result, review } = milestone;
+  const { taskId, result, review, unchecked } = milestone;
   const verdict = !review
     ? "accepted without independent review"
     : `review ${review.verdict}${review.summary ? `: ${clip(review.summary)}` : ""}`;
-  return `${taskId}: attempt ${result.attemptId} was accepted at ${result.resultSha} (${verdict}). Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
+  const checks = !unchecked
+    ? ""
+    : unchecked.reason === undefined
+      ? " The user accepted it although the reviewer did not report whether the required checks ran."
+      : ` The user accepted it although the reviewer reported required checks that did not run: "${clip(unchecked.reason)}".`;
+  return `${taskId}: attempt ${result.attemptId} was accepted at ${result.resultSha} (${verdict}).${checks} Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
 }
 
 const clip = (text: string) => {

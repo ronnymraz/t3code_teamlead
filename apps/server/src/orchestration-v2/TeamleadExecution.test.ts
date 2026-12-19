@@ -2373,11 +2373,11 @@ it.effect.each(wakeScenarios)(
         assert.equal(checks, before.checks);
       });
       const wakesFor = () => wakes.map((wake) => wake.text.split("\n").slice(1));
-      const acceptedLine = (taskId: string) =>
+      const acceptedLine = (taskId: string, checks = "") =>
         task(taskId).pipe(
           Effect.map(({ acceptedResult: r }) => {
             const at = `attempt ${r!.attemptId} was accepted at ${r!.resultSha}`;
-            return `- ${taskId}: ${at} (review approved: Checked this commit.). Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
+            return `- ${taskId}: ${at} (review approved: Checked this commit.).${checks} Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
           }),
         );
       yield* send({ _tag: "propose", plan: gated }, lead);
@@ -2496,9 +2496,12 @@ it.effect.each(wakeScenarios)(
         assert.isTrue(accepted(yield* task("first")));
         yield* replay;
         yield* idle;
+        // The lead learns which checks the person accepted the result without.
+        const unrun =
+          ' The user accepted it although the reviewer reported required checks that did not run: "vp run check:changed exited 1 before it reached the changed file.".';
         assert.deepEqual(wakesFor(), [
           secondAccepted,
-          [yield* acceptedLine("first"), `- ${completeLine}`],
+          [yield* acceptedLine("first", unrun), `- ${completeLine}`],
         ]);
       }
       if (scenario === "changed dependency") {

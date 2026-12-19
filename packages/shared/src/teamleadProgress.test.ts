@@ -347,6 +347,30 @@ describe("teamleadProgress", () => {
     expect(milestones(session({ first: acceptedTask("first") }, { startApproval: null }))).toEqual(
       [],
     );
+    // A person's acceptance of an approval with unrun or unreported checks carries the report.
+    const reviewed = (checks: { checksNotRun?: string | null }) => {
+      const task = acceptedTask("first");
+      const reviewer = attempt("first", {
+        attemptId: "review-1",
+        delegationId: "reviewer",
+        verdict: { resultSha, verdict: "approved", summary: "Checks pass.", ...checks },
+      });
+      const policy = { providerInstanceId: "claude", model: "r", autoAccept: true };
+      const value = session({
+        first: {
+          ...task,
+          review: { ...task.review, reviewerDelegationId: "reviewer" },
+          reviewGate: { policy, status: "settled", independence: "cross-provider", reviewer },
+        },
+      });
+      return teamleadProgress(value, plan).milestones[0];
+    };
+    expect(reviewed({ checksNotRun: "Tests did not start." })).toMatchObject({
+      key: first[1],
+      unchecked: { reason: "Tests did not start." },
+    });
+    expect(reviewed({})).toMatchObject({ key: first[1], unchecked: { reason: undefined } });
+    expect(reviewed({ checksNotRun: null })).not.toHaveProperty("unchecked");
   });
 
   it("reports complete and stranded sessions without a step for anyone", () => {

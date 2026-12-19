@@ -239,6 +239,8 @@ export type TeamleadMilestone = { readonly key: string } & (
       readonly result: TeamleadResultRef;
       /** The approval this result was accepted on, unless its review gate was waived. */
       readonly review: TeamleadTask["review"];
+      /** A person accepted it although its reviewer reported unrun checks, or did not say. */
+      readonly unchecked?: { readonly reason: string | undefined };
     }
   | {
       readonly kind: "complete";
@@ -432,6 +434,7 @@ export function teamleadProgress(
     const result = task?.acceptedResult;
     if (tasks.get(spec.taskId)?.kind !== "accepted" || !task || !result) continue;
     results.push(result);
+    const unchecked = uncheckedApproval(task);
     milestones.push({
       key: [spec.taskId, "accepted", result.planVersion, result.attemptId, result.resultSha].join(
         ":",
@@ -440,6 +443,7 @@ export function teamleadProgress(
       taskId: spec.taskId,
       result,
       review: task.reviewGate?.status === "waived" ? null : task.review,
+      ...(unchecked && { unchecked }),
     });
   }
   // A team whose every task was cancelled has nothing to report or deliver.

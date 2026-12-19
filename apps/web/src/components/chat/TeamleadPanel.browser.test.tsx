@@ -33,6 +33,7 @@ import { TeamleadPanel } from "./TeamleadPanel";
 const wakeId = `${teamleadWakePrefix}lead:1`;
 const decodeProvider = Schema.decodeSync(ServerProvider);
 const decodeTask = Schema.decodeSync(TeamleadTask);
+const decodeUnknownTask = Schema.decodeUnknownSync(TeamleadTask);
 const decodeHistory = Schema.decodeSync(TeamleadHistoryPage);
 const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
 const baseSha = "a".repeat(40);
@@ -139,14 +140,19 @@ it("gates a versioned start and exact landing target on live owner state", async
     { container },
   );
   const button = (name: string) => screen.getByRole("button", { name, exact: true });
-  const start = button("Approve and start");
+  const row = (text: string) => screen.getByRole("listitem").filter({ hasText: text });
+  // Needs you offers the plan's start beside its version and base commit, as the plan does.
+  const planRow = row("Review plan");
+  const start = planRow.getByRole("button", { name: "Approve and start", exact: true });
   await expect.element(start).toBeDisabled();
-  await expect.element(screen.getByText(baseSha)).toBeVisible();
+  await expect.element(planRow.getByText(baseSha)).toBeVisible();
+  await expect.element(planRow.getByText("v3", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("Add keyboard support")).toBeVisible();
   registry.set(permission, true);
   await expect.element(start).toBeEnabled();
   await start.click();
   await expect.element(start).toBeDisabled();
+  await expect.element(button("Approve and start").last()).toBeDisabled();
   expect(calls[0]).toMatchObject({
     scope,
     expectedRevision: 1,
@@ -250,16 +256,24 @@ it("gates a versioned start and exact landing target on live owner state", async
     action: { _tag: "review", review: { result, verdict: "approved" } },
   });
   publish(5, [{ ...finished, review: task.review }]);
-  await button("Accept result").click();
+  const acceptRow = row("Build UI · Accept result");
+  await expect.element(acceptRow.getByText(result.resultSha, { exact: false })).toBeVisible();
+  await acceptRow.getByRole("button", { name: "Accept result", exact: true }).click();
   expect(calls[4]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
   publish(6, [task]);
-  await button("Build UI · Ready for authorization").click();
-  await expect.element(screen.getByText(target.destinationTipSha)).toBeVisible();
+  // The exact target is authorized from Needs you; the task keeps the same control.
+  const authorizeRow = row("Build UI · Ready for authorization");
+  await expect.element(authorizeRow.getByText(target.destinationTipSha)).toBeVisible();
+  await expect
+    .element(authorizeRow.getByText("Authorization does not run the Git operation."))
+    .toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  await button("Build UI · Ready for authorization").click();
+  await expect.element(button("Authorize target").last()).toBeEnabled();
   await button("Open worker").click();
   expect(openChild).toHaveBeenCalledWith("child");
-  const authorize = button("Authorize target");
-  await authorize.click();
+  const authorize = button("Authorize target").first();
+  await authorizeRow.getByRole("button", { name: "Authorize target", exact: true }).click();
   await expect.element(authorize).toBeDisabled();
   expect(calls[5]).toMatchObject({
     scope,
@@ -289,9 +303,11 @@ it("gates a versioned start and exact landing target on live owner state", async
   };
   publish(8, [{ ...task, landingCheck: { ...task.landingCheck!, target: firstPush } }]);
   await expect
-    .element(screen.getByText("Create this branch only if it does not exist."))
+    .element(screen.getByText("Create this branch only if it does not exist.").first())
     .toBeVisible();
-  await button("Authorize once").click();
+  await row("Build UI · Ready for authorization")
+    .getByRole("button", { name: "Authorize once", exact: true })
+    .click();
   expect(calls[7]).toMatchObject({
     scope,
     expectedRevision: 8,
@@ -417,11 +433,25 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
       tasks: [{ ...plan.tasks[0]!, reviewer: policy }],
     });
   const result = { planVersion: 2, taskId: "web", attemptId: "worker", resultSha: "b".repeat(40) };
+  const attempt = {
+    ...result,
+    delegationId: "worker",
+    child: null,
+    childRunId: null,
+    providerInstanceId: "codex",
+    model: "model",
+    status: "completed",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+    pendingApproval: null,
+    questions: [],
+  } as const;
   const publish = (
     revision: number,
     planVersion: number,
     proposedPlanVersion: number,
     recorded = true,
+    changes: Partial<Record<keyof TeamleadTask, unknown>> = {},
   ) =>
     registry.set(readerAtom, {
       snapshot: () => Effect.never,
@@ -439,21 +469,9 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
               proposedPlanVersion,
               startApproval: { planVersion, confirmedBaseSha: baseSha },
               tasks: [
-                decodeTask({
+                decodeUnknownTask({
                   taskId: "web",
-                  currentAttempt: {
-                    ...result,
-                    delegationId: "worker",
-                    child: null,
-                    childRunId: null,
-                    providerInstanceId: "codex",
-                    model: "model",
-                    status: "completed",
-                    workState: "result_available",
-                    hasPendingChildRuns: false,
-                    pendingApproval: null,
-                    questions: [],
-                  },
+                  currentAttempt: attempt,
                   review: { result, verdict: "approved", summary: "Checked the work." },
                   reviewGate: {
                     policy: { ...policy, model: "another" },
@@ -463,6 +481,7 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
                   acceptedResult: result,
                   landingCheck: null,
                   landingAuthorization: null,
+                  ...changes,
                 }),
               ],
             },
@@ -473,14 +492,29 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   publish(10, 3, 4);
   const container = document.createElement("div");
   container.style.width = "260px";
+  const openSetup = vi.fn();
   await using screen = await render(
     <RegistryContext value={registry}>
-      <TeamleadPanel leads={atoms} scope={scope} openChild={vi.fn()} />
+      <TeamleadPanel
+        leads={atoms}
+        scope={scope}
+        openChild={vi.fn()}
+        setup={{ actionName: "Setup Worktree", fileName: "teamlead.json" }}
+        openSetup={openSetup}
+      />
     </RegistryContext>,
     { container },
   );
   registry.set(permission, true);
   const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  const row = (text: string) => screen.getByRole("listitem").filter({ hasText: text });
+  // During a revision the setup warning leads to the proposal that would start without setup.
+  await button("Setup not imported").click();
+  await expect.element(screen.getByText("Proposal · v4")).toHaveFocus();
+  await row("Setup not imported")
+    .getByRole("button", { name: "Open project actions", exact: true })
+    .click();
+  expect(openSetup).toHaveBeenCalledOnce();
   await button("Review proposal").click();
   await expect.element(screen.getByText("Proposal · v4")).toBeVisible();
   for (const label of [
@@ -496,6 +530,9 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   await expect
     .element(screen.getByText("Same-model review, chosen in the approval").first())
     .toBeVisible();
+  await expect
+    .element(screen.getByText("On, after approval if every required check ran"))
+    .toBeVisible();
   await screen.getByText("Same-provider review, different model").click();
   await expect.element(screen.getByText("Checked the work.")).toBeVisible();
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
@@ -506,7 +543,10 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   });
   publish(11, 3, 5);
   await expect.element(screen.getByText("Proposal · v5")).toBeVisible();
-  await button("Approve and start").click();
+  const proposalRow = row("Review proposal");
+  await expect.element(proposalRow.getByText("v5", { exact: true })).toBeVisible();
+  await expect.element(proposalRow.getByText(baseSha)).toBeVisible();
+  await proposalRow.getByRole("button", { name: "Approve and start", exact: true }).click();
   expect(calls[1]).toMatchObject({
     expectedRevision: 11,
     action: {
@@ -525,6 +565,52 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   await expect.element(button("Decline")).toBeEnabled();
   await expect.element(screen.getByText("Independence not recorded")).toBeVisible();
   await expect.element(screen.getByText("Checked the work.")).toBeVisible();
+  // A held approval is accepted from its Review row, with the unrun checks beside it.
+  const unrun = "vp run check:changed exited 1.";
+  publish(13, 5, 4, true, {
+    review: { result, verdict: "approved", reviewerDelegationId: "reviewer" },
+    reviewGate: {
+      policy: { ...policy, model: "another" },
+      status: "settled",
+      independence: "same-provider",
+      reviewer: {
+        ...attempt,
+        attemptId: "review",
+        delegationId: "reviewer",
+        verdict: {
+          resultSha: result.resultSha,
+          verdict: "approved",
+          summary: "Good.",
+          checksNotRun: unrun,
+        },
+      },
+    },
+    acceptedResult: null,
+  });
+  const held = row("Build UI · Review");
+  await expect.element(held.getByText(unrun)).toBeVisible();
+  await expect.element(held.getByText(result.resultSha, { exact: false })).toBeVisible();
+  await held.getByRole("button", { name: "Accept result", exact: true }).click();
+  expect(calls[2]).toMatchObject({ expectedRevision: 13, action: { _tag: "accept", result } });
+  // The collapsed task reads Landed only once TeamLead recorded landing this result.
+  const landing = (state: "claimed" | "landed") => ({
+    landingCheck: {
+      target: {
+        result,
+        operation: "merge",
+        repositoryId: "repo",
+        destinationRef: "refs/heads/main",
+        destinationTipSha: "c".repeat(40),
+      },
+      status: "stale",
+      checkedAt: "2026-10-01T00:00:00.000Z",
+      landing: { sha: "d".repeat(40), state },
+    },
+  });
+  publish(14, 5, 4, true, landing("claimed"));
+  await expect.element(screen.getByText(/^Build UI\s+· Accepted ·/)).toBeVisible();
+  publish(15, 5, 4, true, landing("landed"));
+  await expect.element(screen.getByText(/^Build UI\s+· Landed ·/)).toBeVisible();
   await screen.unmount();
   registry.dispose();
 });

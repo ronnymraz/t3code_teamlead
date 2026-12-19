@@ -1039,6 +1039,25 @@ describe("Teamlead attention", () => {
       landingCheck: { ...check, status: "stale", landing: { sha: baseSha, state } },
     });
     expect(view(landing("landed")).tasks[0]?.signoff).toBe("landed");
+    // Only TeamLead's recorded landing of the accepted result itself counts as landed.
+    expect(view(landing("landed")).tasks[0]?.landed).toBe(true);
+    for (const changes of [
+      landing("claimed"),
+      landing("submitted"),
+      ready,
+      { ...ready, landingCheck: { ...check, status: "stale" } },
+      { ...ready, landingCheck: { ...check, status: "blocked" } },
+      { ...landing("landed"), acceptedResult: null },
+      {
+        ...landing("landed"),
+        landingCheck: {
+          ...check,
+          target: { ...target, result: { ...result, attemptId: "old" } },
+          landing: { sha: baseSha, state: "landed" },
+        },
+      },
+    ])
+      expect(view(changes).tasks[0]?.landed).toBe(false);
     expect(view(landing("claimed")).tasks[0]?.signoff).toBe("landing");
     expect(view(landing("submitted")).tasks[0]?.signoff).toBe("submitted");
     expect(kinds(landing("landed"))).toEqual([]);
