@@ -36,6 +36,10 @@ const decodeTask = Schema.decodeSync(TeamleadTask);
 const decodeUnknownTask = Schema.decodeUnknownSync(TeamleadTask);
 const decodeHistory = Schema.decodeSync(TeamleadHistoryPage);
 const scope = Schema.decodeSync(TeamleadScope)({ environmentId: "owner", leadThreadId: "lead" });
+const otherLead = Schema.decodeSync(TeamleadScope)({
+  environmentId: "owner",
+  leadThreadId: "other",
+});
 const baseSha = "a".repeat(40);
 const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
 const plan = decodePlan({
@@ -58,9 +62,10 @@ const plan = decodePlan({
     },
   ],
 });
-const readerAtom = Atom.make<TeamleadReader<never> | null>(null);
+// The owner connection and permissions outlive the panel, as they do in the app.
+const readerAtom = Atom.make<TeamleadReader<never> | null>(null).pipe(Atom.keepAlive);
 const registration = Atom.make({ readerAtom });
-const permission = Atom.make(false);
+const permission = Atom.make(false).pipe(Atom.keepAlive);
 function setup() {
   const calls: TeamleadCommand[] = [];
   let receipt: Promise<void> | undefined;
@@ -122,13 +127,13 @@ it("gates a versioned start and exact landing target on live owner state", async
       snapshot: () => Effect.never,
       plan: () => Effect.succeed(plan),
       history: () => Effect.succeed({ scope, entries: [], nextBeforeRevision: null }),
-      subscribe: () =>
+      subscribe: (lead) =>
         Stream.concat(
           Stream.succeed<TeamleadUpdate>({
             _tag: "snapshot",
-            scope,
+            scope: lead,
             session: {
-              scope,
+              scope: lead,
               revision,
               planVersion: 3,
               tasks,
@@ -239,6 +244,12 @@ it("gates a versioned start and exact landing target on live owner state", async
       <TeamleadPanel leads={atoms} scope={scope} lead={lead} openChild={openChild} />
     </RegistryContext>
   );
+  /** Leaves the panel and returns to it, as switching right-panel surfaces does. */
+  const remount = async () => {
+    await screen.rerender(<RegistryContext value={registry} />);
+    await expect.element(screen.getByText("Needs you", { exact: false })).not.toBeInTheDocument();
+    await screen.rerender(panel());
+  };
   const heldLead: TeamleadLeadThread = {
     interactionMode: "default",
     runs: [
@@ -279,6 +290,10 @@ it("gates a versioned start and exact landing target on live owner state", async
   await finishedTask.click();
   await expect.element(notes).not.toBeInTheDocument();
   await finishedTask.click();
+  await remount();
+  await expect.element(notes).not.toBeInTheDocument();
+  await finishedTask.click();
+  await expect.element(notes).toHaveValue("Also check the tab order.");
   receive();
   await expect.element(saving).not.toBeInTheDocument();
   publish(5, [{ ...finished, review: task.review }]);
@@ -291,6 +306,24 @@ it("gates a versioned start and exact landing target on live owner state", async
   // The panel is unlocked, so only the kept notes hold acceptance.
   await expect.element(button("Approve review")).toBeEnabled();
   for (const accept of accepts) await expect.element(accept).toBeDisabled();
+  await expect.element(notes).toHaveValue("Also check the tab order.");
+  // Unsaved notes and their hold outlive a switch to another panel surface.
+  await remount();
+  for (const accept of accepts.slice(0, 1)) await expect.element(accept).toBeDisabled();
+  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  await expect.element(notes).toHaveValue("Also check the tab order.");
+  for (const accept of accepts) await expect.element(accept).toBeDisabled();
+  // Another lead's panel keeps its own notes.
+  await screen.rerender(
+    <RegistryContext value={registry}>
+      <TeamleadPanel leads={atoms} scope={otherLead} openChild={openChild} />
+    </RegistryContext>,
+  );
+  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  await expect.element(notes).toHaveValue("");
+  for (const accept of accepts) await expect.element(accept).toBeEnabled();
+  await remount();
+  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
   await expect.element(notes).toHaveValue("Also check the tab order.");
   await notes.fill("");
   for (const accept of accepts) await expect.element(accept).toBeEnabled();
@@ -316,6 +349,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   // Notes are locked from acceptance until its outcome, so nothing typed meanwhile is lost.
   const typeLate = async () => {
     await expect.element(notes).toBeDisabled();
+    (document.activeElement as HTMLElement | null)?.blur();
     (notes.element() as HTMLTextAreaElement).focus();
     await userEvent.keyboard("Late note");
     await expect.element(notes).toHaveValue("  ");
@@ -328,12 +362,30 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(screen.getByRole("alert")).toBeVisible();
   await expect.element(notes).toBeEnabled();
   await expect.element(button("Approve review")).toBeEnabled();
+  // A sent acceptance keeps its notes locked across a surface switch until its outcome.
+  const reopen = async () => {
+    await remount();
+    await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  };
+  const refuseAfterSwitch = deferReceipt();
+  await accepts[1]!.click();
+  expect(calls[5]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
+  await reopen();
+  await typeLate();
+  for (const accept of accepts) await expect.element(accept).toBeDisabled();
+  refuseAfterSwitch(true);
+  await expect.element(notes).toBeEnabled();
+  for (const accept of accepts) await expect.element(accept).toBeEnabled();
   const receiveAccept = deferReceipt();
   await accepts[0]!.click();
-  expect(calls[5]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
+  expect(calls[6]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
+  await typeLate();
+  await reopen();
   await typeLate();
   receiveAccept();
   await expect.element(screen.getByText("Syncing…")).toBeVisible();
+  await typeLate();
+  await reopen();
   await typeLate();
   publish(6, [task]);
   // The exact target is authorized from Needs you; the task keeps the same control.
@@ -350,7 +402,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   const authorize = button("Authorize target").first();
   await authorizeRow.getByRole("button", { name: "Authorize target", exact: true }).click();
   await expect.element(authorize).toBeDisabled();
-  expect(calls[6]).toMatchObject({
+  expect(calls[7]).toMatchObject({
     scope,
     expectedRevision: 6,
     action: { _tag: "authorizeLanding", target },
@@ -366,7 +418,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   const revoke = button("Revoke authorization");
   await expect.element(revoke).toBeEnabled();
   await revoke.click();
-  expect(calls[7]).toMatchObject({
+  expect(calls[8]).toMatchObject({
     scope,
     expectedRevision: 7,
     action: { _tag: "revokeLanding", target },
@@ -383,7 +435,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await row("Build UI · Ready for authorization")
     .getByRole("button", { name: "Authorize once", exact: true })
     .click();
-  expect(calls[8]).toMatchObject({
+  expect(calls[9]).toMatchObject({
     scope,
     expectedRevision: 8,
     action: { _tag: "authorizeLanding", target: firstPush },
@@ -410,7 +462,7 @@ it("gates a versioned start and exact landing target on live owner state", async
     model: "claude-opus-5-5",
     autoAccept: false,
   } as const;
-  expect(calls[9]).toMatchObject({
+  expect(calls[10]).toMatchObject({
     expectedRevision: 10,
     action: { _tag: "attachReviewer", result, policy },
   });
@@ -418,7 +470,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(button("Approve review")).not.toBeInTheDocument();
   await expect.element(button("Accept result")).not.toBeInTheDocument();
   await button("Revoke review").click();
-  expect(calls[10]).toMatchObject({
+  expect(calls[11]).toMatchObject({
     expectedRevision: 11,
     action: { _tag: "revokeReviewer", attempt: { attemptId: "a1" } },
   });
@@ -439,7 +491,7 @@ it("gates a versioned start and exact landing target on live owner state", async
     .element(screen.getByText("The reviewer did not submit a valid verdict for this commit."))
     .toBeVisible();
   await waive.click();
-  expect(calls[11]).toMatchObject({
+  expect(calls[12]).toMatchObject({
     expectedRevision: 13,
     action: { _tag: "acceptWithoutReview", result },
   });
@@ -463,7 +515,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await notes.fill("Recheck after the waiver.");
   const receiveChanges = deferReceipt();
   await button("Request changes").click();
-  expect(calls[12]).toMatchObject({
+  expect(calls[13]).toMatchObject({
     expectedRevision: 15,
     action: {
       _tag: "review",
@@ -479,7 +531,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   registry.set(readerAtom, null);
   await expect.element(assign).toBeDisabled();
   await expect.element(waive).toBeDisabled();
-  expect(calls).toHaveLength(13);
+  expect(calls).toHaveLength(14);
   await screen.unmount();
   registry.dispose();
 });

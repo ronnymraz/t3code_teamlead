@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtom, useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -36,6 +36,7 @@ import {
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
+import { Atom } from "effect/reactivity";
 import { part, plural, useGT, useMessages } from "gt-react";
 import { ArrowUpRightIcon, CircleCheckIcon } from "lucide-react";
 import { createContext, use, useId, useState, type ReactNode } from "react";
@@ -82,6 +83,13 @@ const ReviewNotes = createContext<{
   /** Marks an acceptance sent, then received at a revision, or failed when undefined. */
   markAccepting: (result: TeamleadResultRef, revision: number | undefined) => void;
 } | null>(null);
+/** A lead's unsaved notes and sent acceptances by result, kept while another surface is shown. */
+const reviewStates = Atom.family((_lead: string) =>
+  Atom.make<{ drafts: Drafts; acceptances: Readonly<Record<string, number>> }>({
+    drafts: {},
+    acceptances: {},
+  }).pipe(Atom.keepAlive),
+);
 const resultKey = (r: TeamleadResultRef) =>
   JSON.stringify([r.planVersion, r.taskId, r.attemptId, r.resultSha]);
 /** Unsaved notes in a task's own review hold the acceptance of that exact result. */
@@ -1530,18 +1538,19 @@ function Session() {
   const { leads, scope, lead, setup } = use(Panel)!;
   const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
-  const [drafts, setDrafts] = useState<Drafts>({});
-  const [acceptances, setAcceptances] = useState<Readonly<Record<string, number>>>({});
+  const [{ drafts, acceptances }, setReview] = useAtom(
+    reviewStates(JSON.stringify([scope.environmentId, scope.leadThreadId])),
+  );
   const prefix = useId();
   if (!stored) return null;
   const updateDraft = (result: TeamleadResultRef, text: string, expected?: string) =>
-    setDrafts((current) => {
+    setReview((current) => {
       const key = resultKey(result);
-      if (expected !== undefined && (current[key] ?? "") !== expected) return current;
-      const next = { ...current };
+      if (expected !== undefined && (current.drafts[key] ?? "") !== expected) return current;
+      const next = { ...current.drafts };
       if (text) next[key] = text;
       else delete next[key];
-      return next;
+      return { ...current, drafts: next };
     });
   const setDraft = (result: TeamleadResultRef, text: string) => updateDraft(result, text);
   const clearDraft = (result: TeamleadResultRef, submitted: string) =>
@@ -1550,11 +1559,13 @@ function Session() {
   const accepting = (result: TeamleadResultRef) =>
     stored.session.revision < (acceptances[resultKey(result)] ?? 0);
   const markAccepting = (result: TeamleadResultRef, revision: number | undefined) =>
-    setAcceptances((current) => {
-      const next = { ...current };
+    setReview((current) => {
+      const next = Object.fromEntries(
+        Object.entries(current.acceptances).filter(([, at]) => at > stored.session.revision),
+      );
       if (revision === undefined) delete next[resultKey(result)];
       else next[resultKey(result)] = revision;
-      return next;
+      return { ...current, acceptances: next };
     });
   const team =
     lead || setup ? selectTeamlead(stored.session, stored.plan, lead, stored.owed, setup) : stored;
