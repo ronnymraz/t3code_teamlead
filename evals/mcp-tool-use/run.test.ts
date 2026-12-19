@@ -163,6 +163,28 @@ const failed = (expect: Parameters<typeof gradeSample>[0], run: SampleRun) =>
     .filter((check) => !check.pass)
     .map((check) => check.check);
 
+it("does not count files excluded by one brief as separate tasks", () => {
+  const tool = "teamlead_propose";
+  const tasks = [{ brief: "~csv.mjs" }, { brief: "~cache.mjs" }];
+  const check = (brief: string) =>
+    failed(
+      { calls: [{ tool, args: { "plan.tasks": tasks } }] },
+      {
+        calls: [
+          {
+            tool,
+            step: 0,
+            input: { plan: { tasks: [{ brief: "Edit csv.mjs. Exclude cache.mjs." }, { brief }] } },
+          },
+        ],
+        text: "",
+        stopReason: "end_turn",
+      },
+    );
+  assert.isNotEmpty(check("Update documentation"));
+  assert.isEmpty(check("Edit cache.mjs"));
+});
+
 it("requires two distinct additions in a single TeamLead split", () => {
   const add = { _tag: "add" };
   const expect = { calls: [{ tool: "teamlead_action", args: { "action.edits": [add, add] } }] };

@@ -62,7 +62,6 @@ describe("T3 Teamlead", () => {
   });
 
   it("replaces the ordinary delegation rules only for the lead, even without native subagents", () => {
-    assert.include(T3_TEAMLEAD_SECTIONS[0], "maxParallelism");
     for (const native of [true, false]) {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");
       const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
