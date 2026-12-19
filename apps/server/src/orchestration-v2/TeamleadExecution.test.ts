@@ -15,6 +15,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   RunAttemptId,
   RunId,
@@ -1669,6 +1670,85 @@ const ref = ({ planVersion, taskId, attemptId }: TeamleadAttempt) => ({
   attemptId,
 });
 
+it.effect.each([0, 1, "unlimited"] as const)(
+  "delays standing retries, respects %s and fences a pending retry on project revocation",
+  (retries) =>
+    withExecution(
+      settle(() => "failed"),
+      Effect.gen(function* () {
+        const execution = yield* Execution.TeamleadExecution;
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* Store.TeamleadProjectionStore;
+        const projectId = ProjectId.make("project");
+        const create = Effect.fn("test.team")(function* (name: string, project: string) {
+          const team = { ...scope, leadThreadId: ThreadId.make(name) };
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES (${name},${project},'Lead','codex','full-access','default','2026-01-01','2026-01-01','{"teamleadRole":"lead"}')`;
+          yield* execution.command(
+            {
+              scope: team,
+              commandId: CommandId.make("propose-" + name),
+              expectedRevision: 0,
+              action: { _tag: "propose", plan: { ...plan, tasks: [plan.tasks[0]!] } },
+            },
+            { kind: "agent", id: name },
+          );
+          return team;
+        });
+        yield* create("lead", projectId);
+        const earlier = yield* create("earlier", projectId);
+        yield* execution.command(start, human);
+        const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+        const settings = {
+          _tag: "setPermissions",
+          level: "project",
+          projectId,
+          mode: "autonomous",
+          retries,
+        } as const;
+        yield* execution.command(
+          {
+            scope,
+            commandId: CommandId.make("grant"),
+            expectedRevision: (yield* read).revision,
+            action: settings,
+          },
+          human,
+        );
+        assert.isUndefined((yield* store.getSession(earlier))?.permissions);
+        assert.equal((yield* store.getSession(earlier))?.projectPermissions?.mode, "autonomous");
+        const later = yield* create("later", projectId);
+        assert.equal((yield* store.getSession(later))?.permissions?.level, "project");
+        const foreign = yield* create("foreign", "foreign");
+        assert.isUndefined((yield* store.getSession(foreign))?.permissions);
+        yield* execution.recover;
+        yield* TestClock.adjust("999 millis");
+        assert.equal((yield* read).tasks[0]?.failureCount, 1);
+        yield* TestClock.adjust("1 milli");
+        assert.equal((yield* read).tasks[0]?.failureCount, retries === 0 ? 1 : 2);
+        yield* TestClock.adjust("2 seconds");
+        const last = yield* read;
+        assert.equal(last.tasks[0]?.failureCount, retries === "unlimited" ? 3 : retries + 1);
+        yield* execution.command(
+          {
+            scope: later,
+            commandId: CommandId.make("remove"),
+            expectedRevision: (yield* store.getSession(later))!.revision,
+            action: { ...settings, mode: "supervised" },
+          },
+          human,
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* execution.recover;
+        const final = yield* read;
+        assert.isTrue(final.halted);
+        assert.isUndefined(final.permissions);
+        assert.deepEqual(final.tasks, last.tasks);
+      }),
+    ),
+);
+
 it.effect("keeps settled results when the lead revises the plan to add a reviewer", () =>
   withExecution(
     settle(() => "completed"),
@@ -1861,6 +1941,7 @@ it.effect(
         yield* send(start.action, human);
         const initial = (yield* read).currentAttempt!;
         yield* send({ _tag: "revise", edits: [{ _tag: "update", taskId: spec.taskId, worker }] });
+        yield* send({ ...start.action, planVersion: 2 }, human);
         yield* send({ _tag: "retry", attempt: ref(initial) });
         const failed = yield* read;
         assert.equal(failed.currentAttempt?.model, worker.model);
@@ -2004,13 +2085,29 @@ it.effect(
             { _tag: "cancel", taskId: other!.taskId },
           ],
         });
+        const approveRevision = Effect.fn("test.approveRevision")(function* (planVersion: number) {
+          const pending = yield* read;
+          assert.equal(pending.proposedPlanVersion, planVersion);
+          yield* execution.command(
+            {
+              ...start,
+              commandId: CommandId.make("approve-" + planVersion),
+              expectedRevision: pending.revision,
+              action: { ...start.action, planVersion },
+            },
+            human,
+          );
+        });
+        assert.deepEqual(cancelled, []);
+        yield* approveRevision(6);
         assert.deepEqual(cancelled, ["first"]);
         const session = yield* read;
         assert.equal(session.planVersion, 6);
-        assert.equal(session.proposedPlanVersion, 5);
+        assert.isUndefined(session.proposedPlanVersion);
         assert.isNull(session.tasks[1]?.currentAttempt);
         assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
         yield* send({ _tag: "revise", edits: [{ _tag: "restore", taskId: other!.taskId }] });
+        yield* approveRevision(7);
         const active = (yield* read).tasks[1]!.currentAttempt!;
         assert.equal(active.status, "running");
         yield* send({ _tag: "cancel", attempt: ref(active) });

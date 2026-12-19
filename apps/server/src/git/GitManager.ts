@@ -3272,26 +3272,48 @@ export const make = Effect.gen(function* () {
       phase: "pr",
       label: `Creating ${terms.singular}...`,
     });
-    yield* provider
-      .createChangeRequest({
-        cwd,
-        baseRefName: baseBranch,
-        headSelector: headContext.preferredHeadSelector,
-        ...(provider.kind === "gitlab" &&
-        headContext.isCrossRepository &&
-        headContext.headRepositoryNameWithOwner
-          ? {
-              source: {
-                repository: headContext.headRepositoryNameWithOwner,
-                refName: headContext.headBranch,
-              },
-            }
-          : {}),
-        title: generated.title,
-        bodyFile,
-        ...(draft ? { draft: true } : {}),
-      })
-      .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
+    const guard = yield* beforePush;
+    const verify = guard
+      ? guard(cwd, "origin", "refs/heads/" + headContext.headBranch, {
+          base: baseBranch,
+          crossRepository: headContext.isCrossRepository,
+        }).pipe(
+          Effect.asVoid,
+          Effect.mapError(
+            (cause) =>
+              new GitManagerError({
+                operation: "createPullRequest",
+                cwd,
+                reason: "head-moved",
+                detail: cause.message,
+                cause,
+              }),
+          ),
+        )
+      : Effect.void;
+    yield* verify.pipe(
+      Effect.andThen(
+        provider.createChangeRequest({
+          cwd,
+          baseRefName: baseBranch,
+          headSelector: headContext.preferredHeadSelector,
+          ...(provider.kind === "gitlab" &&
+          headContext.isCrossRepository &&
+          headContext.headRepositoryNameWithOwner
+            ? {
+                source: {
+                  repository: headContext.headRepositoryNameWithOwner,
+                  refName: headContext.headBranch,
+                },
+              }
+            : {}),
+          title: generated.title,
+          bodyFile,
+          ...(draft ? { draft: true } : {}),
+        }),
+      ),
+      Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)),
+    );
 
     // The PR already exists at this point, so a failed lookup only loses its metadata.
     const created = yield* findOpenPr(cwd, headContext, undefined, baseBranch).pipe(

@@ -2798,6 +2798,15 @@ const make = Effect.gen(function* () {
     // A host can identify the source as this repository without naming it.
     const source = (pr: ProviderChangeRequestDetail) =>
       pr.headRepositoryNameWithOwner ?? (pr.sourceIsRepository ? project.repository : undefined);
+    const passing = (pr: ProviderChangeRequestDetail) =>
+      pr.state === "open" &&
+      !pr.isDraft &&
+      pr.mergeability !== "conflicting" &&
+      (!pr.reviewDecision || pr.reviewDecision === "approved") &&
+      (!pr.checksState || pr.checksState === "passing") &&
+      !pr.workflowApprovalsRequired &&
+      pr.checks.length > 0 &&
+      pr.checks.every((check) => !check.placeholder && check.status === "success");
     // TeamLead lands only the reviewed commit, so the merge request itself must carry it.
     const pinned = project.api.pinnedMergeMethods ?? [];
     const method = input.mergeMethod ?? "merge";
@@ -2814,6 +2823,18 @@ const make = Effect.gen(function* () {
         return {
           headSha: pr.headSha,
           headBranch: pr.headBranch,
+          passing: passing(pr),
+          confirmPassing: Effect.suspend(() => read(input.number)).pipe(
+            Effect.map(
+              (now) =>
+                passing(now) &&
+                now.headSha === pr.headSha &&
+                now.headBranch === pr.headBranch &&
+                now.baseBranch === pr.baseBranch &&
+                source(now) === source(pr),
+            ),
+            verifiedRead,
+          ),
           headRepositoryNameWithOwner: source(pr),
           baseBranch: pr.baseBranch,
           layers,

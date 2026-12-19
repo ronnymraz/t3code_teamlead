@@ -23,6 +23,8 @@ import {
   type TeamleadReceipt,
   type TeamleadScope,
   TeamleadSession,
+  TeamleadPermissions,
+  type ProjectId,
   type TeamleadSnapshot,
   type TeamleadReviewGate,
   TeamleadTaskId,
@@ -66,6 +68,12 @@ import {
   settleInputs,
 } from "./TeamleadProjection.ts";
 
+import * as TeamleadChat from "./TeamleadChat.ts";
+import { changePermissions, standingActor } from "./TeamleadPermissions.ts";
+
+const GrantJson = Schema.fromJsonString(TeamleadPermissions);
+const decodeGrant = Schema.decodeEffect(GrantJson);
+const encodeGrant = Schema.encodeEffect(GrantJson);
 const SessionJson = Schema.fromJsonString(TeamleadSession);
 const PlanJson = Schema.fromJsonString(TeamleadStoredPlan);
 const AttemptJson = Schema.fromJsonString(TeamleadAttempt);
@@ -100,6 +108,17 @@ export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
 
 const ownedIn = (sql: SqlClient.SqlClient, scope: TeamleadScope) =>
   sql`environment_id = ${scope.environmentId} AND lead_id = ${scope.leadThreadId}`;
+
+export const projectTeams = (
+  sql: SqlClient.SqlClient,
+  scope: TeamleadScope,
+  projectId: ProjectId,
+) =>
+  sql<{ lead_id: ThreadId }>`SELECT s.lead_id FROM teamlead_sessions s
+    JOIN orchestration_v2_projection_threads t ON t.thread_id=s.lead_id
+    WHERE s.environment_id=${scope.environmentId} AND s.lead_id!=${scope.leadThreadId}
+    AND (t.project_id=${projectId} OR json_extract(s.state_json,'$.projectPermissions.projectId')=${projectId})
+    ORDER BY s.lead_id`;
 
 const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
 const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
@@ -471,6 +490,7 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly commitCommand: (
       command: TeamleadCommand,
       actor: TeamleadActor,
+      proposed?: TeamleadStoredPlan,
     ) => Write<TeamleadReceipt>;
     readonly recordGate: (
       scope: TeamleadScope,
@@ -482,6 +502,12 @@ export class TeamleadProjectionStore extends Context.Service<
     readonly recordAttempt: AttemptWrite;
     readonly supersede: (scope: TeamleadScope, successor: TeamleadAttempt) => Write<void>;
     /** Holds a dependent at the inputs it was prepared from, if they are still its inputs. */
+    readonly holdRetry: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      taskId: TeamleadTaskId,
+      reason: string,
+    ) => Write<number>;
     readonly holdTask: (
       scope: TeamleadScope,
       taskId: TeamleadTaskId,
@@ -935,15 +961,79 @@ const make = Effect.gen(function* () {
     });
   }, sql.withTransaction);
 
+  const leadProject = Effect.fn("TeamleadProjectionStore.leadProject")(function* (
+    scope: TeamleadScope,
+  ) {
+    const [row] = yield* sql<{
+      project_id: ProjectId;
+    }>`SELECT project_id FROM orchestration_v2_projection_threads
+      WHERE thread_id=${scope.leadThreadId} AND deleted_at IS NULL AND archived_at IS NULL
+      AND json_extract(payload_json,'$.teamleadRole')='lead' AND json_extract(payload_json,'$.linkOrigin') IS NULL`;
+    return row?.project_id;
+  });
+
+  const projectGrant = Effect.fn("TeamleadProjectionStore.projectGrant")(function* (
+    scope: TeamleadScope,
+  ) {
+    const id = yield* leadProject(scope);
+    if (!id) return;
+    const [row] = yield* sql<{
+      grant_json: string;
+    }>`SELECT grant_json FROM teamlead_project_permissions
+      WHERE project_id=${id} AND environment_id=${scope.environmentId}`;
+    if (row) return yield* decodeGrant(row.grant_json);
+  });
+
+  const applyProject = Effect.fn("TeamleadProjectionStore.applyProject")(function* (
+    scope: TeamleadScope,
+    projectId: ProjectId,
+    grant: TeamleadPermissions | undefined,
+    actor: TeamleadActor,
+  ) {
+    const { environmentId, leadThreadId } = scope;
+    if (grant) {
+      const json = yield* encodeGrant(grant);
+      yield* sql`INSERT OR REPLACE INTO teamlead_project_permissions(environment_id,project_id,grant_json)
+        VALUES(${environmentId},${projectId},${json})`;
+    } else
+      yield* sql`DELETE FROM teamlead_project_permissions WHERE environment_id=${environmentId} AND project_id=${projectId}`;
+    const others = yield* projectTeams(sql, scope, projectId);
+    for (const row of others) {
+      const team = yield* load({ environmentId, leadThreadId: row.lead_id });
+      if (!team) continue;
+      const next = changePermissions(team, "project", grant, false);
+      yield* save({ ...next, revision: team.revision + 1 }, yield* requirePlan(team), {
+        _tag: "projectPermissions",
+        source: leadThreadId,
+        actor,
+        ...(grant && { grant }),
+      });
+    }
+  });
+
   const commitCommand = Effect.fn("TeamleadProjectionStore.commitCommand")(function* (
     command: TeamleadCommand,
     actor: TeamleadActor,
+    proposed?: TeamleadStoredPlan,
   ) {
     const request = yield* encodeRequest({ command, actor });
     const receipt = yield* getReceipt(command, actor);
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
+    if (actor.citation) yield* TeamleadChat.consume(sql, command, actor);
+    const boundProject =
+      action._tag === "setPermissions"
+        ? action.projectId
+        : (actor.grant?.projectId ??
+          (action._tag === "revise" ? previous?.permissions?.projectId : undefined));
+    if (boundProject) {
+      if (boundProject !== (yield* leadProject(scope)))
+        return yield* new TeamleadError({
+          code: "forbidden",
+          message: "TeamLead project changed.",
+        });
+    }
     if (action._tag === "propose") {
       if (action.plan.version <= (yield* latestVersion(scope)))
         return yield* new TeamleadError({
@@ -957,15 +1047,21 @@ const make = Effect.gen(function* () {
         : yield* requirePlan(previous);
     const plan =
       action._tag === "propose"
-        ? action.plan
+        ? (proposed ?? action.plan)
         : action._tag === "revise"
-          ? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1)
+          ? (proposed ?? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1))
           : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
             ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
             : currentPlan;
     if (isTeamleadError(plan)) return yield* plan;
-    const session = projectCommand(previous, command, plan, actor, currentPlan);
-    if (isTeamleadError(session)) return yield* session;
+    const projected = projectCommand(previous, command, plan, actor, currentPlan);
+    if (isTeamleadError(projected)) return yield* projected;
+    const inherited = !previous ? yield* projectGrant(scope) : undefined;
+    const session = inherited
+      ? changePermissions(projected, "project", inherited, true)
+      : projected;
+    if (action._tag === "setPermissions" && action.level === "project")
+      yield* applyProject(scope, action.projectId, session.projectPermissions, actor);
     // Its effect is already present: it keeps only its receipt, with no history entry or revision.
     if (session === previous) {
       yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
@@ -993,6 +1089,7 @@ const make = Effect.gen(function* () {
       case "takeControl":
       case "releaseControl":
       case "reserveQuestion":
+      case "answerQuestion":
       case "releaseQuestion": {
         const attempt = session.tasks.find(
           (t) => t.taskId === action.attempt.taskId,
@@ -1001,7 +1098,10 @@ const make = Effect.gen(function* () {
         break;
       }
     }
-    if (action._tag === "revise" || action._tag === "approveAndStart") {
+    if (
+      (action._tag === "revise" && session.planVersion === plan.version) ||
+      action._tag === "approveAndStart"
+    ) {
       const cancelled = plan.tasks.filter((t) => t.cancelled).map((t) => t.taskId);
       if (cancelled.length)
         yield* sql`UPDATE teamlead_attempts SET cancel_requested=1 WHERE ${owned(scope)}
@@ -1013,7 +1113,10 @@ const make = Effect.gen(function* () {
       {
         _tag: "command",
         commandId,
-        actor,
+        actor:
+          action._tag === "revise" && session.planVersion === plan.version && session.permissions
+            ? { ...actor, grant: standingActor(session.permissions).grant }
+            : actor,
         action:
           action._tag === "propose"
             ? { _tag: "propose", planVersion: plan.version }
@@ -1092,6 +1195,37 @@ const make = Effect.gen(function* () {
     if (isTeamleadError(session)) return yield* session;
     if (session === previous) return previous.revision;
     return yield* save(session, plan, { _tag: "reviewGate", taskId, gate });
+  }, sql.withTransaction);
+
+  const holdRetry = Effect.fn("TeamleadProjectionStore.holdRetry")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    taskId: TeamleadTaskId,
+    message: string,
+  ) {
+    const session = yield* current(scope, expectedRevision);
+    const row = session?.tasks.find((t) => t.taskId === taskId);
+    if (!session?.permissions || !row?.currentAttempt)
+      return yield* new TeamleadError({
+        code: "not-found",
+        message: "The retry is no longer pending.",
+      });
+    const { attemptId, planVersion } = row.currentAttempt;
+    const reason = message.slice(0, 16_384).trim() || "Retry unavailable.";
+    return yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === row ? { ...t, retryHeld: reason } : t)),
+      },
+      yield* requirePlan(session),
+      {
+        _tag: "retryHeld",
+        attempt: { taskId, planVersion, attemptId },
+        actor: standingActor(session.permissions),
+        reason,
+      },
+    );
   }, sql.withTransaction);
 
   const holdTask = Effect.fn("TeamleadProjectionStore.holdTask")(function* (
@@ -1292,6 +1426,19 @@ const make = Effect.gen(function* () {
     const previous = yield* current(scope, expectedRevision);
     if (!previous)
       return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+    if (previous.tasks.find((t) => t.taskId === claim.target.result.taskId)?.standingLanding) {
+      const [stop] =
+        yield* sql`SELECT 1 FROM teamlead_delivery_fences WHERE thread_id=${scope.leadThreadId} AND stop_epoch>lifted_epoch`;
+      if (
+        stop ||
+        !previous.permissions ||
+        (yield* leadProject(scope)) !== previous.permissions.projectId
+      )
+        return yield* new TeamleadError({
+          code: "forbidden",
+          message: "Standing landing is suspended.",
+        });
+    }
     const session = projectLandingClaim(previous, claim);
     if (isTeamleadError(session)) return yield* session;
     return yield* save(session, yield* requirePlan(previous), {
@@ -1361,6 +1508,7 @@ const make = Effect.gen(function* () {
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),
     supersede,
+    holdRetry,
     holdTask,
     recordLandingCheck,
     claimLanding,

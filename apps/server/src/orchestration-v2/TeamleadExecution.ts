@@ -1,3 +1,5 @@
+import * as TeamleadChat from "./TeamleadChat.ts";
+import { standingActor, allowsStanding } from "./TeamleadPermissions.ts";
 import * as Landing from "./TeamleadLanding.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -8,6 +10,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2Command,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -41,6 +44,7 @@ import {
   type TeamleadLeadDecision,
   type TeamleadLeadMessage,
   type TeamleadMilestone,
+  automaticRetry,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
@@ -75,7 +79,11 @@ import {
   reviewTarget,
   userControlled,
 } from "./TeamleadProjection.ts";
-import { type LeadQueue, TeamleadProjectionStore } from "./TeamleadProjectionStore.ts";
+import {
+  type LeadQueue,
+  TeamleadProjectionStore,
+  projectTeams,
+} from "./TeamleadProjectionStore.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { cancelledBeforeStart, supersedesRestartSource } from "./RestartBackgroundNote.ts";
 
@@ -104,6 +112,13 @@ export type Prepared =
 
 export interface Workers {
   readonly environmentId: EnvironmentId;
+  readonly assignReviewers?: (
+    plan: TeamleadStoredPlan,
+    started: ReadonlySet<string>,
+  ) => Operation<TeamleadStoredPlan>;
+  readonly answer?: (
+    answer: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
+  ) => Operation<void>;
   /** A Stop of the lead holds admission until a person messages the lead. */
   readonly leadStopped: (scope: TeamleadScope) => Operation<boolean>;
   readonly resumeQueue: (threadId: ThreadId) => Operation<void>;
@@ -188,6 +203,15 @@ export class TeamleadExecution extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
     ) => Operation<TeamleadReceipt>;
+    readonly chat: (
+      command: TeamleadCommand,
+      messageId?: MessageId,
+    ) => Operation<{
+      words: string;
+      messageId?: MessageId;
+      receipt?: TeamleadReceipt;
+      quote?: string;
+    }>;
     readonly status: (scope: TeamleadScope) => Operation<TeamleadSession | null>;
     readonly recover: Operation<void>;
     /** Follows a worker's thread, or a lead's while it owes or waits on a decision. */
@@ -488,6 +512,8 @@ function wakeLine(decision: TeamleadLeadDecision) {
 }
 
 function milestoneLine(milestone: TeamleadMilestone) {
+  if (milestone.kind === "complete" && milestone.publication)
+    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. Request checkLanding for each reviewed branch on ${milestone.publication.repositoryId} and open PRs against ${milestone.publication.mergeRef} only within that grant. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")
     return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
   const { taskId, result, review, unchecked } = milestone;
@@ -1584,8 +1610,81 @@ const make = Effect.gen(function* () {
       }).pipe(boundary),
     );
 
+  const waiting = new Set<string>();
+  const scheduleRetries = Effect.fn("TeamleadExecution.scheduleRetries")(
+    function* (scope: TeamleadScope) {
+      const session = yield* store.getSession(scope);
+      if (!session?.permissions || session.halted || !session.startApproval) return;
+      const plan = yield* store.getPlan(session);
+      if (!plan) return;
+      const actor = standingActor(session.permissions);
+      for (const task of session.tasks) {
+        const retry = automaticRetry(session, plan, task);
+        if (!retry) continue;
+        const key = [
+          scope.leadThreadId,
+          session.permissions.commandId,
+          task.currentAttempt?.attemptId,
+          retry.action._tag,
+          retry.count,
+          task.review?.revision,
+          session.planVersion,
+        ]
+          .map((value) => encodeURIComponent(String(value)))
+          .join(":");
+        if (waiting.has(key)) continue;
+        waiting.add(key);
+        // A new attempt gets its own delay. Unrelated team changes cannot reset this one's timer.
+        yield* Effect.gen(function* () {
+          yield* Effect.sleep(Math.min(60_000, 1000 * 2 ** Math.min(6, retry.count - 1)));
+          const latest = yield* store.getSession(scope);
+          const row = latest?.tasks.find((t) => t.taskId === task.taskId);
+          if (
+            !latest ||
+            latest.planVersion !== plan.version ||
+            !row ||
+            !NodeUtil.isDeepStrictEqual(retry, automaticRetry(latest, plan, row)) ||
+            row.review?.revision !== task.review?.revision ||
+            !allowsStanding(latest, plan, actor, retry.action)
+          )
+            return;
+          yield* command(
+            {
+              scope,
+              commandId: CommandId.make("auto-" + latest.revision + "-" + retry.action._tag),
+              expectedRevision: latest.revision,
+              action: retry.action,
+            },
+            actor,
+          ).pipe(
+            Effect.catchTags({
+              TeamleadError: (error) =>
+                error.code === "stale-revision"
+                  ? Effect.fail(error)
+                  : store.holdRetry(scope, latest.revision, task.taskId, error.message),
+            }),
+          );
+        }).pipe(
+          Effect.ensuring(Effect.sync(() => waiting.delete(key))),
+          boundary,
+          Effect.catchTags({
+            TeamleadError: (error) =>
+              error.code === "stale-revision"
+                ? reconcile(scope)
+                : Effect.logWarning("Standing TeamLead action held", error),
+          }),
+          Effect.ignore,
+          Effect.forkIn(serverScope, { startImmediately: true }),
+        );
+      }
+    },
+    (effect) => boundary(effect),
+  );
+
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
-    lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)));
+    lock
+      .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)))
+      .pipe(Effect.andThen(scheduleRetries(scope)));
 
   // A deferred dependency may be the last event for this lead. Re-read durable state on
   // each retry, never replay the command or hold the lead lock across the delay.
@@ -1615,7 +1714,7 @@ const make = Effect.gen(function* () {
     );
   }, Effect.uninterruptible);
 
-  const reconcile = (scope: TeamleadScope, changedChild?: ThreadId) =>
+  const reconcile = (scope: TeamleadScope, changedChild?: ThreadId): Operation<void> =>
     runPass(scope, changedChild).pipe(Effect.tapError((error) => defer(scope, error)));
   const keepWakeLive = (scope: TeamleadScope) =>
     wakePass(scope).pipe(Effect.tapError((error) => defer(scope, error)));
@@ -1653,17 +1752,22 @@ const make = Effect.gen(function* () {
       .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
   });
 
-  const command = Effect.fn("TeamleadExecution.command")(
+  const command: TeamleadExecution["Service"]["command"] = Effect.fn("TeamleadExecution.command")(
     function* (input: TeamleadCommand, actor: TeamleadActor) {
       const { scope, action } = input;
       const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
       if (scope.environmentId !== workers.environmentId || !permits(action, actor, scope))
         return yield* denied("This actor cannot perform that TeamLead action.");
+      if (action._tag === "answerQuestion")
+        return yield* denied("Use the worker thread or a cited chat answer.");
+      const changesPermissions = action._tag === "setPermissions";
       const releases =
         action._tag === "resume" ||
         action._tag === "releaseControl" ||
         action._tag === "releaseQuestion";
       const schedules =
+        changesPermissions ||
+        action._tag === "propose" ||
         action._tag === "approveAndStart" ||
         action._tag === "revise" ||
         action._tag === "retry" ||
@@ -1725,11 +1829,18 @@ const make = Effect.gen(function* () {
       if (!target) return yield* invalid("No proposed plan.");
       const deniedAction = authorityError(action, actor, session, target);
       if (deniedAction) return yield* deniedAction;
-      const plan =
+      const candidate =
         action._tag === "revise"
           ? applyEdits(target, action.edits, (yield* store.latestVersion(scope)) + 1)
           : target;
-      if (isTeamleadError(plan)) return yield* plan;
+      if (isTeamleadError(candidate)) return yield* candidate;
+      const plan =
+        workers.assignReviewers && (action._tag === "propose" || action._tag === "revise")
+          ? yield* workers.assignReviewers(
+              candidate,
+              new Set(session?.tasks.filter((t) => t.currentAttempt).map((t) => t.taskId)),
+            )
+          : candidate;
       if (
         action._tag === "approveAndStart" &&
         ((session?.startApproval && plan.version <= session.planVersion) ||
@@ -1797,6 +1908,7 @@ const make = Effect.gen(function* () {
         }
       }
       if (
+        (changesPermissions && action.mode !== "supervised" && !session?.startApproval) ||
         action._tag === "propose" ||
         action._tag === "approveAndStart" ||
         action._tag === "revise" ||
@@ -1840,7 +1952,10 @@ const make = Effect.gen(function* () {
       const workerThreads = (session?.tasks ?? []).flatMap((task) =>
         "attempt" in action && action.attempt.taskId !== task.taskId
           ? []
-          : [task.currentAttempt, task.reviewGate?.reviewer].flatMap((attempt) =>
+          : [
+              action._tag === "revokeReviewer" ? undefined : task.currentAttempt,
+              task.reviewGate?.reviewer,
+            ].flatMap((attempt) =>
               attempt
                 ? [
                     IdAllocator.derive.delegatedTaskThread({
@@ -1850,14 +1965,25 @@ const make = Effect.gen(function* () {
                 : [],
             ),
       );
+      const affected =
+        changesPermissions && action.level === "project"
+          ? yield* projectTeams(sql, scope, action.projectId)
+          : [];
+      const replacingGrant =
+        changesPermissions &&
+        session?.permissions &&
+        session.startApproval &&
+        (action.level === "team" || session.permissions.level === "project");
       const heldThreads =
-        action._tag === "halt"
+        action._tag === "halt" || replacingGrant
           ? [scope.leadThreadId, ...workerThreads]
-          : action._tag === "takeControl"
+          : action._tag === "takeControl" || action._tag === "revokeReviewer"
             ? workerThreads
             : [];
       let commit = sql.withTransaction(
         Effect.gen(function* () {
+          const raced = yield* store.getReceipt(input, actor);
+          if (raced) return { accepted: raced, droppedAnswers: [] };
           if (action._tag === "reserveQuestion" || action._tag === "releaseQuestion") {
             const q = action.question;
             const rows = yield* sql`SELECT 1 FROM orchestration_v2_projection_runtime_requests r
@@ -1876,13 +2002,59 @@ const make = Effect.gen(function* () {
             (yield* workers.leadStopped(scope))
           )
             return yield* denied("The lead was stopped. Message the lead first.");
-          const accepted = yield* store.commitCommand(input, actor);
+          const accepted = yield* store.commitCommand(
+            input,
+            actor,
+            action._tag === "propose" || action._tag === "revise" ? plan : undefined,
+          );
+          if (changesPermissions && action.level === "project") {
+            const locked = new Set(affected.map((a) => a.lead_id));
+            for (const { lead_id } of yield* projectTeams(sql, scope, action.projectId)) {
+              if (!locked.has(lead_id))
+                return yield* invalid("Project teams changed. Refresh and try again.");
+              const other = yield* store.getSession({ ...scope, leadThreadId: lead_id });
+              if (!other?.halted) continue;
+              heldThreads.push(lead_id);
+              for (const task of other.tasks)
+                for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer])
+                  if (attempt)
+                    heldThreads.push(
+                      IdAllocator.derive.delegatedTaskThread({
+                        commandId: workerCommandId(attempt.attemptId),
+                      }),
+                    );
+            }
+          }
           yield* raiseEpochs(sql, heldThreads, "hold");
           // The lead's answers not yet handed to a held worker are dropped; the questions stay open.
           const droppedAnswers = yield* dropHeldAnswers(sql, heldThreads);
           // Resume also lifts a Stop of the lead, as a person's message to it does.
           if (action._tag === "resume") yield* liftStop(sql, scope.leadThreadId);
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
+          if (action._tag === "propose" || changesPermissions) {
+            const live = yield* store.getSession(scope);
+            if (live?.permissions && (!live.startApproval || action._tag === "propose")) {
+              const start = {
+                _tag: "approveAndStart",
+                planVersion: plan.version,
+                confirmedBaseSha: plan.baseSha,
+                confirmReviewers: true,
+              } as const;
+              const by = standingActor(live.permissions);
+              if (allowsStanding(live, plan, by, start) && !(yield* workers.leadStopped(scope))) {
+                yield* store.commitCommand(
+                  {
+                    scope,
+                    commandId: CommandId.make("auto-start-" + live.revision),
+                    expectedRevision: live.revision,
+                    action: start,
+                  },
+                  by,
+                );
+                yield* reserve(scope, plan);
+              }
+            }
+          }
           return { accepted, droppedAnswers };
         }),
       );
@@ -1890,6 +2062,8 @@ const make = Effect.gen(function* () {
       // The orchestrator takes the parent before the child. Control changes use the
       // same locks so a wake or a prepared run cannot pass a check and then race a hold.
       if (
+        changesPermissions ||
+        action._tag === "revokeReviewer" ||
         action._tag === "halt" ||
         action._tag === "resume" ||
         action._tag === "takeControl" ||
@@ -1897,8 +2071,10 @@ const make = Effect.gen(function* () {
       ) {
         for (const id of workerThreads) commit = dispatch.withLock(id, commit);
       }
-      commit = dispatch.withLock(scope.leadThreadId, commit);
+      for (const id of [scope.leadThreadId, ...affected.map((a) => a.lead_id)].sort().reverse())
+        commit = dispatch.withLock(id, commit);
       const changesAssignment =
+        changesPermissions ||
         action._tag === "acceptWithoutReview" ||
         action._tag === "revokeReviewer" ||
         action._tag === "attachReviewer" ||
@@ -1938,6 +2114,69 @@ const make = Effect.gen(function* () {
       if (settles) yield* reconcile(scope).pipe(Effect.ignore);
       if (releases) yield* promote(scope, action);
       return receipt;
+    },
+    (effect) => boundary(effect),
+  );
+
+  const chat = Effect.fn("TeamleadExecution.chat")(
+    function* (input: TeamleadCommand, messageId?: MessageId) {
+      const { scope, action, expectedRevision } = input;
+      if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
+      const words = TeamleadChat.decisionWords(action);
+      if (!words) return yield* denied("This decision cannot be recorded in chat.");
+      const evidence = yield* TeamleadChat.latestMessage(sql, scope, expectedRevision);
+      if (!messageId)
+        return { words, ...(evidence && !evidence.usedBy && { messageId: evidence.messageId }) };
+      if (
+        !evidence ||
+        messageId !== evidence.messageId ||
+        !TeamleadChat.confirms(evidence.body.trim(), words)
+      )
+        return yield* TeamleadChat.invalidCitation();
+      const quote = evidence.body.trim();
+      const actor: TeamleadActor = {
+        kind: "user",
+        id: evidence.sessionId,
+        citation: { messageId, quote },
+      };
+      const previous = yield* store.getReceipt(input, actor);
+      if (previous) return { words, messageId, receipt: previous, quote };
+      if (evidence.usedBy) return yield* TeamleadChat.invalidCitation();
+      if (action._tag !== "answerQuestion")
+        return { words, messageId, quote, receipt: yield* command(input, actor) };
+      if (!workers.answer || !Object.keys(action.answers).length)
+        return yield* invalid("Supply the worker's answers.");
+      const { question } = action;
+      const threadId = question.child.threadId;
+      const commandId = CommandId.make(
+        "chat-answer-" + (yield* Effect.sync(() => SecureRandom.uuidV4Unsafe())),
+      );
+      const record = Effect.gen(function* () {
+        if (yield* workers.leadStopped(scope)) return yield* denied("The lead was stopped.");
+        yield* store.commitCommand(input, actor);
+      }).pipe(boundary);
+      yield* workers
+        .answer({
+          type: "runtime-request.respond",
+          commandId,
+          threadId,
+          requestId: question.requestId,
+          answers: action.answers,
+          creationSource: "web",
+          createdBy: "agent",
+        })
+        .pipe(
+          Effect.provideService(answeringLead, scope),
+          Effect.provideService(TeamleadChat.answerCommit, {
+            commandId,
+            threadId,
+            requestId: question.requestId,
+            record,
+          }),
+        );
+      const receipt = yield* store.getReceipt(input, actor);
+      if (!receipt) return yield* invalid("The question changed.");
+      return { words, messageId, quote, receipt };
     },
     (effect) => boundary(effect),
   );
@@ -2007,6 +2246,7 @@ const make = Effect.gen(function* () {
     },
     status,
     command,
+    chat,
     recover: boundary(recover),
     reconcile,
     observe,

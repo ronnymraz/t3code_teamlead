@@ -39,10 +39,12 @@ import { sourceControlDefinitions } from "../sourceControl/sourceControlDefiniti
 import { GitVcsDriver, ObjectsAsStored } from "../vcs/GitVcsDriver.ts";
 import {
   accepted as isAccepted,
+  userControlled,
   pendingLanding,
   projectLandingClaim,
   requiredBy,
 } from "./TeamleadProjection.ts";
+import { standingActor, allowsStanding, canPublish } from "./TeamleadPermissions.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
@@ -600,6 +602,27 @@ const make = Effect.gen(function* () {
       checkedAt: DateTime.formatIso(yield* DateTime.now),
     };
     yield* store.recordLandingCheck(input.scope, receipt.revision, check);
+    if (!reason && actor.kind === "agent") {
+      const live = yield* store.getSession(input.scope);
+      if (
+        live?.permissions &&
+        !live.tasks.find((t) => t.taskId === target.result.taskId)?.landingAuthorization
+      ) {
+        const action = { _tag: "authorizeLanding", target } as const;
+        const by = standingActor(live.permissions);
+        if (allowsStanding(live, yield* plan(input.scope, live), by, action)) {
+          yield* store.commitCommand(
+            {
+              scope: input.scope,
+              commandId: CommandId.make("auto-land-" + live.revision),
+              expectedRevision: live.revision,
+              action,
+            },
+            by,
+          );
+        }
+      }
+    }
     return receipt;
   }, sql.withTransaction);
   const markStale = Effect.fn("TeamleadLanding.markStale")(function* (
@@ -868,7 +891,7 @@ const make = Effect.gen(function* () {
   // A push or a pull request merge is claimed right before its write, and its outcome is recorded
   // from how the write ended. A halt or revocation committed after the claim does not stop it.
   const remoteLanding = Effect.fn("TeamleadLanding.remoteLanding")(function* (
-    scope: TeamleadScope,
+    session: TeamleadSession,
     target: Target,
     words: {
       readonly claimed: string;
@@ -881,7 +904,9 @@ const make = Effect.gen(function* () {
       readonly unconfirmed?: (detail: string) => string;
     },
     landed: Effect.Effect<void, TeamleadError> = Effect.void,
+    confirmPassing?: Effect.Effect<boolean, TeamleadError>,
   ) {
+    const { scope } = session;
     const claim: TeamleadLandingCheck = {
       target,
       status: "stale",
@@ -890,6 +915,8 @@ const make = Effect.gen(function* () {
       landing: { sha: target.result.resultSha, state: "claimed" },
     };
     const latest = yield* claimable(scope, claim);
+    if (latest.revision !== session.revision)
+      return yield* blocked("TeamLead changed while checking the landing.");
     const unshown = words.unconfirmed ?? words.failed;
     const settled = (confirmed: LandingConfirmation): Outcome =>
       confirmed.state === "landed"
@@ -910,6 +937,10 @@ const make = Effect.gen(function* () {
     ): Effect.Effect<A, E | TeamleadError, R> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          if (confirmPassing && !(yield* restore(confirmPassing)))
+            return yield* blocked(
+              "The pull request or its checks changed. Check the current head again.",
+            );
           yield* claimAt(scope, latest.revision, claim);
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
@@ -1180,10 +1211,10 @@ const make = Effect.gen(function* () {
     const target = task?.landingAuthorization;
     if (!session || !target || task?.currentAttempt?.child?.threadId !== row.child)
       return yield* blocked("No human landing authorization for this attempt.");
-    return { session, target };
+    return { session, target, standing: task.standingLanding };
   });
   const push = (caller?: ThreadId): PushGuard =>
-    Effect.fn("TeamleadLanding.push")(function* (cwd, remote, ref) {
+    Effect.fn("TeamleadLanding.push")(function* (cwd, remote, ref, opening) {
       const candidates = yield* sql<AttemptRow>`${rows}`;
       if (!candidates.length) return;
       const root = yield* fs.realPath(yield* run(cwd, "rev-parse", "--show-toplevel"));
@@ -1210,7 +1241,60 @@ const make = Effect.gen(function* () {
         !remote
       )
         return yield* blocked();
-      const { session, target } = yield* authorized(row);
+      if (opening) {
+        const scope = { environmentId, leadThreadId: row.lead };
+        const live = yield* store.getSession(scope);
+        const task = live?.tasks.find((t) => t.currentAttempt?.attemptId === row.attempt);
+        if (
+          !live ||
+          !task?.acceptedResult ||
+          !isAccepted(task) ||
+          userControlled(task) ||
+          live.halted ||
+          task.landingRevoked ||
+          opening.crossRepository
+        )
+          return yield* blocked(
+            "Opening a pull request requires the current accepted result and a released worker.",
+          );
+        const { id } = yield* origin(cwd, false);
+        const target: Target = {
+          operation: "push",
+          repositoryId: id,
+          destinationRef: ref,
+          result: task.acceptedResult,
+          destinationTipSha: task.acceptedResult.resultSha,
+        };
+        const [published] = yield* sql<{
+          standing_grant: string | null;
+        }>`SELECT standing_grant FROM teamlead_publications
+          WHERE environment_id=${environmentId} AND lead_id=${row.lead} AND attempt_id=${row.attempt}
+          AND result_sha=${target.result.resultSha} AND repository_id=${id} AND published_branch=${ref.slice("refs/heads/".length)}`;
+        if (!published)
+          return yield* blocked("Push the accepted branch with TeamLead authorization first.");
+        if (
+          published.standing_grant &&
+          (published.standing_grant !== live.permissions?.commandId ||
+            (caller && caller !== row.lead) ||
+            live.permissions.publication?.mergeRef !== "refs/heads/" + opening.base ||
+            !canPublish(live, target))
+        )
+          return yield* blocked("The grant no longer covers this pull request.");
+        const final = yield* inspectTarget(scope, yield* plan(scope, live), target);
+        const outcome = yield* final;
+        if (typeof outcome === "string") return yield* blocked(outcome);
+        const [ready] = yield* sql`SELECT 1 FROM teamlead_sessions s
+            JOIN orchestration_v2_projection_threads t ON t.thread_id=s.lead_id
+            LEFT JOIN teamlead_delivery_fences f ON f.thread_id=s.lead_id
+            WHERE s.environment_id=${environmentId} AND s.lead_id=${row.lead} AND s.revision=${live.revision}
+            AND (f.stop_epoch IS NULL OR f.stop_epoch=f.lifted_epoch) AND t.archived_at IS NULL
+            AND (${published.standing_grant} IS NULL OR t.project_id=${live.permissions?.projectId ?? null})`;
+        if (!ready) return yield* blocked("TeamLead changed during the pull request check.");
+        return;
+      }
+      const { session, target, standing } = yield* authorized(row);
+      if (standing && caller && caller !== row.lead)
+        return yield* blocked("Only the owning lead can publish under this grant.");
       if (target.operation !== "push")
         return yield* blocked("A separate push authorization is required.");
       if (remote !== "origin" || target.destinationRef !== ref)
@@ -1224,14 +1308,14 @@ const make = Effect.gen(function* () {
       const sha = target.result.resultSha;
       // Only a push Git completed publishes the branch.
       const published = sql`INSERT INTO teamlead_publications
-        (environment_id,lead_id,attempt_id,result_sha,repository_id,published_branch)
-        VALUES (${environmentId},${row.lead},${row.attempt},${sha},${target.repositoryId},${ref.slice("refs/heads/".length)})
-        ON CONFLICT DO UPDATE SET published_branch=excluded.published_branch`.pipe(
+        (environment_id,lead_id,attempt_id,result_sha,repository_id,published_branch,standing_grant)
+        VALUES (${environmentId},${row.lead},${row.attempt},${sha},${target.repositoryId},${ref.slice("refs/heads/".length)},${standing ?? null})
+        ON CONFLICT DO UPDATE SET published_branch=excluded.published_branch, standing_grant=excluded.standing_grant`.pipe(
         Effect.asVoid,
         Effect.mapError(() => blocked()),
       );
       const land = yield* remoteLanding(
-        session.scope,
+        session,
         target,
         {
           claimed: `TeamLead is pushing this result to ${ref}.`,
@@ -1338,7 +1422,11 @@ const make = Effect.gen(function* () {
         );
       // A host that cannot tie this merge to the reviewed head never merges a TeamLead result.
       if (input.unpinned) return yield* blocked(input.unpinned);
-      const { session, target } = yield* authorized(match);
+      const { session, target, standing } = yield* authorized(match);
+      if (standing && (!pr.passing || !pr.confirmPassing || (caller && caller !== match.lead)))
+        return yield* blocked(
+          "All pull request checks must be present and passing before a standing merge.",
+        );
       if (target.operation !== "merge")
         return yield* blocked("A separate merge authorization is required.");
       if (
@@ -1347,7 +1435,9 @@ const make = Effect.gen(function* () {
         target.result.resultSha !== pr.headSha
       )
         return yield* invalidate(session, target, "Pull request target or head changed.");
-      const { sourceBranch } = yield* verify(session.scope, target);
+      const { sourceBranch } = yield* standing
+        ? inspect(session.scope, target).pipe(Effect.flatMap(({ confirm }) => confirm))
+        : verify(session.scope, target);
       if (sourceBranch !== pr.headBranch)
         return yield* invalidate(
           session,
@@ -1357,16 +1447,22 @@ const make = Effect.gen(function* () {
       const sha = target.result.resultSha;
       const pull = `pull request #${input.number}`;
       // A landing only when the host shows the pull request merged with the reviewed head.
-      const land = yield* remoteLanding(session.scope, target, {
-        claimed: `TeamLead is merging ${pull}.`,
-        landed: `The host merged ${pull} with head ${sha}.`,
-        submitted: `The host accepted the merge of ${pull} with head ${sha} and finishes it later, so TeamLead records it as submitted, not landed. Check the pull request before you continue.`,
-        unconfirmed: (detail) =>
-          `The host replied to the merge of ${pull} but did not show it merged with head ${sha}: ${detail} Check the pull request, then check the target again.`,
-        failed: (detail) =>
-          `The host did not merge ${pull}: ${detail} Check the pull request, then check the target again.`,
-        stopped: `TeamLead stopped while it merged ${pull}, so it does not know whether the host merged it. Check the pull request, then check the target again.`,
-      });
+      const land = yield* remoteLanding(
+        session,
+        target,
+        {
+          claimed: `TeamLead is merging ${pull}.`,
+          landed: `The host merged ${pull} with head ${sha}.`,
+          submitted: `The host accepted the merge of ${pull} with head ${sha} and finishes it later, so TeamLead records it as submitted, not landed. Check the pull request before you continue.`,
+          unconfirmed: (detail) =>
+            `The host replied to the merge of ${pull} but did not show it merged with head ${sha}: ${detail} Check the pull request, then check the target again.`,
+          failed: (detail) =>
+            `The host did not merge ${pull}: ${detail} Check the pull request, then check the target again.`,
+          stopped: `TeamLead stopped while it merged ${pull}, so it does not know whether the host merged it. Check the pull request, then check the target again.`,
+        },
+        Effect.void,
+        standing ? pr.confirmPassing : undefined,
+      );
       return { sha, land };
     }, boundary);
   return TeamleadLanding.of({

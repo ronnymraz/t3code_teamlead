@@ -994,6 +994,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
               {lead ? (
                 <TeamleadPanel
                   leads={teamleadEnvironment}
+                  projectId={currentThread?.projectId}
                   scope={{ environmentId, leadThreadId: threadId }}
                   lead={
                     projection

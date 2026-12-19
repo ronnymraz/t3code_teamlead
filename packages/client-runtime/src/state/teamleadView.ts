@@ -14,6 +14,7 @@ import type {
 import {
   type TeamleadLeadHold,
   type TeamleadLeadThread,
+  correctionLimitReached,
   teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
@@ -224,8 +225,12 @@ export function selectTeamlead(
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
       const outcome = teamleadOutcome(task, spec, current?.limits);
       // Until its prerequisites are accepted again, their own items stand for this task.
-      if (outcome && state?.kind !== "blocked") {
-        const { kind } = outcome;
+      if (outcome && state?.kind !== "blocked" && state?.kind !== "retrying") {
+        const kind =
+          typeof session.permissions?.retries === "number" &&
+          correctionLimitReached(task, session.permissions.retries)
+            ? "limit"
+            : outcome.kind;
         if (kind === "accept" && unchecked && result)
           // Listed for review: the person, not the reviewer's approval alone, accepts it.
           add({ kind: "review", result, unchecked }, ...id, result.resultSha);

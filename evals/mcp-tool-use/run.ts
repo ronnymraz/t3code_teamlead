@@ -634,7 +634,9 @@ const forgeToolNames = new Set(
 /** T3's text for an arm: `raw` drops the PR linking block that names T3's PR tools. */
 const forArm = (value: string, arm: Arm | undefined) =>
   arm === "raw" ? value.replace(`\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`, "") : value;
+const leadOnly = enabledWhen(McpInvocationContext.leadOnly);
 const visibleT3Tools = (options: {
+  readonly teamleadRole?: Contracts.OrchestrationV2TeamleadRole | undefined;
   readonly subagent?: boolean;
   readonly forge?: boolean;
   readonly agentFeedback?: Contracts.AgentFeedbackMode;
@@ -642,6 +644,7 @@ const visibleT3Tools = (options: {
 }) =>
   t3Tools.filter(
     (tool) =>
+      (options.teamleadRole === "lead" || !leadOnly.has(tool.name)) &&
       !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
       ((options.agentFeedback ?? "off") !== "off" || !hiddenWhileFeedbackOff.has(tool.name)) &&
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
@@ -1573,6 +1576,8 @@ export const t3Default = (
         inheritedModel: sample.base.model,
         providers: PROVIDERS,
       };
+    case "teamlead_chat_decision":
+      return { error: "No matching user decision." };
     case "teamlead_status":
       return null;
     case "teamlead_action":

@@ -7,6 +7,8 @@ import {
   EnvironmentId,
   GitRefName,
   IsoDateTime,
+  MessageId,
+  ProjectId,
   NodeId,
   NonNegativeInt,
   PositiveInt,
@@ -212,24 +214,32 @@ export function reviewMinimum(plan: TeamleadStoredPlan) {
 }
 
 // Stored plans remain readable independently of proposal admission rules.
-export const TeamleadPlan = Schema.Struct({ ...planFields, limits: TeamleadLimits }).check(
+export const TeamleadProposedPlan = Schema.Struct({ ...planFields, limits: TeamleadLimits }).check(
   planBudget,
   Schema.makeFilter(
     ({ tasks, limits }) =>
       tasks.length <= limits.maxTasks &&
       (!limits.requireReview || limits.reviewers.length > 0) &&
       tasks.every(
-        ({ worker, reviewer, cancelled }) =>
+        ({ worker, reviewer }) =>
           teamleadModelAllowed(limits.workers, worker) &&
-          (reviewer
-            ? teamleadModelAllowed(limits.reviewers, reviewer) &&
-              reviewer.autoAccept === limits.autoAccept
-            : !!cancelled || !limits.requireReview || worker.role !== "implementation"),
+          (!reviewer ||
+            (teamleadModelAllowed(limits.reviewers, reviewer) &&
+              reviewer.autoAccept === limits.autoAccept)),
       ),
     { expected: "tasks, models and review policies within the proposed limits" },
   ),
 );
 
+// Proposals can omit a reviewer for the server to assign. Persist only admitted plans.
+export const TeamleadPlan = TeamleadProposedPlan.check(
+  Schema.makeFilter(
+    ({ limits, tasks }) =>
+      !limits.requireReview ||
+      tasks.every((t) => !!t.cancelled || t.worker.role !== "implementation" || !!t.reviewer),
+    { expected: "an assigned reviewer on each implementation requiring review" },
+  ),
+);
 export type TeamleadPlan = typeof TeamleadPlan.Type;
 
 export const TeamleadPlanInput = Schema.Struct({ scope: TeamleadScope, planVersion: PositiveInt });
@@ -466,6 +476,10 @@ export const TeamleadTask = Schema.Struct({
   acceptedResult: Schema.NullOr(TeamleadResultRef),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
+  standingLanding: Schema.optionalKey(CommandId),
+  landingRevoked: Schema.optionalKey(Schema.Literal(true)),
+  reviewRetries: Schema.optionalKey(NonNegativeInt),
+  retryHeld: Schema.optionalKey(Text),
 });
 export type TeamleadTask = typeof TeamleadTask.Type;
 
@@ -483,11 +497,38 @@ export const TeamleadStartApproval = Schema.Struct({
 });
 export type TeamleadStartApproval = typeof TeamleadStartApproval.Type;
 
+const permissionFields = {
+  level: Schema.Literals(["team", "project"]),
+  projectId: ProjectId,
+  mode: Schema.Literals(["supervised", "autonomous", "full-trust"]),
+  retries: Schema.Union([
+    NonNegativeInt.check(Schema.isLessThanOrEqualTo(100)),
+    Schema.Literal("unlimited"),
+  ]),
+  publication: Schema.optionalKey(
+    Schema.Struct({
+      repositoryId: landingFields.repositoryId,
+      mergeRef: landingFields.destinationRef,
+    }),
+  ),
+};
+export const TeamleadPermissions = Schema.Struct({
+  ...permissionFields,
+  commandId: CommandId,
+  grantedBy: TrimmedNonEmptyString,
+  leadThreadId: ThreadId,
+  limits: TeamleadLimits,
+  maxParallelism: PositiveInt,
+});
+export type TeamleadPermissions = typeof TeamleadPermissions.Type;
+
 export const TeamleadSession = Schema.Struct({
   scope: TeamleadScope,
   revision: PositiveInt,
   planVersion: PositiveInt,
   startApproval: Schema.NullOr(TeamleadStartApproval),
+  permissions: Schema.optionalKey(TeamleadPermissions),
+  projectPermissions: Schema.optionalKey(TeamleadPermissions),
   proposedPlanVersion: Schema.optionalKey(PositiveInt),
   halted: Schema.optionalKey(Schema.Boolean),
   tasks: Schema.Array(TeamleadTask).check(Schema.isMaxLength(maxTasks)),
@@ -500,21 +541,28 @@ const revise = Schema.TaggedStruct("revise", { edits }).check(
     expected: "a revision within the UTF-8 JSON byte budget",
   }),
 );
-const leadActions = [
+const chatAndLead = [
   Schema.TaggedStruct("attachReviewer", {
     result: TeamleadResultRef,
     policy: TeamleadReviewerPolicy,
   }),
   Schema.TaggedStruct("retry", { attempt: TeamleadAttemptRef, notes }),
   Schema.TaggedStruct("cancel", { attempt: TeamleadAttemptRef }),
-  Schema.TaggedStruct("review", { review: TeamleadReview }),
   Schema.TaggedStruct("accept", { result: TeamleadResultRef }),
+] as const;
+const leadActions = [
+  ...chatAndLead,
+  Schema.TaggedStruct("review", { review: TeamleadReview }),
   Schema.TaggedStruct("decide", { decision: TeamleadDecision }),
   Schema.TaggedStruct("checkLanding", { target: TeamleadLandingTarget }),
 ] as const;
 export const TeamleadLeadAction = Schema.Union([revise, ...leadActions]);
-const sharedActions = [
-  ...leadActions,
+const personOnly = [
+  Schema.TaggedStruct("setPermissions", permissionFields),
+  Schema.TaggedStruct("answerQuestion", {
+    ...questionTarget,
+    answers: Schema.Record(Identifier, Text),
+  }),
   Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
   Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
   Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
@@ -530,19 +578,22 @@ const sharedActions = [
   Schema.TaggedStruct("recheckInputs", { taskId: TeamleadTaskId }),
 ] as const;
 
+const sharedActions = [...leadActions, ...personOnly] as const;
+
 // Authentication and eligibility checks belong to the owner. No command supplies its actor.
 export const TeamleadCommand = Schema.Struct({
   scope: TeamleadScope,
   commandId: CommandId,
   expectedRevision: NonNegativeInt,
   action: Schema.Union([
-    Schema.TaggedStruct("propose", { plan: TeamleadPlan }),
+    Schema.TaggedStruct("propose", { plan: TeamleadProposedPlan }),
     revise,
     ...sharedActions,
   ]),
 });
 export type TeamleadCommand = typeof TeamleadCommand.Type;
 
+export const TeamleadPersonAction = Schema.Union([...chatAndLead, ...personOnly]);
 export const TeamleadReceipt = Schema.Struct({
   scope: TeamleadScope,
   commandId: CommandId,
@@ -559,6 +610,15 @@ export type TeamleadHistoryInput = typeof TeamleadHistoryInput.Type;
 
 export const TeamleadActor = Schema.Struct({
   kind: OrchestrationV2Actor,
+  citation: Schema.optionalKey(Schema.Struct({ messageId: MessageId, quote: Text })),
+  grant: Schema.optionalKey(
+    Schema.Struct({
+      commandId: CommandId,
+      leadThreadId: ThreadId,
+      level: permissionFields.level,
+      projectId: ProjectId,
+    }),
+  ),
   id: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
 });
 export type TeamleadActor = typeof TeamleadActor.Type;
@@ -576,7 +636,17 @@ export const TeamleadHistoryEntry = Schema.Struct({
         ...sharedActions,
       ]),
     }),
+    Schema.TaggedStruct("projectPermissions", {
+      actor: TeamleadActor,
+      source: ThreadId,
+      grant: Schema.optionalKey(TeamleadPermissions),
+    }),
     Schema.TaggedStruct("attempt", { attempt: TeamleadAttempt }),
+    Schema.TaggedStruct("retryHeld", {
+      attempt: TeamleadAttemptRef,
+      actor: TeamleadActor,
+      reason: Text,
+    }),
     Schema.TaggedStruct("reviewGate", { taskId: TeamleadTaskId, gate: TeamleadReviewGate }),
     Schema.TaggedStruct("inputConflict", {
       taskId: TeamleadTaskId,

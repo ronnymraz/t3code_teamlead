@@ -82,6 +82,7 @@ describe("T3 Teamlead", () => {
       assert.include(sections.join("\n"), "t3_widget_set");
       assert.include(sections.join("\n"), "t3_theme_read");
       assert.notInclude(ordinary, "## T3 Teamlead");
+      assert.notInclude(ordinary, "teamlead_chat_decision");
       for (const rule of ["Fix small review findings yourself", "As a subagent or child"]) {
         assert.include(ordinary, rule);
         assert.notInclude(lead, rule);
@@ -110,7 +111,10 @@ describe("T3 Teamlead", () => {
         "Retain all workers",
         "changes-requested",
         "Approve and start",
-        "Chat confirmation never authorizes work",
+        "teamlead_chat_decision",
+        "actual messageId",
+        "Only after receipt quote",
+        "actual grant and scope",
         "Refuse remote targets",
         "If unsure, ask here.",
         "baseSha",
@@ -119,7 +123,7 @@ describe("T3 Teamlead", () => {
         "P1",
         "P2",
         "P3",
-        "Never restart work from chat",
+        "Never cite a wake",
         "diff",
         "SHA",
         "closing",

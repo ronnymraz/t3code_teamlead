@@ -45,6 +45,7 @@ import * as Scope from "effect/Scope";
 import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as QuestionReactor from "../orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as TeamleadChat from "../orchestration-v2/TeamleadChat.ts";
 import * as TeamleadRpc from "../orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionWorker.ts";
 import { continueRestartedRun } from "../orchestration-v2/RestartContinuation.ts";
@@ -79,6 +80,7 @@ import {
   CommandId,
   RunId,
   ScheduledTaskId,
+  GuestMessageId,
   TurnItemId,
   RuntimeRequestId,
   type PullRequestMergeMethod,
@@ -236,6 +238,7 @@ type RestartStep =
   /** The worker's running assignment asks a live question. */
   | "worker question"
   /** The lead answers the worker's question with `t3_pending_request` and waits for the call. */
+  | "chat answer"
   | "lead answer"
   /** The user answers the worker's question. */
   | "person answer"
@@ -2540,6 +2543,25 @@ const restartRows = [
     answers: ["The calling provider no longer owns an active thread run.", "delivered"],
   },
   {
+    name: "chat answer",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker question",
+      "reserve question",
+      "complete lead",
+      "chat answer",
+      "deliver",
+    ],
+    lead: ["lead 1 completed", "note 2 running"],
+    worker: ["assignment 1 running"],
+    starts: [0, 0],
+    task: "running",
+    provider: ["worker: assignment", "lead: note", "worker: answer"],
+    question: "answered",
+    answers: ["delivered"],
+  },
+  {
     name: "lead answer",
     steps: ["lead turn", "deliver", "worker question", "lead answer", "deliver"],
     lead: ["lead 1 running"],
@@ -3574,6 +3596,8 @@ const teamleadLayer = (
 };
 
 it.live.each([
+  "permissions",
+  "chat decision",
   "implementation",
   "review",
   "ordinary review",
@@ -3598,7 +3622,8 @@ it.live.each([
   "prepares %s in a real worktree and pins only Teamlead workers to the proposed commit",
   (scenario) => {
     const restart: RestartRow | undefined = restartRows.find((row) => row.name === scenario);
-    const gated = scenario === "cross-provider" || scenario.startsWith("review ");
+    const gated =
+      scenario === "permissions" || scenario === "cross-provider" || scenario.startsWith("review ");
     const selected =
       scenario === "review same-model"
         ? { instanceId, driver, model }
@@ -3696,7 +3721,12 @@ it.live.each([
       const scope: McpInvocationScope = {
         environmentId: EnvironmentId.make("env-local"),
         requestNamespace: "session:lead",
-        thread: { threadId, providerSessionId: "session:lead", providerInstanceId: instanceId },
+        thread: {
+          threadId,
+          providerSessionId: "session:lead",
+          providerInstanceId: instanceId,
+          teamlead: scenario !== "ordinary review",
+        },
         client: undefined,
         capabilities: new Set(["orchestration"]),
         issuedAt: 1,
@@ -4020,19 +4050,43 @@ it.live.each([
             .pipe(Effect.flip);
         return;
       }
-      const proposal = yield* server
-        .callTool({
-          name: "teamlead_propose",
-          arguments: {
-            commandId: "propose",
-            expectedRevision: 0,
-            plan: { ...plan, tasks, maxParallelism: 4, limits },
-          },
-        })
-        .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-          Effect.provideService(McpSchema.McpServerClient, mcpClient),
-        );
+      // Exercise attaching reviewers on existing teams that predate automatic assignment.
+      const proposal =
+        (gated && scenario !== "permissions") || restart?.review
+          ? yield* store
+              .commitCommand(
+                {
+                  scope: owner,
+                  commandId: CommandId.make("propose"),
+                  expectedRevision: 0,
+                  action: {
+                    _tag: "propose",
+                    plan: decodePlan({ ...plan, tasks, maxParallelism: 4, limits }),
+                  },
+                },
+                { kind: "agent", id: threadId },
+              )
+              .pipe(Effect.as({ isError: false }))
+          : yield* server
+              .callTool({
+                name: "teamlead_propose",
+                arguments: {
+                  commandId: "propose",
+                  expectedRevision: 0,
+                  plan: {
+                    ...plan,
+                    tasks,
+                    maxParallelism: 4,
+                    limits: gated
+                      ? { ...limits, requireReview: true }
+                      : { ...limits, reviewers: [] },
+                  },
+                },
+              })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
       assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
       if (scenario === "review") {
         assert.deepEqual(yield* Queue.take(updates), {
@@ -4079,6 +4133,178 @@ it.live.each([
         assert.equal((yield* approve(subject).pipe(Effect.flip)).code, "forbidden");
       }
       assert.isNull((yield* store.getSession(owner))?.startApproval);
+      if (scenario === "permissions") {
+        const grant = {
+          ...approval,
+          commandId: CommandId.make("grant"),
+          action: {
+            _tag: "setPermissions",
+            level: "team",
+            projectId,
+            mode: "autonomous",
+            retries: 2,
+          },
+        } as const;
+        yield* execution.command(grant, { kind: "agent", id: threadId }).pipe(Effect.flip);
+        yield* rpc("desktop-bootstrap")({
+          ...grant,
+          action: { ...grant.action, projectId: ProjectId.make("foreign") },
+        }).pipe(Effect.flip);
+        const receipt = yield* rpc("desktop-bootstrap")(grant);
+        assert.deepEqual(yield* rpc("desktop-bootstrap")(grant), receipt);
+        const started = yield* store.getSession(owner);
+        assert.equal(started?.permissions?.mode, "autonomous");
+        assert.equal(started?.startApproval?.planVersion, 1);
+        assert.equal(started?.tasks[0]?.reviewGate?.policy.providerInstanceId, selected.instanceId);
+        const history = yield* store.history({ scope: owner, limit: 20 });
+        assert.isTrue(
+          history.entries.some(
+            ({ change }) =>
+              change._tag === "command" &&
+              change.action._tag === "approveAndStart" &&
+              change.actor.grant?.commandId === grant.commandId &&
+              !change.actor.citation,
+          ),
+        );
+        yield* rpc("desktop-bootstrap")({
+          ...grant,
+          commandId: CommandId.make("revoke"),
+          expectedRevision: started!.revision,
+          action: { ...grant.action, mode: "supervised" },
+        });
+        yield* execution.recover;
+        const revoked = yield* store.getSession(owner);
+        assert.isTrue(revoked?.halted);
+        assert.isUndefined(revoked?.permissions);
+        return;
+      }
+      if (scenario === "chat decision") {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
+          VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
+        const send = Effect.fn("Story.chatDecision")(function* (
+          id: string,
+          text: string,
+          client: boolean,
+        ) {
+          const messageId = MessageId.make(id);
+          const current = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+            type: "run.updated",
+            threadId,
+            runId: current.id,
+            id: EventId.make("completed-" + id),
+            occurredAt: current.requestedAt,
+            payload: { ...current, status: "completed", completedAt: current.requestedAt },
+          });
+          const message = {
+            type: "message.dispatch",
+            commandId: CommandId.make("send-" + id),
+            messageId,
+            threadId,
+            text,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          } as const;
+          if (!client) {
+            for (const fields of [
+              { createdBy: "agent" },
+              { creationSource: "mcp" },
+              { senderThreadId: ThreadId.make("worker") },
+              { guestMessageId: GuestMessageId.make("shared") },
+              { scheduledTaskId: ScheduledTaskId.make("schedule") },
+              {
+                notification: {
+                  source: { kind: "system" },
+                  outcome: "updated",
+                  summary: "Wake",
+                  detail: "Wake",
+                },
+              },
+            ] as const)
+              assert.isUndefined(TeamleadChat.clientSubmission({ ...message, ...fields }, "human"));
+          }
+          yield* orchestrator
+            .dispatch(message)
+            .pipe(
+              Effect.provideService(
+                TeamleadChat.submission,
+                client ? TeamleadChat.clientSubmission(message, "human") : undefined,
+              ),
+            );
+          return messageId;
+        });
+        const previewTool = yield* server
+          .callTool({
+            name: "teamlead_chat_decision",
+            arguments: {
+              commandId: approval.commandId,
+              action: approval.action,
+              expectedRevision: 1,
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          );
+        assert.isNotTrue(previewTool.isError, JSON.stringify(previewTool));
+        assert.include(JSON.stringify(previewTool), "Approve plan 1");
+        const preview = yield* execution.chat(approval);
+        assert.isUndefined(preview.messageId);
+        for (const [id, text, client] of [
+          ["synthetic", "Approve plan 1", false],
+          ["ambiguous", "Maybe approve plan 1?", true],
+          ["other", "Approve plan 2", true],
+        ] as const) {
+          const source = yield* send(id, text, client);
+          yield* execution.chat(approval, source).pipe(Effect.flip);
+        }
+        const superseded = yield* send("superseded", "Approve plan 1", true);
+        const source = yield* send("ok", "Approve plan 1", true);
+        yield* execution.chat(approval, superseded).pipe(Effect.flip);
+        assert.equal((yield* execution.chat(approval)).messageId, source);
+        yield* execution
+          .chat(
+            { ...approval, scope: { ...owner, leadThreadId: ThreadId.make("foreign") } },
+            source,
+          )
+          .pipe(Effect.flip);
+        yield* execution
+          .chat({ ...approval, action: { ...approval.action, confirmedBaseSha: proposed } }, source)
+          .pipe(Effect.flip);
+        yield* sql`UPDATE auth_sessions SET revoked_at='2026-01-01T00:00:00Z'`;
+        yield* execution.chat(approval, source).pipe(Effect.flip);
+        yield* sql`UPDATE auth_sessions SET revoked_at=NULL,subject='mcp-client'`;
+        yield* execution.chat(approval, source).pipe(Effect.flip);
+        yield* sql`UPDATE auth_sessions SET subject='desktop-bootstrap'`;
+        const record = execution.chat(approval, source);
+        const [first, second] = yield* Effect.all([record, record], { concurrency: "unbounded" });
+        assert.deepEqual(first, second);
+        assert.equal(first.quote, "Approve plan 1");
+        assert.isDefined(first.receipt);
+        const session = (yield* store.getSession(owner))!;
+        yield* execution
+          .chat(
+            {
+              ...approval,
+              commandId: CommandId.make("replay"),
+              expectedRevision: session.revision,
+              action: { _tag: "halt", planVersion: 1 },
+            },
+            source,
+          )
+          .pipe(Effect.flip);
+        assert.equal(
+          (yield* store.history({ scope: owner, limit: 20 })).entries.filter(
+            ({ change }) =>
+              change._tag === "command" && change.actor.citation?.messageId === source,
+          ).length,
+          1,
+        );
+        return;
+      }
       if (scenario === "implementation") {
         // Stop the first runtime after dispatch, before scheduling the last worker's preparation.
         const interrupted = WorkerRuntime.of({
@@ -5282,6 +5508,54 @@ it.live.each([
                 commandId: CommandId.make("resume-apply-queue"),
                 threadId,
               });
+              break;
+            }
+            case "chat answer": {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
+              VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
+              const action = {
+                _tag: "answerQuestion",
+                attempt,
+                question: {
+                  child: worker.child!,
+                  requestId: RuntimeRequestId.make("worker-question"),
+                  runId: first.id,
+                },
+                answers: { choice: "Use the second approach" },
+              } as const;
+              const message = {
+                type: "message.dispatch",
+                threadId,
+                commandId: CommandId.make("lead-note"),
+                messageId: MessageId.make("lead-note"),
+                text: TeamleadChat.decisionWords(action)!,
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+              } as const;
+              yield* orchestrator
+                .dispatch(message)
+                .pipe(
+                  Effect.provideService(
+                    TeamleadChat.submission,
+                    TeamleadChat.clientSubmission(message, "human"),
+                  ),
+                );
+              yield* effectWorker.drain();
+              const { expectedRevision, commandId } = yield* command(action);
+              answerCalls.push(
+                yield* Effect.forkChild(
+                  callTool("teamlead_chat_decision", {
+                    action,
+                    expectedRevision,
+                    commandId,
+                    messageId: message.messageId,
+                  }),
+                ),
+              );
+              yield* Fiber.await(answerCalls.at(-1)!).pipe(Effect.timeout("10 seconds"));
               break;
             }
             case "lead answer":
@@ -8849,19 +9123,44 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     actor: TeamleadActor = lead,
   ) =>
     Effect.flatMap(session, ({ revision }) =>
-      execution.command(
-        {
-          scope: owner,
-          commandId: CommandId.make(`step-${++step}`),
-          expectedRevision: revision,
-          action,
-        },
-        actor,
-      ),
+      execution
+        .command(
+          {
+            scope: owner,
+            commandId: CommandId.make(`step-${++step}`),
+            expectedRevision: revision,
+            action,
+          },
+          actor,
+        )
+        .pipe(
+          Effect.tap(() =>
+            Effect.gen(function* () {
+              if (action._tag !== "revise") return;
+              const pending = yield* session;
+              if (!pending.proposedPlanVersion) return;
+              yield* execution.command(
+                {
+                  scope: owner,
+                  commandId: CommandId.make(`step-${++step}`),
+                  expectedRevision: pending.revision,
+                  action: {
+                    _tag: "approveAndStart",
+                    planVersion: pending.proposedPlanVersion,
+                    confirmedBaseSha: baseSha,
+                    confirmReviewers: true,
+                  },
+                },
+                human,
+              );
+            }),
+          ),
+        ),
     );
   const start = (execution: TeamleadExecution["Service"]) =>
     Effect.gen(function* () {
-      yield* execution.command(
+      // This fixture exercises mixed, explicitly reviewed and legacy manually reviewed results.
+      yield* store.commitCommand(
         {
           scope: owner,
           commandId: CommandId.make("propose"),
@@ -12274,7 +12573,12 @@ it.live(
       yield* team.command(execution, { _tag: "propose", plan });
       yield* team.command(
         execution,
-        { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: team.plan.baseSha },
+        {
+          _tag: "approveAndStart",
+          planVersion: 2,
+          confirmedBaseSha: team.plan.baseSha,
+          confirmReviewers: true,
+        },
         human,
       );
       assert.deepEqual((yield* team.task("first")).currentAttempt?.inputs?.results, [a]);
@@ -12305,7 +12609,12 @@ it.live("rechecks a conflict hold when an approved plan moves to a new base", ()
     });
     yield* team.command(
       execution,
-      { _tag: "approveAndStart", planVersion: 2, confirmedBaseSha: baseSha },
+      {
+        _tag: "approveAndStart",
+        planVersion: 2,
+        confirmedBaseSha: baseSha,
+        confirmReviewers: true,
+      },
       human,
     );
     const holds = (yield* store.history({ scope: team.owner, limit: 50 })).entries.flatMap(
@@ -13438,10 +13747,17 @@ describe("lead wakes, counted at the lead's provider", () => {
       const { revision } = yield* story.team.session;
       const repeat = yield* commandAs(story, "moves-again", revision, moves);
       assert.equal(repeat.revision, revision + 1);
+      assert.equal(yield* order, "3: b a c");
+      yield* story.command({
+        _tag: "approveAndStart",
+        planVersion: 4,
+        confirmedBaseSha: story.team.plan.baseSha,
+        confirmReviewers: true,
+      });
       assert.equal(yield* order, "4: c b a");
       // Adding a task the plan has fails as it does for any addition.
       const addedAgain = yield* Effect.flip(
-        commandAs(story, "additions-again", repeat.revision, additions),
+        commandAs(story, "additions-again", (yield* story.team.session).revision, additions),
       );
       assert.isTrue(isTeamleadError(addedAgain) && addedAgain.code === "invalid-transition");
       assert.equal(yield* order, "4: c b a");
@@ -13703,6 +14019,10 @@ describe("lead wakes, counted at the lead's provider", () => {
       const [planRun] = lead.runs.toSorted((x, y) => x.ordinal - y.ordinal);
       yield* story.restartWith(
         Effect.gen(function* () {
+          yield* sql`DROP TABLE teamlead_project_permissions`;
+          yield* sql`DROP TABLE teamlead_human_messages`;
+          yield* sql`DROP INDEX teamlead_project`;
+          yield* sql`ALTER TABLE teamlead_publications DROP COLUMN standing_grant`;
           yield* sql`DROP TABLE teamlead_wakes`;
           yield* sql`DROP TABLE IF EXISTS teamlead_receipts`;
           yield* sql`ALTER TABLE teamlead_sessions DROP COLUMN owed_json`;

@@ -2,6 +2,7 @@ import * as TeamleadSync from "./orchestration-v2/TeamleadSync.ts";
 import * as TeamleadProjectionStore from "./orchestration-v2/TeamleadProjectionStore.ts";
 import { beforePush, type PushGuard } from "./orchestration-v2/TeamleadLandingHooks.ts";
 import * as TeamleadRpc from "./orchestration-v2/TeamleadRpc.ts";
+import * as TeamleadChat from "./orchestration-v2/TeamleadChat.ts";
 import * as TeamleadExecution from "./orchestration-v2/TeamleadExecution.ts";
 import {
   AgentToolsListError,
@@ -3217,6 +3218,12 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                       )
                   ).pipe(
                     Effect.provide(intakeContext),
+                    Effect.provideService(
+                      TeamleadChat.submission,
+                      EnvironmentAuth.canApproveTeamlead(currentSession)
+                        ? TeamleadChat.clientSubmission(command, currentSession.sessionId)
+                        : undefined,
+                    ),
                     Effect.provideService(
                       CanRememberProjectApproval,
                       currentSession.scopes.includes(AuthSettingsWriteScope),
