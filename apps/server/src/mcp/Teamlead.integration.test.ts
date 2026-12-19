@@ -6646,6 +6646,10 @@ it.live.each([
           };
           // The reviewer must say whether every required check ran.
           assert.isTrue((yield* submit(JSON.stringify(verdict))).isError);
+          // A blank or overlong report is refused without spending the one submission.
+          for (const checksNotRun of ["", "   ", "x".repeat(16_385)]) {
+            assert.isTrue((yield* submit(JSON.stringify({ ...verdict, checksNotRun }))).isError);
+          }
           const submission = yield* submit(JSON.stringify({ ...verdict, checksNotRun: null }));
           assert.isNotTrue(submission.isError, JSON.stringify(submission));
           assert.isTrue(
