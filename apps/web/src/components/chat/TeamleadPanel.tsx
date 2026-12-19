@@ -380,6 +380,12 @@ function useAttemptStatus(attempt: TeamleadAttempt | null) {
   const gt = useGT();
   if (!attempt) return gt`Not started`;
   if (attempt.questions.some((q) => q.status === "pending" && q.blocking)) return gt`Blocked`;
+  // A question asked by message waits for its answer once the worker's turn has ended.
+  if (
+    attempt.questions.some((q) => q.status === "pending") &&
+    !["queued", "starting", "running"].includes(attempt.status)
+  )
+    return gt`Waiting for an answer`;
   if (attempt.hasPendingChildRuns || attempt.workState === "waiting_for_children")
     return gt`Waiting for subagents`;
   return {

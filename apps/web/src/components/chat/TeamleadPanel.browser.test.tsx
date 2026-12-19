@@ -183,13 +183,12 @@ it("gates a versioned start and exact landing target on live owner state", async
   const finished = { ...task, acceptedResult: null, review: null, landingCheck: null };
   const question = { child: task.currentAttempt!.child!, runId: "run", requestId: "question" };
   const { resultSha: _resultSha, ...attempt } = task.currentAttempt!;
-  const pending = (ownership: "lead-answerable" | "human-reserved") =>
+  const pending = (ownership: "lead-answerable" | "human-reserved", running = true) =>
     decodeTask({
       ...finished,
       currentAttempt: {
         ...attempt,
-        status: "running",
-        workState: "working",
+        ...(running && { status: "running", workState: "working" }),
         questions: [{ ...question, blocking: false, status: "pending", ownership }],
       },
     });
@@ -205,7 +204,9 @@ it("gates a versioned start and exact landing target on live owner state", async
       question,
     },
   });
-  publish(3, [pending("human-reserved")]);
+  // A question still open after the worker's turn ended is not shown as finished.
+  publish(3, [pending("human-reserved", false)]);
+  await expect.element(screen.getByText("Build UI · Waiting for an answer")).toBeVisible();
   await button("Release to lead").click();
   expect(calls[2]).toMatchObject({
     expectedRevision: 3,
