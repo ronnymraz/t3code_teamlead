@@ -489,7 +489,7 @@ function wakeLine(decision: TeamleadLeadDecision) {
 
 function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete")
-    return `The team is complete: every task in plan version ${milestone.planVersion} has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+    return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
   const { taskId, result, review } = milestone;
   const verdict = !review
     ? "accepted without independent review"

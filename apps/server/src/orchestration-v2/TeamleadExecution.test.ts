@@ -2165,7 +2165,7 @@ it.effect.each(correctionFaults)(
 
 const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
 const completeLine =
-  "The team is complete: every task in plan version 1 has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.";
+  "The team is complete: every task in plan version 1 that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.";
 const wakeScenarios = [
   "restart",
   "duplicate observations",
@@ -2483,7 +2483,9 @@ it.effect.each(wakeScenarios)(
         assert.deepEqual(uncheckedApproval(first), {
           reason: "vp run check:changed exited 1 before it reached the changed file.",
         });
-        assert.isEmpty(wakes);
+        // The held result is no milestone: only the accepted one reaches the lead.
+        const secondAccepted = [yield* acceptedLine("second")];
+        assert.deepEqual(wakesFor(), [secondAccepted]);
         const refused = yield* send(
           { _tag: "accept", result: resultOf(first.currentAttempt!) },
           lead,
@@ -2494,7 +2496,10 @@ it.effect.each(wakeScenarios)(
         assert.isTrue(accepted(yield* task("first")));
         yield* replay;
         yield* idle;
-        assert.isEmpty(wakes);
+        assert.deepEqual(wakesFor(), [
+          secondAccepted,
+          [yield* acceptedLine("first"), `- ${completeLine}`],
+        ]);
       }
       if (scenario === "changed dependency") {
         assert.isTrue(accepted(yield* task("dependent")));

@@ -415,10 +415,13 @@ const reconcilable = (progress: TeamleadProgress) =>
   progress.serverStep || progress.decisions.some((d) => d.kind !== "question");
 /**
  * Stored as `launchable`: startup recovery reconciles the session, or only wakes its lead for a
- * milestone it was not told. A told milestone stays derivable, so only an untold one counts.
+ * milestone it was not told. A told milestone stays derivable, so only an untold one counts; one
+ * in a running wake counts too, since a cut can leave it untold after a later write.
  */
 const launchable = (progress: TeamleadProgress, result: LeadOwed) =>
-  reconcilable(progress) || [...result.owed, ...result.withheld].some(isTeamleadMilestone);
+  reconcilable(progress) ||
+  result.inFlight ||
+  [...result.owed, ...result.withheld].some(isTeamleadMilestone);
 type Write<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError | TeamleadError>;
 type AttemptWrite = (
   scope: TeamleadScope,

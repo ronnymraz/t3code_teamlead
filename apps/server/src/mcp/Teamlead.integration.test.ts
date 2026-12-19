@@ -12335,7 +12335,7 @@ const stackedClient = McpSchema.McpServerClient.of({
 const wakeHeader = "TeamLead needs your decision.";
 const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
 const completeWake = (planVersion = 1) =>
-  `- The team is complete: every task in plan version ${planVersion} has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+  `- The team is complete: every task in plan version ${planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
 const acceptedWake = (task: TeamleadTask) => {
   const { attemptId, resultSha } = task.acceptedResult!;
   const verdict = task.review
