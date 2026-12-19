@@ -37,6 +37,10 @@
       "types": "./src/orchestrationV2ThreadError.ts",
       "import": "./src/orchestrationV2ThreadError.ts"
     },
+    "./teamleadCapacity": {
+      "types": "./src/teamleadCapacity.ts",
+      "import": "./src/teamleadCapacity.ts"
+    },
     "./teamleadProgress": {
       "types": "./src/teamleadProgress.ts",
       "import": "./src/teamleadProgress.ts"
