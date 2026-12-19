@@ -30,7 +30,7 @@ If a dependency's accepted result changes after a dependent task started, or the
 
 ### When a reviewer is assigned
 
-The reviewer can inspect Git history and run checks in a separate read-only worktree. Tests that write to the checkout need a temporary output directory outside it. Reviewers also receive a limited excerpt of the worker's answered questions for that attempt, including who answered them.
+The reviewer can inspect Git history and run checks in a separate read-only worktree. Tests that write to the checkout need a temporary output directory outside it. Reviewers also receive a limited record of the worker's questions for that attempt, with each prompt, the options offered, who answered, the answer, and the times TeamLead recorded each question being asked and answered, so a reviewer can compare them with the commit dates. A dismissed question is listed as not answered.
 
 Claude reviewers load your Claude settings and the project's `CLAUDE.md` with user and project hooks disabled. Checks require Claude Code's native sandbox. If the sandbox is unavailable, the review may fail to start. On macOS inside another sandbox, the reviewer can start but commands may fail. The reviewer then reports which checks it could not verify. If a Claude settings file lists any commands in `sandbox.excludedCommands`, sets `sandbox.allowUnsandboxedCommands` to true, or cannot be read, Claude Code refuses some commands in reviews, such as one with `$?` inside double quotes, because a command it approved there could run outside the sandbox.
 
