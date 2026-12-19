@@ -67,14 +67,14 @@ describe("rightPanelStore", () => {
     store.close(refB);
     await reloadRightPanelStore();
     store.openLaunchedTeam(refA);
-    store.openLaunchedTeam(refB);
+    store.observeTeamlead(refB, Number.MAX_SAFE_INTEGER);
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
       "subagents",
     );
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refB)).toBeNull();
     store.close(refA);
     await reloadRightPanelStore();
-    store.openLaunchedTeam(refA);
+    store.observeTeamlead(refA, Number.MAX_SAFE_INTEGER);
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBeNull();
   });
 

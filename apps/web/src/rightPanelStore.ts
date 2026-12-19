@@ -1,3 +1,4 @@
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
   parseScopedThreadKey,
   scopedThreadKey,
@@ -144,6 +145,20 @@ export function decodeThreadSurface(surface: object): ThreadSurface | null {
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
 const RIGHT_PANEL_STORAGE_VERSION = 17;
+const TEAM_LAUNCH = "teamlead:launch";
+
+// A shell can omit old threads, so first sight alone cannot distinguish a new remote lead.
+// Keep the first use of this client across reloads, even before its first panel change.
+function teamleadStartTime() {
+  const storage = resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined);
+  const key = "t3code:teamlead-panel-since";
+  const saved = Number(storage.getItem(key));
+  if (Number.isFinite(saved) && saved > 0) return saved;
+  const start = Date.now();
+  storage.setItem(key, String(start));
+  return start;
+}
+const teamleadSince = teamleadStartTime();
 
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
   EnvironmentId.make("pull-requests-panel"),
@@ -195,6 +210,7 @@ interface RightPanelStoreState {
   getUserActionRevision: (ref: ScopedThreadRef) => number;
   setTeamleadLaunchPending: (ref: ScopedThreadRef, pending: boolean) => void;
   openLaunchedTeam: (ref: ScopedThreadRef, revision?: number) => void;
+  observeTeamlead: (ref: ScopedThreadRef, createdAt: number) => void;
   markUserAction: (ref: ScopedThreadRef) => number;
   /** Refused if the user chose a panel after expectedUserActionRevision was read. */
   openProactive: (
@@ -639,6 +655,14 @@ const userAction = (
   return userActionOnThread(state, threadKey, updater, closesView);
 };
 
+function dismissTeamleadLaunch(thread: ThreadRightPanelState) {
+  if (!thread.pendingTeamleadLaunch) return thread;
+  return {
+    ...clearTeamleadLaunch(thread),
+    proactiveSubagentsKey: mergeSubagentsKeys(thread.proactiveSubagentsKey, TEAM_LAUNCH),
+  };
+}
+
 function clearTeamleadLaunch(thread: ThreadRightPanelState) {
   if (!thread.pendingTeamleadLaunch) return thread;
   const { pendingTeamleadLaunch: _pending, ...rest } = thread;
@@ -652,7 +676,7 @@ const userActionOnThread = (
   closesView: boolean,
 ): Partial<RightPanelStoreState> => {
   const updated = updateThread(state, threadKey, (current) => {
-    const next = clearTeamleadLaunch(updater(current));
+    const next = dismissTeamleadLaunch(updater(current));
     if (next === current) return current;
     const removedDevices = current.surfaces.filter(
       (surface) =>
@@ -1056,13 +1080,24 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             pending ? { ...thread, pendingTeamleadLaunch: true } : clearTeamleadLaunch(thread),
           ),
         ),
+      observeTeamlead: (ref, createdAt) => {
+        const panels = get();
+        const thread = panels.byThreadKey[scopedThreadKey(ref)];
+        if (thread?.pendingTeamleadLaunch) return panels.openLaunchedTeam(ref);
+        if (
+          createdAt < toServerClock(ref.environmentId, teamleadSince) ||
+          subagentsKeyAlreadySeen(thread?.proactiveSubagentsKey, TEAM_LAUNCH)
+        )
+          return;
+        panels.openProactive(ref, { kind: "subagents", key: TEAM_LAUNCH }, 0, true);
+      },
       openLaunchedTeam: (ref, revision) => {
         const panels = get();
         if (!panels.byThreadKey[scopedThreadKey(ref)]?.pendingTeamleadLaunch) return;
         // A reload resets revision counters. Any intervening user action cleared the persisted offer.
         panels.openProactive(
           ref,
-          { kind: "subagents", key: "teamlead:launch" },
+          { kind: "subagents", key: TEAM_LAUNCH },
           revision ?? panels.getUserActionRevision(ref),
           true,
         );
@@ -1074,7 +1109,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           byThreadKey: updateThreadStateMap(
             state.byThreadKey,
             scopedThreadKey(ref),
-            clearTeamleadLaunch,
+            dismissTeamleadLaunch,
           ),
           userActionRevisionByThreadKey: {
             ...state.userActionRevisionByThreadKey,

@@ -68,7 +68,7 @@ const terminal = Schema.is(OrchestratorMcpTerminalDelegatedTaskStatus);
 const summaryClass =
   "cursor-pointer rounded py-1.5 font-medium text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const controls = "flex flex-wrap items-center gap-1.5";
-export const TeamleadChatTarget = createContext(false);
+export const TeamleadDocked = createContext(false);
 const Panel = createContext<{
   chat: boolean;
   selection: ModelSelection | undefined;
@@ -313,22 +313,6 @@ function ApproveAndStart({ plan, disabled }: { plan: TeamleadStoredPlan; disable
         ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
       }}
     >{gt`Approve and start`}</Command>
-  );
-}
-
-/** Needs you's start of a plan waiting for approval, with the version and commit it confirms. */
-function PlanApproval({ version, pending }: { version: number; pending: boolean }) {
-  const gt = useGT();
-  const { leads, scope } = use(Panel)!;
-  const plan = useAtomValue(leads.planAtom({ scope, planVersion: version }));
-  const current = useAtomValue(leads.teamAtom(scope), (team) => !!team?.plan);
-  if (plan._tag !== "Success") return null;
-  return (
-    <div className="w-full space-y-1">
-      <Field label={gt`Plan`}>v{plan.value.version}</Field>
-      <Field label={gt`Base commit`}>{plan.value.baseSha}</Field>
-      <ApproveAndStart plan={plan.value} disabled={pending && !current} />
-    </div>
   );
 }
 
@@ -650,7 +634,7 @@ function AuthorizeLanding({ target }: { target: TeamleadLandingTarget }) {
   );
 }
 
-function Landing({ row }: { row: Task }) {
+function Landing({ row, listed }: { row: Task; listed: boolean }) {
   const gt = useGT();
   const {
     task: { landingCheck: check },
@@ -697,7 +681,7 @@ function Landing({ row }: { row: Task }) {
             action={{ _tag: "checkLanding", target: check.target }}
           >{gt`Check target`}</Command>
         )}
-      {authorize && <AuthorizeLanding target={authorize.target} />}
+      {authorize && !listed && <AuthorizeLanding target={authorize.target} />}
       {revoke && (
         <>
           {(!check || !sameLandingTarget(check.target, revoke.target)) && (
@@ -942,7 +926,7 @@ function AcceptResult({ result, row }: { result: TeamleadResultRef; row: Task | 
   );
 }
 
-function Review({ row }: { row: Task }) {
+function Review({ row, listed }: { row: Task; listed: boolean }) {
   const gt = useGT();
   const { drafts, setDraft, clearDraft, accepting } = use(ReviewNotes)!;
   const { result, review, accepted, unchecked } = row;
@@ -957,7 +941,8 @@ function Review({ row }: { row: Task }) {
       {review?.reviewerDelegationId && (
         <Field label={gt`Reviewer`}>{review.reviewerDelegationId}</Field>
       )}
-      {!accepted &&
+      {!listed &&
+        !accepted &&
         !row.task.inputsChanged &&
         row.task.reviewGate &&
         review?.verdict === "approved" && <AcceptResult result={result} row={row} />}
@@ -984,7 +969,7 @@ function Review({ row }: { row: Task }) {
                 onSuccess={() => clearDraft(result, summary)}
               >{gt`Approve review`}</Command>
             )}
-            {review?.verdict === "approved" && !row.task.inputsChanged && (
+            {!listed && review?.verdict === "approved" && !row.task.inputsChanged && (
               <AcceptResult result={result} row={row} />
             )}
           </div>
@@ -1044,7 +1029,7 @@ function QuestionControls({
   action: Extract<Action, { _tag: "reserveQuestion" | "releaseQuestion" }> | null;
 }) {
   const gt = useGT();
-  const { chat, disabled } = use(Panel)!;
+  const { disabled } = use(Panel)!;
   const pending = attempt.questions.filter((q) => q.status === "pending");
   const reserved = question.ownership === "human-reserved";
   return (
@@ -1058,13 +1043,11 @@ function QuestionControls({
         <Command action={action}>{reserved ? gt`Release to lead` : gt`Reserve for me`}</Command>
       )}
       <ChildLink child={question.child} label={gt`Answer in thread`} />
-      {chat && (
-        <TeamleadQuestionForm
-          key={JSON.stringify([question.child, question.runId, question.requestId])}
-          question={question}
-          disabled={disabled}
-        />
-      )}
+      <TeamleadQuestionForm
+        key={JSON.stringify([question.child, question.runId, question.requestId])}
+        question={question}
+        disabled={disabled}
+      />
     </>
   );
 }
@@ -1163,11 +1146,13 @@ function PlanTaskStatus({ row }: { row: Task | undefined }) {
 }
 
 function TeamTask({
+  listed,
   row,
   id,
   limit,
   halted,
 }: {
+  listed: boolean;
   row: Task;
   id: string;
   limit: number | undefined;
@@ -1261,23 +1246,13 @@ function TeamTask({
           {attempt && (
             <>
               <Attempt attempt={attempt} />
-              {!spec?.cancelled && !accepted && (
-                <Command
-                  action={{
-                    _tag: attempt.control === "user" ? "releaseControl" : "takeControl",
-                    attempt: {
-                      taskId: attempt.taskId,
-                      planVersion: attempt.planVersion,
-                      attemptId: attempt.attemptId,
-                    },
-                  }}
-                >
-                  {attempt.control === "user" ? gt`Release control` : gt`Take control`}
-                </Command>
-              )}
               {attempt.questions
                 .filter(
-                  (q) => q.status === "pending" && !q.blocking && q.ownership === "lead-answerable",
+                  (q) =>
+                    !teamleadAwaitsAnswer(attempt) &&
+                    q.status === "pending" &&
+                    !q.blocking &&
+                    q.ownership === "lead-answerable",
                 )
                 .map((q) => (
                   <div key={q.requestId} className={controls} data-request-id={q.requestId}>
@@ -1301,7 +1276,7 @@ function TeamTask({
                 <>
                   <Reviewer key={attempt.attemptId + (row.result?.resultSha ?? "")} row={row} />
                   {!active && row.settled && (
-                    <Review key={`review-${attempt.attemptId}`} row={row} />
+                    <Review key={`review-${attempt.attemptId}`} row={row} listed={listed} />
                   )}
                   {!accepted &&
                     task.reviewGate?.status !== "running" &&
@@ -1333,7 +1308,7 @@ function TeamTask({
               )}
             </>
           )}
-          <Landing row={row} />
+          <Landing row={row} listed={listed} />
         </div>
       )}
     </details>
@@ -1369,6 +1344,29 @@ function TeamleadApproval({
   );
 }
 
+function revealTeamItem(document: Document, target: string) {
+  const item = document.getElementById(target);
+  if (!item) return;
+  item.parentElement?.closest("details")?.setAttribute("open", "");
+  if (item.tagName === "DETAILS") item.setAttribute("open", "");
+  (item.querySelector<HTMLElement>(":scope > summary") ?? item).focus();
+  item.scrollIntoView({ block: "nearest" });
+}
+
+function Jump({ target, children }: { target: string; children: ReactNode }) {
+  return (
+    <Button
+      size="xs-multiline"
+      variant="outline"
+      aria-controls={target}
+      onClick={(e) => revealTeamItem(e.currentTarget.ownerDocument, target)}
+    >
+      {children}
+      <ArrowUpRightIcon aria-hidden />
+    </Button>
+  );
+}
+
 function Attention({
   item,
   prefix,
@@ -1385,6 +1383,8 @@ function Attention({
 }) {
   const gt = useGT();
   const { chat } = use(Panel)!;
+  const panelIndex = use(TeamleadDocked) && !chat;
+  const alertId = prefix + "alert-" + encodeURIComponent(item.key);
   const taskId =
     "taskId" in item
       ? item.taskId
@@ -1396,8 +1396,12 @@ function Attention({
             ? item.target.result.taskId
             : null;
   if (item.kind === "lead")
-    return (
+    return panelIndex ? (
       <li>
+        <Jump target={alertId}>{gt`Waiting for you`}</Jump>
+      </li>
+    ) : (
+      <li id={alertId} tabIndex={-1}>
         <p className="font-medium">
           {item.hold === "stopped"
             ? gt`The lead's decisions are held after a Stop. Send the lead a message to release them.`
@@ -1433,23 +1437,25 @@ function Attention({
   const title = taskId && (titles.get(taskId) ?? taskId);
   const memberTitle =
     title && "reviewer" in item && item.reviewer ? `${title} · ${gt`Reviewer`}` : title;
-  const targetId = prefix + (taskId ?? (proposal ? "/proposal" : ""));
+  const targetId = prefix + (taskId ? "task-" + taskId : proposal ? "/proposal" : "");
+  if (panelIndex)
+    return (
+      <li>
+        <Jump target={item.kind === "plan" ? targetId : alertId}>
+          {label}
+          {memberTitle && <> · {memberTitle}</>}
+          {"planVersion" in item && <> · v{item.planVersion}</>}
+        </Jump>
+      </li>
+    );
   return (
-    <li className={controls}>
+    <li id={alertId} tabIndex={-1} className={controls}>
       <button
         type="button"
         className="min-w-0 cursor-pointer rounded text-left font-medium text-info-foreground hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         aria-controls={targetId}
         data-request-id={item.kind === "question" ? item.question.requestId : undefined}
-        onClick={(e) => {
-          const details = e.currentTarget.ownerDocument.getElementById(targetId);
-          if (details?.tagName === "DETAILS") {
-            details.parentElement?.closest("details")?.setAttribute("open", "");
-            details.setAttribute("open", "");
-            details.querySelector("summary")?.focus();
-            details.scrollIntoView({ block: "nearest" });
-          }
-        }}
+        onClick={(e) => revealTeamItem(e.currentTarget.ownerDocument, targetId)}
       >
         {memberTitle ? <>{memberTitle} · </> : null}
         {label}
@@ -1457,13 +1463,11 @@ function Attention({
       {item.kind === "permission" && item.attempt.child && (
         <>
           <ChildLink child={item.attempt.child} label={gt`Open approval`} />
-          {chat && (
-            <TeamleadApproval
-              child={item.attempt.child}
-              request={item.approval}
-              title={memberTitle ?? item.attempt.taskId}
-            />
-          )}
+          <TeamleadApproval
+            child={item.attempt.child}
+            request={item.approval}
+            title={memberTitle ?? item.attempt.taskId}
+          />
         </>
       )}
       {item.kind === "question" && (
@@ -1477,9 +1481,6 @@ function Attention({
       {item.kind === "unimported-setup" && <UnimportedSetup setup={item} />}
       {item.kind === "review" && item.unchecked && (
         <UncheckedApproval reason={item.unchecked.reason} />
-      )}
-      {!chat && item.kind === "plan" && (
-        <PlanApproval version={item.planVersion} pending={proposal} />
       )}
       {(item.kind === "accept" || (item.kind === "review" && item.unchecked)) && (
         <div className="w-full space-y-1">
@@ -1541,12 +1542,29 @@ function PermissionSummary({ settings }: { settings: Settings | TeamleadPermissi
   );
 }
 
+// The same editor moves between chat and the maximized panel. Keep edits scoped to the
+// displayed plan and grants, so an authority change cannot reuse stale form values.
+type PermissionDraft = {
+  level?: Settings["level"];
+  mode?: Settings["mode"];
+  count?: string;
+  unlimited?: boolean;
+  publish?: boolean;
+  repository?: string;
+  branch?: string;
+};
+const permissionDrafts = Atom.family((_key: string) => Atom.make<PermissionDraft>({}));
+
 function PermissionEditor({
+  draft,
+  edit,
   projectId,
   level,
   grant,
   plan,
 }: {
+  draft: PermissionDraft;
+  edit: (change: PermissionDraft) => void;
   projectId: ProjectId;
   level: Settings["level"];
   grant: TeamleadPermissions | undefined;
@@ -1554,16 +1572,14 @@ function PermissionEditor({
 }) {
   const gt = useGT();
   const labels = usePermissionLabels();
-  const [mode, setMode] = useState<Settings["mode"]>(grant?.mode ?? "supervised");
-  const [count, setCount] = useState(
-    typeof grant?.retries === "number" ? String(grant.retries) : "1",
-  );
-  const [unlimited, setUnlimited] = useState(grant?.retries === "unlimited");
-  const [publish, setPublish] = useState(!!grant?.publication);
-  const [repository, setRepository] = useState(grant?.publication?.repositoryId ?? "");
-  const [branch, setBranch] = useState(
-    grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "",
-  );
+  const {
+    mode = grant?.mode ?? "supervised",
+    count = typeof grant?.retries === "number" ? String(grant.retries) : "1",
+    unlimited = grant?.retries === "unlimited",
+    publish = !!grant?.publication,
+    repository = grant?.publication?.repositoryId ?? "",
+    branch = grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "",
+  } = draft;
   const supervised = mode === "supervised";
   const repositoryId = repository.trim().toLowerCase();
   const mergeRef = "refs/heads/" + branch.trim();
@@ -1591,7 +1607,7 @@ function PermissionEditor({
       <Select
         value={mode}
         onValueChange={(value) => {
-          if (value) setMode(value);
+          if (value) edit({ mode: value });
         }}
       >
         <SelectTrigger size="compact" aria-label={gt`TeamLead permissions`}>
@@ -1618,16 +1634,19 @@ function PermissionEditor({
                 max={100}
                 disabled={unlimited}
                 value={count}
-                onChange={(event) => setCount(event.target.value)}
+                onChange={(event) => edit({ count: event.target.value })}
               />
             </label>
             <label className={controls}>
-              <Checkbox checked={unlimited} onCheckedChange={setUnlimited} />
+              <Checkbox
+                checked={unlimited}
+                onCheckedChange={(value) => edit({ unlimited: value })}
+              />
               {gt`Unlimited`}
             </label>
           </div>
           <label className={controls}>
-            <Checkbox checked={publish} onCheckedChange={setPublish} />
+            <Checkbox checked={publish} onCheckedChange={(value) => edit({ publish: value })} />
             {gt`Push reviewed branches and open pull requests`}
           </label>
           {publish && (
@@ -1638,7 +1657,7 @@ function PermissionEditor({
                   size="compact"
                   placeholder="github.com/owner/repo"
                   value={repository}
-                  onChange={(event) => setRepository(event.target.value)}
+                  onChange={(event) => edit({ repository: event.target.value })}
                 />
               </label>
               <label className="block space-y-1">
@@ -1647,7 +1666,7 @@ function PermissionEditor({
                   size="compact"
                   placeholder="main"
                   value={branch}
-                  onChange={(event) => setBranch(event.target.value)}
+                  onChange={(event) => edit({ branch: event.target.value })}
                 />
               </label>
               <p>
@@ -1675,22 +1694,34 @@ function PermissionEditor({
 }
 
 function Permissions({
+  id,
   projectId,
   session,
   plan,
 }: {
   projectId: ProjectId;
+  id: string;
   session: TeamleadSession;
   plan: TeamleadStoredPlan | undefined;
 }) {
   const gt = useGT();
   const labels = usePermissionLabels();
   const active = session.permissions;
-  const [level, setLevel] = useState<Settings["level"]>(active?.level ?? "team");
+  const [draft, setDraft] = useAtom(
+    permissionDrafts(
+      JSON.stringify([
+        id,
+        session.planVersion,
+        active?.commandId,
+        session.projectPermissions?.commandId,
+      ]),
+    ),
+  );
+  const level = draft.level ?? active?.level ?? "team";
   const grant = level === "project" ? session.projectPermissions : active;
   const effective = active && plan && coversPlan(active, plan) ? active : undefined;
   return (
-    <details>
+    <details id={id}>
       <summary className={summaryClass}>
         {gt`TeamLead permissions`} · {labels[effective?.mode ?? "supervised"]}
         {effective && <> · {labels[effective.level]}</>}
@@ -1705,7 +1736,9 @@ function Permissions({
               aria-pressed={key === level}
               variant={level === key ? "secondary" : "outline"}
               size="xs-multiline"
-              onClick={() => setLevel(key)}
+              onClick={() => {
+                if (key !== level) setDraft({ level: key });
+              }}
             >
               {labels[key]}
             </Button>
@@ -1716,7 +1749,8 @@ function Permissions({
         )}
         {grant !== active && grant && <PermissionSummary settings={grant} />}
         <PermissionEditor
-          key={JSON.stringify([level, grant?.commandId, session.planVersion])}
+          draft={draft}
+          edit={(change) => setDraft((current) => ({ ...current, ...change }))}
           projectId={projectId}
           level={level}
           grant={grant}
@@ -1969,14 +2003,18 @@ function History() {
 function Session({ projectId }: { projectId: ProjectId | undefined }) {
   const gt = useGT();
   const { leads, scope, lead, setup, chat } = use(Panel)!;
-  const chatVisible = use(TeamleadChatTarget);
-  const target = "teamlead-" + JSON.stringify([scope.environmentId, scope.leadThreadId]);
+  const docked = use(TeamleadDocked);
+  const panelIndex = docked && !chat;
+  const prefix =
+    "teamlead-" +
+    encodeURIComponent(JSON.stringify([scope.environmentId, scope.leadThreadId])) +
+    "-";
   const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
   const [{ drafts, acceptances }, setReview] = useAtom(
     reviewStates(JSON.stringify([scope.environmentId, scope.leadThreadId])),
   );
-  const prefix = useId();
+
   if (!stored) return null;
   const updateDraft = (result: TeamleadResultRef, text: string, expected?: string) =>
     setReview((current) => {
@@ -2005,28 +2043,42 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
   const team =
     lead || setup ? selectTeamlead(stored.session, stored.plan, lead, stored.owed, setup) : stored;
   const rows = new Map(team.tasks.map((row) => [row.task.taskId, row]));
-  const attention = team.needsYou.filter((item) => {
-    const taskId =
-      "result" in item
-        ? item.result.taskId
-        : "attempt" in item
-          ? item.attempt.taskId
-          : "taskId" in item
-            ? item.taskId
-            : undefined;
-    const task = taskId && rows.get(taskId);
-    const state = task?.state;
-    // Decisions the lead is handling stay visible in task status, without paging the person.
-    return (
-      (!chat && !chatVisible) ||
-      !state ||
-      state.kind !== "lead" ||
-      state.decision === "limit" ||
-      item.kind === "permission" ||
-      item.kind === "question" ||
-      task?.leadHeld
-    );
-  });
+  const leadWorking = lead?.runs.findLast(
+    (run) => run.status === "running" || run.status === "starting" || run.status === "preparing",
+  );
+  const attention = !leadWorking
+    ? team.needsYou
+    : team.needsYou.filter((item) => {
+        const taskId =
+          "result" in item
+            ? item.result.taskId
+            : "attempt" in item
+              ? item.attempt.taskId
+              : "taskId" in item
+                ? item.taskId
+                : undefined;
+        const task = taskId && rows.get(taskId);
+        const state = task?.state;
+        // Decisions the lead is handling stay visible in task status, without paging the person.
+        return (
+          !state ||
+          state.kind !== "lead" ||
+          state.decision === "limit" ||
+          item.kind === "permission" ||
+          item.kind === "question" ||
+          task?.leadHeld
+        );
+      });
+  // Acceptance and landing authorization are mutually exclusive and already offered in Needs you.
+  const listedDecisions = new Set(
+    attention.flatMap((item) =>
+      item.kind === "requested"
+        ? [item.target.result.taskId]
+        : item.kind === "accept" || (item.kind === "review" && item.unchecked)
+          ? [item.result.taskId]
+          : [],
+    ),
+  );
   const held = team.tasks.filter(
     (row) =>
       !row.spec?.cancelled &&
@@ -2057,10 +2109,12 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
     working[0] ?? active.find(({ state }) => state?.kind === "lead" || state?.kind === "user");
   const tasks =
     approved &&
+    !(chat && docked) &&
     team.tasks.map((row) => (
       <TeamTask
         key={row.task.taskId}
-        id={prefix + row.task.taskId}
+        id={prefix + "task-" + row.task.taskId}
+        listed={listedDecisions.has(row.task.taskId)}
         row={row}
         limit={
           team.session.permissions?.retries === "unlimited"
@@ -2072,13 +2126,11 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
     ));
   return (
     <ReviewNotes value={{ drafts, setDraft, clearDraft, accepting, markAccepting }}>
-      {approved && (
+      {approved && team.progress?.status !== "complete" && (
         <div className={controls}>
-          {team.progress?.status !== "complete" && (
-            <strong role="status">
-              {progress} · {gt`Accepted`} {count}/{active.length}
-            </strong>
-          )}
+          <strong role={panelIndex ? undefined : "status"}>
+            {progress} · {gt`Accepted`} {count}/{active.length}
+          </strong>
           {working.length > reviewing.length && (
             <span>
               {gt`Running`} {working.length - reviewing.length}
@@ -2094,18 +2146,23 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
               {next.spec?.title ?? next.task.taskId}
             </span>
           )}
-          <Command
-            action={{
-              _tag: team.session.halted ? "resume" : "halt",
-              planVersion: team.session.planVersion,
-            }}
-          >
-            {team.session.halted ? gt`Resume` : gt`Halt`}
-          </Command>
+          {!panelIndex && (
+            <Command
+              action={{
+                _tag: team.session.halted ? "resume" : "halt",
+                planVersion: team.session.planVersion,
+              }}
+            >
+              {team.session.halted ? gt`Resume` : gt`Halt`}
+            </Command>
+          )}
         </div>
       )}
       {team.progress?.status === "complete" && (
-        <p role="status" className="flex items-center gap-1.5 pb-2 font-semibold">
+        <p
+          role={panelIndex ? undefined : "status"}
+          className="flex items-center gap-1.5 pb-2 font-semibold"
+        >
           <CircleCheckIcon aria-hidden className="size-3.5 shrink-0 text-success" />
           {gt`Team complete · ${plural(
             { count },
@@ -2116,81 +2173,74 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
           )}`}
         </p>
       )}
-      {chatVisible && !chat
-        ? needsCount > 0 && (
-            <Button
-              size="xs-multiline"
-              variant="outline"
-              onClick={(e) => {
-                const items = e.currentTarget.ownerDocument.getElementById(target);
-                items?.focus();
-                items?.scrollIntoView({ block: "start" });
-              }}
-            >
-              {gt`Needs you`} · {needsCount}
-              <ArrowUpRightIcon aria-hidden />
-            </Button>
-          )
-        : (!chat || needsCount > 0) && (
-            <div className={chat ? "contents" : "space-y-1"}>
-              <h3
-                className={
-                  chat
-                    ? "sticky top-0 z-10 bg-background font-semibold text-warning-foreground"
-                    : "font-semibold text-warning-foreground"
+      {needsCount > 0 && (
+        <div className={chat ? "contents" : "space-y-1"}>
+          <h3
+            className={
+              chat
+                ? "sticky top-0 z-10 bg-background font-semibold text-warning-foreground"
+                : "font-semibold text-warning-foreground"
+            }
+            aria-live={panelIndex ? "off" : "polite"}
+          >
+            {gt`Needs you`} · {needsCount}
+          </h3>
+          <ul className="space-y-2">
+            {held.map(({ task, attempt, spec }) =>
+              panelIndex ? (
+                <li key={task.taskId}>
+                  <Jump target={prefix + "hold-" + task.taskId}>
+                    {spec?.title ?? task.taskId} · {gt`Waiting for you`}
+                  </Jump>
+                </li>
+              ) : (
+                <li
+                  key={task.taskId}
+                  id={prefix + "hold-" + task.taskId}
+                  tabIndex={-1}
+                  className={controls}
+                >
+                  <span>
+                    {spec?.title ?? task.taskId} · {gt`Waiting for you`}
+                  </span>
+                  {[attempt, task.reviewGate?.reviewer].map(
+                    (member) =>
+                      member?.control === "user" && (
+                        <Command
+                          key={member.attemptId}
+                          action={{
+                            _tag: "releaseControl",
+                            attempt: {
+                              taskId: member.taskId,
+                              attemptId: member.attemptId,
+                              planVersion: member.planVersion,
+                            },
+                          }}
+                        >
+                          {gt`Release control`} · {member === attempt ? gt`Worker` : gt`Reviewer`}
+                        </Command>
+                      ),
+                  )}
+                </li>
+              ),
+            )}
+            {attention.map((item) => (
+              <Attention
+                key={item.key}
+                item={item}
+                proposal={
+                  item.kind === "plan"
+                    ? item.planVersion === team.proposal?.planVersion
+                    : item.kind === "unimported-setup" && !!team.proposal && !team.proposal.stale
                 }
-                aria-live="polite"
-              >
-                {gt`Needs you`} · {needsCount}
-              </h3>
-              {needsCount > 0 && (
-                <ul id={chat ? target : undefined} tabIndex={-1} className="scroll-mt-6 space-y-2">
-                  {held.map(({ task, attempt, spec }) => (
-                    <li key={task.taskId} className={controls}>
-                      <span>
-                        {spec?.title ?? task.taskId} · {gt`Waiting for you`}
-                      </span>
-                      {[attempt, task.reviewGate?.reviewer].map(
-                        (member) =>
-                          member?.control === "user" && (
-                            <Command
-                              key={member.attemptId}
-                              action={{
-                                _tag: "releaseControl",
-                                attempt: {
-                                  taskId: member.taskId,
-                                  attemptId: member.attemptId,
-                                  planVersion: member.planVersion,
-                                },
-                              }}
-                            >
-                              {gt`Release control`} ·{" "}
-                              {member === attempt ? gt`Worker` : gt`Reviewer`}
-                            </Command>
-                          ),
-                      )}
-                    </li>
-                  ))}
-                  {attention.map((item) => (
-                    <Attention
-                      key={item.key}
-                      item={item}
-                      proposal={
-                        item.kind === "plan"
-                          ? item.planVersion === team.proposal?.planVersion
-                          : item.kind === "unimported-setup" &&
-                            !!team.proposal &&
-                            !team.proposal.stale
-                      }
-                      row={"result" in item ? rows.get(item.result.taskId) : undefined}
-                      prefix={prefix}
-                      titles={titles}
-                    />
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
+                row={"result" in item ? rows.get(item.result.taskId) : undefined}
+                prefix={prefix}
+                titles={titles}
+              />
+            ))}
+          </ul>
+        </div>
+      )}
       <div
         className={
           chat
@@ -2198,34 +2248,60 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
             : "divide-y divide-border/60"
         }
       >
-        {projectId &&
-        (team.limits || team.session.permissions || team.session.projectPermissions) ? (
-          <Permissions projectId={projectId} session={team.session} plan={team.plan} />
-        ) : team.plan && !team.session.permissions ? (
-          <span className="py-1 text-muted-foreground">{gt`Supervised`}</span>
-        ) : null}
-        <details id={prefix} key={`${approved}-${team.session.planVersion}`} open={!approved}>
-          <summary className={summaryClass}>
-            {gt`Plan`} · v{team.session.planVersion}
-          </summary>
-          <PlanContent
-            version={team.session.planVersion}
-            state={approved ? "approved" : "initial"}
-          />
-        </details>
-        {team.proposal && (
-          <details id={prefix + "/proposal"} key={team.proposal.planVersion} open>
-            <summary className={summaryClass}>
-              {gt`Proposal`} · v{team.proposal.planVersion}
-            </summary>
-            <PlanContent
-              version={team.proposal.planVersion}
-              state={team.proposal.stale ? "stale" : "pending"}
-              current={team.plan}
-            />
-          </details>
+        {panelIndex ? (
+          <div className={controls}>
+            {approved && (
+              <Jump target={prefix}>
+                {gt`Plan`} · v{team.session.planVersion} · {gt`Models`}
+              </Jump>
+            )}
+            {team.proposal?.stale && (
+              <Jump target={prefix + "/proposal"}>
+                {gt`Proposal`} · v{team.proposal.planVersion}
+              </Jump>
+            )}
+            {projectId &&
+              (team.limits || team.session.permissions || team.session.projectPermissions) && (
+                <Jump target={prefix + "/permissions"}>{gt`TeamLead permissions`}</Jump>
+              )}
+          </div>
+        ) : (
+          <>
+            {projectId &&
+            (team.limits || team.session.permissions || team.session.projectPermissions) ? (
+              <Permissions
+                id={prefix + "/permissions"}
+                projectId={projectId}
+                session={team.session}
+                plan={team.plan}
+              />
+            ) : team.plan && !team.session.permissions ? (
+              <span className="py-1 text-muted-foreground">{gt`Supervised`}</span>
+            ) : null}
+            <details id={prefix} key={`${approved}-${team.session.planVersion}`} open={!approved}>
+              <summary className={summaryClass}>
+                {gt`Plan`} · v{team.session.planVersion}
+              </summary>
+              <PlanContent
+                version={team.session.planVersion}
+                state={approved ? "approved" : "initial"}
+              />
+            </details>
+            {team.proposal && (
+              <details id={prefix + "/proposal"} key={team.proposal.planVersion} open>
+                <summary className={summaryClass}>
+                  {gt`Proposal`} · v{team.proposal.planVersion}
+                </summary>
+                <PlanContent
+                  version={team.proposal.planVersion}
+                  state={team.proposal.stale ? "stale" : "pending"}
+                  current={team.plan}
+                />
+              </details>
+            )}
+          </>
         )}
-        {approved &&
+        {tasks &&
           (chat ? (
             <details>
               <summary className={summaryClass}>
@@ -2302,6 +2378,7 @@ export function TeamleadPanel({
   const m = useMessages();
   const registry = use(RegistryContext);
   const state = useAtomValue(leads.stateAtom(scope));
+  const panelIndex = use(TeamleadDocked) && !chat;
   const run = useAtomCommand(leads.command);
   const [error, setError] = useState<string | null>(null);
   const session = state.snapshot?.session;
@@ -2343,7 +2420,7 @@ export function TeamleadPanel({
             : "min-w-0 space-y-2 border-b border-border/60 p-2 text-xs leading-relaxed wrap-anywhere"
         }
       >
-        {disabled && (
+        {!panelIndex && disabled && (
           <div role="status" className={controls}>
             {state.pending
               ? gt`Saving…`
@@ -2366,7 +2443,7 @@ export function TeamleadPanel({
             {error}
           </p>
         )}
-        {chat && (
+        {!panelIndex && (
           <ChildThreadApprovals
             threadRef={scopeThreadRef(scope.environmentId, scope.leadThreadId)}
             exclude={(entry) =>
@@ -2387,6 +2464,7 @@ export function TeamleadPanel({
             key={JSON.stringify([scope.environmentId, scope.leadThreadId])}
           />
         ) : (
+          !panelIndex &&
           state.status === "live" && (
             <p className="text-muted-foreground">{gt`Waiting for a plan`}</p>
           )

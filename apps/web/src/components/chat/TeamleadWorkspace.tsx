@@ -18,13 +18,15 @@ export function TeamleadWorkspace({
 }) {
   const { environmentId, threadId } = threadRef;
   const navigate = useNavigate();
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restore the persisted panel offer when the server lead appears after a reload
-  useLayoutEffect(() => {
-    if (chat) useRightPanelStore.getState().openLaunchedTeam(threadRef);
-  }, [chat, threadRef]);
   const projection = useQuietThreadProjection(threadRef)?.projection;
   const shell = useQuietThreadShell(threadRef);
   const thread = projection?.thread ?? shell?.source;
+  const createdAt = thread?.createdAt.epochMilliseconds;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconcile local and remote launches with the persisted panel choice before paint
+  useLayoutEffect(() => {
+    if (chat && createdAt !== undefined)
+      useRightPanelStore.getState().observeTeamlead(threadRef, createdAt);
+  }, [chat, threadRef, createdAt]);
   const project = useProjects().find(
     (p) => p.environmentId === environmentId && p.id === thread?.projectId,
   );

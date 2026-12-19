@@ -75,7 +75,7 @@ import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
 import { TeamleadWorkspace } from "./chat/TeamleadWorkspace";
-import { TeamleadChatTarget } from "./chat/TeamleadPanel";
+import { TeamleadDocked } from "./chat/TeamleadPanel";
 import { teamleadDraftBannerItem } from "./chat/ComposerTeamleadDraft";
 import { serverAcceptsTeamleadRole } from "./chat/composerSend.logic";
 import { heldComposerSendBannerItem } from "./chat/ComposerHeldSendBanner";
@@ -2475,11 +2475,10 @@ export default function ChatView(props: ChatViewProps) {
         : null;
   const isLead = isServerThread && !embedded && activeThreadShell?.teamleadRole === "lead";
   const teamPanelOpen = isLead && activeRightPanelSurface?.kind === "subagents";
-  const dockTeam =
-    isLead &&
-    shouldUsePlanSidebarSheet &&
-    !rightPanelMaximized &&
-    renderedRightPanelSurface?.kind === "subagents";
+  const teamPanelVisible =
+    isLead && rightPanelPresent && renderedRightPanelSurface?.kind === "subagents";
+  const teamDocked = teamPanelVisible && !rightPanelMaximized;
+  const dockTeam = teamDocked && shouldUsePlanSidebarSheet;
   const proactiveSubagents =
     isServerThread && !embedded && !isLead
       ? deriveProactiveSubagentsKey({
@@ -4182,8 +4181,10 @@ export default function ChatView(props: ChatViewProps) {
           </header>
         )}
 
-        {isLead && activeThreadRef && (
-          <TeamleadWorkspace key={activeThreadKey} threadRef={activeThreadRef} chat />
+        {isLead && activeThreadRef && !(teamPanelVisible && rightPanelMaximized) && (
+          <TeamleadDocked value={teamDocked}>
+            <TeamleadWorkspace key={activeThreadKey} threadRef={activeThreadRef} chat />
+          </TeamleadDocked>
         )}
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas
@@ -4915,9 +4916,7 @@ export default function ChatView(props: ChatViewProps) {
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
         >
-          <TeamleadChatTarget value={isLead && !rightPanelMaximized}>
-            {rightPanelContent}
-          </TeamleadChatTarget>
+          <TeamleadDocked value={teamDocked}>{rightPanelContent}</TeamleadDocked>
         </ChatRightPanel>
       ) : null}
 

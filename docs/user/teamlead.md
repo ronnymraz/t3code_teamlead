@@ -8,12 +8,14 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 
 1. Open a Git project with at least one commit in the desktop or web app. Choose **New TeamLead** beside **New thread** in the sidebar, or search for **New TeamLead** in the command palette.
 2. Choose a model that can use orchestration tools. Describe your goal, any constraints and how you want the team to check the result. To switch back to an ordinary thread before sending, choose **Remove the TeamLead role**.
-3. The TeamLead panel opens once when the new lead starts. Use **TeamLead** in the thread header to close or reopen it. You can keep working in chat with the panel closed.
+3. The TeamLead panel opens once when you start a team or first visit a new lead started on another device. Use **TeamLead** in the thread header to close or reopen it. You can keep working in chat with the panel closed.
 4. Review the versioned **Plan** in chat. Check the objective, starting commit, steps, dependencies, parallelism and limits on tasks and corrections. Expand **Details** for long task briefs. Check the allowed workers, reviewers and required review independence. Ask for changes in chat or choose **Approve and start**.
 
 **Models** lists the lead and each task’s planned worker and reviewer. Effort can come from the lead’s configured choice, inheritance by the same model on the same provider instance, or an advertised model default. If TeamLead cannot identify the effort, it shows **Unavailable**.
 
-Follow progress and **Needs you** at the top of chat. Select a task there or expand **Team** to review a result, retry an attempt or inspect a landing target. **Halt** pauses the team and **Resume** lets it continue. The panel also has **History** and **Record decision**. Expand a folded TeamLead update in the conversation to read the original message.
+Follow progress and **Needs you** at the top of chat. If the lead’s turn ends without resolving a decision, you can pick it up there. Select a task to review a result, retry an attempt or inspect a landing target. **Halt** pauses the team and **Resume** lets it continue.
+
+With the panel open, use **Needs you** in the panel to jump to a decision in chat. The panel shows task details, **History** and **Record decision**. If you maximize it, the plan and controls move into the panel. With the panel closed, expand **Team** in chat for task details. Expand a folded TeamLead update in the conversation to read the original message.
 
 The lead can propose adding, splitting, reordering, reassigning, cancelling or restoring tasks. Cancelled tasks still count toward the task limit. In Supervised mode, review changes before approving the revised plan. Work continues under the current plan while you review the proposal. Choose **Decline** to keep the current plan.
 

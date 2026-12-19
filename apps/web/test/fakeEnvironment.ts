@@ -233,6 +233,7 @@ function run(
 }
 
 export interface FakeThread {
+  readonly createdAt?: DateTime.Utc;
   readonly teamleadRole?: "lead";
   /** Makes this a side chat of that thread. */
   readonly sideChatOf?: ThreadId;
@@ -327,8 +328,8 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     hasActionableProposedPlan: false,
     itemCount: thread.items.length,
     visibleItemCount: thread.items.length,
-    createdAt: AT,
-    updatedAt: AT,
+    createdAt: thread.createdAt ?? AT,
+    updatedAt: thread.createdAt ?? AT,
     archivedAt: null,
     settledOverride: thread.olderSettled ? "settled" : null,
     settledAt: thread.olderSettled ? AT : null,
@@ -368,8 +369,8 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
       ...(shell.delegatedFrom === undefined ? {} : { delegatedFrom: shell.delegatedFrom }),
       createdBy: shell.createdBy,
       creationSource: shell.creationSource,
-      createdAt: AT,
-      updatedAt: AT,
+      createdAt: shell.createdAt,
+      updatedAt: shell.updatedAt,
       archivedAt: null,
       settledOverride: shell.settledOverride,
       settledAt: shell.settledAt,

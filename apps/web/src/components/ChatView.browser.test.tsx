@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -418,6 +419,12 @@ it("opens a new team once and keeps live plan decisions in chat after closing th
     version: 1,
     baseSha: "a".repeat(40),
     brief: "Ship accessible navigation",
+    limits: {
+      workers: [{ providerInstanceId: "codex", model: "gpt-5.4" }],
+      reviewers: [],
+      maxTasks: 4,
+      requireReview: false,
+    },
     maxParallelism: 1,
     tasks: [
       {
@@ -474,6 +481,11 @@ it("opens a new team once and keeps live plan decisions in chat after closing th
   await expect
     .element(page.getByRole("dialog", { name: "Workspace panel" }))
     .not.toBeInTheDocument();
+  expect(toggle("Approve and start").all()).toHaveLength(1);
+  expect(page.getByText("Ship accessible navigation").all()).toHaveLength(1);
+  expect(page.getByRole("table", { name: "Models" }).all()).toHaveLength(1);
+  const panel = page.getByTestId("thread-subagents-panel");
+  await expect.element(panel.getByRole("button", { name: "Review plan · v1" })).toBeVisible();
   await toggle("Review plan").click();
   const approve = chat.getByRole("button", { name: "Approve and start" });
   const bounds = chat.element().getBoundingClientRect();
@@ -507,12 +519,61 @@ it("opens a new team once and keeps live plan decisions in chat after closing th
   await expect.element(toggle("Open TeamLead")).toBeVisible();
   await page.viewport(1400, 900);
   await toggle("Open TeamLead").click();
-  await expect.element(page.getByTestId("thread-subagents-panel")).toBeVisible();
+  await expect.element(panel).toBeVisible();
+  await expect.element(toggle("Halt")).toBeVisible();
+  expect(page.getByText(/TeamLead permissions · Supervised/).all()).toHaveLength(1);
+  await panel.getByRole("button", { name: "TeamLead permissions" }).click();
+  const mode = page.getByRole("combobox", { name: "TeamLead permissions" });
+  await mode.click();
+  await page.getByRole("option", { name: "Autonomous" }).click();
+  await toggle("Maximize panel").click();
+  await panel.getByText(/TeamLead permissions · Supervised/).click();
+  await expect.element(mode).toHaveTextContent("Autonomous");
+  await toggle("Restore panel size").click();
+  await panel.getByRole("button", { name: "TeamLead permissions" }).click();
+  await expect.element(mode).toHaveTextContent("Autonomous");
+  await toggle("Close TeamLead").click();
+  await expect.element(mode).toHaveTextContent("Autonomous");
+  expect(calls).toHaveLength(1);
   expect(
     useRightPanelStore
       .getState()
       .byThreadKey[scopedThreadKey(ref)]?.surfaces.filter((s) => s.kind === "subagents"),
   ).toHaveLength(1);
+});
+
+it("opens a newly received lead once when another client launched it", async () => {
+  const other = threadWithHistory("already-here", 1);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  using _environment = installFakeEnvironment([other], { teamleadLeadThreads: true });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${other.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const panel = page.getByTestId("thread-subagents-panel");
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  const remote = {
+    ...threadWithHistory("remote-lead", 1),
+    teamleadRole: "lead" as const,
+    createdAt: DateTime.nowUnsafe(),
+  };
+  publishLaunchedThread(remote);
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${remote.id}` });
+  await expect.element(panel).toBeVisible();
+  await page.getByRole("button", { name: "Close TeamLead", exact: true }).click();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
+  await expect
+    .element(page.getByRole("region", { name: "TeamLead progress" }))
+    .not.toBeInTheDocument();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${remote.id}` });
+  await expect
+    .element(page.getByRole("button", { name: "Open TeamLead", exact: true }))
+    .toBeVisible();
+  await expect.element(panel).not.toBeInTheDocument();
 });
 
 const decodeTeamTask = Schema.decodeSync(TeamleadTask);
@@ -688,6 +749,23 @@ it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed",
   await chat.getByRole("button", { name: /Dark theme/ }).click();
   const notes = chat.getByRole("textbox", { name: "Any constraints?" });
   await notes.fill("Maintain contrast");
+  if (role === "worker") {
+    await page.getByRole("button", { name: "Open TeamLead", exact: true }).click();
+    const panel = page.getByTestId("thread-subagents-panel");
+    await panel.getByRole("button", { name: "Question · Navigation" }).click();
+    await expect
+      .element(chat.getByRole("listitem").filter({ hasText: "Navigation · Question" }))
+      .toHaveFocus();
+    await expect
+      .element(page.getByRole("textbox", { name: "Any constraints?" }))
+      .toHaveValue("Maintain contrast");
+    expect(page.getByRole("button", { name: "Approve", exact: true }).all()).toHaveLength(1);
+    expect(page.getByRole("button", { name: "Halt", exact: true }).all()).toHaveLength(1);
+    await chat.getByRole("button", { name: "Navigation · Question" }).click();
+    await expect.element(panel.getByRole("button", { name: "Open worker" })).toBeVisible();
+    await page.getByRole("button", { name: "Close TeamLead", exact: true }).click();
+    await expect.element(panel).not.toBeInTheDocument();
+  }
   await chat.getByRole("button", { name: "Answer in thread" }).click();
   await expect.element(chat).not.toBeInTheDocument();
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${lead.id}` });
