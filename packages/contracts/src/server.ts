@@ -1152,6 +1152,7 @@ export const ServerConfig = Schema.Struct({
   threadFindServerSkills: Schema.optionalKey(Schema.Boolean),
   /** `launchThread` accepts `teamleadRole` and keeps it on the thread. Older servers drop it. */
   teamleadLeadThreads: Schema.optionalKey(Schema.Boolean),
+  teamleadPreferences: Schema.optionalKey(Schema.Boolean),
   featureFlags: Schema.optionalKey(ServerFeatureFlags),
   /** Settings patches may carry `secretProviders`; older servers drop the key without an error. */
   secretProviderSettings: Schema.optionalKey(Schema.Boolean),

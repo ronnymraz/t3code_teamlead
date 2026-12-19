@@ -22,6 +22,11 @@ import {
   OrchestratorMcpDelegatedTaskStatus,
   OrchestratorMcpTaskRole,
 } from "./orchestratorMcp.ts";
+import {
+  TeamleadIndependence,
+  TeamleadRetryLimit,
+  TeamleadModelId,
+} from "./teamleadPreferences.ts";
 import { OrchestrationV2Actor } from "./orchestrationV2.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
@@ -51,7 +56,7 @@ const jsonBytes = (value: unknown) => encoder.encode(JSON.stringify(value)).byte
 export const TeamleadWorker = Schema.Struct({
   environmentId: EnvironmentId,
   providerInstanceId: ProviderInstanceId,
-  model: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  model: TeamleadModelId,
   role: OrchestratorMcpTaskRole,
 });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
@@ -68,9 +73,7 @@ export const TeamleadReviewerPolicy = Schema.Struct({
 });
 export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
 
-const levels = ["cross-provider", "same-provider", "same-model"] as const;
-export const TeamleadIndependence = Schema.Literals(levels);
-export type TeamleadIndependence = typeof TeamleadIndependence.Type;
+const levels = TeamleadIndependence.literals;
 
 type ModelEvidence = { driver: string; model: string; executedModel?: string | null | undefined };
 export function teamleadIndependence(
@@ -501,10 +504,7 @@ const permissionFields = {
   level: Schema.Literals(["team", "project"]),
   projectId: ProjectId,
   mode: Schema.Literals(["supervised", "autonomous", "full-trust"]),
-  retries: Schema.Union([
-    NonNegativeInt.check(Schema.isLessThanOrEqualTo(100)),
-    Schema.Literal("unlimited"),
-  ]),
+  retries: Schema.Union([TeamleadRetryLimit, Schema.Literal("unlimited")]),
   publication: Schema.optionalKey(
     Schema.Struct({
       repositoryId: landingFields.repositoryId,

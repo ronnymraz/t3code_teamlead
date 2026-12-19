@@ -1,0 +1,401 @@
+import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
+import { TeamleadIndependence, type TeamleadPreferences } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import { useGT } from "gt-react";
+import { ArrowUpRightIcon, ChevronDownIcon } from "lucide-react";
+import { useId, useState, type ReactNode } from "react";
+import { getCustomModelOptionsByInstance } from "../../modelSelection";
+import {
+  providerInstanceEntriesFor,
+  resolveProjectDefaultProviderModelSelection,
+} from "../../providerInstances";
+import { useEnvironmentProviders } from "../../state/environments";
+import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
+import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { useSettingsScope } from "./SettingsScopeContext";
+import { SettingsScopeNotice } from "./SettingsScopeNotice";
+import {
+  SETTINGS_PICKER_TRIGGER_CLASSNAME,
+  SettingResetButton,
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSection,
+} from "./settingsLayout";
+import { useSearchableSetting } from "./settingsSearch";
+import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
+import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
+
+function PreferenceRow({
+  field,
+  title,
+  id,
+  description,
+  control,
+}: {
+  field: keyof TeamleadPreferences;
+  title: string;
+  id?: string;
+  description?: string;
+  control: ReactNode;
+}) {
+  const gt = useGT();
+  const value = useScopedSettings((settings) => settings.teamlead[field]);
+  const update = useUpdateScopedSettings();
+  return (
+    <SettingsRow
+      id={id}
+      title={title}
+      description={description}
+      serverScoped
+      managedPaths={[`teamlead.${field}`]}
+      resetAction={
+        value !== null && (
+          <SettingResetButton
+            ariaLabel={gt`Reset ${{ title }} to Auto`}
+            tooltip={gt`Reset to Auto`}
+            onClick={() => update({ teamlead: { [field]: null } })}
+          />
+        )
+      }
+      control={control}
+    />
+  );
+}
+
+function LimitInput({
+  field,
+  title,
+  value,
+}: {
+  field: "maxWorkers" | "retries";
+  title: string;
+  value: number | null;
+}) {
+  const gt = useGT();
+  const update = useUpdateScopedSettings();
+  const errorId = useId();
+  const saved = value?.toString() ?? "";
+  const [draft, setDraft] = useState(saved);
+  const number = Number(draft);
+  const invalid =
+    draft !== "" &&
+    (!/^\d+$/.test(draft) ||
+      !Number.isSafeInteger(number) ||
+      (field === "maxWorkers" ? number < 1 : number > 100));
+  return (
+    <div className="min-w-0 max-w-48 space-y-1">
+      <div className="w-40 max-w-full">
+        <Input
+          size="sm"
+          inputMode="numeric"
+          aria-label={title}
+          placeholder={gt`Auto`}
+          value={draft}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => {
+            if (invalid) return;
+            const next = draft === "" ? null : number;
+            setDraft(saved);
+            if (next !== value) update({ teamlead: { [field]: next } });
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setDraft(saved);
+            }
+            if (event.key === "Enter") {
+              event.preventDefault();
+              if (!invalid) event.currentTarget.blur();
+            }
+          }}
+        />
+      </div>
+      {invalid && (
+        <p role="alert" id={errorId} className="text-xs text-destructive">
+          {field === "maxWorkers"
+            ? gt`Enter a positive whole number or leave blank.`
+            : gt`Enter a whole number from 0 to 100 or leave blank.`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function AutoSelect({
+  title,
+  value,
+  options,
+  onChange,
+}: {
+  title: string;
+  value: string | undefined | null;
+  options: readonly { id: string; label: string }[];
+  onChange: (value: string | null) => void;
+}) {
+  const gt = useGT();
+  return (
+    <Select value={value ?? ""} onValueChange={(next) => onChange(next || null)}>
+      <SelectTrigger aria-label={title} size="sm">
+        <SelectValue>
+          {options.find((option) => option.id === value)?.label ?? value ?? gt`Auto`}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectPopup align="end" alignItemWithTrigger={false}>
+        <SelectItem value="">{gt`Auto`}</SelectItem>
+        {options.map(({ id, label }) => (
+          <SelectItem key={id} value={id}>
+            {label}
+          </SelectItem>
+        ))}
+      </SelectPopup>
+    </Select>
+  );
+}
+
+function RoleModelsSection() {
+  const navigate = useNavigate();
+  const searchable = useSearchableSetting();
+  const gt = useGT();
+  const { target, search } = useSettingsScope();
+  const settings = useScopedSettings();
+  const update = useUpdateScopedSettings();
+  const catalogs = useEnvironmentProviders();
+  const providers = (target && catalogs.get(target.environmentId)) ?? EMPTY_SERVER_PROVIDERS;
+  const entries = providerInstanceEntriesFor(providers, settings, null);
+  const unavailable = useScopedModelDisabledReason(settings, entries);
+  const initial = resolveProjectDefaultProviderModelSelection(providers, settings, null);
+  const roles = [
+    ["lead", gt`Lead model`],
+    ["worker", gt`Worker model`],
+    ["reviewer", gt`Reviewer model`],
+  ] as const;
+  return (
+    <SettingsSection
+      {...searchable("teamlead-models")}
+      description={
+        !initial
+          ? gt`No providers available`
+          : gt`Auto lets TeamLead choose the model. Select a model to see its supported effort levels.`
+      }
+      headerAction={
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => void navigate({ to: "/settings/providers", search })}
+        >
+          {gt`Providers`}
+          <ArrowUpRightIcon aria-hidden />
+        </Button>
+      }
+    >
+      {roles.map(([role, title]) => {
+        const saved = settings.teamlead[role];
+        const active = saved ?? initial;
+        const options = getCustomModelOptionsByInstance(
+          settings,
+          providers,
+          saved?.instanceId,
+          saved?.model,
+        );
+        const entry = entries.find((item) => item.instanceId === saved?.instanceId);
+        const effort = entry?.models
+          .find((item) => item.slug === saved?.model)
+          ?.capabilities?.optionDescriptors?.find(isReasoningSelect);
+        const levels =
+          effort?.options.filter((item) => !effort.promptInjectedValues?.includes(item.id)) ?? [];
+        const missing = saved && unavailable(saved.instanceId, saved.model);
+        return (
+          <PreferenceRow
+            key={role}
+            field={role}
+            title={title}
+            control={
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 @min-[32rem]/settings-row:max-w-80 @min-[32rem]/settings-row:justify-end">
+                {active ? (
+                  <ProviderModelPicker
+                    environmentId={target?.environmentId ?? null}
+                    activeInstanceId={active.instanceId}
+                    model={active.model}
+                    lockedProvider={null}
+                    instanceEntries={entries}
+                    modelOptionsByInstance={options}
+                    triggerClassName={`${SETTINGS_PICKER_TRIGGER_CLASSNAME} w-40 max-w-full`}
+                    triggerSuffix={
+                      <ChevronDownIcon className="size-3.5 shrink-0 text-icon-muted" aria-hidden />
+                    }
+                    triggerAriaLabel={title}
+                    disabled={!initial}
+                    {...(!saved
+                      ? { triggerLabel: gt`Auto` }
+                      : missing
+                        ? { triggerLabel: gt`${{ model: saved.model }} (Unavailable)` }
+                        : {})}
+                    getModelDisabledReason={unavailable}
+                    onInstanceModelChange={(instanceId, model) => {
+                      if (model === saved?.model && instanceId === saved.instanceId) return;
+                      update({ teamlead: { [role]: { instanceId, model } } });
+                    }}
+                  />
+                ) : (
+                  <Button
+                    disabled
+                    size="sm"
+                    variant="outline"
+                    aria-label={title}
+                  >{gt`Auto`}</Button>
+                )}
+                {saved && !missing && (levels.length > 0 || saved.effort) && (
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="text-xs text-muted-foreground">{gt({
+                      context: "model option name",
+                    })`Effort`}</span>
+                    <AutoSelect
+                      title={gt`Effort for ${{ title }}`}
+                      value={saved.effort}
+                      options={levels}
+                      onChange={(value) =>
+                        update({
+                          teamlead: {
+                            [role]: {
+                              instanceId: saved.instanceId,
+                              model: saved.model,
+                              ...(value && { effort: value }),
+                            },
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            }
+          />
+        );
+      })}
+    </SettingsSection>
+  );
+}
+
+export function TeamleadSettingsPanel() {
+  const gt = useGT();
+  const searchable = useSearchableSetting();
+  const { scope, environment, search } = useSettingsScope();
+  const prefs = useScopedSettings((settings) => settings.teamlead);
+  const update = useUpdateScopedSettings();
+  const navigate = useNavigate();
+  if (scope.kind !== "environment") {
+    return (
+      <SettingsScopeNotice target="environment">{gt`Choose an environment to set preferences for all its teams.`}</SettingsScopeNotice>
+    );
+  }
+  if (!environment?.serverConfig?.teamleadPreferences) {
+    return (
+      <SettingsPageContainer>
+        <p className="text-sm text-muted-foreground">{gt`Update this server to save TeamLead preferences.`}</p>
+      </SettingsPageContainer>
+    );
+  }
+  const workers = searchable("teamlead-workers");
+  const retries = searchable("teamlead-retries");
+  const review = searchable("teamlead-review");
+  const independence = {
+    "cross-provider": gt`Different provider`,
+    "same-provider": gt`Different model`,
+    "same-model": gt`Same model allowed`,
+  };
+  return (
+    <SettingsPageContainer>
+      <SettingsSection
+        title={gt`Parallelism`}
+        description={gt`Preferences are saved for all teams on this environment. Scheduling and assignments don’t use them yet. Saving grants no permissions.`}
+      >
+        <PreferenceRow
+          {...workers}
+          field="maxWorkers"
+          description={gt`Auto leaves the limit to the plan. Enter a hard maximum for workers and reviewers running together. Clear to restore Auto.`}
+          control={
+            <LimitInput
+              key={prefs.maxWorkers}
+              field="maxWorkers"
+              title={workers.title}
+              value={prefs.maxWorkers}
+            />
+          }
+        />
+      </SettingsSection>
+      <RoleModelsSection />
+      <SettingsSection title={gt`Retries and reviews`}>
+        <PreferenceRow
+          {...retries}
+          field="retries"
+          description={gt`Choose 0 to handle retries yourself. Automatic retries still require permission.`}
+          control={
+            <LimitInput
+              key={prefs.retries}
+              field="retries"
+              title={retries.title}
+              value={prefs.retries}
+            />
+          }
+        />
+        <PreferenceRow
+          {...review}
+          field="reviewIndependence"
+          description={gt`Minimum separation between worker and reviewer. Confirm the review rules in the plan.`}
+          control={
+            <AutoSelect
+              title={review.title}
+              value={prefs.reviewIndependence}
+              options={TeamleadIndependence.literals.map((id) => ({ id, label: independence[id] }))}
+              onChange={(value) =>
+                update({
+                  teamlead: {
+                    reviewIndependence:
+                      TeamleadIndependence.literals.find((id) => id === value) ?? null,
+                  },
+                })
+              }
+            />
+          }
+        />
+      </SettingsSection>
+      <SettingsSection {...searchable("teamlead-worktrees")}>
+        <SettingsRow
+          title={gt`Project actions`}
+          description={gt`Review and import setup actions before running them in new worker worktrees. Automatic setup requires Full access.`}
+          control={
+            <Button
+              size="sm-multiline"
+              variant="outline"
+              onClick={() =>
+                void navigate({ to: "/settings/projects", search, hash: "project-actions" })
+              }
+            >
+              {gt`Open project actions`}
+              <ArrowUpRightIcon aria-hidden />
+            </Button>
+          }
+        />
+        <SettingsRow
+          title={gt`Worktrees`}
+          control={
+            <Button
+              size="sm-multiline"
+              variant="outline"
+              onClick={() => void navigate({ to: "/settings/worktrees", search })}
+            >
+              {gt`Worktree settings`}
+              <ArrowUpRightIcon aria-hidden />
+            </Button>
+          }
+        />
+      </SettingsSection>
+    </SettingsPageContainer>
+  );
+}
