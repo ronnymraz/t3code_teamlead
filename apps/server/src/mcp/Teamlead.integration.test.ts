@@ -247,6 +247,8 @@ type RestartStep =
   | "agent promote check"
   /** The worker's running assignment asks a question answered by message. */
   | "worker message question"
+  /** The same running assignment asks a second question answered by message. */
+  | "worker message question again"
   /** Retry, with the user's Stop of the lead committing after its validation (t54 B4). */
   | "retry stopped mid-validate"
   /** The next turn start on the lead or the worker loses its native session before the prompt. */
@@ -376,6 +378,8 @@ interface RestartRow {
   /** The worker's question after its last step. */
   /** The worker's question at the end: pending, resolved, or cancelled by a Stop. */
   readonly question?: "open" | "answered" | "closed";
+  /** The second question, asked in the same run and left unanswered by the person. */
+  readonly secondQuestion?: "open" | "dismissed";
   /** Each lead answer call's outcome, in order: delivered, or the refusal it returned. */
   readonly answers?: ReadonlyArray<string>;
   /** Text no provider input may contain, such as held work in rebuilt history. */
@@ -710,6 +714,52 @@ const restartRows = [
     worker: ["assignment 1 cancelled", "continue assignment 2 starting"],
     starts: [0, 1],
     task: "starting",
+  },
+  // t95: once the worker's result run took the answer to one of its questions, the other
+  // questions it asked in that run no longer hold back its result.
+  {
+    name: "leftover duplicate question",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "worker message question again",
+      "finish turns",
+      "person answer",
+      "deliver",
+      "commit result",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed", "answer 2 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: assignment", "worker: answer"],
+    question: "answered",
+    secondQuestion: "dismissed",
+    review: true,
+  },
+  // The same when the person answers while the assignment runs: the answer steers its turn.
+  {
+    name: "leftover duplicate question steered",
+    steps: [
+      "lead turn",
+      "deliver",
+      "worker message question",
+      "worker message question again",
+      "person answer",
+      "deliver",
+      "commit result",
+      "finish turns",
+    ],
+    lead: ["lead 1 completed"],
+    worker: ["assignment 1 completed"],
+    starts: [0, 0],
+    task: "completed",
+    provider: ["worker: assignment", "worker: steer answer"],
+    question: "answered",
+    secondQuestion: "dismissed",
+    review: true,
   },
   {
     name: "worker answer evidence",
@@ -5077,7 +5127,8 @@ it.live.each([
               break;
             }
             case "worker question":
-            case "worker message question": {
+            case "worker message question":
+            case "worker message question again": {
               yield* awaitProviderTurn(childThreadId, first.userMessageId);
               const asking = yield* orchestrator.getThreadProjection(childThreadId);
               const assignment = asking.runs.find((candidate) => candidate.id === first.id)!;
@@ -5090,14 +5141,17 @@ it.live.each([
                   candidate.status === "running",
               )!;
               const now = yield* DateTime.now;
-              const requestId = RuntimeRequestId.make("worker-question");
+              const again = step === "worker message question again";
+              const requestId = RuntimeRequestId.make(
+                again ? "worker-question-2" : "worker-question",
+              );
               yield* events.write({
                 events: [
                   {
                     type: "runtime-request.updated",
                     threadId: childThreadId,
                     runId: assignment.id,
-                    id: EventId.make("worker-question"),
+                    id: EventId.make(requestId),
                     occurredAt: now,
                     payload: {
                       id: requestId,
@@ -5107,7 +5161,7 @@ it.live.each([
                       kind: "user_input",
                       status: "pending",
                       responseCapability:
-                        step === "worker message question"
+                        step !== "worker question"
                           ? { type: "message" }
                           : { type: "live", providerSessionId: providerThread.providerSessionId! },
                       createdAt: now,
@@ -5118,10 +5172,10 @@ it.live.each([
                     type: "turn-item.updated",
                     threadId: childThreadId,
                     runId: assignment.id,
-                    id: EventId.make("worker-question-card"),
+                    id: EventId.make(`${requestId}-card`),
                     occurredAt: now,
                     payload: {
-                      id: TurnItemId.make("turn-item:worker-question"),
+                      id: TurnItemId.make(`turn-item:${requestId}`),
                       threadId: childThreadId,
                       runId: assignment.id,
                       nodeId: assignment.rootNodeId,
@@ -5129,7 +5183,7 @@ it.live.each([
                       providerTurnId: providerTurn.id,
                       nativeItemRef: null,
                       parentItemId: null,
-                      ordinal: 0,
+                      ordinal: again ? 1 : 0,
                       status: "waiting",
                       title: null,
                       startedAt: now,
@@ -5801,6 +5855,11 @@ it.live.each([
                 ? "cancelled"
                 : "resolved",
           );
+          if (restart.secondQuestion !== undefined)
+            assert.equal(
+              asked.runtimeRequests.find((request) => request.id === "worker-question-2")?.status,
+              restart.secondQuestion === "open" ? "pending" : "resolved",
+            );
         }
         if (restart.review === true) {
           const result = { ...attempt, resultSha: yield* head(cwd) };
@@ -6225,7 +6284,12 @@ it.live.each([
               (yield* run("-C", policy.cwd!, "log", "-1", "--format=%H")).stdout.trim(),
               result.resultSha,
             );
+            const plainChecks = "Run checks in plain forms such as `node --test; echo EXIT=$?`.";
+            const reviewPrompt = reviewChild.messages.find(
+              (m) => m.id === reviewRun.userMessageId,
+            )!.text;
             if (selected === reviewer) {
+              assert.include(reviewPrompt, plainChecks);
               const query = claudeRuntimeQueryPolicyForRuntimePolicy(policy);
               const options = makeClaudeQueryOptions({
                 ...query,
@@ -6252,7 +6316,10 @@ it.live.each([
                 excludedCommands: [],
                 filesystem: { disabled: false, denyWrite: [policy.cwd!, workspaceRoot + "/.git"] },
               });
-            } else assert.deepEqual(policy.sandboxPolicy, { type: "readOnly" });
+            } else {
+              assert.deepEqual(policy.sandboxPolicy, { type: "readOnly" });
+              assert.notInclude(reviewPrompt, plainChecks);
+            }
             return;
           }
           if (scenario === "review same-provider") {

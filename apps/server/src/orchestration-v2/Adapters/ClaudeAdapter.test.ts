@@ -1938,6 +1938,101 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect(
+    "approves sandboxed reviewer Bash only while no settings source unsandboxes a command",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-review-" });
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-review-cwd-" });
+        const userFile = path.join(home, "settings.json");
+        const projectFile = path.join(cwd, ".claude", "settings.json");
+        const openReviewer = Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* makeClaudeHarness({
+              settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: home },
+              runtimePolicy: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: { type: "readOnly", reviewGitDir: path.join(cwd, ".git") },
+              },
+              resolveSettings: ClaudeSdk.resolveSettings,
+            });
+            yield* h.startTurn("Review the result.");
+            return h.claude.latestOptions()!;
+          }),
+        );
+        const ask = (
+          canUseTool: NonNullable<ClaudeSdk.Options["canUseTool"]>,
+          toolName: string,
+          input: Record<string, unknown>,
+          matchedAskRule?: { source: string; toolName: string },
+        ) =>
+          Effect.promise(() =>
+            canUseTool(toolName, input, {
+              signal: new AbortController().signal,
+              toolUseID: "toolu-review",
+              requestId: "request-review",
+              ...(matchedAskRule && { matchedAskRule }),
+            }),
+          ).pipe(Effect.map((result) => result?.behavior));
+
+        yield* fileSystem.writeFileString(
+          userFile,
+          encodeJsonString({ permissions: { defaultMode: "auto" } }),
+        );
+        const approved = yield* openReviewer;
+        assert.equal(approved.permissionMode, "default");
+        const canUseTool = approved.canUseTool!;
+        assert.equal(
+          yield* ask(canUseTool, "Bash", { command: 'node --test; echo "EXIT=$?"' }),
+          "allow",
+        );
+        assert.equal(
+          yield* ask(canUseTool, "Bash", {
+            command: "git update-ref refs/heads/main HEAD~1",
+            dangerouslyDisableSandbox: true,
+          }),
+          "deny",
+        );
+        assert.equal(
+          yield* ask(
+            canUseTool,
+            "Bash",
+            { command: "git status" },
+            {
+              source: "userSettings",
+              toolName: "Bash",
+            },
+          ),
+          "deny",
+        );
+        assert.equal(yield* ask(canUseTool, "Read", { file_path: "/etc/hosts" }), "deny");
+
+        for (const userSettings of [
+          encodeJsonString({ sandbox: { excludedCommands: ["git *"] } }),
+          encodeJsonString({ sandbox: { allowUnsandboxedCommands: true } }),
+          encodeJsonString({ sandbox: { excludedCommands: "git *" } }),
+          "{ invalid json",
+        ]) {
+          yield* fileSystem.writeFileString(userFile, userSettings);
+          const refused = yield* openReviewer;
+          assert.equal(refused.permissionMode, "dontAsk");
+          assert.isUndefined(refused.canUseTool);
+        }
+        yield* fileSystem.remove(userFile);
+        yield* fileSystem.makeDirectory(path.dirname(projectFile));
+        yield* fileSystem.writeFileString(
+          projectFile,
+          encodeJsonString({ sandbox: { excludedCommands: ["git:*"] } }),
+        );
+        assert.equal((yield* openReviewer).permissionMode, "dontAsk");
+        yield* fileSystem.remove(projectFile);
+        assert.equal((yield* openReviewer).permissionMode, "default");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("asks before restricted Full access tools and follows policy across turns", () =>
     Effect.gen(function* () {
       const resolveCalls: Array<Parameters<typeof ClaudeSdk.resolveSettings>[0]> = [];

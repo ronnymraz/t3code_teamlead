@@ -154,3 +154,81 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapter.resolveMod
     } satisfies ClaudeBypassAvailability;
   },
 );
+
+const ClaudeSandboxWideningSettings = Schema.StructWithRest(
+  Schema.Struct({
+    sandbox: Schema.optionalKey(
+      Schema.StructWithRest(
+        Schema.Struct({
+          excludedCommands: Schema.optionalKey(Schema.Array(Schema.String)),
+          allowUnsandboxedCommands: Schema.optionalKey(Schema.Boolean),
+        }),
+        [Schema.Record(Schema.String, Schema.Unknown)],
+      ),
+    ),
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+);
+const decodeClaudeSandboxWideningSettings = Schema.decodeUnknownEffect(
+  ClaudeSandboxWideningSettings,
+);
+const decodeClaudeSandboxWideningSettingsJson = Schema.decodeUnknownEffect(
+  fromLenientJson(ClaudeSandboxWideningSettings),
+);
+
+/**
+ * Whether a TeamLead reviewer may approve the Bash calls Claude's own checks ask about. Approval
+ * is safe only while every call runs in the sandbox: an excluded command runs outside it once
+ * approved. Any settings source that excludes a command or allows unsandboxed commands, or that
+ * cannot be read, keeps approval off.
+ */
+export const resolveClaudeReviewBashApproval = Effect.fn("ClaudeAdapter.resolveReviewBashApproval")(
+  function* (input: {
+    readonly settings: ClaudeSettings;
+    readonly homePath: string;
+    readonly customHome: boolean;
+    readonly cwd: string;
+    readonly fileSystem: FileSystem.FileSystem;
+    readonly path: Path.Path;
+    readonly resolveSettings?: typeof resolveClaudeSettings;
+  }) {
+    const { fileSystem, path, homePath, customHome, cwd } = input;
+    const resolveSettings = input.resolveSettings ?? resolveClaudeSettings;
+    const readFile = (filePath: string) =>
+      fileSystem.readFileString(filePath).pipe(
+        Effect.flatMap(decodeClaudeSandboxWideningSettingsJson),
+        Effect.catchReason("PlatformError", "NotFound", () =>
+          Effect.succeed({} as typeof ClaudeSandboxWideningSettings.Type),
+        ),
+      );
+    const files = yield* Effect.forEach(
+      [
+        path.join(homePath, "settings.json"),
+        path.join(homePath, "remote-settings.json"),
+        path.join(cwd, ".claude", "settings.json"),
+        path.join(cwd, ".claude", "settings.local.json"),
+      ],
+      readFile,
+    );
+    const resolved = yield* Effect.tryPromise({
+      try: () =>
+        resolveSettings({
+          cwd,
+          settingSources: customHome ? ["project", "local"] : ["user", "project", "local"],
+        }),
+      catch: (cause) => new ClaudeAgentSdkQueryRunnerError({ cause, method: "resolveSettings" }),
+    });
+    const sources = yield* Effect.forEach(resolved.sources, ({ settings }) =>
+      decodeClaudeSandboxWideningSettings(settings),
+    );
+    const launch = yield* decodeClaudeSandboxWideningSettings(
+      (yield* readClaudeLaunchArgSettings({ settings: input.settings, cwd, fileSystem, path })) ??
+        {},
+    );
+    return ![...files, ...sources, launch].some(
+      ({ sandbox }) =>
+        (sandbox?.excludedCommands?.length ?? 0) > 0 || sandbox?.allowUnsandboxedCommands === true,
+    );
+  },
+  Effect.orElseSucceed(() => false),
+);

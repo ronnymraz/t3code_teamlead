@@ -887,6 +887,16 @@ describe("Teamlead attention", () => {
       }),
     );
   });
+  it("lists a lead's question in Needs you once the worker finished without its answer", () => {
+    const leads = { ...question, blocking: false };
+    const questions = (status: string) =>
+      view({
+        currentAttempt: { ...attempt, status, workState: "working", questions: [leads] },
+      }).needsYou.filter((item) => item.kind === "question").length;
+    expect(questions("running")).toBe(0);
+    expect(questions("waiting")).toBe(0);
+    expect(questions("completed")).toBe(1);
+  });
   it("keeps native permission and question ownership separate, deduplicates requests and clears resolved items", () => {
     const currentAttempt = {
       ...attempt,

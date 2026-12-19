@@ -318,6 +318,7 @@ import {
   ClaudeBypassSettings,
   claudeSdkBypassSettings,
   resolveClaudeModeAvailability,
+  resolveClaudeReviewBashApproval,
   type ClaudeBypassAvailability,
 } from "./ClaudeModeAvailability.ts";
 
@@ -2703,6 +2704,19 @@ const subagentInstructions =
       },
     });
 
+// Claude asks about some commands its sandbox already confines, such as `echo "$?"`, and
+// dontAsk refuses them. Set only when every Bash call runs sandboxed.
+export const approveSandboxedReviewBash: CanUseTool = async (toolName, input, options) =>
+  toolName === "Bash" &&
+  input.dangerouslyDisableSandbox !== true &&
+  options.matchedAskRule === undefined
+    ? { behavior: "allow", updatedInput: input, toolUseID: options.toolUseID }
+    : {
+        behavior: "deny",
+        message: "TeamLead reviewers may only run shell commands in the sandbox.",
+        toolUseID: options.toolUseID,
+      };
+
 export function makeClaudeQueryOptions(input: {
   readonly teamleadRole?: OrchestrationV2AppThread["teamleadRole"];
   readonly modelSelection: ModelSelection;
@@ -2727,6 +2741,7 @@ export function makeClaudeQueryOptions(input: {
   readonly deviceToolsAvailable?: boolean;
   readonly homeWidgetsAvailable?: boolean;
   readonly sandbox?: ClaudeAgentSdkQueryOptions["sandbox"];
+  readonly approveSandboxedBash?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2948,14 +2963,16 @@ export function makeClaudeQueryOptions(input: {
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
   if (input.sandbox) {
+    const { canUseTool: _askThePerson, ...reviewOptions } = options;
     return {
-      ...options,
+      ...reviewOptions,
       ...(input.cwd && { cwd: input.cwd }),
-      permissionMode: "dontAsk",
+      permissionMode: input.approveSandboxedBash ? "default" : "dontAsk",
+      ...(input.approveSandboxedBash && { canUseTool: approveSandboxedReviewBash }),
       sandbox: input.sandbox,
       // Keep Claude's connection settings and project instructions. Project hooks run outside Bash's sandbox.
       settings: {
-        ...(typeof options.settings === "object" ? options.settings : {}),
+        ...(typeof reviewOptions.settings === "object" ? reviewOptions.settings : {}),
         disableAllHooks: true,
       },
     };
@@ -4113,6 +4130,8 @@ const isReviewSandbox = Schema.is(
 
 export interface ClaudeRuntimeQueryPolicy {
   readonly sandbox?: ClaudeAgentSdkQueryOptions["sandbox"];
+  /** Set only when no Claude settings source can take a command out of the reviewer's sandbox. */
+  readonly approveSandboxedBash?: true;
   readonly permissionMode: PermissionMode;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
@@ -4136,8 +4155,9 @@ export function claudeRuntimeQueryPolicyForRuntimePolicy(
       ? "default"
       : "auto"
     : requestedMode;
-  // A linked worktree shares its refs with the result and target. Only Claude's native
-  // sandbox may approve Bash. Never put it in allowedTools or allow an unsandboxed retry.
+  // A linked worktree shares its refs with the result and target. Only the sandbox may let Bash
+  // run: never put it in allowedTools or allow an unsandboxed retry. The adapter adds
+  // approveSandboxedBash when no settings source can take a command out of the sandbox.
   if (runtimePolicy.cwd && isReviewSandbox(runtimePolicy.sandboxPolicy)) {
     return {
       permissionMode: "dontAsk",
@@ -4296,6 +4316,7 @@ function claudeRuntimeQueryPolicyKey(policy: ClaudeRuntimeQueryPolicy): string {
     permissionMode: policy.permissionMode,
     tools: policy.tools,
     sandbox: policy.sandbox,
+    approveSandboxedBash: policy.approveSandboxedBash,
     allowedTools: policy.allowedTools,
     allowDangerouslySkipPermissions: policy.allowDangerouslySkipPermissions,
     installPermissionCallback: policy.installPermissionCallback,
@@ -6907,7 +6928,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (
             permissionModeForClaudeRuntimePolicy(turnInput.runtimePolicy) !== "bypassPermissions"
           ) {
-            return claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy);
+            const policy = claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy);
+            const cwd = turnInput.runtimePolicy.cwd;
+            if (!policy.sandbox || !cwd) return policy;
+            const approve = yield* resolveClaudeReviewBashApproval({
+              settings: adapterOptions.settings,
+              homePath,
+              customHome,
+              cwd,
+              fileSystem,
+              path,
+              resolveSettings,
+            });
+            return approve
+              ? {
+                  ...policy,
+                  permissionMode: "default" as const,
+                  approveSandboxedBash: true as const,
+                }
+              : policy;
           }
           const cwd = turnInput.runtimePolicy.cwd;
           if (bypassCache === null || bypassCache.cwd !== cwd) {
@@ -15456,6 +15495,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
           const queryOptions = makeClaudeQueryOptions({
             sandbox: queryPolicy.sandbox,
+            ...(queryPolicy.approveSandboxedBash && { approveSandboxedBash: true }),
             teamleadRole: turnInput.appThread.teamleadRole,
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,

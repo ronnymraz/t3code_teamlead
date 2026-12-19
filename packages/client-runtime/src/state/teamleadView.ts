@@ -33,6 +33,11 @@ function sameResult(a: TeamleadResultRef, b: TeamleadResultRef) {
   );
 }
 
+/** The worker finished its turn and a question of it still waits for its answer. */
+export function teamleadAwaitsAnswer(attempt: TeamleadAttempt) {
+  return attempt.status === "completed" && attempt.questions.some((q) => q.status === "pending");
+}
+
 export function sameLandingTarget(a: TeamleadLandingTarget, b: TeamleadLandingTarget) {
   return (
     sameResult(a.result, b.result) &&
@@ -191,9 +196,13 @@ export function selectTeamlead(
       if (approval)
         add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
       for (const question of attempt.questions) {
+        // The lead answers its questions while the worker runs; one still open after the turn
+        // ended needs a person to answer or dismiss it.
         if (
           question.status === "pending" &&
-          (question.blocking || question.ownership === "human-reserved")
+          (question.blocking ||
+            question.ownership === "human-reserved" ||
+            teamleadAwaitsAnswer(attempt))
         ) {
           add(
             {
