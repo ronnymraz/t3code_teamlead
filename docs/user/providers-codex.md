@@ -15,7 +15,15 @@ If provider status checks time out on a slower machine, set `T3CODE_CODEX_PROBE_
 
 ## Use multiple accounts
 
-Configure multiple CLI logins with a **shadow home** so work and personal accounts can continue the same threads:
+On web or desktop, open **Settings → Providers**, choose the device and select Codex. Click **Add account**, give it a name such as Work, then sign in with the other ChatGPT account. T3 Code creates a separate sign-in for the Codex CLI. It shares session history with the standard Codex home on that device.
+
+Select a named account to see its [usage limits](./usage.md#subscription-limits). **Set as default** applies to new threads on that device. Projects can override it. **Automatic** restores automatic model selection. Use the model picker to change accounts in a compatible thread. Start a new thread if the account is missing from the picker.
+
+**Reconnect account** replaces the selected login. Reconnecting or signing out stops threads sharing that login. To disconnect a named account, sign out before deleting its instance. Deleting the instance removes its settings and leaves local files in place.
+
+### Configure an existing CLI login manually
+
+If you already manage separate CLI logins, use **Configure manually** and set a **shadow home** to let work and personal accounts continue the same threads.
 
 ```bash
 mkdir -p ~/.codex_personal
@@ -32,8 +40,6 @@ CODEX_HOME=~/.codex_personal codex login
 - Both instances must share the same **CODEX_HOME path**. Keep the shadow directory fresh—don't copy your full Codex home into it.
 - The shadow account needs file-based credential storage (`auth.json`); see [OpenAI's credential storage guide](https://learn.chatgpt.com/docs/auth#credential-storage).
 - Use a separate **CODEX_HOME path** (no shadow home) if you want completely isolated sessions.
-
-To switch accounts mid-thread, pick another compatible Codex instance sharing the same **CODEX_HOME path** from the model picker.
 
 ## Connect a ChatGPT account
 

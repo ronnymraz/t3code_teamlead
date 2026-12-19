@@ -27,7 +27,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SettingsRow } from "./settingsLayout";
-import { RedactedSensitiveText } from "./RedactedSensitiveText";
+import { ProviderAuthEmail } from "./RedactedSensitiveText";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { readProviderAuthCallbackMode } from "./providerSignInRouting";
 
@@ -70,6 +70,7 @@ export function ProviderAuthenticationSection({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+  const reconnect = signedIn && (provider.driver === "claudeAgent" || provider.driver === "codex");
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -185,14 +186,9 @@ export function ProviderAuthenticationSection({
           <span>
             <T>
               Signed in as{" "}
-              <RedactedSensitiveText
-                key={provider.auth.email}
-                value={provider.auth.email}
-                ariaLabel={gt`Toggle account email visibility`}
-                revealTooltip={gt`Click to reveal email`}
-                hideTooltip={gt`Click to hide email`}
-                className="max-w-full truncate"
-              />
+              <Var>
+                <ProviderAuthEmail email={provider.auth.email} />
+              </Var>
             </T>
           </span>
         ) : (
@@ -309,7 +305,14 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="outline"
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
-                onClick={() =>
+                onClick={async () => {
+                  if (
+                    reconnect &&
+                    !(await ensureLocalApi().dialogs.confirm(
+                      gt`Reconnect this account? This replaces its sign-in and stops threads that share it. To keep both sign-ins, add an account instead.`,
+                    ))
+                  )
+                    return;
                   void run(() =>
                     start({
                       environmentId,
@@ -321,18 +324,20 @@ export function ProviderAuthenticationSection({
                           : {}),
                       },
                     }),
-                  )
-                }
+                  );
+                }}
               >
-                {signedIn
-                  ? gt`Change account`
-                  : auth?.phase === "failed" || auth?.phase === "cancelled"
-                    ? usesCredentials
-                      ? gt`Retry connection`
-                      : gt`Retry sign-in`
-                    : usesCredentials
-                      ? gt`Connect`
-                      : gt`Sign in`}
+                {reconnect
+                  ? gt`Reconnect account`
+                  : signedIn
+                    ? gt`Change account`
+                    : auth?.phase === "failed" || auth?.phase === "cancelled"
+                      ? usesCredentials
+                        ? gt`Retry connection`
+                        : gt`Retry sign-in`
+                      : usesCredentials
+                        ? gt`Connect`
+                        : gt`Sign in`}
               </Button>
             ) : null}
             {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (

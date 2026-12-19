@@ -28,6 +28,7 @@ const state = vi.hoisted(() => ({
   updateEnvironmentIds: [] as string[],
   mutationEnvironmentIds: [] as string[],
   refresh: vi.fn(),
+  startAuth: vi.fn(),
   updateProvider: vi.fn(),
   uninstall: vi.fn(),
   acceptUrlAuth: vi.fn(),
@@ -48,6 +49,7 @@ vi.mock(import("../../state/server"), async (original) => {
   state.providerAuthQuery = providerAuth;
   const commandLabels = {
     refreshProviders: "refresh",
+    startProviderAuth: "start-auth",
     updateProvider: "update",
     uninstallAcpRegistryManagedBinary: "uninstall",
     acceptAcpRegistryUrlAuth: "accept-url-auth",
@@ -75,6 +77,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
   useAtomCommand: ((command: { label?: string }) =>
     ({
       refresh: state.refresh,
+      "start-auth": state.startAuth,
       update: state.updateProvider,
       uninstall: state.uninstall,
       "accept-url-auth": state.acceptUrlAuth,
@@ -95,6 +98,7 @@ vi.mock(import("../../state/query"), async (original) => ({
     error: null,
     isPending: false,
     refresh: vi.fn(),
+    startAuth: vi.fn(),
   })) as never,
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
@@ -241,6 +245,7 @@ async function setup() {
   state.toggleFavorite.mockReset();
   state.mutateProviderInstance.mockReset().mockResolvedValue(AsyncResult.success({}));
   state.confirm.mockReset().mockResolvedValue(false);
+  state.startAuth.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.refresh.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.updateProvider.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.uninstall.mockReset().mockResolvedValue(AsyncResult.success({}));
@@ -249,6 +254,134 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it.each(["codex", "claudeAgent"])(
+    "keeps %s usage and new-thread defaults scoped to the selected account",
+    async (kind) => {
+      await setup();
+      const driver = ProviderDriverKind.make(kind);
+      const first = ProviderInstanceId.make(kind);
+      const second = ProviderInstanceId.make(`${kind}_work`);
+      const account = (instanceId: ProviderInstanceId, usedPercent: number): ServerProvider => ({
+        ...provider(),
+        driver,
+        instanceId,
+        displayName: instanceId === first ? "Personal" : "Work",
+        auth: { status: "authenticated", email: `${instanceId}@example.test` },
+        usageLimits: {
+          checkedAt: "2026-01-01T12:03:00.000Z",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent,
+              resetsAt: "2099-01-03T12:00:00.000Z",
+            },
+          ],
+        },
+      });
+      state.settings = {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        defaultModelSelection: { instanceId: first, model: "chosen" },
+        providerInstances: {
+          [first]: { driver, enabled: true, displayName: "Personal", usageAccess: "allowed" },
+          [second]: { driver, enabled: true, displayName: "Work", usageAccess: "allowed" },
+        },
+      };
+      state.providerAuth = {
+        instanceId: second,
+        phase: "idle",
+        flowId: null,
+        authorizationUrl: null,
+        expiresAt: null,
+        message: null,
+      };
+      await setProviders([
+        account(first, 12),
+        { ...account(second, 67), setup: { canAuthenticate: true, canInstall: false } },
+      ]);
+      await using screen = await render(panel({ targetInstanceId: first }));
+      await expect.element(screen.getByText("88% left")).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Select Work" }));
+      await expect.element(screen.getByText("33% left")).toBeVisible();
+      expect(document.body.textContent).not.toContain("88% left");
+      expect(document.body.textContent).toContain("Resets ");
+      expect(document.body.textContent).toContain("May be stale");
+      expect(state.updateSettings).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+      expect(state.refresh).toHaveBeenCalledWith({
+        environmentId,
+        input: { instanceId: second, limitsOnly: true, fresh: true },
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Set as default" }));
+      expect(state.updateSettings).toHaveBeenCalledWith({
+        defaultModelSelection: { instanceId: second, model: "chosen" },
+      });
+      expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+      expect(document.body.textContent).not.toContain("@example.test");
+      const reconnect = screen.getByRole("button", { name: "Reconnect account" });
+      await userEvent.click(reconnect);
+      expect(state.startAuth).not.toHaveBeenCalled();
+      state.confirm.mockResolvedValue(true);
+      await userEvent.click(reconnect);
+      await vi.waitFor(() =>
+        expect(state.startAuth).toHaveBeenCalledWith({
+          environmentId,
+          input: { instanceId: second, callbackMode: "client" },
+        }),
+      );
+      await setProviders([
+        account(first, 12),
+        { ...account(second, 67), auth: account(first, 12).auth },
+      ]);
+      await expect.element(screen.getByText(/This sign-in may already/)).toBeVisible();
+      await setProviders([
+        account(first, 12),
+        {
+          ...account(second, 67),
+          usageLimits: { ...account(second, 67).usageLimits!, needsUsageAccess: true },
+        },
+      ]);
+      await expect.element(screen.getByText(/Allow usage access/)).toBeVisible();
+      expect(document.body.textContent).not.toContain("33% left");
+      await setProviders([
+        account(first, 12),
+        {
+          ...account(second, 67),
+          usageLimits: {
+            ...account(second, 67).usageLimits!,
+            unavailable: { reason: "unsupported" },
+          },
+        },
+      ]);
+      await expect
+        .element(screen.getByText("Usage limits are unavailable for this provider"))
+        .toBeVisible();
+      expect(document.body.textContent).not.toContain("33% left");
+      await setProviders([
+        account(first, 12),
+        { ...account(second, 67), auth: { status: "unauthenticated" } },
+      ]);
+      await expect.element(screen.getByText("Sign in to use it here.")).toBeVisible();
+      expect(document.body.textContent).not.toContain("33% left");
+    },
+  );
+
+  it("does not offer account management or default changes on a read-only device", async () => {
+    await setup();
+    state.canManageProviders = false;
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      defaultModelSelection: { instanceId: customId, model: "chosen" },
+    };
+    await setProviders([{ ...provider(), setup: { canInstall: true, canAuthenticate: true } }]);
+    await using screen = await render(panel());
+    await expect.element(screen.getByText("Limited permissions")).toBeVisible();
+    for (const name of ["Add account", "Set as default", "Reconnect account", "Sign out"]) {
+      expect(screen.getByRole("button", { name }).elements()).toHaveLength(0);
+    }
+  });
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);
@@ -421,10 +554,11 @@ describe("EnvironmentProviderSettings instance removal", () => {
       .toBeVisible();
   });
 
-  it("deletes a custom instance only once the user confirms", async () => {
+  it("removes a default account and resets the device default only after confirmation", async () => {
     await setup();
     state.settings = {
       ...DEFAULT_UNIFIED_SETTINGS,
+      defaultModelSelection: { instanceId: customId, model: "chosen" },
       providerInstances: {
         [customId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
       },
@@ -439,10 +573,13 @@ describe("EnvironmentProviderSettings instance removal", () => {
     state.confirm.mockResolvedValue(true);
     await userEvent.click(remove);
     await vi.waitFor(() =>
-      expect(state.mutateProviderInstance).toHaveBeenCalledWith({
-        operation: "remove",
-        instanceId: customId,
-      }),
+      expect(state.mutateProviderInstance).toHaveBeenCalledWith(
+        {
+          operation: "remove",
+          instanceId: customId,
+        },
+        { defaultModelSelection: null },
+      ),
     );
   });
   it("lets a provider manager without settings access turn on automatic CLI updates", async () => {

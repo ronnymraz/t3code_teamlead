@@ -15876,12 +15876,15 @@
   "ab5a2a5731282a75": "Desactivar",
   "6a2ffa44596f88ca": "Personal",
   "ec1861cb511607a6": "Añadir cuenta de ChatGPT",
+  "23ec79921fa6875c": ["Añadir cuenta de ", ["product"]],
+  "9c937a712a652d01": ["Esta cuenta tiene su propio inicio de sesión en ", ["environment"], "."],
   "2586a4f199e1b2ab": "Cada cuenta tiene su propia instancia de Codex y su propio inicio de sesión. Elige la otra cuenta en la página de inicio de sesión.",
   "0708395b968a9c69": "Runtime de Codex",
   "67aa733858141cde": "Preparando la configuración gestionada.",
   "9c239cd8bbce4799": "Nombre de la cuenta",
   "e15b371d6fbeeadd": "Se muestra en la lista de proveedores y en el selector de modelos.",
   "47ccc853f0820a36": "p. ej., Personal o Trabajo",
+  "de712effded903e7": "Elige otro nombre para la cuenta.",
   "512373bedfc9726f": "Añadiendo la cuenta…",
   "dcd0fc3afe1b15d5": "Terminar más tarde",
   "05c20e07375e8110": "Ruta añadida",
@@ -16552,7 +16555,6 @@
   "971ac9e4c3a1fbad": "Gestionado por T3 Code.",
   "76b43259ce12e1d7": "T3 Code descarga y gestiona Codex por ti.",
   "66f98835467ce801": "Terminando el inicio de sesión...",
-  "222f13f4adfb81ed": ["Continúa como ", ["email"], " en OpenAI."],
   "ba40572040ee5f0f": "Termina de iniciar sesión en tu navegador.",
   "ed66a38561f3551f": "Mostrar u ocultar el correo de la cuenta",
   "b7dfcbdfda54b4e4": "Clic para mostrar el correo",
@@ -16584,12 +16586,20 @@
   "d384ffb94a5cd878": "Ruta del home sombra de Codex",
   "9f8126f4ba0d14c7": "Sin usar",
   "cf752b8679a723c4": "Completa el inicio de sesión en tu navegador.",
-  "2c2643bd8741ad26": [
+  "bb349f32e78112c9": [
+    "Continúa como ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " en OpenAI."
+  ],
+  "cfd56a651e99b9a4": [
     "Sesión iniciada como",
     " ",
     {
-      "t": "RedactedSensitiveText",
-      "i": 1
+      "i": 1,
+      "v": "v"
     },
     "."
   ],
@@ -18007,20 +18017,6 @@
   "9c44d877725e13a7": "Conéctate a tu servidor desde el teléfono o la tableta.",
   "a70037f5ab490816": ["Enlace de ", ["store"]],
   "cdcdc54a444a3636": "Escanéalo con la cámara del teléfono.",
-  "3f2d35c74165d3fb": [
-    "No recomendamos gestionar varias cuentas de ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " en T3 Code.",
-    " ",
-    {
-      "t": "a",
-      "i": 2,
-      "c": "Más información"
-    }
-  ],
   "b98758fde5f1896b": "Alertas del sistema cuando un hilo termina, falla o necesita una respuesta o aprobación. Se aplica a este dispositivo mientras T3 Code está abierto.",
   "8f3543ce0f2efc8f": "Las notificaciones requieren un navegador compatible con HTTPS, o la app de escritorio. Solo sonido sigue disponible.",
   "ef17f1556922239b": "Las notificaciones no están disponibles en este navegador. Solo sonido sigue disponible.",
@@ -18269,6 +18265,10 @@
   "b6475c221b0fa725": "Cambiar color de acento",
   "68f5659ea150ca22": "Borrar color",
   "09455633d6d8eb3a": "Color de acento",
+  "41949d479c4f52d3": "Los proyectos pueden cambiar el valor predeterminado. Los hilos existentes conservan su cuenta. Si el selector de modelos no ofrece esta cuenta, inicia un hilo nuevo.",
+  "cdf96d5bbc3c5a85": "Es posible que esta cuenta ya esté en la lista y comparta los límites.",
+  "2a43caa760b07756": "Establecer como predeterminada",
+  "783bc75769839629": "Añadir cuenta",
   "87a02e918f260b79": "No se pudo abrir el enlace del proveedor.",
   "1dc7d71048455fa8": "No se pudo cargar la terminal de inicio de sesión. Cancela y vuelve a intentar iniciar sesión.",
   "1ee0928d28ec4af2": "Terminal de inicio de sesión del proveedor",
@@ -18292,6 +18292,7 @@
   "21ed11c81a6d836a": "Copiar enlace de inicio de sesión",
   "d1ed830af3585884": "No se pudo copiar el enlace de inicio de sesión.",
   "e3149348ae6d1a75": "Cancelar inicio de sesión",
+  "63e436f84402775a": "¿Volver a conectar esta cuenta? Se sustituirá el inicio de sesión y se detendrán los hilos que lo usen. Para conservar ambos inicios de sesión, añade una cuenta.",
   "dee7577532a78229": "Cambiar de cuenta",
   "8be9d7f3874364ef": "Reintentar inicio de sesión",
   "54696ff0d5fe1b8e": "Conectar",
@@ -18304,12 +18305,12 @@
   ],
   "16eb9cfd35dd38cd": "La terminal de inicio de sesión del proveedor ya no está disponible.",
   "918e0fc512a9f13b": "No se pudo enviar la entrada a la terminal de inicio de sesión del proveedor.",
-  "3dc5298b137a9434": [
+  "bdfb936297111ef5": [
     "Sesión iniciada como",
     " ",
     {
-      "t": "RedactedSensitiveText",
-      "i": 1
+      "i": 1,
+      "v": "v"
     }
   ],
   "f507d41f66760d83": "Predeterminado del proveedor",
@@ -18570,6 +18571,7 @@
   "16cd2351d95d9dbc": "Este ajuste ya no existe en la versión de T3 Code que ejecuta este entorno.",
   "1e152e52e1854268": "Este entorno no admite este ajuste. Actualiza T3 Code en él.",
   "169deb753849aaea": ["¿Quitar la instancia del proveedor ", ["provider"], "?"],
+  "28255cd7f5371198": "Cierra sesión primero si también quieres desconectar la cuenta.",
   "c7cbf68c5346e288": "No se pudo eliminar la instancia del proveedor",
   "e2b388715f77b641": "Proveedor eliminado, pero quedan archivos gestionados",
   "07d441d36e89e44a": "Falló la limpieza del binario gestionado.",
@@ -22407,6 +22409,8 @@
   "b7d2b3e87fd73e81": ["Queda un ", ["remaining"], "%"],
   "8916271b7399914a": ["Se restablece ", ["resetsAt"], " · ", ["resetsIn"]],
   "655e5ff47f47156c": ["Se restablece ", ["resetsAt"]],
+  "d4111b58decfa721": "Hora de restablecimiento no disponible",
+  "8a2962dac59463c1": "Ya pasó la hora de restablecimiento",
   "c517732cc9303a51": "Usando…",
   "59e6cdf357f52c19": "La línea marca dónde estaría un gasto uniforme.",
   "82f94ffdb2c10992": "¿Usar un crédito de restablecimiento?",

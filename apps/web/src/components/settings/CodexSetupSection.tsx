@@ -20,7 +20,7 @@ import { codexAuthHandoffUrl } from "@t3tools/shared/codexAuthHandoff";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
-import { T, useGT, useMessages } from "gt-react";
+import { T, Var, useGT, useMessages } from "gt-react";
 
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
@@ -33,9 +33,9 @@ import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { ChatGptAccountPicker } from "./ChatGptAccountPicker";
 import { Input } from "../ui/input";
-import { RedactedSensitiveText } from "./RedactedSensitiveText";
+import { ProviderAuthEmail } from "./RedactedSensitiveText";
 import { SettingsRow } from "./settingsLayout";
-import { AddCodexAccountDialog } from "./AddCodexAccountDialog";
+import { AddProviderAccountDialog } from "./AddProviderAccountDialog";
 import {
   isLocalConnection,
   prefersClientCallback,
@@ -92,7 +92,8 @@ export function AddManagedCodexAccountDialog({
 }) {
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   return (
-    <AddCodexAccountDialog
+    <AddProviderAccountDialog
+      driver="codex"
       environmentId={environmentId}
       onClose={onClose}
       onAccountCreated={onAccountCreated}
@@ -504,7 +505,13 @@ function ManagedCodexSetup({
     runtimeDescription
   ) : authActive || auth?.phase === "failed" || auth?.phase === "cancelled" ? (
     auth?.phase === "waiting" && requestedAccountEmail ? (
-      gt`Continue as ${{ email: requestedAccountEmail }} on OpenAI.`
+      <T>
+        Continue as{" "}
+        <Var>
+          <ProviderAuthEmail email={requestedAccountEmail} />
+        </Var>{" "}
+        on OpenAI.
+      </T>
     ) : (
       (auth?.message ?? gt`Finish signing in in your browser.`)
     )
@@ -513,20 +520,19 @@ function ManagedCodexSetup({
       <>
         <T>
           Signed in as{" "}
-          <RedactedSensitiveText
-            value={provider.auth.email.trim()}
-            ariaLabel={gt`Toggle account email visibility`}
-            revealTooltip={gt`Click to reveal email`}
-            hideTooltip={gt`Click to hide email`}
-          />
+          <Var>
+            <ProviderAuthEmail email={provider.auth.email} />
+          </Var>
           .
         </T>
       </>
     ) : (
       gt`Signed in with ChatGPT.`
     )
+  ) : reconnectEmail ? (
+    <ProviderAuthEmail email={reconnectEmail} />
   ) : (
-    (reconnectEmail ?? gt`Use your ChatGPT subscription.`)
+    gt`Use your ChatGPT subscription.`
   );
 
   const handoffUrl =

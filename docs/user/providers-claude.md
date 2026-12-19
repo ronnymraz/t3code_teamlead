@@ -13,7 +13,15 @@ Click **Set up** next to Claude Code on the Welcome page, or open Claude Code in
 
 ## Multiple accounts and presets
 
-Isolate separate Claude accounts or router presets with distinct `CLAUDE_CONFIG_DIR` directories:
+On web or desktop, open **Settings → Providers**, choose the device and select Claude. Click **Add account**, give it a name such as Work, and sign in with the other Claude account. T3 Code gives each new account its own configuration directory.
+
+Select an account to see its [usage limits](./usage.md#subscription-limits). Choose **Set as default** for new threads on that device or **Automatic** to restore automatic model selection. Projects can override this choice. Start a new thread to use an account with a different configuration directory.
+
+**Reconnect account** replaces the selected login. Reconnecting or signing out stops threads sharing that login. To disconnect a named account, sign out before deleting its instance. Deleting the instance removes its settings and leaves local files in place.
+
+### Configure an existing login or router manually
+
+Use **Configure manually** for an existing `CLAUDE_CONFIG_DIR` or a custom router preset. To prepare a login yourself, run the following on the device hosting Claude Code.
 
 ```bash
 mkdir -p ~/.claude_personal

@@ -11,6 +11,7 @@ import {
   DialogFooter,
 } from "../ui/dialog";
 import { Button } from "../ui/button";
+import { ProviderAuthEmail } from "./RedactedSensitiveText";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 
 export function ChatGptAccountPicker({
@@ -70,7 +71,18 @@ export function ChatGptAccountPicker({
                 className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-3 text-sm"
               >
                 <Radio value={profile.id} />
-                <span className="min-w-0 break-all font-medium">{profile.name}</span>
+                <span className="min-w-0 break-all font-medium">
+                  {profile.accountEmail ? (
+                    <>
+                      <ProviderAuthEmail email={profile.accountEmail} />
+                      {profile.name.startsWith(profile.accountEmail)
+                        ? profile.name.slice(profile.accountEmail.length)
+                        : null}
+                    </>
+                  ) : (
+                    profile.name
+                  )}
+                </span>
               </label>
             ))}
             <label className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-3 text-sm">

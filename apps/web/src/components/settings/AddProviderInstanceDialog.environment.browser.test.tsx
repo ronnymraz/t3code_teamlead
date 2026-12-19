@@ -1,4 +1,9 @@
-import { EnvironmentId, ProviderDriverKind, type AcpRegistrySearchAgent } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  type ProviderInstanceMutation,
+  type AcpRegistrySearchAgent,
+} from "@t3tools/contracts";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -135,6 +140,66 @@ function setup() {
 }
 
 describe("AddProviderInstanceDialog environment routing", () => {
+  it.each([
+    ["codex", "Codex", "shadowHomePath"],
+    ["claudeAgent", "Claude", "homePath"],
+  ])(
+    "creates a private %s login before entering the remote sign-in flow",
+    async (driver, label, field) => {
+      setup();
+      settingsHooks.read.mockReturnValue({
+        providerInstances: {
+          [driver]: {
+            driver,
+            enabled: true,
+            displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Work`,
+          },
+        },
+      });
+      settingsHooks.mutate.mockImplementation((mutation: ProviderInstanceMutation) => {
+        if (mutation.operation !== "create") throw new Error("Expected a new instance");
+        return Promise.resolve({
+          _tag: "Success",
+          value: {
+            providerInstances: {
+              [mutation.instanceId]: mutation.instance,
+            },
+          },
+        });
+      });
+      await using screen = await render(dialog());
+      if (driver === "claudeAgent")
+        await userEvent.click(screen.getByRole("radio", { name: label }));
+      await click(`Sign in to ${label}`);
+      await type('[aria-label="Account name"]', "work");
+      expect(button("Continue").disabled).toBe(true);
+      await type('[aria-label="Account name"]', "Home");
+      await click("Continue");
+      expect(settingsHooks.mutate).toHaveBeenCalledOnce();
+      const mutation = settingsHooks.mutate.mock.calls[0]![0] as ProviderInstanceMutation;
+      expect(mutation.instanceId).toMatch(new RegExp(`^${driver}_[a-f0-9-]{36}$`));
+      expect(mutation).toMatchObject({
+        operation: "create",
+        instance: {
+          driver,
+          displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Home`,
+          config: { [field]: `~/.t3-provider-accounts/${mutation.instanceId}` },
+        },
+      });
+      expect(signInStep()?.textContent).toContain(`remote-device/${mutation.instanceId}`);
+    },
+  );
+
+  it("withholds sign-in if the server dropped the private home", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    await click("Sign in to Codex");
+    await type('[aria-label="Account name"]', "Home");
+    await click("Continue");
+    expect(signInStep()).toBeNull();
+    expect(document.body.textContent).toContain("This environment does not support this setting.");
+  });
+
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();
     settingsHooks.read.mockReturnValue({
