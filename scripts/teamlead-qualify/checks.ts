@@ -1,6 +1,7 @@
 import type {
   TeamleadAttempt,
   TeamleadHistoryEntry,
+  TeamleadReviewTarget,
   TeamleadScope,
   TeamleadSession,
   TeamleadStoredPlan,
@@ -201,10 +202,13 @@ function unwrapShell(input: string) {
   return outer;
 }
 
-/** A command that runs the tests, rather than one that only mentions them. */
+const INFORMATIONAL = new Set(["--help", "-h", "--version", "-v"]);
+
+/** A command that runs the tests, rather than one that only mentions them or prints help. */
 function isTestInvocation(words: ReadonlyArray<string>) {
   const [program, first, second] = words;
   const name = program?.split("/").at(-1);
+  if (words.slice(1).some((word) => INFORMATIONAL.has(word))) return false;
   if (name === "node") {
     const flag = words.indexOf("--test");
     return flag > 0 && words.slice(1, flag).every((word) => word.startsWith("-"));
@@ -229,6 +233,9 @@ function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
   };
   const first = words(1);
   if (first?.length === 2 && first[0] === "echo") return labelOf(first[1]!, new Set(["$?"]));
+  if (first?.length === 3 && first[0] === "printf" && first[2] === "$?") {
+    return /^([A-Z][A-Z0-9_]*)=%s(?:\\n)?$/.exec(first[1]!)?.[1];
+  }
   const capture = first?.length === 1 ? /^([A-Za-z_]\w*)=\$\?$/.exec(first[0]!) : null;
   const print = words(2);
   if (!capture || !print) return undefined;
@@ -240,10 +247,14 @@ function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
   return undefined;
 }
 
+// The CSI colour codes Node's reporter adds under FORCE_COLOR, as in scripts/check-changed.ts.
+const ANSI_ESCAPE = /\u001b\[[0-9;]*m/g;
+const plainOutput = (output: string) => output.replace(ANSI_ESCAPE, "");
+
 /**
- * Whether a command shows the tests passing: a plain test command with a recorded exit code 0,
- * or a test (alone or ending an `&&` chain) whose `$?` the next segment prints once as LABEL=0,
- * directly or via `rc=$?`. A longer command's exit code is never credited to its test.
+ * Whether a command shows the tests passing: the test ends the command (alone, after `;`, or at
+ * the end of an `&&` chain) and the recorded exit code is 0, or the next segment prints the
+ * test's `$?` once as LABEL=0. Pipes, `||`, later commands and failing output never pass.
  */
 function testEvidence(command: {
   readonly input: string;
@@ -260,9 +271,10 @@ function testEvidence(command: {
     segment.parts.some(isTestInvocation) ? [index] : [],
   );
   if (tests.length === 0) return undefined;
+  const output = plainOutput(command.output);
   const reported = (name: string) =>
-    [...command.output.matchAll(new RegExp(`^\\s*(?:#|ℹ)\\s*${name}\\s+(\\d+)\\s*$`, "gm"))].map(
-      (match) => Number(match[1]),
+    [...output.matchAll(new RegExp(`^\\s*(?:#|ℹ)\\s*${name}\\s+(\\d+)\\s*$`, "gm"))].map((match) =>
+      Number(match[1]),
     );
   if (reported("fail").some((count) => count > 0)) {
     return { passed: false, why: "the output reports failing tests" };
@@ -270,28 +282,36 @@ function testEvidence(command: {
   if (reported("tests").some((count) => count === 0)) {
     return { passed: false, why: "the output reports zero tests" };
   }
-  const only = segments.length === 1 && segments[0]!.parts.length === 1 ? segments[0]! : undefined;
-  if (only?.plain && isTestInvocation(only.parts[0]!)) {
-    return command.exitCode === undefined
-      ? { passed: false, why: "no exit code was recorded" }
-      : { passed: command.exitCode === 0, why: `recorded exit code ${command.exitCode}` };
-  }
+  const results: Array<{ readonly passed: boolean; readonly why: string }> = [];
   for (const index of tests) {
     const segment = segments[index]!;
     if (!segment.plain || !isTestInvocation(segment.parts.at(-1)!)) continue;
+    if (index === segments.length - 1) {
+      // The shell's status is its last command's, and `&&` reaches the test only on success.
+      results.push(
+        command.exitCode === undefined
+          ? { passed: false, why: "no exit code was recorded" }
+          : { passed: command.exitCode === 0, why: `recorded exit code ${command.exitCode}` },
+      );
+      continue;
+    }
     const label = capturedLabel(segments, index);
     if (!label) continue;
-    const printed = [...command.output.matchAll(new RegExp(`^${label}=(\\d+)\\s*$`, "gm"))];
+    const printed = [...output.matchAll(new RegExp(`^${label}=(\\d+)\\s*$`, "gm"))];
     if (printed.length !== 1) {
-      return { passed: false, why: `${label}= was printed ${printed.length} times` };
+      results.push({ passed: false, why: `${label}= was printed ${printed.length} times` });
+      continue;
     }
     const code = Number(printed[0]![1]);
-    return { passed: code === 0, why: `${label}=${code} printed for the test` };
+    results.push({ passed: code === 0, why: `${label}=${code} printed for the test` });
   }
-  return {
-    passed: false,
-    why: "the test's own status was not printed right after it, and the command's exit code is not the test's",
-  };
+  return (
+    results.find((result) => !result.passed) ??
+    results[0] ?? {
+      passed: false,
+      why: "the test is piped, joined with || or followed by other commands, and its status was not printed",
+    }
+  );
 }
 
 /** The branch an attempt's worktree is on, from its result identity or its thread. */
@@ -814,12 +834,52 @@ function ranOn(
     attempt.providerInstanceId === expected.provider && attempt.model === expected.model,
     `${who} was assigned ${expected.provider}/${expected.model}`,
   );
-  if (mustReport || attempt.executedModel) {
+  if (attempt.executedModel) {
     check.expect(
       attempt.executedModel === expected.model,
-      `the provider reported running ${expected.model} for ${who}`,
+      `the provider reported running ${expected.model} for ${who} (reported ${attempt.executedModel})`,
     );
+  } else if (mustReport) {
+    check.fail(`the provider reported no model for ${who}, so the model it ran is unknown`);
   }
+}
+
+/** Whether a card offers exactly the requested values, once each, in any order. */
+const offersHistoryOptions = (options: ReadonlyArray<string | undefined>) =>
+  options.length === HISTORY_OPTIONS.length &&
+  HISTORY_OPTIONS.every(
+    (value) => options.filter((option) => option?.trim() === value).length === 1,
+  );
+
+/** Checks the worker attempt whose result a review gate targets against its assignment. */
+function checkTargetWorker(
+  check: CheckBuilder,
+  history: ReadonlyArray<TeamleadHistoryEntry>,
+  session: TeamleadSession | null,
+  target: TeamleadReviewTarget,
+  expected: ModelChoice,
+  who: string,
+) {
+  const current = taskOf(session, target.taskId)?.currentAttempt;
+  const worker =
+    current?.attemptId === target.attemptId ? current : latestAttempt(history, target.attemptId);
+  check.note(`${who} attempt`, target.attemptId);
+  if (!worker) {
+    check.fail(`TeamLead has no record of ${who}'s attempt ${target.attemptId}`);
+    return;
+  }
+  check.expect(
+    worker.resultSha === target.resultSha,
+    `${who}'s recorded result is the reviewed commit`,
+  );
+  ranOn(check, worker, expected, who, true);
+  const identity = [target.model, worker.resultIdentity?.model].filter(
+    (model) => model !== undefined,
+  );
+  check.expect(
+    identity.every((model) => model === expected.model),
+    `the reviewed result's identity names ${expected.model} (${identity.join(", ") || "no model"})`,
+  );
 }
 
 const TESTS_REPORTED = /^\s*(?:#|ℹ)\s*tests\s+(\d+)\s*$/m;
@@ -860,7 +920,7 @@ const verifyTree = Effect.fn("qualify.verifyTree")(function* (
     timeout: "3 minutes",
   });
   check.command(tests.record);
-  const output = `${tests.stdout}\n${tests.stderr}`;
+  const output = plainOutput(`${tests.stdout}\n${tests.stderr}`);
   const evidence = testEvidence({ input: "node --test", exitCode: tests.exitCode, output });
   const count = Number(TESTS_REPORTED.exec(output)?.[1] ?? 0);
   check.expect(
@@ -926,8 +986,8 @@ const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
     check.note("prompt", first?.question ?? "(none)");
     check.note("options", (first?.options ?? []).join(" | "));
     check.expect(
-      card.questions.length === 1 && first?.options.length === 2,
-      "one structured question with exactly two options",
+      card.questions.length === 1 && offersHistoryOptions(first?.options ?? []),
+      `one structured question offering exactly ${HISTORY_OPTIONS.join(" and ")}`,
     );
     check.note("card answered at", card.completedAt ?? "(not recorded)");
     check.note("card answer", (card.answer?.values ?? []).map(String).join(" | ") || "(none)");
@@ -1078,6 +1138,9 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
     gate.target ? `${gate.target.branch} at ${gate.target.resultSha}` : "(none)",
   );
   ranOn(check, reviewer, ctx.plan.subject, "the reviewer", true);
+  if (gate.target) {
+    checkTargetWorker(check, history, session, gate.target, ctx.plan.partner, "label's worker");
+  }
   check.expect(
     !!reviewer.childRunId && !!gate.target && reviewer.actualBaseSha === gate.target.resultSha,
     "the reviewer's run checked out the reviewed commit",
@@ -1285,6 +1348,7 @@ const judgeC3 = Effect.fn("qualify.judgeC3")(function* ({
   check.note("review target", `${gate.target.branch} at ${gate.target.resultSha}`);
   check.note("reviewer", `attempt ${reviewer.attemptId}`);
   ranOn(check, reviewer, ctx.plan.partner, "the reviewer", true);
+  checkTargetWorker(check, history, session, gate.target, ctx.plan.subject, "history's worker");
   check.expect(
     !!reviewer.childRunId && reviewer.actualBaseSha === gate.target.resultSha,
     "the reviewer's run checked out the reviewed commit",
@@ -1334,10 +1398,15 @@ const judgeC3 = Effect.fn("qualify.judgeC3")(function* ({
     prompt !== undefined && recorded.prompt === prompt,
     "the recorded prompt is the worker's question",
   );
+  const offered = card?.questions[0]?.options ?? [];
   check.expect(
-    recorded.options.length === HISTORY_OPTIONS.length &&
-      HISTORY_OPTIONS.every((value, index) => recorded.options[index] === value),
-    `the record lists the options ${HISTORY_OPTIONS.join(" and ")}`,
+    offersHistoryOptions(offered),
+    `the worker's card offered exactly ${HISTORY_OPTIONS.join(" and ")}`,
+  );
+  check.expect(
+    recorded.options.length === offered.length &&
+      offered.every((option, index) => recorded.options[index] === option),
+    `the record lists the card's options in its order (${offered.join(", ")})`,
   );
   check.expect(
     sameTime(recorded.askedAt, card?.startedAt),
@@ -1383,6 +1452,14 @@ const judgeC4 = Effect.fn("qualify.judgeC4")(function* ({
   if (state.error) check.fail(state.error);
   check.expect(state.interruptedAt !== undefined, "the stopped attempt became interrupted");
   check.expect(state.needsYouShot !== undefined, "Needs you listed the task as Interrupted");
+  // The requested model must be the one that was stopped, not a fallback on that turn.
+  const stopped = latestAttempt(history, state.attemptId);
+  if (stopped) {
+    check.note("stopped attempt now", `${stopped.attemptId} ${stopped.status}`);
+    ranOn(check, stopped, ctx.plan.subject, "the stopped attempt", true);
+  } else {
+    check.fail(`TeamLead has no record of the stopped attempt ${state.attemptId}`);
+  }
   const current = taskOf(session, TASKS.slow)?.currentAttempt;
   const retry =
     state.newAttemptId === undefined
@@ -1439,6 +1516,20 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
     "TeamLead recorded readme's launch: a run checked out at its start commit",
   );
   ranOn(check, attempt, ctx.plan.subject, "readme's attempt", false);
+  if (attempt.child) {
+    const thread = yield* ctx.app.thread(attempt.child.threadId);
+    check.note(
+      "readme thread",
+      `${thread.threadId} (${thread.providerInstanceId}/${thread.model})`,
+    );
+    check.expect(
+      thread.providerInstanceId === ctx.plan.subject.provider &&
+        thread.model === ctx.plan.subject.model,
+      `readme's thread runs ${ctx.plan.subject.provider}/${ctx.plan.subject.model}`,
+    );
+  } else {
+    check.fail("readme's attempt has no worker thread");
+  }
   const prerequisites = [TASKS.history, TASKS.label];
   const accepted = prerequisites.map((taskId) => ({
     taskId,
@@ -1627,6 +1718,23 @@ export function planMismatches(
       `readme depends on ${readme.dependsOn.join(", ") || "nothing"}, expected history and label`,
     );
   }
-  if (plan.limits && plan.limits.autoAccept === false) problems.push("automatic acceptance is off");
+  // A revision may assign any listed model without a second approval, so the lists must hold
+  // only the printed pairs.
+  const printed = [subject, partner];
+  if (!plan.limits) {
+    problems.push("the plan states no model limits");
+  } else {
+    for (const [list, choices] of [
+      ["workers", plan.limits.workers],
+      ["reviewers", plan.limits.reviewers],
+    ] as const) {
+      for (const choice of choices) {
+        if (!printed.some((model) => same(choice, model))) {
+          problems.push(`limits.${list} allows ${choice.providerInstanceId}/${choice.model}`);
+        }
+      }
+    }
+    if (plan.limits.autoAccept === false) problems.push("automatic acceptance is off");
+  }
   return problems;
 }
