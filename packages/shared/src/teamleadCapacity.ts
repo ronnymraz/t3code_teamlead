@@ -57,21 +57,17 @@ export function teamleadCapacity(
   const use = (id: ProviderInstanceId) => usage.set(id, (usage.get(id) ?? 0) + 1);
   const count = (launch: Launch) => {
     const key = JSON.stringify([launch.planVersion, launch.taskId, launch.attemptId]);
-    if (attempts.has(key)) return false;
+    if (attempts.has(key)) return;
     attempts.add(key);
     busy.add(launch.taskId);
     use(launch.providerInstanceId);
-    return true;
   };
   for (const task of session.tasks) {
     if (task.currentAttempt && active(task.currentAttempt)) count(task.currentAttempt);
     if (task.reviewGate?.reviewer && reviewing(task)) count(task.reviewGate.reviewer);
   }
-  // Progress counts a worker and reviewer on the same task as one occupied task.
-  let occupied = busy.size;
-  for (const launch of options.outstandingLaunches ?? []) {
-    if (count(launch)) occupied++;
-  }
+  for (const launch of options.outstandingLaunches ?? []) count(launch);
+  const occupied = busy.size;
 
   const progress = teamleadProgress(session, plan);
   if (progress.status === "unapproved" || progress.status === "halted")

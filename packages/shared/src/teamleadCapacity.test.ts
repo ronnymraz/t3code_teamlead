@@ -223,27 +223,31 @@ describe("teamleadCapacity", () => {
       }),
     ).toMatchObject({ occupied: 3, starts: [{ taskId: "four" }], limitedBy: "ceiling" });
 
-    const overlapping = session({
+    const activeWorker = attempt("one");
+    const beforeGate = session({ one: { currentAttempt: activeWorker } });
+    const afterGate = session({
       one: {
-        currentAttempt: attempt("one"),
+        currentAttempt: activeWorker,
         reviewGate: { status: "running", policy, reviewer },
       },
     });
-    expect(
-      teamleadCapacity(
-        overlapping,
-        { ...plan, maxParallelism: 2 },
-        {
-          outstandingLaunches: [reviewer],
+    const capped = { ...plan, maxParallelism: 2 };
+    for (const snapshot of [session(), beforeGate, afterGate]) {
+      const outstandingLaunches = [activeWorker, reviewer];
+      expect(
+        teamleadCapacity(snapshot, capped, {
+          outstandingLaunches,
           providerLimits: new Map([[primary, 1]]),
-        },
-      ),
-    ).toMatchObject({ occupied: 1, starts: [{ taskId: "six" }] });
-    expect(teamleadCapacity(overlapping, plan, { resourceLimit: 2 })).toMatchObject({
-      occupied: 1,
-      starts: [],
-      limitedBy: "resources",
-    });
+        }),
+      ).toMatchObject({ occupied: 1, starts: [{ taskId: "six" }], limitedBy: "provider" });
+      expect(
+        teamleadCapacity(snapshot, plan, { outstandingLaunches, resourceLimit: 2 }),
+      ).toMatchObject({
+        occupied: 1,
+        starts: [],
+        limitedBy: "resources",
+      });
+    }
   });
 
   it("leaves the slot open for a worker while reviews need verification or violate the plan", () => {
