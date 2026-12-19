@@ -10294,6 +10294,16 @@
   "a520d2aeb4737f3f": "TeamLead lead: plans the work with you and runs tasks in worker threads.",
   "7bde58ccb12946d1": "TeamLead lead",
   "f24edee7f15d476e": "TeamLead",
+  "639b492826912aec": [
+    "The worktree setup action “",
+    ["actionName"],
+    "” in ",
+    ["fileName"],
+    " is not imported. Workers' worktrees skip setup until it is imported in Settings → Projects → Actions."
+  ],
+  "0705de2f58dd19db": "Open project actions",
+  "ceca82b7341c54b5": "The reviewer approved but did not report whether the required checks ran, so the result was not accepted automatically.",
+  "93a79572a1ad8e8e": "The reviewer approved but reported required checks that did not run, so the result was not accepted automatically.",
   "7e4b7f5f69052b00": [
     "Git cannot combine the accepted result of ",
     ["inputTaskId"],
@@ -18156,6 +18166,7 @@
   "9cd256a649ccf009": "Usage access",
   "8b47a54db7cec7b7": ["Usage access for ", ["provider"]],
   "35ec87449559ba42": "Setup",
+  "3e7d0e11fb073537": "Setup not imported",
   "e08e4b7b6a81417a": "Correction limit reached",
   "b9a61d06383cb30b": "Stopped",
   "a739a60d5a3259d8": "Finished without a commit",
@@ -18801,6 +18812,7 @@
   "c2e1e09c7624e5d1": "Accepted by the user without independent review",
   "0dc8cfedcec14553": "Open reviewer",
   "97fb28ed50c6dc34": "Review blocked",
+  "7b6693ee53944e72": "Reviewed, checks not confirmed",
   "c819c59e538178ee": "Review revoked",
   "965a5708731b7a8e": "Revoke review",
   "638f736034fd91fa": "Reviewer",

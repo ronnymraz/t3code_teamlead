@@ -887,6 +887,47 @@ describe("Teamlead attention", () => {
       }),
     );
   });
+  it("lists a reviewer's approval under Review for a person when required checks did not run or went unreported", () => {
+    const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
+    const approved = (checks: { checksNotRun?: string | null }) => {
+      const reviewer = {
+        ...attempt,
+        attemptId: "review",
+        delegationId: "reviewer",
+        verdict: { resultSha: result.resultSha, verdict: "approved", summary: "Good.", ...checks },
+      };
+      return view({
+        review: { result, verdict: "approved", reviewerDelegationId: "reviewer" },
+        reviewGate: { status: "settled", policy, independence: "cross-provider", reviewer },
+      });
+    };
+    const reported = approved({ checksNotRun: "vp run check:changed exited 1." });
+    expect(reported.tasks[0]?.unchecked).toEqual({ reason: "vp run check:changed exited 1." });
+    expect(reported.needsYou).toMatchObject([
+      { kind: "review", result, unchecked: { reason: "vp run check:changed exited 1." } },
+    ]);
+    expect(approved({}).needsYou).toMatchObject([
+      { kind: "review", result, unchecked: { reason: undefined } },
+    ]);
+    // With every required check run, only manual acceptance would leave it to a person.
+    const ran = approved({ checksNotRun: null });
+    expect(ran.tasks[0]?.unchecked).toBeUndefined();
+    expect(ran.needsYou.map(({ kind }) => kind)).toEqual(["accept"]);
+  });
+  it("warns about an unimported worktree setup action only while a plan waits for approval", () => {
+    const setup = { actionName: "Setup Worktree", fileName: "teamlead.json" } as const;
+    const session = view({ currentAttempt: null }).session;
+    const kinds = (changes: Partial<typeof session>) =>
+      selectTeamlead({ ...session, ...changes }, plan, undefined, [], setup).needsYou.map(
+        ({ kind }) => kind,
+      );
+    expect(kinds({ startApproval: null })).toEqual(["plan", "unimported-setup"]);
+    expect(kinds({ proposedPlanVersion: 2 })).toEqual(["plan", "unimported-setup"]);
+    expect(kinds({})).toEqual([]);
+    expect(
+      selectTeamlead({ ...session, startApproval: null }, plan).needsYou.map(({ kind }) => kind),
+    ).toEqual(["plan"]);
+  });
   it("lists a lead's question in Needs you once the worker finished without its answer", () => {
     const leads = { ...question, blocking: false };
     const questions = (status: string) =>

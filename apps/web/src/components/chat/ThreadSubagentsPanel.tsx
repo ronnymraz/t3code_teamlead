@@ -84,6 +84,7 @@ import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { TeamleadPanel } from "./TeamleadPanel";
+import { useTeamleadUnimportedSetup } from "./useTeamleadUnimportedSetup";
 import { AgentElapsed, WorkflowMemberElapsed } from "./AgentElapsed";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { phaseElapsed } from "./ThreadLineageWorkflowRow";
@@ -907,6 +908,12 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   };
 
   const lead = currentShell?.teamleadRole === "lead";
+  const currentProject =
+    currentThread?.projectId !== undefined ? projectsById.get(currentThread.projectId) : undefined;
+  const unimportedSetup = useTeamleadUnimportedSetup(
+    environmentId,
+    lead ? currentProject : undefined,
+  );
   if (!lead && overview.rows.length === 0) {
     const loadingEmpty =
       familyReadState === "pending" ||
@@ -954,10 +961,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
         value={{
           threadRef,
           currentThread,
-          currentProject:
-            currentThread?.projectId !== undefined
-              ? projectsById.get(currentThread.projectId)
-              : undefined,
+          currentProject,
           projectsById,
           providers,
           providersByInstanceId,
@@ -1002,6 +1006,17 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                       : undefined
                   }
                   openChild={openInMain}
+                  setup={unimportedSetup}
+                  openSetup={
+                    unimportedSetup
+                      ? () =>
+                          void navigate({
+                            to: "/settings/projects",
+                            search: unimportedSetup.scope,
+                            hash: "project-actions",
+                          })
+                      : undefined
+                  }
                 />
               ) : null}
               <ul aria-label={gt`Subagents`} className="m-0 flex list-none flex-col p-0">

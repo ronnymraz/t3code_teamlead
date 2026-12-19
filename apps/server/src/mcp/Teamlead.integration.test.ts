@@ -6636,17 +6636,23 @@ it.live.each([
                 verdict: "approved",
                 summary: "Wrong commit",
                 resultSha: expectedBaseSha,
+                checksNotRun: null,
               }),
             )).isError,
           );
-          const submission = yield* submit(
-            JSON.stringify({
-              verdict: scenario === "review correction" ? "changes-requested" : "approved",
-              summary:
-                scenario === "review correction" ? "Fix the missing test." : "Checked the diff.",
-              resultSha: result.resultSha,
-            }),
-          );
+          const verdict = {
+            verdict: scenario === "review correction" ? "changes-requested" : "approved",
+            summary:
+              scenario === "review correction" ? "Fix the missing test." : "Checked the diff.",
+            resultSha: result.resultSha,
+          };
+          // The reviewer must say whether every required check ran.
+          assert.isTrue((yield* submit(JSON.stringify(verdict))).isError);
+          // A blank or overlong report is refused without spending the one submission.
+          for (const checksNotRun of ["", "   ", "x".repeat(16_385)]) {
+            assert.isTrue((yield* submit(JSON.stringify({ ...verdict, checksNotRun }))).isError);
+          }
+          const submission = yield* submit(JSON.stringify({ ...verdict, checksNotRun: null }));
           assert.isNotTrue(submission.isError, JSON.stringify(submission));
           assert.isTrue(
             (yield* submit(
@@ -6654,6 +6660,7 @@ it.live.each([
                 verdict: "changes-requested",
                 summary: "Duplicate",
                 resultSha: result.resultSha,
+                checksNotRun: null,
               }),
             )).isError,
           );
@@ -6836,6 +6843,7 @@ it.live.each([
                   verdict: "changes-requested",
                   summary: "One more case.",
                   resultSha: yield* head(worktree),
+                  checksNotRun: null,
                 }),
                 reviewerId,
               )).isError,
@@ -8944,6 +8952,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     resultSha: string,
     verdict: "approved" | "changes-requested",
     summary: string,
+    checksNotRun: string | null = null,
   ) {
     const server = yield* McpServer.McpServer;
     const reviewId = (yield* task(taskId)).reviewGate!.reviewer!.child!.threadId;
@@ -8951,7 +8960,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     const submittedVerdict = yield* server
       .callTool({
         name: "t3_submit_output",
-        arguments: { json: JSON.stringify({ verdict, summary, resultSha }) },
+        arguments: { json: JSON.stringify({ verdict, summary, resultSha, checksNotRun }) },
       })
       .pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, {
@@ -9341,6 +9350,24 @@ it.live(
       );
       assert.include(prompt, "Work without a.");
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("leaves an approval whose reviewer reports an unrun check for the user to accept", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const team = yield* stackedTeam([{ taskId: "b", reviewed: true }], 1);
+    yield* team.start(execution);
+    const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
+    const unrun = "vp run check:changed origin/main exited 1 before it reached b.txt.";
+    yield* team.settleReview(execution, "b", b.resultSha, "approved", "Looks right.", unrun);
+    const held = yield* team.task("b");
+    assert.deepInclude(held.reviewGate, { status: "settled" });
+    assert.equal(held.reviewGate?.reviewer?.verdict?.checksNotRun, unrun);
+    assert.equal(held.review?.verdict, "approved");
+    assert.isNull(held.acceptedResult);
+    yield* team.command(execution, { _tag: "accept", result: b }, { kind: "user", id: "human" });
+    assert.deepEqual((yield* team.task("b")).acceptedResult, b);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 it.live("blocks an automatic review approval when a prerequisite moves before the verdict", () =>

@@ -36,7 +36,11 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { teamleadProgress } from "@t3tools/shared/teamleadProgress";
+import {
+  teamleadOutcome,
+  teamleadProgress,
+  uncheckedApproval,
+} from "@t3tools/shared/teamleadProgress";
 import { accepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Execution from "./TeamleadExecution.ts";
 import * as Landing from "./TeamleadLanding.ts";
@@ -1146,6 +1150,7 @@ it.effect.each([
               verdict:
                 task.taskId === "rejected" ? ("changes-requested" as const) : ("approved" as const),
               summary: "Checked this commit.",
+              checksNotRun: null,
             },
           }),
         };
@@ -2169,6 +2174,7 @@ const wakeScenarios = [
   "second gated rejection",
   "human-only decisions",
   "conflict hold",
+  "unchecked approval",
 ] as const;
 it.effect.each(wakeScenarios)(
   "wakes the lead once per decision, never to poll, and launches each attempt once across %s",
@@ -2176,7 +2182,10 @@ it.effect.each(wakeScenarios)(
     const id = (taskId: string) => TeamleadTaskId.make(taskId);
     const worker = { ...plan.tasks[0]!.worker, providerInstanceId: "astra" };
     const reviewer = { providerInstanceId: "opus", model: "claude-opus-5-5" };
-    const autoAccept = scenario === "changed dependency" || scenario === "conflict hold";
+    const autoAccept =
+      scenario === "changed dependency" ||
+      scenario === "conflict hold" ||
+      scenario === "unchecked approval";
     const taskIds =
       scenario === "conflict hold"
         ? ["first", "second", "dependent"]
@@ -2212,6 +2221,12 @@ it.effect.each(wakeScenarios)(
     // What each worker and reviewer reports when the server next reads it.
     const work = new Map<string, "running" | "completed" | "failed">();
     const verdicts = new Map<string, "running" | "approved" | "changes-requested">();
+    // What each reviewer reports of the required checks: by default, that they all ran.
+    const unrun = new Map<string, string | "unreported">(
+      scenario === "unchecked approval"
+        ? [["first", "vp run check:changed exited 1 before it reached the changed file."]]
+        : [],
+    );
     const shas = new Map<string, string>([
       ["first", "b".repeat(40)],
       ["second", "c".repeat(40)],
@@ -2281,7 +2296,14 @@ it.effect.each(wakeScenarios)(
             executedModel: attempt.model,
             ...(target &&
               outcome !== "completed" && {
-                verdict: { resultSha: sha, verdict: outcome, summary: "Checked this commit." },
+                verdict: {
+                  resultSha: sha,
+                  verdict: outcome,
+                  summary: "Checked this commit.",
+                  ...(unrun.get(task.taskId) !== "unreported" && {
+                    checksNotRun: unrun.get(task.taskId) ?? null,
+                  }),
+                },
               }),
           } satisfies TeamleadAttempt;
         }),
@@ -2446,6 +2468,33 @@ it.effect.each(wakeScenarios)(
         yield* idle;
         assert.isEmpty(wakes);
         assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
+      }
+      if (scenario === "unchecked approval") {
+        // An approval whose required checks ran is accepted; the other waits for a person.
+        assert.isTrue(accepted(yield* task("second")));
+        assert.isUndefined(uncheckedApproval(yield* task("second")));
+        const first = yield* task("first");
+        assert.equal(first.review?.verdict, "approved");
+        assert.isNull(first.acceptedResult);
+        assert.equal(teamleadOutcome(first, undefined, gated.limits)?.kind, "accept");
+        assert.deepEqual(teamleadProgress(yield* read, gated).tasks.get(first.taskId), {
+          kind: "user",
+        });
+        assert.deepEqual(uncheckedApproval(first), {
+          reason: "vp run check:changed exited 1 before it reached the changed file.",
+        });
+        assert.isEmpty(wakes);
+        const refused = yield* send(
+          { _tag: "accept", result: resultOf(first.currentAttempt!) },
+          lead,
+        ).pipe(Effect.flip);
+        assert.include(refused.message, "explicit human acceptance");
+        assert.isNull((yield* task("first")).acceptedResult);
+        yield* send({ _tag: "accept", result: resultOf(first.currentAttempt!) });
+        assert.isTrue(accepted(yield* task("first")));
+        yield* replay;
+        yield* idle;
+        assert.isEmpty(wakes);
       }
       if (scenario === "changed dependency") {
         assert.isTrue(accepted(yield* task("dependent")));

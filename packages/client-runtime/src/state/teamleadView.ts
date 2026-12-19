@@ -17,6 +17,7 @@ import {
   teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
+  uncheckedApproval,
 } from "@t3tools/shared/teamleadProgress";
 
 export type { TeamleadLeadThread };
@@ -91,7 +92,19 @@ function taskView(task: TeamleadTask) {
     check && signoff === "requested"
       ? ({ _tag: "authorizeLanding", target: check.target } as const)
       : null;
-  return { task, attempt, result, settled, review, accepted, signoff, revoke, authorize } as const;
+  const unchecked = accepted ? undefined : uncheckedApproval(task);
+  return {
+    task,
+    attempt,
+    result,
+    settled,
+    review,
+    accepted,
+    unchecked,
+    signoff,
+    revoke,
+    authorize,
+  } as const;
 }
 
 function ownershipAction(attempt: TeamleadAttempt, question: TeamleadQuestion) {
@@ -122,12 +135,24 @@ type Attention =
       attempt: TeamleadAttempt;
     }
   | { kind: "conflict"; taskId: TeamleadTaskId; conflict: TeamleadInputConflict }
-  | { kind: "review" | "changes-requested" | "accept"; result: TeamleadResultRef }
+  | {
+      kind: "review" | "changes-requested" | "accept";
+      result: TeamleadResultRef;
+      /** The reviewer approved but reported required checks that did not run, or did not say. */
+      unchecked?: { readonly reason: string | undefined };
+    }
+  | { kind: "unimported-setup"; actionName: string; fileName: string }
   | { kind: "stale" | "blocked" | "requested"; target: TeamleadLandingTarget }
   | { kind: "lead"; hold: TeamleadLeadHold };
 
 export type TeamleadAttention = Attention &
   Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };
+
+/** A worktree setup action the project's `teamlead.json` declares and its settings lack. */
+export interface TeamleadUnimportedSetup {
+  readonly actionName: string;
+  readonly fileName: string;
+}
 
 export function selectTeamlead(
   session: TeamleadSession,
@@ -136,6 +161,8 @@ export function selectTeamlead(
   lead?: TeamleadLeadThread,
   /** Tasks whose decision the lead has not received yet (`TeamleadSnapshot.owed`). */
   owed: ReadonlyArray<TeamleadTaskId> = [],
+  /** Shown while a plan waits for approval, since its workers' worktrees would skip setup. */
+  setup?: TeamleadUnimportedSetup,
 ) {
   const { scope, revision, planVersion } = session;
   const current = plan?.version === planVersion ? plan : undefined;
@@ -169,10 +196,14 @@ export function selectTeamlead(
     items.set(key, { ...item, key, scope, expectedRevision: revision });
   }
   if (hold) add({ kind: "lead", hold }, hold);
-  if (session.startApproval?.planVersion !== planVersion) add({ kind: "plan", planVersion });
-  if (proposal && !proposal.stale)
+  const unapproved = session.startApproval?.planVersion !== planVersion;
+  const proposed = !!proposal && !proposal.stale;
+  if (setup && (unapproved || proposed))
+    add({ kind: "unimported-setup", ...setup }, setup.actionName);
+  if (unapproved) add({ kind: "plan", planVersion });
+  if (proposal && proposed)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
-  for (const { task, attempt, result, signoff, spec, state } of tasks) {
+  for (const { task, attempt, result, unchecked, signoff, spec, state } of tasks) {
     if (spec?.cancelled) continue;
     const conflict = task.inputConflict;
     if (conflict)
@@ -188,7 +219,10 @@ export function selectTeamlead(
       // Until its prerequisites are accepted again, their own items stand for this task.
       if (outcome && state?.kind !== "blocked") {
         const { kind } = outcome;
-        if (kind === "review" || kind === "changes-requested" || kind === "accept") {
+        if (kind === "accept" && unchecked && result)
+          // Listed for review: the person, not the reviewer's approval alone, accepts it.
+          add({ kind: "review", result, unchecked }, ...id, result.resultSha);
+        else if (kind === "review" || kind === "changes-requested" || kind === "accept") {
           if (result) add({ kind, result }, ...id, result.resultSha);
         } else add({ kind, attempt }, ...id, result?.resultSha);
       }

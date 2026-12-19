@@ -10450,6 +10450,16 @@
   "a520d2aeb4737f3f": "Lead de TeamLead: planifica el trabajo contigo y ejecuta tareas en hilos de workers.",
   "7bde58ccb12946d1": "Lead de TeamLead",
   "f24edee7f15d476e": "TeamLead",
+  "639b492826912aec": [
+    "La acción de configuración del worktree «",
+    ["actionName"],
+    "» de ",
+    ["fileName"],
+    " no está importada. Los worktrees de los workers omiten la configuración hasta que se importe en Ajustes → Proyectos → Acciones."
+  ],
+  "0705de2f58dd19db": "Abrir acciones del proyecto",
+  "ceca82b7341c54b5": "El revisor aprobó, pero no indicó si se ejecutaron las comprobaciones requeridas, por lo que el resultado no se aceptó automáticamente.",
+  "93a79572a1ad8e8e": "El revisor aprobó, pero informó de comprobaciones requeridas que no se ejecutaron, por lo que el resultado no se aceptó automáticamente.",
   "7e4b7f5f69052b00": [
     "Git no puede combinar limpiamente el resultado aceptado de ",
     ["inputTaskId"],
@@ -18365,6 +18375,7 @@
   "9cd256a649ccf009": "Acceso al uso",
   "8b47a54db7cec7b7": ["Acceso al uso de ", ["provider"]],
   "35ec87449559ba42": "Configuración",
+  "3e7d0e11fb073537": "Configuración no importada",
   "e08e4b7b6a81417a": "Se alcanzó el límite de correcciones",
   "b9a61d06383cb30b": "Detenida",
   "a739a60d5a3259d8": "Terminó sin commit",
@@ -19017,6 +19028,7 @@
   "c2e1e09c7624e5d1": "Aceptado por el usuario sin revisión independiente",
   "0dc8cfedcec14553": "Abrir revisor",
   "97fb28ed50c6dc34": "Revisión bloqueada",
+  "7b6693ee53944e72": "Revisado, comprobaciones sin confirmar",
   "c819c59e538178ee": "Revisión revocada",
   "965a5708731b7a8e": "Revocar revisión",
   "638f736034fd91fa": "Revisor",

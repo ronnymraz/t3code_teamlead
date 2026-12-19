@@ -125,6 +125,29 @@ function pendingVerdict(task: TeamleadTask, attempt: TeamleadAttempt) {
   );
 }
 
+/**
+ * The assigned reviewer approved the recorded result but reported required checks that did not
+ * run, or did not say (a verdict recorded before reviewers reported it). Only a person accepts
+ * such a result; `reason` is the reviewer's report, absent when it did not say.
+ */
+export function uncheckedApproval(
+  task: TeamleadTask,
+): { readonly reason: string | undefined } | undefined {
+  const gate = task.reviewGate;
+  const reviewer = gate?.reviewer;
+  const verdict = reviewer?.verdict;
+  if (
+    gate?.status !== "settled" ||
+    verdict?.verdict !== "approved" ||
+    verdict.checksNotRun === null ||
+    task.review?.verdict !== "approved" ||
+    task.review.reviewerDelegationId !== reviewer?.delegationId ||
+    task.review.result.resultSha !== verdict.resultSha
+  )
+    return undefined;
+  return { reason: verdict.checksNotRun };
+}
+
 export function correctionLimitReached(task: TeamleadTask, cycles: number) {
   const attempt = task.currentAttempt;
   if (!attempt) return false;

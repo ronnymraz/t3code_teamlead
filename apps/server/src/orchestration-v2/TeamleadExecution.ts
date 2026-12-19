@@ -1228,7 +1228,7 @@ const make = Effect.gen(function* () {
               ? ({ status: "blocked", reasonCode: "prerequisites" } as const)
               : reviewAssessment(plan, attempt, target, next);
         if (assessment.status === "settled" && next.verdict?.verdict === "approved") {
-          if (gate.policy.autoAccept) {
+          if (gate.policy.autoAccept && next.verdict.checksNotRun === null) {
             const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
             if (valid._tag === "Failure") {
               if (!retry(valid.failure))

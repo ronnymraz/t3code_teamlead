@@ -1,4 +1,9 @@
-import type { ProjectId, ProjectScript, ServerSettings } from "@t3tools/contracts";
+import type {
+  ProjectId,
+  ProjectScript,
+  ServerSettings,
+  T3ProjectFileScript,
+} from "@t3tools/contracts";
 
 type ProjectScriptSettings = Pick<
   ServerSettings,
@@ -56,6 +61,32 @@ export function projectScriptRuntimeEnv(
 
 export function setupProjectScript(scripts: readonly ProjectScript[]): ProjectScript | null {
   return scripts.find((script) => script.runOnWorktreeCreate) ?? null;
+}
+
+/** Whether a project file's action is already among the project's actions, as import judges it. */
+export function projectScriptImported(
+  scripts: readonly ProjectScript[],
+  fileScript: Pick<T3ProjectFileScript, "name" | "command">,
+) {
+  return scripts.some(
+    (script) =>
+      script.command === fileScript.command ||
+      script.name.toLowerCase() === fileScript.name.toLowerCase(),
+  );
+}
+
+/**
+ * The worktree setup action the project file declares while the project's actions have none, so
+ * new worktrees skip setup until it is imported.
+ */
+export function unimportedSetupScript(
+  scripts: readonly ProjectScript[],
+  fileScripts: readonly T3ProjectFileScript[] | undefined,
+): T3ProjectFileScript | undefined {
+  if (setupProjectScript(scripts)) return undefined;
+  return fileScripts?.find(
+    (candidate) => candidate.runOnWorktreeCreate && !projectScriptImported(scripts, candidate),
+  );
 }
 
 export function settleProjectScript(scripts: readonly ProjectScript[]): ProjectScript | null {

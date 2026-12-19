@@ -7,6 +7,7 @@ import {
   teamleadAwaitsAnswer,
   type TeamleadAttention,
   type TeamleadLeadThread,
+  type TeamleadUnimportedSetup,
 } from "@t3tools/client-runtime/state/teamlead";
 import {
   CommandId,
@@ -64,6 +65,8 @@ const Panel = createContext<{
   revision: number;
   disabled: boolean;
   openChild: (id: ThreadId) => void;
+  setup: TeamleadUnimportedSetup | undefined;
+  openSetup: (() => void) | undefined;
   submit: (input: TeamleadCommand) => Promise<boolean>;
 } | null>(null);
 
@@ -143,6 +146,43 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       <code dir="ltr" className="select-text">
         {children}
       </code>
+    </div>
+  );
+}
+
+function UnimportedSetup({ setup }: { setup: TeamleadUnimportedSetup }) {
+  const gt = useGT();
+  const { openSetup } = use(Panel)!;
+  const { actionName, fileName } = setup;
+  return (
+    <div className="space-y-1">
+      <p className="text-warning-foreground">
+        {gt`The worktree setup action “${{ actionName }}” in ${{ fileName }} is not imported. Workers' worktrees skip setup until it is imported in Settings → Projects → Actions.`}
+      </p>
+      {openSetup && (
+        <Button size="xs-multiline" variant="secondary" onClick={openSetup}>
+          {gt`Open project actions`}
+          <ArrowUpRightIcon aria-hidden />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function UncheckedApproval({ reason }: { reason: string | undefined }) {
+  const gt = useGT();
+  return (
+    <div className="space-y-1">
+      <p className="text-warning-foreground">
+        {reason === undefined
+          ? gt`The reviewer approved but did not report whether the required checks ran, so the result was not accepted automatically.`
+          : gt`The reviewer approved but reported required checks that did not run, so the result was not accepted automatically.`}
+      </p>
+      {reason !== undefined && (
+        <p className="whitespace-pre-wrap" dir="auto">
+          {reason}
+        </p>
+      )}
     </div>
   );
 }
@@ -301,7 +341,7 @@ function Proposal({
   state: PlanState;
   current: TeamleadStoredPlan | undefined;
 }) {
-  const { scope } = use(Panel)!;
+  const { scope, setup } = use(Panel)!;
   const providers = useAtomValue(serverEnvironment.providersValueAtom(scope.environmentId));
   const drivers = new Map(providers?.map((p) => [p.instanceId, p.driver]));
   const level = (worker: TeamleadModelChoice, reviewer: TeamleadModelChoice) => {
@@ -350,6 +390,7 @@ function Proposal({
           </li>
         ))}
       </ol>
+      {setup && (state === "initial" || state === "pending") && <UnimportedSetup setup={setup} />}
       <div className={controls}>
         {state === "approved" ? (
           <span className="text-success-foreground">{gt`Approved`}</span>
@@ -751,12 +792,13 @@ function Reviewer({ row }: { row: Task }) {
 function Review({ row }: { row: Task }) {
   const gt = useGT();
   const [summary, setSummary] = useState("");
-  const { result, review, accepted } = row;
+  const { result, review, accepted, unchecked } = row;
   if (!result) return null;
   const details = { result, ...(summary.trim() && { summary: summary.trim() }) };
   return (
     <>
       {review?.summary && <p className="whitespace-pre-wrap">{review.summary}</p>}
+      {unchecked && <UncheckedApproval reason={unchecked.reason} />}
       {review?.reviewerDelegationId && (
         <Field label={gt`Reviewer`}>{review.reviewerDelegationId}</Field>
       )}
@@ -947,11 +989,13 @@ function TeamTask({
           ? gt`Reviewing`
           : task.reviewGate?.status === "blocked"
             ? gt`Review blocked`
-            : review?.verdict === "approved"
-              ? gt`Reviewed`
-              : review?.verdict === "changes-requested"
-                ? gt`Changes requested`
-                : (waiting ?? status);
+            : row.unchecked
+              ? gt`Reviewed, checks not confirmed`
+              : review?.verdict === "approved"
+                ? gt`Reviewed`
+                : review?.verdict === "changes-requested"
+                  ? gt`Changes requested`
+                  : (waiting ?? status);
   return (
     <details id={id} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className={summaryClass}>
@@ -1129,6 +1173,7 @@ function Attention({
     permission: gt`Needs approval`,
     question: gt`Question`,
     setup: gt`Setup`,
+    "unimported-setup": gt`Setup not imported`,
     limit: gt`Correction limit reached`,
     failure:
       "attempt" in item && item.attempt.status === "interrupted" ? gt`Interrupted` : gt`Failed`,
@@ -1177,6 +1222,10 @@ function Attention({
         />
       )}
       {item.kind === "conflict" && <InputConflict conflict={item.conflict} />}
+      {item.kind === "unimported-setup" && <UnimportedSetup setup={item} />}
+      {item.kind === "review" && item.unchecked && (
+        <UncheckedApproval reason={item.unchecked.reason} />
+      )}
     </li>
   );
 }
@@ -1385,12 +1434,13 @@ function History() {
 
 function Session() {
   const gt = useGT();
-  const { leads, scope, lead } = use(Panel)!;
+  const { leads, scope, lead, setup } = use(Panel)!;
   const stored = useAtomValue(leads.teamAtom(scope));
   const [history, setHistory] = useState(false);
   const prefix = useId();
   if (!stored) return null;
-  const team = lead ? selectTeamlead(stored.session, stored.plan, lead, stored.owed) : stored;
+  const team =
+    lead || setup ? selectTeamlead(stored.session, stored.plan, lead, stored.owed, setup) : stored;
   const attention = team.needsYou;
   const titles = new Map(team.tasks.map(({ task, spec }) => [task.taskId, spec?.title]));
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
@@ -1509,12 +1559,17 @@ export function TeamleadPanel({
   scope,
   lead,
   openChild,
+  setup,
+  openSetup,
 }: {
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
   /** The lead's own thread, whose queue and mode can hold the lead's decisions. */
   lead?: TeamleadLeadThread | undefined;
   openChild: (id: ThreadId) => void;
+  /** A worktree setup action the project file declares and the project's actions lack. */
+  setup?: TeamleadUnimportedSetup | undefined;
+  openSetup?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1539,7 +1594,17 @@ export function TeamleadPanel({
   };
   return (
     <Panel
-      value={{ leads, scope, lead, openChild, revision: state.requiredRevision, disabled, submit }}
+      value={{
+        leads,
+        scope,
+        lead,
+        openChild,
+        setup,
+        openSetup,
+        revision: state.requiredRevision,
+        disabled,
+        submit,
+      }}
     >
       <section
         aria-label={gt`TeamLead`}
