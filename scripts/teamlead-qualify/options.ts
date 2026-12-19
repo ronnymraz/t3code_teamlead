@@ -75,7 +75,9 @@ export const liveHomes = (homeDirectory: string, path: Path.Path) => [
 
 const within = (path: Path.Path, parent: string, child: string) => {
   const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  // `..scratch` is a child named with two dots; only a `..` segment leaves the parent.
+  const leaves = relative === ".." || relative.startsWith(`..${path.sep}`);
+  return relative === "" || (!leaves && !path.isAbsolute(relative));
 };
 
 /**

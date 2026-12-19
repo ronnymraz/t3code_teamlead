@@ -15,7 +15,10 @@ export const launchBrowser = Effect.fn("qualify.launchBrowser")(function* (input
   const path = yield* Path.Path;
   const browser = yield* Effect.acquireRelease(
     Effect.tryPromise({
-      try: () => chromium.launch({ headless: !input.headed }),
+      // Playwright's own handlers exit the process on Ctrl-C, skipping the server teardown; the
+      // scope's release closes the browser instead.
+      try: () =>
+        chromium.launch({ headless: !input.headed, handleSIGINT: false, handleSIGTERM: false }),
       catch: (cause) =>
         new QualifyError({
           message: `Could not launch Chromium (run \`npx playwright-core install chromium-headless-shell\` from scripts/ if it is missing): ${describe(cause)}`,

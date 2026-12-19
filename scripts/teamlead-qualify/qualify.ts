@@ -242,71 +242,83 @@ const session = Effect.fn("qualify.session")(function* (
   note("TeamLead draft model", modelLabel);
   record.shots.push(yield* ui.shot("teamlead-draft"));
 
-  if (plan.checks.length === 0) {
-    return CHECK_IDS.map((id) => skipped(id, "not selected (--checks none): no lead message sent"));
-  }
+  // Every outcome below, including --checks none and a refused plan, honors --keep.
+  const runTeam = Effect.fn("qualify.runTeam")(function* () {
+    if (plan.checks.length === 0) {
+      return CHECK_IDS.map((id) =>
+        skipped(id, "not selected (--checks none): no lead message sent"),
+      );
+    }
 
-  const rpc = yield* rpcClient(app, server);
-  const leadUrl = yield* ui.sendLeadRequest(leadRequest(plan.subject, plan.partner));
-  note("lead thread", leadUrl);
-  record.timeline.push({ at: yield* now, text: "lead request sent" });
-  const leadThreadId = new URL(leadUrl).pathname.split("/").at(-1) ?? "";
-  const leadModel = yield* app.threadModel(leadThreadId);
-  note("lead model", `${leadModel.instanceId}/${leadModel.model}`);
-  if (leadModel.instanceId !== plan.lead.provider || leadModel.model !== plan.lead.model) {
-    return yield* new QualifyError({
-      message: `The lead runs ${leadModel.instanceId}/${leadModel.model}, not ${plan.lead.provider}/${plan.lead.model}.`,
-    });
-  }
-  const scope: TeamleadScope = {
-    environmentId: EnvironmentId.make(environment),
-    leadThreadId: ThreadId.make(leadThreadId),
-  };
-  yield* ui.waitForApproveButton(leadUrl, 15 * 60_000);
-  record.shots.push(yield* ui.shot("proposal"));
-  const proposal = (yield* rpc.snapshot(scope)).session;
-  const version = proposal?.proposedPlanVersion ?? proposal?.planVersion;
-  if (version === undefined) {
-    return yield* new QualifyError({
-      message: "The panel offers a plan but the session has none.",
-    });
-  }
-  const proposed = yield* rpc.plan(scope, version);
-  const planFile = path.join(plan.out, "plan.json");
-  yield* fs.writeFileString(planFile, `${yield* encodePretty(proposed)}\n`);
-  note("proposed plan", `v${version}, ${planFile}`);
-  const problems = planMismatches(proposed, plan.subject, plan.partner);
-  if (problems.length > 0) {
-    const reason = `the lead's plan does not match the harness request, so it was not approved: ${problems.join("; ")}`;
-    return plan.checks.map((id) => failed(id, reason, [{ label: "plan", value: planFile }]));
-  }
-  yield* ui.approve();
-  record.timeline.push({ at: yield* now, text: `plan v${version} approved` });
-  record.shots.push(yield* ui.shot("approved"));
+    const rpc = yield* rpcClient(app, server);
+    const leadUrl = yield* ui.sendLeadRequest(leadRequest(plan.subject, plan.partner));
+    note("lead thread", leadUrl);
+    record.timeline.push({ at: yield* now, text: "lead request sent" });
+    const leadThreadId = new URL(leadUrl).pathname.split("/").at(-1) ?? "";
+    const leadModel = yield* app.threadModel(leadThreadId);
+    note("lead model", `${leadModel.instanceId}/${leadModel.model}`);
+    if (leadModel.instanceId !== plan.lead.provider || leadModel.model !== plan.lead.model) {
+      return yield* new QualifyError({
+        message: `The lead runs ${leadModel.instanceId}/${leadModel.model}, not ${plan.lead.provider}/${plan.lead.model}.`,
+      });
+    }
+    const scope: TeamleadScope = {
+      environmentId: EnvironmentId.make(environment),
+      leadThreadId: ThreadId.make(leadThreadId),
+    };
+    yield* ui.waitForApproveButton(leadUrl, 15 * 60_000);
+    record.shots.push(yield* ui.shot("proposal"));
+    const proposal = (yield* rpc.snapshot(scope)).session;
+    const version = proposal?.proposedPlanVersion ?? proposal?.planVersion;
+    if (version === undefined) {
+      return yield* new QualifyError({
+        message: "The panel offers a plan but the session has none.",
+      });
+    }
+    const proposed = yield* rpc.plan(scope, version);
+    const planFile = path.join(plan.out, "plan.json");
+    yield* fs.writeFileString(planFile, `${yield* encodePretty(proposed)}\n`);
+    note("proposed plan", `v${version}, ${planFile}`);
+    const problems = planMismatches(proposed, plan.subject, plan.partner);
+    if (problems.length > 0) {
+      const reason = `the lead's plan does not match the harness request, so it was not approved: ${problems.join("; ")}`;
+      return plan.checks.map((id) => failed(id, reason, [{ label: "plan", value: planFile }]));
+    }
+    yield* ui.approve();
+    record.timeline.push({ at: yield* now, text: `plan v${version} approved` });
+    record.shots.push(yield* ui.shot("approved"));
+    // The button applies whatever is proposed when it is clicked, which may be a later revision.
+    const started = (yield* rpc.snapshot(scope)).session;
+    if (started?.planVersion !== version) {
+      const reason = `the plan in force after approval is v${started?.planVersion ?? "none"}, not the checked v${version}`;
+      return plan.checks.map((id) => failed(id, reason, [{ label: "plan", value: planFile }]));
+    }
 
-  const ctx: TeamContext = {
-    plan,
-    ui,
-    app,
-    rpc,
-    db: makeDatabase(home, path),
-    scope,
-    leadUrl,
-    webOrigin: server.webOrigin,
-    repo: demo.repo,
-    verifyDir: path.join(plan.out, "verify"),
-    titles: new Map(proposed.tasks.map((task) => [task.taskId, task.title])),
-    timeline: record.timeline,
-  };
-  const driven = yield* driveTeam(ctx);
-  yield* ui.openLead(leadUrl).pipe(Effect.ignore);
-  record.shots.push(yield* ui.shot("final-panel").pipe(Effect.orElseSucceed(() => "")));
-  const results = yield* judgeTeam(ctx, driven);
+    const ctx: TeamContext = {
+      plan,
+      ui,
+      app,
+      rpc,
+      db: makeDatabase(home, path),
+      scope,
+      leadUrl,
+      webOrigin: server.webOrigin,
+      repo: demo.repo,
+      verifyDir: path.join(plan.out, "verify"),
+      titles: new Map(proposed.tasks.map((task) => [task.taskId, task.title])),
+      timeline: record.timeline,
+    };
+    const driven = yield* driveTeam(ctx);
+    yield* ui.openLead(leadUrl).pipe(Effect.ignore);
+    record.shots.push(yield* ui.shot("final-panel").pipe(Effect.orElseSucceed(() => "")));
+    return yield* judgeTeam(ctx, driven);
+  });
+  const results: ReadonlyArray<CheckResult> = yield* runTeam();
   if (plan.keep) {
     yield* record.writeKeptReport(results);
     const pairing = yield* app.pairingUrl;
     yield* Console.log(
-      `\nKept running for inspection. Open ${pairing} in a browser.\nLead thread: ${leadUrl}\nPress Ctrl-C to stop the server.`,
+      `\nKept running for inspection. Open ${pairing} in a browser.\nPress Ctrl-C to stop the server.`,
     );
     return yield* Effect.never;
   }
