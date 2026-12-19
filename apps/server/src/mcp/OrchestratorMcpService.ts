@@ -3568,17 +3568,61 @@ const make = Effect.gen(function* () {
           ),
         }),
       });
-    const controls = yield* taskControls(childThreadId).pipe(
-      Effect.mapError(threadManagementFailure),
-      Effect.mapError(workerFailure),
-    );
-    const result = yield* readLocalTask(scope, delegated, childThreadId, false, controls).pipe(
-      Effect.mapError(workerFailure),
-    );
+    const readWorker = Effect.gen(function* () {
+      const controls = yield* taskControls(childThreadId).pipe(
+        Effect.mapError(threadManagementFailure),
+      );
+      const result = yield* readLocalTask(scope, delegated, childThreadId, false, controls);
+      return { controls, result };
+    }).pipe(Effect.mapError(workerFailure));
+    let { controls, result } = yield* readWorker;
+    // A question asked by message stays open for an idle worker. When the worker's result comes
+    // from its answer to another question of the same run, such as a duplicate, it went on
+    // without the others, so the lead's ones are closed.
+    const ownedBy = (runs: typeof controls.runs) =>
+      runs.filter((r) => r.id === run.id || r.delegatedTaskId === attempt.delegationId);
+    const askedIn = (requestId: string) =>
+      controls.nodes.find(
+        (n) => n.id === controls.runtimeRequests.find((r) => r.id === requestId)?.nodeId,
+      )?.runId;
+    const resultRun = delegatedTaskResultRun(ownedBy(controls.runs));
+    const answeredRun =
+      !cancelRequested &&
+      result.status === "completed" &&
+      result.workState === "result_available" &&
+      resultRun?.status === "completed" &&
+      resultRun.userMessageId.startsWith("async-answer:")
+        ? askedIn(resultRun.userMessageId.slice("async-answer:".length))
+        : undefined;
+    const superseded = answeredRun
+      ? controls.runtimeRequests.filter(
+          (request) =>
+            request.kind === "user_input" &&
+            request.status === "pending" &&
+            request.responseCapability.type === "message" &&
+            askedIn(request.id) === answeredRun &&
+            attempt.questions.find((q) => q.requestId === request.id)?.ownership !==
+              "human-reserved",
+        )
+      : [];
+    if (superseded.length > 0) {
+      yield* Effect.forEach(
+        superseded,
+        (request) =>
+          threadManagement
+            .dispatch({
+              type: "thread.user-input.dismiss",
+              threadId: childThreadId,
+              requestId: request.id,
+              commandId: CommandId.make(`teamlead-superseded:${attempt.attemptId}:${request.id}`),
+            })
+            .pipe(Effect.mapError(threadManagementFailure), Effect.mapError(workerFailure)),
+        { discard: true },
+      );
+      ({ controls, result } = yield* readWorker);
+    }
     const childRef = { environmentId: scope.environmentId, threadId: childThreadId };
-    const ownedRuns = controls.runs.filter(
-      (r) => r.id === run.id || r.delegatedTaskId === attempt.delegationId,
-    );
+    const ownedRuns = ownedBy(controls.runs);
     const observed = controls.runtimeRequests.flatMap((request) => {
       if (request.kind !== "user_input") return [];
       const runId = controls.nodes.find((n) => n.id === request.nodeId)?.runId;
