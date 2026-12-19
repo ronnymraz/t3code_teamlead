@@ -82,13 +82,8 @@ interface Observed {
     error?: string;
   };
   interruptMissed?: string;
-  labelReview: {
-    refsBefore?: Map<string, string>;
-    refsBeforeAt?: string;
-    runningAt?: string;
-    refsAfter?: Map<string, string>;
-    settledAt?: string;
-  };
+  /** Branch and tag tips of the demo repository, read right after approval and on every tick. */
+  refs: Array<{ readonly at: string; readonly refs: Map<string, string> }>;
   firstSeen: Map<string, string>;
   /** Checks whose step is stuck, with the reason; they are judged without waiting further. */
   stuck: Map<CheckId, string>;
@@ -254,36 +249,27 @@ const handleInterrupt = Effect.fn("qualify.handleInterrupt")(function* (
   }
 });
 
-const trackLabelReview = Effect.fn("qualify.trackLabelReview")(function* (
-  ctx: TeamContext,
-  observed: Observed,
-  session: TeamleadSession,
-) {
-  const task = taskOf(session, TASKS.label);
-  const state = observed.labelReview;
-  if (!task || state.settledAt !== undefined) return;
-  const gate = task.reviewGate;
-  if (state.runningAt === undefined) {
-    if (gate?.status === "running") {
-      state.runningAt = yield* now;
-      return;
-    }
-    // The newest reading before the review starts is the "before" side of the comparison.
-    state.refsBefore = yield* gitRefs(ctx.repo);
-    state.refsBeforeAt = yield* now;
-    return;
-  }
-  const decided =
-    gate?.status === "settled" ||
-    gate?.status === "blocked" ||
-    (task.review !== null && task.review.verdict !== "pending");
-  if (decided) {
-    state.refsAfter = yield* gitRefs(ctx.repo);
-    state.settledAt = yield* now;
-  }
-});
-
 const STUCK_AFTER_MS = 2 * 60_000;
+const REVIEW_ENDED = new Set(["settled", "blocked", "revoked", "waived"]);
+const ACTIVE_GATE = new Set(["pending", "running"]);
+
+/**
+ * "done" when every task is accepted, "idle" when no attempt, review or question is in flight,
+ * otherwise undefined. A done or idle team only changes again if the lead acts.
+ */
+function teamState(session: TeamleadSession | null) {
+  if (!session || session.tasks.length === 0) return undefined;
+  if (session.tasks.every((task) => task.acceptedResult !== null)) return "done";
+  const busy = session.tasks.some(
+    (task) =>
+      (task.currentAttempt !== null && !TERMINAL.has(task.currentAttempt.status)) ||
+      (task.reviewGate !== undefined && ACTIVE_GATE.has(task.reviewGate.status)) ||
+      task.currentAttempt?.questions.some((question) => question.status === "pending"),
+  );
+  if (busy) return undefined;
+  return "idle";
+}
+
 // Checks that cannot pass once history's question is stuck: C3 reviews history, C5 builds on it.
 const NEEDS_HISTORY_QUESTION: ReadonlyArray<CheckId> = ["C1", "C3", "C5"];
 
@@ -329,8 +315,10 @@ function ready(
         ? ready("C3", session, observed, checks)
         : !!history?.currentAttempt?.resultSha && TERMINAL.has(history.currentAttempt.status);
     case "C2":
+      // This tick's refs reading follows the session read, so it is after the review ended.
       return (
-        observed.labelReview.settledAt !== undefined || label?.reviewGate?.status === "blocked"
+        (!!label?.reviewGate && REVIEW_ENDED.has(label.reviewGate.status)) ||
+        (!!label?.review && label.review.verdict !== "pending")
       );
     case "C3":
       return !!history?.acceptedResult || history?.reviewGate?.status === "blocked";
@@ -347,8 +335,16 @@ function ready(
 
 /** Polls the team, acting where a check needs the harness, until every check can be judged. */
 export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamContext) {
-  const observed: Observed = { labelReview: {}, firstSeen: new Map(), stuck: new Map() };
+  const observed: Observed = { refs: [], firstSeen: new Map(), stuck: new Map() };
   const checks = ctx.plan.checks;
+  const readRefs = Effect.gen(function* () {
+    const refs = yield* gitRefs(ctx.repo);
+    observed.refs.push({ at: yield* now, refs });
+  });
+  // Approval has just happened and no worker has a result yet, so no review can have begun.
+  if (checks.includes("C2")) yield* readRefs;
+  let lastRevision: number | undefined;
+  let unchangedSince = yield* Clock.currentTimeMillis;
   const deadline = (yield* Clock.currentTimeMillis) + ctx.plan.timeoutMinutes * 60_000;
   const lines = new Map<string, string>();
   let session: TeamleadSession | null = null;
@@ -365,6 +361,7 @@ export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamCont
     } else {
       failures = 0;
       session = snapshot.success.session;
+      if (checks.includes("C2")) yield* readRefs;
       for (const task of session?.tasks ?? []) {
         const line = statusLine(task);
         if (lines.get(task.taskId) !== line) {
@@ -382,7 +379,6 @@ export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamCont
         if (checks.includes("C1") || checks.includes("C3"))
           yield* handleQuestion(ctx, observed, session);
         if (checks.includes("C4")) yield* handleInterrupt(ctx, observed, session);
-        if (checks.includes("C2")) yield* trackLabelReview(ctx, observed, session);
       }
       const stuckBefore = observed.stuck.size;
       detectStuck(observed, yield* Clock.currentTimeMillis);
@@ -392,6 +388,24 @@ export const driveTeam = Effect.fn("qualify.driveTeam")(function* (ctx: TeamCont
         }
       }
       if (checks.every((id) => ready(id, session, observed, checks))) break;
+      const clock = yield* Clock.currentTimeMillis;
+      if (session?.revision !== lastRevision) {
+        lastRevision = session?.revision;
+        unchangedSince = clock;
+      }
+      // Done or idle on a later tick with no new revision: the harness acted on nothing new.
+      const state = teamState(session);
+      const quietFor = clock - unchangedSince;
+      if ((state === "done" && quietFor > 0) || (state === "idle" && quietFor >= STUCK_AFTER_MS)) {
+        ctx.timeline.push({
+          at: yield* now,
+          text:
+            state === "done"
+              ? `team done at revision ${lastRevision}: every task accepted; judging now`
+              : `team idle at revision ${lastRevision} for ${Math.round(quietFor / 1000)}s; judging now`,
+        });
+        break;
+      }
     }
     if ((yield* Clock.currentTimeMillis) > deadline) {
       timedOut = true;
@@ -428,6 +442,19 @@ const gatesOf = (history: ReadonlyArray<TeamleadHistoryEntry>, taskId: string) =
 /** The first revision that accepted a result of the task, by any of the ways TeamLead accepts. */
 function acceptanceRevision(history: ReadonlyArray<TeamleadHistoryEntry>, taskId: string) {
   for (const entry of history) {
+    // An auto-accept review gate accepts the result in the revision that settles it.
+    if (entry.change._tag === "reviewGate" && entry.change.taskId === taskId) {
+      const gate = entry.change.gate;
+      if (
+        gate.status === "settled" &&
+        gate.policy.autoAccept &&
+        gate.reviewer?.verdict?.verdict === "approved" &&
+        gate.reviewer.verdict.resultSha === gate.target?.resultSha
+      ) {
+        return entry.revision;
+      }
+      continue;
+    }
     if (entry.change._tag !== "command") continue;
     const action = entry.change.action;
     if (
@@ -636,12 +663,34 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
       "the reviewer worktree still holds the reviewed commit",
     );
   }
-  const { refsBefore, refsAfter, refsBeforeAt, runningAt, settledAt } = observed.labelReview;
-  if (!refsBefore || !refsAfter) {
-    check.fail("refs were not read on both sides of the review");
+  // The review's own times come from TeamLead's history; the refs are the harness's readings.
+  const reviewEntries = gatesOf(history, TASKS.label).filter(
+    ({ gate: entry }) =>
+      entry.target?.resultSha === gate.target?.resultSha &&
+      (entry.reviewer === undefined || entry.reviewer.attemptId === reviewer.attemptId),
+  );
+  const startedAt = reviewEntries.find(({ gate: entry }) => entry.status === "running")?.at;
+  const endedAt = reviewEntries.find(({ gate: entry }) => REVIEW_ENDED.has(entry.status))?.at;
+  const before = startedAt
+    ? observed.refs.findLast((reading) => Date.parse(reading.at) < Date.parse(startedAt))
+    : undefined;
+  const after = endedAt
+    ? observed.refs.find((reading) => Date.parse(reading.at) > Date.parse(endedAt))
+    : undefined;
+  check.note("review started (history)", startedAt ?? "(not in retained history)");
+  check.note("review ended (history)", endedAt ?? "(not in retained history)");
+  check.note("refs readings", observed.refs.length);
+  if (!startedAt || !endedAt) {
+    check.fail("the review's start and end were not both in TeamLead's retained history");
+  } else if (!before || !after) {
+    check.fail(
+      `no refs reading ${before ? "after the review ended" : "before the review started"}`,
+    );
   } else {
-    check.note("refs read before", `${refsBeforeAt} (review seen running at ${runningAt})`);
-    check.note("refs read after", settledAt ?? "");
+    const refsBefore = before.refs;
+    const refsAfter = after.refs;
+    check.note("refs read before", before.at);
+    check.note("refs read after", after.at);
     // Other tasks' workers commit during the review; only their own branches may move.
     const allowed = new Set<string>();
     const asRef = (branch: string) =>
@@ -840,13 +889,30 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
     "readme was built from the accepted results of history and label",
   );
   const started = attempts[0]?.revision;
+  check.note("readme first attempt at revision", started ?? "(not in retained history)");
   for (const taskId of prerequisites) {
     const acceptedAt = acceptanceRevision(history, taskId);
+    const accepted_ = accepted.find((entry) => entry.taskId === taskId)?.result;
     check.note(`${taskId} accepted at revision`, acceptedAt ?? "(not in retained history)");
-    check.expect(
-      started !== undefined && acceptedAt !== undefined && started > acceptedAt,
-      `readme's first attempt (revision ${started ?? "?"}) came after ${taskId} was accepted`,
-    );
+    if (started !== undefined && acceptedAt !== undefined) {
+      check.expect(
+        started > acceptedAt,
+        `readme's first attempt (revision ${started}) came after ${taskId} was accepted (revision ${acceptedAt})`,
+      );
+    } else {
+      // TeamLead records an attempt's inputs from accepted results only, so naming the accepted
+      // commit as an input shows the attempt started after the acceptance.
+      check.expect(
+        !!accepted_ &&
+          attempts.length > 0 &&
+          attempts.every(({ attempt: recorded }) =>
+            recorded.inputs?.results.some(
+              (input) => input.taskId === taskId && input.resultSha === accepted_.resultSha,
+            ),
+          ),
+        `every retained readme attempt names ${taskId}'s accepted result as an input (ordering without the acceptance revision)`,
+      );
+    }
     check.note(
       `${taskId} acceptance first seen`,
       observed.firstSeen.get(`accepted:${taskId}`) ?? "(not seen)",

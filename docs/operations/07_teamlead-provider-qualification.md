@@ -24,7 +24,7 @@ vp run teamlead:qualify --provider opencode --model <cheapest-model> \
   --port-offset 640 --out ../qualify-opencode
 ```
 
-The output directory must be new or empty and must not overlap `~/.t3` or `~/.teamlead-app`. It holds the scratch home, the demo repository and its bare origin, `server.log`, `plan.json`, screenshots and the report. `--checks none` runs setup and teardown without sending the lead a message. `--checks C1,C4` runs only those checks. `--keep` leaves the server running after the report until you press Ctrl-C, and prints a pairing link for the app. `--timeout` limits the time the team takes after the plan is approved. When the worker's question is still pending 2 minutes after the harness answers it, C1, C3 and C5 fail with that reason and the run continues with the other checks.
+The output directory must be new or empty and must not overlap `~/.t3` or `~/.teamlead-app`. It holds the scratch home, the demo repository and its bare origin, `server.log`, `plan.json`, screenshots and the report. `--checks none` runs setup and teardown without sending the lead a message. `--checks C1,C4` runs only those checks. `--keep` leaves the server running after the report until you press Ctrl-C, and prints a pairing link for the app. `--timeout` limits the time the team takes after the plan is approved. The harness judges the remaining checks as soon as every task is accepted, or when no worker, review or question has been active and TeamLead has recorded no change for 2 minutes. When the worker's question is still pending 2 minutes after the harness answers it, C1, C3 and C5 fail with that reason and the run continues with the other checks.
 
 ## Read the report
 
