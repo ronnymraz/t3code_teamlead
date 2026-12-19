@@ -186,7 +186,7 @@ function shellSegments(script: string): ReadonlyArray<ShellSegment> | undefined 
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh"]);
-const LABEL = /^[A-Z][A-Z0-9_]*$/;
+const LABEL = /^[A-Za-z][A-Za-z0-9_]*$/;
 
 /** The script a `zsh -lc '…'` wrapper runs, or else the command itself. */
 function unwrapShell(input: string) {
@@ -205,7 +205,9 @@ function unwrapShell(input: string) {
 const INFORMATIONAL = new Set(["--help", "-h", "--version", "-v"]);
 
 /** A command that runs the tests, rather than one that only mentions them or prints help. */
-function isTestInvocation(words: ReadonlyArray<string>) {
+function isTestInvocation(command: ReadonlyArray<string>) {
+  const assignments = command.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word));
+  const words = assignments < 0 ? [] : command.slice(assignments);
   const [program, first, second] = words;
   const name = program?.split("/").at(-1);
   if (words.slice(1).some((word) => INFORMATIONAL.has(word))) return false;
@@ -234,7 +236,7 @@ function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
   const first = words(1);
   if (first?.length === 2 && first[0] === "echo") return labelOf(first[1]!, new Set(["$?"]));
   if (first?.length === 3 && first[0] === "printf" && first[2] === "$?") {
-    return /^([A-Z][A-Z0-9_]*)=%s(?:\\n)?$/.exec(first[1]!)?.[1];
+    return /^([A-Za-z][A-Za-z0-9_]*)=%s(?:\\n)?$/.exec(first[1]!)?.[1];
   }
   const capture = first?.length === 1 ? /^([A-Za-z_]\w*)=\$\?$/.exec(first[0]!) : null;
   const print = words(2);
@@ -242,7 +244,7 @@ function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
   const variable = new Set([`$${capture[1]}`, `\${${capture[1]}}`]);
   if (print.length === 2 && print[0] === "echo") return labelOf(print[1]!, variable);
   if (print.length === 3 && print[0] === "printf" && variable.has(print[2]!)) {
-    return /^([A-Z][A-Z0-9_]*)=%s(?:\\n)?$/.exec(print[1]!)?.[1];
+    return /^([A-Za-z][A-Za-z0-9_]*)=%s(?:\\n)?$/.exec(print[1]!)?.[1];
   }
   return undefined;
 }
@@ -287,9 +289,10 @@ function testEvidence(command: {
   const results: Array<{ readonly passed: boolean; readonly why: string }> = [];
   for (const index of tests) {
     const segment = segments[index]!;
-    if (!segment.plain || !isTestInvocation(segment.parts.at(-1)!)) continue;
+    if (!segment.plain) continue;
     if (index === segments.length - 1) {
-      // The shell's status is its last command's, and `&&` reaches the test only on success.
+      // The shell's status is the last segment's, and an `&&` chain exits 0 only when every
+      // part, the test included, ran and exited 0.
       results.push(
         command.exitCode === undefined
           ? { passed: false, why: "no exit code was recorded" }
@@ -298,7 +301,7 @@ function testEvidence(command: {
       continue;
     }
     const label = printers[index];
-    if (!label) continue;
+    if (!label || !isTestInvocation(segment.parts.at(-1)!)) continue;
     const printed = [...output.matchAll(new RegExp(`^${label}=(\\d+)\\s*$`, "gm"))];
     const expected = printers.filter((other) => other === label).length;
     if (printed.length !== expected) {
@@ -364,14 +367,22 @@ const refMoves = Effect.fn("qualify.refMoves")(function* (
   const errors: Array<string> = [];
   if (heads.exitCode !== 0) errors.push(`git for-each-ref exited with ${heads.exitCode}`);
   const logs = new Map<string, Array<{ readonly at: number; readonly sha: string }>>();
+  const renames: Array<{ readonly from: string; readonly to: string; readonly at: number }> = [];
   for (const name of heads.stdout.split("\n").map((line) => line.trim())) {
     if (!name) continue;
-    const log = yield* run("git", ["reflog", "show", "--date=unix", "--format=%H %gd", name], {
+    const log = yield* run("git", ["reflog", "show", "--date=unix", "--format=%H %gd %gs", name], {
       cwd: repo,
     });
     const entries = log.stdout.split("\n").flatMap((line) => {
-      const match = /^([0-9a-f]{40}) \S*@\{(\d+)\}$/.exec(line.trim());
-      return match ? [{ sha: match[1]!, at: Number(match[2]) * 1000 }] : [];
+      const match = /^([0-9a-f]{40}) \S*@\{(\d+)\}(?: (.*))?$/.exec(line.trim());
+      if (!match) return [];
+      const at = Number(match[2]) * 1000;
+      // A renamed-away branch keeps no reflog; the new name's reflog records the rename.
+      const rename = /^Branch: renamed (refs\/heads\/\S+) to (refs\/heads\/\S+)$/.exec(
+        match[3] ?? "",
+      );
+      if (rename) renames.push({ from: rename[1]!, to: rename[2]!, at });
+      return [{ sha: match[1]!, at }];
     });
     if (log.exitCode !== 0) errors.push(`git reflog show ${name} exited with ${log.exitCode}`);
     else if (entries.length > 0) logs.set(name, entries);
@@ -383,8 +394,18 @@ const refMoves = Effect.fn("qualify.refMoves")(function* (
   for (const name of new Set([...logs.keys(), ...input.before.keys(), ...input.after.keys()])) {
     const log = logs.get(name);
     if (!log) {
-      if (input.before.get(name) !== input.after.get(name))
-        moved.set(name, "changed between readings");
+      if (input.before.get(name) === input.after.get(name)) continue;
+      // Worker branches are created under a temporary name and renamed: judge one by its new name.
+      const rename =
+        input.before.has(name) && input.after.has(name)
+          ? undefined
+          : renames.find((entry) => entry.from === name);
+      if (!rename) moved.set(name, "changed between readings");
+      else if (!input.before.has(name) || inside(rename.at)) {
+        moved.set(rename.to, `as ${name}, renamed at ${iso(rename.at)}`);
+      } else {
+        notes.push(`${name} was renamed to ${rename.to} at ${iso(rename.at)}, outside the review`);
+      }
       continue;
     }
     let during = log.filter((entry) => inside(entry.at));
@@ -1059,14 +1080,18 @@ const judgeC1 = Effect.fn("qualify.judgeC1")(function* ({
   }
   ranOn(check, attempt, subject, "the asking attempt", true);
 
-  const body = yield* record("git", ["log", "-1", "--format=%B%n---%n%ct %cI", sha], {
-    cwd: ctx.repo,
-  });
-  check.command(body.record);
-  check.expect(
-    body.exitCode === 0 && /^co-authored-by:\s*\S/im.test(body.stdout),
-    "the commit carries a Co-Authored-By trailer",
+  const trailer = yield* record(
+    "git",
+    ["log", "-1", "--format=%(trailers:key=Co-Authored-By,valueonly)", sha],
+    { cwd: ctx.repo },
   );
+  check.command(trailer.record);
+  check.expect(
+    trailer.exitCode === 0 && trailer.stdout.trim() !== "",
+    "the commit carries a Co-Authored-By trailer that Git parses, with a value",
+  );
+  const body = yield* record("git", ["log", "-1", "--format=%ct %cI", sha], { cwd: ctx.repo });
+  check.command(body.record);
   const [seconds, committedAt] = (body.stdout.trim().split("\n").at(-1) ?? "").split(" ");
   if (resolution) {
     // Git keeps whole seconds, so a commit in the second of the answer counts as after it.
