@@ -227,16 +227,24 @@ function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
     const segment = segments[index + offset];
     return segment?.plain && segment.parts.length === 1 ? segment.parts[0]! : undefined;
   };
+  // `LABEL=$?`, or free text ending in `exit=$?` such as "node --test exit=$?".
+  const markerLabel = (label: string) => {
+    const words = label.split(/\s+/);
+    return words.length === 1 ? LABEL.test(label) : /^exit$/i.test(words.at(-1)!);
+  };
   const labelOf = (word: string, values: ReadonlySet<string>) => {
-    const [label, value, ...rest] = word.split("=");
-    return label && LABEL.test(label) && value && rest.length === 0 && values.has(value)
-      ? label
-      : undefined;
+    const split = word.lastIndexOf("=");
+    const label = word.slice(0, split).trim();
+    return split > 0 && values.has(word.slice(split + 1)) && markerLabel(label) ? label : undefined;
+  };
+  const formatLabel = (format: string) => {
+    const label = /^(.*)=%s(?:\\n)?$/.exec(format)?.[1]?.trim();
+    return label && markerLabel(label) ? label : undefined;
   };
   const first = words(1);
   if (first?.length === 2 && first[0] === "echo") return labelOf(first[1]!, new Set(["$?"]));
   if (first?.length === 3 && first[0] === "printf" && first[2] === "$?") {
-    return /^([A-Za-z][A-Za-z0-9_]*)=%s(?:\\n)?$/.exec(first[1]!)?.[1];
+    return formatLabel(first[1]!);
   }
   const capture = first?.length === 1 ? /^([A-Za-z_]\w*)=\$\?$/.exec(first[0]!) : null;
   const print = words(2);
@@ -244,7 +252,7 @@ function capturedLabel(segments: ReadonlyArray<ShellSegment>, index: number) {
   const variable = new Set([`$${capture[1]}`, `\${${capture[1]}}`]);
   if (print.length === 2 && print[0] === "echo") return labelOf(print[1]!, variable);
   if (print.length === 3 && print[0] === "printf" && variable.has(print[2]!)) {
-    return /^([A-Za-z][A-Za-z0-9_]*)=%s(?:\\n)?$/.exec(print[1]!)?.[1];
+    return formatLabel(print[1]!);
   }
   return undefined;
 }
@@ -302,7 +310,8 @@ function testEvidence(command: {
     }
     const label = printers[index];
     if (!label || !isTestInvocation(segment.parts.at(-1)!)) continue;
-    const printed = [...output.matchAll(new RegExp(`^${label}=(\\d+)\\s*$`, "gm"))];
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const printed = [...output.matchAll(new RegExp(`^${escaped}=(\\d+)\\s*$`, "gm"))];
     const expected = printers.filter((other) => other === label).length;
     if (printed.length !== expected) {
       results.push({
