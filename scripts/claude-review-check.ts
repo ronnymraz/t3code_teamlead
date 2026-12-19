@@ -25,6 +25,22 @@ function verify(cwd: string) {
 }
 
 verify(root);
+// pnpm records its own executable in a separate first YAML document. The
+// installed lock contains only the workspace document, even on a frozen install.
+const lock = NodeFS.readFileSync(NodePath.join(root, "pnpm-lock.yaml"), "utf8")
+  .split(/^---\r?\n/m)
+  .at(-1);
+const installation = git(root, "worktree", "list", "--porcelain", "-z")
+  .split("\0\0")
+  .filter((entry) => entry.split("\0").includes(`HEAD ${expected}`))
+  .map((entry) => entry.slice("worktree ".length, entry.indexOf("\0")))
+  .find((dir) => {
+    const installed = NodePath.join(dir, "node_modules/.pnpm/lock.yaml");
+    return NodeFS.existsSync(installed) && NodeFS.readFileSync(installed, "utf8") === lock;
+  });
+if (!installation)
+  throw new Error(`No matching pnpm install at ${expected}. The check did not run.`);
+
 const scratch = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-review-"));
 try {
   const cwd = NodePath.join(scratch, "result");
@@ -39,13 +55,6 @@ try {
 
   // Reviewers skip setup. Reuse only an installation at this exact result,
   // without its Vite, Vitest, Knip or check:changed caches.
-  const installation = git(root, "worktree", "list", "--porcelain", "-z")
-    .split("\0\0")
-    .filter((entry) => entry.split("\0").includes(`HEAD ${expected}`))
-    .map((entry) => entry.slice("worktree ".length, entry.indexOf("\0")))
-    .find((dir) => NodeFS.existsSync(NodePath.join(dir, "node_modules/.pnpm/lock.yaml")));
-  if (!installation)
-    throw new Error(`No installed worktree at ${expected}. The check did not run.`);
   const manifests = git(root, "ls-files", "-z", "--", "package.json", "*/package.json", ":!.repos");
   for (const manifest of manifests.split("\0")) {
     if (!manifest) continue;
@@ -70,6 +79,7 @@ try {
   process.stdout.write(`Checking ${expected} against origin/main at ${base} in ${cwd}\n`);
   const check = NodeChildProcess.spawnSync("vp", ["run", "check:changed", "origin/main"], {
     cwd,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" },
     stdio: "inherit",
   });
   if (check.error) throw check.error;
