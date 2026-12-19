@@ -18,12 +18,17 @@ type Project = ReturnType<typeof useProjects>[number];
 
 /**
  * The worktree setup action the lead's project file declares and the project's actions lack, with
- * the project's settings key to import it from. Workers' new worktrees skip setup until then.
+ * the settings scope of the lead's checkout to import it into. Workers' new worktrees skip setup
+ * until then.
  */
 export function useTeamleadUnimportedSetup(
   environmentId: EnvironmentId,
   project: Project | undefined,
-): (TeamleadUnimportedSetup & { readonly projectKey: string }) | undefined {
+):
+  | (TeamleadUnimportedSetup & {
+      readonly scope: { project: string; machine: EnvironmentId; checkout: string };
+    })
+  | undefined {
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
   const file = useT3ProjectFileState(environmentId, project?.workspaceRoot ?? null);
   const projects = useProjects();
@@ -32,9 +37,14 @@ export function useTeamleadUnimportedSetup(
   if (!project || !settings || file.status !== "valid") return undefined;
   const action = unimportedSetupScript(resolveProjectScripts(settings, project), file.scripts);
   if (!action) return undefined;
+  const checkout = derivePhysicalProjectKey(project);
   const projectKey =
     buildPhysicalToLogicalProjectKeyMap({ projects, settings: grouping, primaryEnvironmentId }).get(
-      derivePhysicalProjectKey(project),
+      checkout,
     ) ?? deriveLogicalProjectKeyFromSettings(project, grouping);
-  return { actionName: action.name, fileName: file.fileName, projectKey };
+  return {
+    actionName: action.name,
+    fileName: file.fileName,
+    scope: { project: projectKey, machine: project.environmentId, checkout },
+  };
 }

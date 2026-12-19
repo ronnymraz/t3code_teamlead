@@ -1012,7 +1012,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                       ? () =>
                           void navigate({
                             to: "/settings/projects",
-                            search: { project: unimportedSetup.projectKey, machine: undefined },
+                            search: unimportedSetup.scope,
                             hash: "project-actions",
                           })
                       : undefined
