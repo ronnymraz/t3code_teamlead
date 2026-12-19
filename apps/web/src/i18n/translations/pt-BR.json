@@ -12535,6 +12535,17 @@
   "a069b8e067b76254": "Aguardando você",
   "a0bd7ab02b3ff689": "Concluída",
   "a5767a106d3016c8": "Nenhuma tarefa pode continuar",
+  "440433c9f1bb3d33": [
+    "Equipe concluída · ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " tarefa aceita"],
+        "other": [["count"], " tarefas aceitas"]
+      }
+    ]
+  ],
   "f514e4bdbb7087ce": "Proposta",
   "bf1eaad21319e24e": "Equipe",
   "297f415036fbc412": "Histórico",

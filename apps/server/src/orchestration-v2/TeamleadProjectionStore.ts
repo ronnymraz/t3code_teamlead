@@ -31,7 +31,8 @@ import {
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
-  type TeamleadLeadDecision,
+  isTeamleadMilestone,
+  type TeamleadLeadMessage,
   type TeamleadLeadThread,
   type TeamleadProgress,
   teamleadProgress,
@@ -89,8 +90,9 @@ const encodeSession = Schema.encodeEffect(SessionJson);
 
 type Read<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError>;
 
-const owedTasks = (decisions: readonly TeamleadLeadDecision[]) => [
-  ...new Set(decisions.map((d) => d.taskId)),
+// Needs you shows a hold only for decisions; a milestone asks nothing of the person.
+const owedTasks = (messages: readonly TeamleadLeadMessage[]) => [
+  ...new Set(messages.flatMap((m) => (isTeamleadMilestone(m) ? [] : [m.taskId]))),
 ];
 
 export const wakeMessageId = (leadThreadId: ThreadId, wakeId: string) =>
@@ -159,8 +161,10 @@ const owedFor = Effect.fnUntraced(function* (
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
 ) {
-  const lead = (progress: TeamleadProgress) =>
-    progress.decisions.filter((d) => d.kind !== "question");
+  const lead = (progress: TeamleadProgress): TeamleadLeadMessage[] => [
+    ...progress.decisions.filter((d) => d.kind !== "question"),
+    ...progress.milestones,
+  ];
   const current = lead(teamleadProgress(session, plan));
   const keys = new Set(current.map((d) => d.key));
   const held = lead(teamleadProgress(session, plan, { ignoreHolds: true })).filter(
@@ -188,7 +192,7 @@ const owedFor = Effect.fnUntraced(function* (
       AND w.decision_key IN ${sql.in(decisions.map((d) => d.key))}`;
   const told = new Set(rows.flatMap((row) => (row.told === 1 ? [row.decision_key] : [])));
   const running = new Set(rows.flatMap((row) => (row.running === 1 ? [row.decision_key] : [])));
-  const open = (d: TeamleadLeadDecision) => !told.has(d.key) && !running.has(d.key);
+  const open = (d: TeamleadLeadMessage) => !told.has(d.key) && !running.has(d.key);
   return {
     owed: current.filter(open),
     withheld: held.filter(open),
@@ -381,11 +385,11 @@ export const recordLeadHolds = Effect.fnUntraced(function* (
   }
 });
 
-/** What a lead has not been told of its decisions. */
+/** What a lead has not been told of its decisions and milestones. */
 export interface LeadOwed {
-  readonly owed: readonly TeamleadLeadDecision[];
+  readonly owed: readonly TeamleadLeadMessage[];
   /** Not owed now only because the team is halted or a person holds the task. */
-  readonly withheld: readonly TeamleadLeadDecision[];
+  readonly withheld: readonly TeamleadLeadMessage[];
   /** A wake's run that named some decision is still running, so its delivery is not settled. */
   readonly inFlight: boolean;
 }
@@ -405,10 +409,19 @@ export interface LeadQueue {
 
 /**
  * Startup recovery reconciles a session when the server has a step to take or follow, or the
- * lead has a decision, because no active attempt row surfaces either. Stored as `launchable`.
+ * lead has a decision, because no active attempt row surfaces either.
  */
-const launchable = (progress: TeamleadProgress) =>
+const reconcilable = (progress: TeamleadProgress) =>
   progress.serverStep || progress.decisions.some((d) => d.kind !== "question");
+/**
+ * Stored as `launchable`: startup recovery reconciles the session, or only wakes its lead for a
+ * milestone it was not told. A told milestone stays derivable, so only an untold one counts; one
+ * in a running wake counts too, since a cut can leave it untold after a later write.
+ */
+const launchable = (progress: TeamleadProgress, result: LeadOwed) =>
+  reconcilable(progress) ||
+  result.inFlight ||
+  [...result.owed, ...result.withheld].some(isTeamleadMilestone);
 type Write<A> = Effect.Effect<A, SqlError.SqlError | Schema.SchemaError | TeamleadError>;
 type AttemptWrite = (
   scope: TeamleadScope,
@@ -439,7 +452,10 @@ export class TeamleadProjectionStore extends Context.Service<
       scope: TeamleadScope,
       ref: TeamleadAttemptRef,
     ) => Read<TeamleadAttempt | null>;
-    readonly listLaunchable: (environmentId: EnvironmentId) => Read<readonly TeamleadScope[]>;
+    /** Sessions startup recovery reconciles, or whose lead it only wakes (`reconcile` false). */
+    readonly listLaunchable: (
+      environmentId: EnvironmentId,
+    ) => Read<ReadonlyArray<{ readonly scope: TeamleadScope; readonly reconcile: boolean }>>;
     /** Records what reading derives for state written before its prerequisites were pinned. */
     readonly settle: (environmentId: EnvironmentId) => Write<void>;
     readonly listActive: (
@@ -643,13 +659,16 @@ const make = Effect.gen(function* () {
   ) {
     const rows = yield* sql<{ lead_id: TeamleadScope["leadThreadId"] }>`
       SELECT lead_id FROM teamlead_sessions WHERE environment_id = ${environmentId} AND launchable = 1`;
-    const scopes: TeamleadScope[] = [];
+    const scopes: { scope: TeamleadScope; reconcile: boolean }[] = [];
     for (const { lead_id: leadThreadId } of rows) {
       const scope = { environmentId, leadThreadId };
       const session = yield* getSession(scope);
       const plan = session && (yield* getPlan(session));
       if (!session || !plan) continue;
-      if (launchable(teamleadProgress(session, plan))) scopes.push(scope);
+      const progress = teamleadProgress(session, plan);
+      if (reconcilable(progress)) scopes.push({ scope, reconcile: true });
+      else if (launchable(progress, yield* owedFor(sql, scope, session, plan)))
+        scopes.push({ scope, reconcile: false });
       // Older servers indexed settled gates as launchable. Repair each stale entry
       // once without refreshing its checkouts or racing a new revision.
       else
@@ -829,26 +848,32 @@ const make = Effect.gen(function* () {
       at: DateTime.formatIso(yield* DateTime.now),
       change,
     });
-    yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json,launchable)
-      VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(progress))})
-      ON CONFLICT(environment_id,lead_id) DO UPDATE SET
-      revision=excluded.revision,plan_version=excluded.plan_version,state_json=excluded.state_json,launchable=excluded.launchable`;
-    // The lead reviewed this task itself, so it already knows what its verdict leaves to do.
+    // The lead reviewed or accepted this task itself, so it already knows what that leaves to do.
     if (
       change._tag === "command" &&
-      change.action._tag === "review" &&
+      (change.action._tag === "review" || change.action._tag === "accept") &&
       change.actor.kind === "agent" &&
       change.actor.id === scope.leadThreadId
     ) {
-      const { taskId } = change.action.review.result;
-      for (const d of progress.decisions)
+      const { taskId } =
+        change.action._tag === "review" ? change.action.review.result : change.action.result;
+      const known = [
+        ...progress.decisions,
+        ...progress.milestones.filter((m) => m.kind === "accepted"),
+      ];
+      for (const d of known)
         if (d.taskId === taskId)
           yield* sql`INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
             VALUES (${scope.environmentId},${scope.leadThreadId},${d.key},'')`;
     }
+    const owing = yield* owedFor(sql, scope, session, plan);
+    yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json,launchable)
+      VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(progress, owing))})
+      ON CONFLICT(environment_id,lead_id) DO UPDATE SET
+      revision=excluded.revision,plan_version=excluded.plan_version,state_json=excluded.state_json,launchable=excluded.launchable`;
     yield* sql`INSERT INTO teamlead_history(environment_id,lead_id,revision,command_id,request_json,entry_json)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${change._tag === "command" ? change.commandId : null},${request},${entry})`;
-    yield* deliver(scope, yield* owedFor(sql, scope, session, plan));
+    yield* deliver(scope, owing);
     yield* sql.afterCommit(PubSub.publish(saved, scope).pipe(Effect.asVoid));
     return revision;
   });

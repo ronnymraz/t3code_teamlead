@@ -120,7 +120,7 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("155_TeamleadDelivery
           yield* sql`INSERT OR IGNORE INTO teamlead_receipts VALUES ('env','lead','dup','{}',5)
             RETURNING command_id`,
         );
-        assert.deepEqual(yield* runMigrations(), []);
+        assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 155 }), []);
       }),
   );
 });

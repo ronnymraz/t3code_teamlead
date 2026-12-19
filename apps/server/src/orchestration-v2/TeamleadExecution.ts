@@ -36,7 +36,13 @@ import {
   type TeamleadTaskSpec,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { type TeamleadLeadDecision, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
+import {
+  isTeamleadMilestone,
+  type TeamleadLeadDecision,
+  type TeamleadLeadMessage,
+  type TeamleadMilestone,
+  teamleadWakePrefix,
+} from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -467,9 +473,9 @@ function wakeLine(decision: TeamleadLeadDecision) {
   const { attemptId, status, resultSha } = decision.attempt;
   switch (decision.kind) {
     case "correct":
-      return `${taskId}: changes were requested on attempt ${attemptId}. Retry with notes, or revise.`;
+      return `${taskId}: changes were requested on attempt ${attemptId}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`;
     case "retry":
-      return `${taskId}: attempt ${attemptId} ${status}. Retry with notes, or revise.`;
+      return `${taskId}: attempt ${attemptId} ${status}. Retry with notes, or revise. Tell the user what failed and what happens next.`;
     case "inputs-changed":
       return `${taskId}: its prerequisite results changed after attempt ${attemptId} started. Retry it, or revise.`;
     case "limit":
@@ -479,6 +485,16 @@ function wakeLine(decision: TeamleadLeadDecision) {
     case "question":
       return `${taskId}: attempt ${attemptId} has a question.`;
   }
+}
+
+function milestoneLine(milestone: TeamleadMilestone) {
+  if (milestone.kind === "complete")
+    return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+  const { taskId, result, review } = milestone;
+  const verdict = !review
+    ? "accepted without independent review"
+    : `review ${review.verdict}${review.summary ? `: ${clip(review.summary)}` : ""}`;
+  return `${taskId}: attempt ${result.attemptId} was accepted at ${result.resultSha} (${verdict}). Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
 }
 
 const clip = (text: string) => {
@@ -525,22 +541,28 @@ function actionLine({ change }: TeamleadHistoryEntry) {
 }
 
 const wakeHeader = "TeamLead needs your decision. Check teamlead_status, then act:";
+const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
 const resentHeader =
   "This repeats a message that may not have reached you. Since it was first sent, you recorded:";
 const listedActions = 20;
 const wakeText = (
-  decisions: readonly TeamleadLeadDecision[],
+  messages: readonly TeamleadLeadMessage[],
   resent: readonly TeamleadHistoryEntry[],
-) =>
-  [
-    wakeHeader,
+) => {
+  const decisions = messages.filter((m): m is TeamleadLeadDecision => !isTeamleadMilestone(m));
+  const milestones = messages.filter(isTeamleadMilestone);
+  return [
+    ...(decisions.length ? [wakeHeader] : []),
     ...decisions.map((decision) => `- ${wakeLine(decision)}`),
+    ...(milestones.length ? [milestoneHeader] : []),
+    ...milestones.map((milestone) => `- ${milestoneLine(milestone)}`),
     ...(resent.length ? [resentHeader] : []),
     ...(resent.length > listedActions
       ? [`- ${resent.length - listedActions} earlier actions, not listed`]
       : []),
     ...resent.slice(-listedActions).map((entry) => `- ${actionLine(entry)}`),
   ].join("\n");
+};
 
 /** TeamLead's own wake message on a lead thread. A client cannot send one: it stamps `user`. */
 export const isLeadWake = (
@@ -579,9 +601,9 @@ export type WakeAtStart =
  * until a release, and otherwise naming what is owed.
  */
 export function teamleadWakeAtStart(input: {
-  readonly owed: readonly TeamleadLeadDecision[];
+  readonly owed: readonly TeamleadLeadMessage[];
   /** Not owed now only because the team is halted or a person holds the task. */
-  readonly withheld: readonly TeamleadLeadDecision[];
+  readonly withheld: readonly TeamleadLeadMessage[];
   readonly planMode: boolean;
   /** A person stopped the lead, and no person's message reached it since. */
   readonly stopped: boolean;
@@ -1937,11 +1959,14 @@ const make = Effect.gen(function* () {
       WHERE environment_id=${workers.environmentId} AND is_current=1 AND active=0 AND user_controlled=1`;
     for (const { lead_id: leadThreadId } of controlled)
       scopes.set(leadThreadId, { environmentId: workers.environmentId, leadThreadId });
-    for (const scope of yield* store.listLaunchable(workers.environmentId))
+    const launchable = yield* store.listLaunchable(workers.environmentId);
+    for (const { scope } of launchable.filter((entry) => entry.reconcile))
       scopes.set(scope.leadThreadId, scope);
     yield* Effect.forEach(scopes.values(), (scope) => reconcile(scope).pipe(Effect.ignore), {
       discard: true,
     });
+    // A lead owed only a milestone needs its wake, not a reconciliation.
+    for (const { scope } of launchable) scopes.set(scope.leadThreadId, scope);
     // Completes a Resume or Release whose commit a restart cut off from its queue promotion.
     yield* workers.resumeQueues.pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
     // Commits before this start were never followed. Commits from here on are.

@@ -229,6 +229,31 @@ export type TeamleadLeadDecision = {
 );
 
 /**
+ * Progress the lead reports to the person without deciding anything: a task's accepted result, or
+ * the whole team accepted. It reaches the lead the way a decision does, once per key.
+ */
+export type TeamleadMilestone = { readonly key: string } & (
+  | {
+      readonly kind: "accepted";
+      readonly taskId: TeamleadTaskId;
+      readonly result: TeamleadResultRef;
+      /** The approval this result was accepted on, unless its review gate was waived. */
+      readonly review: TeamleadTask["review"];
+    }
+  | {
+      readonly kind: "complete";
+      readonly planVersion: number;
+      readonly accepted: readonly TeamleadResultRef[];
+    }
+);
+
+/** What TeamLead tells a lead: a decision only it can take, or a milestone it reports. */
+export type TeamleadLeadMessage = TeamleadLeadDecision | TeamleadMilestone;
+
+export const isTeamleadMilestone = (message: TeamleadLeadMessage): message is TeamleadMilestone =>
+  message.kind === "accepted" || message.kind === "complete";
+
+/**
  * Who moves a task next. `starting` and `queued` are the server's own steps: a reservation,
  * a dependent's preparation or a reviewer dispatch, now or once a worker slot frees up.
  */
@@ -242,6 +267,8 @@ export interface TeamleadProgress {
   readonly tasks: ReadonlyMap<TeamleadTaskId, TeamleadTaskState>;
   readonly outcomes: ReadonlyMap<TeamleadTaskId, TeamleadOutcome>;
   readonly decisions: readonly TeamleadLeadDecision[];
+  /** Milestones of an approved team that is not halted, with their tasks not held by a person. */
+  readonly milestones: readonly TeamleadMilestone[];
   /**
    * The server has a step to take or a reviewer to follow. No active attempt row surfaces
    * either, so startup recovery must reconcile the session.
@@ -398,12 +425,43 @@ export function teamleadProgress(
             : states.every((state) => state.kind === "accepted" || state.kind === "cancelled")
               ? "complete"
               : "stranded";
+  const milestones: TeamleadMilestone[] = [];
+  const results: TeamleadResultRef[] = [];
+  for (const spec of plan.tasks) {
+    const task = rows.get(spec.taskId);
+    const result = task?.acceptedResult;
+    if (tasks.get(spec.taskId)?.kind !== "accepted" || !task || !result) continue;
+    results.push(result);
+    milestones.push({
+      key: [spec.taskId, "accepted", result.planVersion, result.attemptId, result.resultSha].join(
+        ":",
+      ),
+      kind: "accepted",
+      taskId: spec.taskId,
+      result,
+      review: task.reviewGate?.status === "waived" ? null : task.review,
+    });
+  }
+  // A team whose every task was cancelled has nothing to report or deliver.
+  if (status === "complete" && results.length)
+    milestones.push({
+      // The accepted results name the completion, so a revision that keeps them is not a new one.
+      key: `complete:${results
+        .map((r) => `${r.taskId}@${r.resultSha}`)
+        .sort()
+        .join(",")}`,
+      kind: "complete",
+      planVersion: plan.version,
+      accepted: results,
+    });
+  const live = approved && !halted;
   return {
     status,
     tasks,
     outcomes,
     decisions: approved ? decisions : [],
-    serverStep: approved && !halted && serverStep,
+    milestones: live ? milestones : [],
+    serverStep: live && serverStep,
   };
 }
 
