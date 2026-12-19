@@ -335,6 +335,9 @@ export const rpcClient = Effect.fn("qualify.rpcClient")(function* (app: App, ser
     Effect.mapError((cause) => new QualifyError({ message: `TeamLead history: ${cause.message}` })),
   );
   return {
+    config: client["server.getConfig"]({}).pipe(
+      Effect.mapError((cause) => new QualifyError({ message: `Server config: ${cause.message}` })),
+    ),
     snapshot: (scope: TeamleadScope) =>
       client["orchestration.teamleadSnapshot"](scope).pipe(
         Effect.mapError(

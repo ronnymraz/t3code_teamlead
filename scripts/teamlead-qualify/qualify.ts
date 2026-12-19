@@ -244,13 +244,30 @@ const session = Effect.fn("qualify.session")(function* (
 
   // Every outcome below, including --checks none and a refused plan, honors --keep.
   const runTeam = Effect.fn("qualify.runTeam")(function* () {
+    const rpc = yield* rpcClient(app, server);
+    // The composer falls back to another model when the printed one is unknown, so check
+    // its selection before anything is sent rather than only the thread afterwards.
+    const leadProvider = (yield* rpc.config).providers.find(
+      (provider) => provider.instanceId === plan.lead.provider,
+    );
+    const leadOption = leadProvider?.models.find((model) => model.slug === plan.lead.model);
+    if (!leadProvider || !leadOption) {
+      return yield* new QualifyError({
+        message: `The server offers no lead model ${plan.lead.provider}/${plan.lead.model} (${leadProvider ? `${plan.lead.provider} offers ${leadProvider.models.map((model) => model.slug).join(", ") || "none"}` : `no provider ${plan.lead.provider}`}). No lead message was sent.`,
+      });
+    }
+    if (modelLabel !== leadOption.name && !modelLabel.startsWith(`${leadOption.name}, `)) {
+      return yield* new QualifyError({
+        message: `The TeamLead composer shows ${modelLabel}, not ${leadOption.name} (${plan.lead.provider}/${plan.lead.model}). No lead message was sent.`,
+      });
+    }
+    note("lead model selected", `${leadOption.name} (${plan.lead.provider}/${plan.lead.model})`);
     if (plan.checks.length === 0) {
       return CHECK_IDS.map((id) =>
         skipped(id, "not selected (--checks none): no lead message sent"),
       );
     }
 
-    const rpc = yield* rpcClient(app, server);
     const leadUrl = yield* ui.sendLeadRequest(leadRequest(plan.subject, plan.partner));
     note("lead thread", leadUrl);
     record.timeline.push({ at: yield* now, text: "lead request sent" });
