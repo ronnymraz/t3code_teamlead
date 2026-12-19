@@ -40,10 +40,13 @@ export function decideTeamleadRetry(input: RetryInput) {
   if (adaptiveLimit === 0) return { action: "none", reason: "disabled" } as const;
   if (!worker || worker.taskId !== task.taskId || worker.supersededBy || task.acceptedResult)
     return { action: "none", reason: "inactive" } as const;
-  // Reconciliation cancels the reserved reviewer when dispatch fails or its target changes.
+  // A stopped reviewer blocks review as review-failed. If the gate blocked first,
+  // reconciliation cancels a reservation or interrupts a running reviewer.
   const reviewerCleanup =
     gate?.status === "blocked" &&
-    (gate.reasonCode === "dispatch" || gate.reasonCode === "result-changed");
+    gate.reasonCode !== undefined &&
+    gate.reasonCode !== "review-failed" &&
+    gate.reasonCode !== "missing-verdict";
   if (
     input.stopped ||
     task.retryHeld ||
@@ -51,8 +54,7 @@ export function decideTeamleadRetry(input: RetryInput) {
     gate?.stopFailed ||
     worker.status === "cancelled" ||
     worker.status === "interrupted" ||
-    reviewer?.status === "interrupted" ||
-    (reviewer?.status === "cancelled" && !reviewerCleanup)
+    (!reviewerCleanup && (reviewer?.status === "cancelled" || reviewer?.status === "interrupted"))
   )
     return { action: "none", reason: "stopped" } as const;
   if (

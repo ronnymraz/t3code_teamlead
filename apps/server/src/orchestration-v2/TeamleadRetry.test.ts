@@ -239,6 +239,14 @@ it("restores only the blocked reviewer on its exact result and respects review-s
     "no-progress",
   );
   expect(decide({ reviewGate: { ...reviewGate, reasonCode: "review-input" } }).action).toBe("hold");
+  for (const status of ["cancelled", "interrupted"] as const) {
+    const gate = {
+      ...reviewGate,
+      reasonCode: "verification",
+      reviewer: { ...reviewer, status },
+    } as const;
+    expect(decide({ reviewGate: gate })).toEqual({ action: "hold", reason: "review-blocked" });
+  }
   expect(
     decide({ reviewGate: { ...reviewGate, target: { ...target, runId: RunId.make("old") } } })
       .action,
@@ -256,27 +264,33 @@ it("restores only the blocked reviewer on its exact result and respects review-s
   ).toBe("attachReviewer");
 });
 
-it("recovers a cancelled dispatch reservation while respecting explicit reviewer stops", () => {
-  const cancelled = { ...reviewer, status: "cancelled" } as const;
-  const gate = { ...reviewGate, reasonCode: "dispatch", reviewer: cancelled } as const;
-  const dispatch = { ...input, task: { ...blocked, reviewGate: gate } };
-  expect(decideTeamleadRetry(dispatch)).toEqual({
-    action: "attachReviewer",
-    reason: "review-recovery",
-    retryAtMs: outcomeAtMs + 1000,
-  });
-  expect(decideTeamleadRetry({ ...dispatch, stopped: true }).reason).toBe("stopped");
-  expect(
-    decideTeamleadRetry({ ...dispatch, task: { ...dispatch.task, retryHeld: "Manual hold" } })
-      .reason,
-  ).toBe("stopped");
-  expect(
-    decideTeamleadRetry({
-      ...input,
-      task: { ...blocked, reviewGate: { ...gate, reasonCode: "review-failed" } },
-    }).reason,
-  ).toBe("stopped");
-});
+it.each(["cancelled", "interrupted"] as const)(
+  "recovers after dispatch cleanup leaves the reviewer %s but respects explicit stops",
+  (status) => {
+    const gate = {
+      ...reviewGate,
+      reasonCode: "dispatch",
+      reviewer: { ...reviewer, status },
+    } as const;
+    const dispatch = { ...input, task: { ...blocked, reviewGate: gate } };
+    expect(decideTeamleadRetry(dispatch)).toEqual({
+      action: "attachReviewer",
+      reason: "review-recovery",
+      retryAtMs: outcomeAtMs + 1000,
+    });
+    expect(decideTeamleadRetry({ ...dispatch, stopped: true }).reason).toBe("stopped");
+    expect(
+      decideTeamleadRetry({ ...dispatch, task: { ...dispatch.task, retryHeld: "Manual hold" } })
+        .reason,
+    ).toBe("stopped");
+    expect(
+      decideTeamleadRetry({
+        ...input,
+        task: { ...blocked, reviewGate: { ...gate, reasonCode: "review-failed" } },
+      }).reason,
+    ).toBe("stopped");
+  },
+);
 
 it("uses the failed worker's budget when its previous review target went stale", () => {
   const failedRunId = RunId.make("rerun");
@@ -290,19 +304,15 @@ it("uses the failed worker's budget when its previous review target went stale",
     failedRunId,
     error: { runId: failedRunId, failure },
   } as const;
-  expect(decideTeamleadRetry(stale)).toEqual({
-    action: "retry",
-    reason: "transient",
-    retryAtMs: outcomeAtMs + 2000,
-  });
+  const retry = { action: "retry", reason: "transient", retryAtMs: outcomeAtMs + 2000 };
+  expect(decideTeamleadRetry(stale)).toEqual(retry);
   expect(decideTeamleadRetry({ ...stale, adaptiveLimit: 1 }).reason).toBe("limit");
-  const cancelled = { ...reviewer, status: "cancelled" } as const;
-  expect(
-    decideTeamleadRetry({
-      ...stale,
-      task: { ...stale.task, reviewGate: { ...stale.task.reviewGate, reviewer: cancelled } },
-    }).action,
-  ).toBe("retry");
+  for (const status of ["cancelled", "interrupted"] as const) {
+    const gate = { ...stale.task.reviewGate, reviewer: { ...reviewer, status } };
+    expect(decideTeamleadRetry({ ...stale, task: { ...stale.task, reviewGate: gate } })).toEqual(
+      retry,
+    );
+  }
 });
 
 it("matches errors to the failed result run even when the assignment run differs", () => {
