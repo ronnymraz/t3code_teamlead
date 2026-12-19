@@ -63,7 +63,7 @@ export function AddProviderAccountDialog({
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const settings = useEnvironmentSettings(environmentId);
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  const create = usePersistEnvironmentProviderInstanceMutation(environmentId);
+  const mutate = usePersistEnvironmentProviderInstanceMutation(environmentId);
   const policy = useManagedPolicy(environmentId);
   const kind = ProviderDriverKind.make(driver);
   const locks = managedInstanceLocks(policy, kind);
@@ -117,7 +117,7 @@ export function AddProviderAccountDialog({
             launchArgs: `-c 'cli_auth_credentials_store="file"'`,
           }
         : { homePath: home };
-    const result = await create({
+    const result = await mutate({
       operation: "create",
       instanceId: id,
       instance: { driver: kind, displayName, enabled: true, config },
@@ -133,10 +133,13 @@ export function AddProviderAccountDialog({
     ) {
       onAccountCreated?.(id, displayName);
       setInstanceId(id);
+    } else if (result._tag === "Failure") {
+      setError(gt`Could not add provider instance`);
     } else {
+      const rollback = await mutate({ operation: "remove", instanceId: id });
       setError(
-        result._tag === "Failure"
-          ? gt`Could not add provider instance`
+        rollback._tag === "Failure"
+          ? gt`Could not delete provider instance`
           : gt`This environment does not support this setting. Update T3 Code on it.`,
       );
     }
@@ -215,13 +218,12 @@ export function AddProviderAccountDialog({
                       />
                     }
                   />
-                  {duplicate || error || !allowed ? (
+                  {error || duplicate || !allowed ? (
                     <p role="alert" className="text-xs text-destructive">
-                      {duplicate
-                        ? gt`Choose a different account name.`
-                        : !allowed
-                          ? (locks?.reason ?? gt`Limited permissions`)
-                          : error}
+                      {error ??
+                        (duplicate
+                          ? gt`Choose a different account name.`
+                          : (locks?.reason ?? gt`Limited permissions`))}
                     </p>
                   ) : null}
                 </form>

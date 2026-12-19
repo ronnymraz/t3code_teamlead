@@ -100,7 +100,6 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import { resolveProjectDefaultProviderModelSelection } from "../../providerInstances";
 import {
   AddProviderAccountDialog,
   isAccountDriver,
@@ -592,12 +591,13 @@ export function EnvironmentProviderSettings({
   const registry = useContext(RegistryContext);
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
-  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  const readOnly = sessionReadOnly || !canManageProviders;
+  const canManageProviders =
+    useEnvironmentScope(environmentId, AuthProvidersManageScope) && !sessionReadOnly;
+  const canWriteSettings =
+    useEnvironmentScope(environmentId, AuthSettingsWriteScope) && !sessionReadOnly;
   // A policy that allows no provider leaves nothing to add.
   const canAddProvider =
-    !readOnly && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
-  const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
+    canManageProviders && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
   const canRefreshProviders = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const updateModelPreferences = useUpdateEnvironmentModelPreferences(environmentId);
@@ -1013,9 +1013,6 @@ export function EnvironmentProviderSettings({
   // resolveModelPreferences falls back to a fresh `[]`; keep it stable for the rows.
   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
 
-  const defaultSelection =
-    settings.defaultModelSelection ??
-    resolveProjectDefaultProviderModelSelection(serverProviders, settings, null);
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
@@ -1023,7 +1020,7 @@ export function EnvironmentProviderSettings({
     const driver = row.driver;
     return (
       <ProviderInstanceRow
-        defaultForNewThreads={defaultSelection?.instanceId === row.instanceId}
+        defaultForNewThreads={settings.defaultModelSelection?.instanceId === row.instanceId}
         accountSettings={
           mode === "editor" && isAccountDriver(driver) ? (
             <ProviderAccountSettings
@@ -1031,8 +1028,7 @@ export function EnvironmentProviderSettings({
               instanceId={row.instanceId}
               settings={settings}
               providers={serverProviders}
-              selection={defaultSelection}
-              readOnly={readOnly}
+              canWriteSettings={canWriteSettings}
               onAdd={
                 canAddProvider && isManagedDriverAllowed(managedPolicy, driver)
                   ? () => setAccountDriver(driver)
@@ -1051,7 +1047,7 @@ export function EnvironmentProviderSettings({
         isDirty={row.isDirty === true}
         mode={mode}
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
-        readOnly={readOnly}
+        readOnly={!canManageProviders}
         canWriteSettings={canWriteSettings}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
@@ -1143,7 +1139,7 @@ export function EnvironmentProviderSettings({
         {deviceTabs ? (
           <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">{deviceTabs}</div>
         ) : null}
-        {readOnly ? (
+        {!canManageProviders && !canWriteSettings ? (
           <SettingsGroup divided={false} className="overflow-hidden">
             <SettingsRow
               title={gt`Limited permissions`}
@@ -1204,7 +1200,7 @@ export function EnvironmentProviderSettings({
         environmentId={environmentId}
         environmentLabel={environmentLabel}
         sources={settings.usageLimitSources}
-        readOnly={readOnly}
+        readOnly={!canManageProviders}
       />
 
       {/* The server drops text generators under a provider allow-list. */}
@@ -1214,7 +1210,7 @@ export function EnvironmentProviderSettings({
           environmentId={environmentId}
           environmentLabel={environmentLabel}
           providers={serverProviders}
-          readOnly={readOnly}
+          readOnly={!canManageProviders}
         />
       ) : null}
 
@@ -1226,7 +1222,7 @@ export function EnvironmentProviderSettings({
           control={
             <Switch
               checked={settings.autoUpdateProviders}
-              disabled={readOnly || !canManageProviders}
+              disabled={!canManageProviders}
               onCheckedChange={(checked) =>
                 updateSettings({ autoUpdateProviders: Boolean(checked) })
               }
@@ -1307,7 +1303,7 @@ export function EnvironmentProviderSettings({
         <CompactIdleThreadsRow />
       </SettingsSection>
 
-      {accountDriver && !readOnly ? (
+      {accountDriver && canManageProviders ? (
         <AddProviderAccountDialog
           driver={accountDriver}
           environmentId={environmentId}
@@ -1316,7 +1312,7 @@ export function EnvironmentProviderSettings({
           onClose={() => setAccountDriver(null)}
         />
       ) : null}
-      {isAddInstanceDialogOpen && !readOnly ? (
+      {isAddInstanceDialogOpen && canManageProviders ? (
         <AddProviderInstanceDialog
           open
           environmentId={environmentId}

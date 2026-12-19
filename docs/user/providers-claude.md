@@ -15,7 +15,9 @@ Click **Set up** next to Claude Code on the Welcome page, or open Claude Code in
 
 On web or desktop, open **Settings → Providers**, choose the device and select Claude. Click **Add account**, give it a name such as Work, and sign in with the other Claude account. T3 Code gives each new account its own configuration directory.
 
-Select an account to see its [usage limits](./usage.md#subscription-limits). Choose **Set as default** for new threads on that device or **Automatic** to restore automatic model selection. Projects can override this choice. Start a new thread to use an account with a different configuration directory.
+Select an account to see its [usage limits](./usage.md#subscription-limits). Choose **Set as default** to use that account for new threads on the device. **Automatic** clears the device default. New threads can then use the current thread's account or the last account you used. A project's own default takes priority.
+
+Start a new thread to use an account with a different configuration directory.
 
 **Reconnect account** replaces the selected login. Reconnecting or signing out stops threads sharing that login. To disconnect a named account, sign out before deleting its instance. Deleting the instance removes its settings and leaves local files in place.
 

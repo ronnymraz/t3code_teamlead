@@ -17,7 +17,9 @@ If provider status checks time out on a slower machine, set `T3CODE_CODEX_PROBE_
 
 On web or desktop, open **Settings → Providers**, choose the device and select Codex. Click **Add account**, give it a name such as Work, then sign in with the other ChatGPT account. T3 Code creates a separate sign-in for the Codex CLI. It shares session history with the standard Codex home on that device.
 
-Select a named account to see its [usage limits](./usage.md#subscription-limits). **Set as default** applies to new threads on that device. Projects can override it. **Automatic** restores automatic model selection. Use the model picker to change accounts in a compatible thread. Start a new thread if the account is missing from the picker.
+Select a named account to see its [usage limits](./usage.md#subscription-limits). Choose **Set as default** to use that account for new threads on the device. **Automatic** clears the device default. New threads can then use the current thread's account or the last account you used. A project's own default takes priority.
+
+Use the model picker to change accounts in a compatible thread. Start a new thread if the account is missing from the picker.
 
 **Reconnect account** replaces the selected login. Reconnecting or signing out stops threads sharing that login. To disconnect a named account, sign out before deleting its instance. Deleting the instance removes its settings and leaves local files in place.
 

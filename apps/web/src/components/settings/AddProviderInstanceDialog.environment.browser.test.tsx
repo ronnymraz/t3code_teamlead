@@ -183,21 +183,41 @@ describe("AddProviderInstanceDialog environment routing", () => {
         instance: {
           driver,
           displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Home`,
-          config: { [field]: `~/.t3-provider-accounts/${mutation.instanceId}` },
+          config: {
+            [field]: `~/.t3-provider-accounts/${mutation.instanceId}`,
+            ...(driver === "codex"
+              ? { setupMode: "existing", launchArgs: `-c 'cli_auth_credentials_store="file"'` }
+              : {}),
+          },
         },
       });
       expect(signInStep()?.textContent).toContain(`remote-device/${mutation.instanceId}`);
     },
   );
 
-  it("withholds sign-in if the server dropped the private home", async () => {
+  it("removes the new instance without signing in if the server dropped the private home", async () => {
     setup();
+    settingsHooks.mutate.mockImplementationOnce((mutation: ProviderInstanceMutation) => {
+      if (mutation.operation !== "create") throw new Error("Expected a new instance");
+      return Promise.resolve({
+        _tag: "Success",
+        value: {
+          providerInstances: {
+            [mutation.instanceId]: { ...mutation.instance, config: {} },
+          },
+        },
+      });
+    });
     await using _screen = await render(dialog());
     await click("Sign in to Codex");
     await type('[aria-label="Account name"]', "Home");
     await click("Continue");
     expect(signInStep()).toBeNull();
     expect(document.body.textContent).toContain("This environment does not support this setting.");
+    expect(settingsHooks.mutate).toHaveBeenNthCalledWith(2, {
+      operation: "remove",
+      instanceId: settingsHooks.mutate.mock.calls[0]![0].instanceId,
+    });
   });
 
   it("chooses an unused identity for another account without replacing configured instances", async () => {

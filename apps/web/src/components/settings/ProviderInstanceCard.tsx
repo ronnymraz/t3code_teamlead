@@ -1285,7 +1285,7 @@ export function ProviderInstanceCard({
               <SettingResetButton
                 ariaLabel={gt`Reset ${{ provider: displayName }} enablement to default`}
                 tooltip={gt`Reset to the device setting`}
-                disabled={readOnly || !canWriteSettings}
+                disabled={!canWriteSettings}
                 onClick={projectOverride.onReset}
               />
             </span>
@@ -1295,9 +1295,7 @@ export function ProviderInstanceCard({
             <Switch
               checked={enabled}
               disabled={
-                instance.driver === "grok" ||
-                readOnly ||
-                (projectOverride !== undefined && !canWriteSettings)
+                instance.driver === "grok" || (projectOverride ? !canWriteSettings : readOnly)
               }
               onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
               aria-label={gt`Enable ${{ provider: displayName }}`}

@@ -57,21 +57,19 @@ export function ProviderAccountSettings({
   instanceId,
   settings,
   providers,
-  selection,
-  readOnly,
+  canWriteSettings,
   onAdd,
 }: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
   readonly settings: UnifiedSettings;
   readonly providers: readonly ServerProvider[];
-  readonly selection: ModelSelection | null;
-  readonly readOnly: boolean;
+  readonly canWriteSettings: boolean;
   readonly onAdd: (() => void) | undefined;
 }) {
   const gt = useGT();
   const update = useUpdateEnvironmentSettings(environmentId);
-  const writable = useEnvironmentScope(environmentId, AuthSettingsWriteScope) && !readOnly;
+  const selection = settings.defaultModelSelection;
   const provider = providers.find((candidate) => candidate.instanceId === instanceId);
   const entry = provider && deriveProviderInstanceEntries([provider])[0];
   const selected = selection?.instanceId === instanceId;
@@ -93,9 +91,8 @@ export function ProviderAccountSettings({
           sameDriver ? selection?.model : null,
         )
       : null;
-  const automatic = settings.defaultModelSelection === null;
   const changeDefault = (next: ModelSelection | null) => {
-    if (writable && readEnvironmentScope(environmentId, AuthSettingsWriteScope))
+    if (canWriteSettings && readEnvironmentScope(environmentId, AuthSettingsWriteScope))
       update({ defaultModelSelection: next });
   };
   return (
@@ -110,16 +107,16 @@ export function ProviderAccountSettings({
           <div className="flex max-w-60 flex-wrap items-center justify-end gap-2">
             {selected ? (
               <span className="max-w-full truncate text-xs">
-                {automatic ? gt`Automatic` : gt`Default`} · {selection.model}
+                {gt`Default`} · {selection.model}
               </span>
             ) : null}
-            {selected && !automatic && writable ? (
+            {selected && canWriteSettings ? (
               <Button
                 size="sm"
                 variant="outline"
                 onClick={() => changeDefault(null)}
               >{gt`Automatic`}</Button>
-            ) : model && writable ? (
+            ) : model && canWriteSettings ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -142,7 +139,6 @@ export function ProviderAccountSettings({
         denied={settings.providerInstances[instanceId]?.usageAccess === "denied"}
         environmentId={environmentId}
         instanceId={instanceId}
-        readOnly={readOnly}
       />
     </>
   );
@@ -152,12 +148,10 @@ function AccountUsage({
   denied,
   environmentId,
   instanceId,
-  readOnly,
 }: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
   readonly denied: boolean;
-  readonly readOnly: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -170,7 +164,7 @@ function AccountUsage({
   const canRefresh = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
   const [pending, setPending] = useState(false);
-  const [failedCheck, setFailedCheck] = useState<string | null>(null);
+  const [failedCheck, setFailedCheck] = useState<{ checkedAt: string | undefined } | null>(null);
   const refreshLimits = async () => {
     if (!readEnvironmentScope(environmentId, AuthOrchestrationReadScope)) return;
     setPending(true);
@@ -179,7 +173,9 @@ function AccountUsage({
       input: { instanceId, limitsOnly: true, fresh: true },
     });
     setPending(false);
-    setFailedCheck(result._tag === "Failure" ? (provider?.usageLimits?.checkedAt ?? null) : null);
+    setFailedCheck(
+      result._tag === "Failure" ? { checkedAt: provider?.usageLimits?.checkedAt } : null,
+    );
   };
   const limits = provider?.usageLimits;
   const signedIn = provider?.enabled && provider.auth.status === "authenticated";
@@ -195,9 +191,11 @@ function AccountUsage({
           ? gt`Usage limits are unavailable for this provider`
           : needsAccess
             ? gt`Allow usage access to show this agent's limits.`
-            : !limits || failedCheck === limits.checkedAt
+            : failedCheck && failedCheck.checkedAt === limits?.checkedAt
               ? gt`Could not read limits.`
-              : limitsNotice(limits, m);
+              : limits
+                ? limitsNotice(limits, m)
+                : gt`Not checked`;
   const visible = signedIn && !unsupported && limits && !needsAccess ? limits : null;
   const stale = visible && (notice || now - Date.parse(visible.checkedAt) >= 15 * 60_000);
   return (
@@ -209,7 +207,7 @@ function AccountUsage({
           : undefined
       }
       control={
-        signedIn && !unsupported && !needsAccess && canRefresh && !readOnly ? (
+        signedIn && !unsupported && !needsAccess && canRefresh ? (
           <Button
             size="icon-xs"
             variant="ghost-muted"
