@@ -1,6 +1,8 @@
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import {
   ORCHESTRATION_PROTOCOL_VERSION,
+  type ProviderInstanceConfig,
+  type ProviderInstanceId,
   type TeamleadHistoryEntry,
   type TeamleadScope,
   WsRpcGroup,
@@ -75,7 +77,10 @@ const droppedEnv = (key: string) =>
   key === "VITE_WS_URL" ||
   key === "T3CODE_HOME";
 
-/** Settings the server reads on its first start: the lead's model is the composer default. */
+/**
+ * Settings the server reads on its first start: the lead's model is the composer default and
+ * writes titles and branch names.
+ */
 export const writeInitialSettings = Effect.fn("qualify.writeInitialSettings")(function* (
   home: string,
   lead: ModelChoice,
@@ -85,7 +90,11 @@ export const writeInitialSettings = Effect.fn("qualify.writeInitialSettings")(fu
   yield* fs.makeDirectory(path.join(home, "userdata"), { recursive: true });
   yield* fs.writeFileString(
     path.join(home, "userdata", "settings.json"),
-    encodeJson({ defaultModelSelection: { instanceId: lead.provider, model: lead.model } }),
+    encodeJson({
+      defaultModelSelection: { instanceId: lead.provider, model: lead.model },
+      textGenerationModelSelection: { instanceId: lead.provider, model: lead.model },
+      sourceControlWriterModelSelection: { instanceId: lead.provider, model: lead.model },
+    }),
   );
 });
 
@@ -338,6 +347,20 @@ export const rpcClient = Effect.fn("qualify.rpcClient")(function* (app: App, ser
     config: client["server.getConfig"]({}).pipe(
       Effect.mapError((cause) => new QualifyError({ message: `Server config: ${cause.message}` })),
     ),
+    disableProvider: (instanceId: ProviderInstanceId, instance: ProviderInstanceConfig) =>
+      client["server.updateSettings"]({
+        patch: {},
+        providerInstanceMutation: {
+          operation: "upsert",
+          instanceId,
+          instance: { ...instance, enabled: false },
+        },
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new QualifyError({ message: `Disabling provider ${instanceId}: ${cause.message}` }),
+        ),
+      ),
     snapshot: (scope: TeamleadScope) =>
       client["orchestration.teamleadSnapshot"](scope).pipe(
         Effect.mapError(

@@ -245,9 +245,37 @@ const session = Effect.fn("qualify.session")(function* (
   // Every outcome below, including --checks none and a refused plan, honors --keep.
   const runTeam = Effect.fn("qualify.runTeam")(function* () {
     const rpc = yield* rpcClient(app, server);
+    const printed = new Set([plan.lead.provider, plan.subject.provider, plan.partner.provider]);
+    // Titles and branch names fall back to any enabled provider when the lead's model is
+    // unusable, so every provider the plan does not print is disabled before the first message.
+    const unprinted = (yield* rpc.config).providers.filter(
+      (provider) => provider.enabled && !printed.has(provider.instanceId),
+    );
+    for (const provider of unprinted) {
+      const current = (yield* rpc.config).settings.providerInstances[provider.instanceId];
+      yield* rpc.disableProvider(provider.instanceId, current ?? { driver: provider.driver });
+    }
+    const config = yield* rpc.config;
+    const writer = config.settings.sourceControlWriterModelSelection;
+    const titles = config.settings.textGenerationModelSelection;
+    const offPlan = (selection: { readonly instanceId: string; readonly model: string } | null) =>
+      !!selection &&
+      (selection.instanceId !== plan.lead.provider || selection.model !== plan.lead.model);
+    const stillEnabled = config.providers.filter(
+      (provider) => provider.enabled && !printed.has(provider.instanceId),
+    );
+    if (offPlan(titles) || offPlan(writer) || stillEnabled.length > 0) {
+      return yield* new QualifyError({
+        message: `Titles and branch names could reach a provider outside the plan (titles ${titles.instanceId}/${titles.model}, branch names ${writer ? `${writer.instanceId}/${writer.model}` : "same as titles"}, still enabled outside the plan: ${stillEnabled.map((provider) => provider.instanceId).join(", ") || "none"}). No lead message was sent.`,
+      });
+    }
+    note(
+      "titles and branch names",
+      `${plan.lead.provider}/${plan.lead.model}; disabled for the run: ${unprinted.map((provider) => provider.instanceId).join(", ") || "none"}`,
+    );
     // The composer falls back to another model when the printed one is unknown, so check
     // its selection before anything is sent rather than only the thread afterwards.
-    const leadProvider = (yield* rpc.config).providers.find(
+    const leadProvider = config.providers.find(
       (provider) => provider.instanceId === plan.lead.provider,
     );
     const leadOption = leadProvider?.models.find((model) => model.slug === plan.lead.model);

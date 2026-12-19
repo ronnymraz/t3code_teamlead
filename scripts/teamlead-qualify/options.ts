@@ -153,6 +153,7 @@ export function describePlan(plan: QualifyPlan) {
     `Provider under test: ${label(plan.subject)}`,
     `Partner:             ${label(plan.partner)}`,
     `Lead:                ${label(plan.lead)}`,
+    `Titles and branch names: ${label(plan.lead)} (providers the plan does not print are disabled for the run)`,
     `Ports:               web ${plan.webPort}, server ${plan.serverPort} (offset ${plan.portOffset}; the dev runner may move to the next free pair)`,
     `Output:              ${plan.out}`,
     `Checks:              ${plan.checks.length === 0 ? "none (setup and teardown only)" : plan.checks.join(", ")}`,
@@ -165,7 +166,7 @@ export function describePlan(plan: QualifyPlan) {
     lines.push(
       "",
       "Models called (real, billed to the signed-in accounts):",
-      `  ${label(plan.lead)}: lead, plans and coordinates the team`,
+      `  ${label(plan.lead)}: lead, plans and coordinates the team; writes thread titles and branch names`,
       `  ${label(plan.subject)}: workers for tasks history, readme and slow; reviewer of label`,
       `  ${label(plan.partner)}: worker for task label; reviewer of history, readme and slow`,
     );
