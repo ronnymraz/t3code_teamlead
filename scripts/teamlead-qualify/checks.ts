@@ -282,6 +282,8 @@ function testEvidence(command: {
   if (reported("tests").some((count) => count === 0)) {
     return { passed: false, why: "the output reports zero tests" };
   }
+  // The label each segment's `$?` is printed under; the k-th LABEL= line is the k-th printer's.
+  const printers = segments.map((_, index) => capturedLabel(segments, index));
   const results: Array<{ readonly passed: boolean; readonly why: string }> = [];
   for (const index of tests) {
     const segment = segments[index]!;
@@ -295,14 +297,20 @@ function testEvidence(command: {
       );
       continue;
     }
-    const label = capturedLabel(segments, index);
+    const label = printers[index];
     if (!label) continue;
     const printed = [...output.matchAll(new RegExp(`^${label}=(\\d+)\\s*$`, "gm"))];
-    if (printed.length !== 1) {
-      results.push({ passed: false, why: `${label}= was printed ${printed.length} times` });
+    const expected = printers.filter((other) => other === label).length;
+    if (printed.length !== expected) {
+      results.push({
+        passed: false,
+        why: `${label}= was printed ${printed.length} times for ${expected} segments that print it`,
+      });
       continue;
     }
-    const code = Number(printed[0]![1]);
+    const code = Number(
+      printed[printers.slice(0, index).filter((other) => other === label).length]![1],
+    );
     results.push({ passed: code === 0, why: `${label}=${code} printed for the test` });
   }
   return (
@@ -844,6 +852,15 @@ function ranOn(
   }
 }
 
+/** A blocked review gate in plain words; a reviewer that ended without a verdict is named. */
+function blockedGate(gate: TeamleadTask["reviewGate"]) {
+  if (gate?.status !== "blocked") return undefined;
+  if (gate.reasonCode === "missing-verdict") {
+    return "the reviewer ended without submitting a verdict (review gate blocked: missing-verdict)";
+  }
+  return `the review gate was blocked (${gate.reasonCode ?? "no reason code"}${gate.reason ? `: ${gate.reason}` : ""})`;
+}
+
 /** Whether a card offers exactly the requested values, once each, in any order. */
 const offersHistoryOptions = (options: ReadonlyArray<string | undefined>) =>
   options.length === HISTORY_OPTIONS.length &&
@@ -1133,6 +1150,9 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
     "reviewer",
     `${reviewer.providerInstanceId}/${reviewer.model ?? "?"} attempt ${reviewer.attemptId}`,
   );
+  // Named first, so the reason does not read as a harness problem.
+  const blocked = blockedGate(gate);
+  if (blocked) check.fail(blocked);
   check.note(
     "review target",
     gate.target ? `${gate.target.branch} at ${gate.target.resultSha}` : "(none)",
@@ -1253,15 +1273,19 @@ const judgeC2 = Effect.fn("qualify.judgeC2")(function* ({
   }
   const review = task?.review;
   check.note("verdict", review ? `${review.verdict}: ${review.summary ?? ""}` : "(none)");
-  check.expect(
-    !!review &&
-      review.verdict !== "pending" &&
-      (review.reviewerDelegationId === undefined ||
-        review.reviewerDelegationId === reviewer.delegationId),
-    "the reviewer submitted a verdict",
+  if (gate.reasonCode !== "missing-verdict") {
+    check.expect(
+      !!review &&
+        review.verdict !== "pending" &&
+        (review.reviewerDelegationId === undefined ||
+          review.reviewerDelegationId === reviewer.delegationId),
+      "the reviewer submitted a verdict",
+    );
+  }
+  check.note(
+    "gate",
+    `${gate.status}${gate.reasonCode ? ` (${gate.reasonCode})` : ""}${gate.reason ? `: ${gate.reason}` : ""}`,
   );
-  check.note("gate", `${gate.status}${gate.reason ? `: ${gate.reason}` : ""}`);
-  check.expect(gate.status !== "blocked", "the review was not blocked");
   return check.result("the reviewer tested in its worktree, moved no refs and recorded a verdict");
 });
 
@@ -1320,6 +1344,8 @@ const judgeC3 = Effect.fn("qualify.judgeC3")(function* ({
     accepted ? `attempt ${accepted.attemptId} at ${accepted.resultSha}` : "(none)",
   );
   if (!accepted) {
+    const blocked = blockedGate(task?.reviewGate);
+    if (blocked) check.fail(blocked);
     check.fail(
       `history's result was not accepted (task state: ${task ? statusLine(task) : "missing"})`,
     );
@@ -1504,7 +1530,15 @@ const judgeC5 = Effect.fn("qualify.judgeC5")(function* ({
   const attempts = attemptsOf(history, TASKS.readme);
   const attempt: TeamleadAttempt | null | undefined = readme?.currentAttempt;
   if (!attempt?.baseSha) {
-    check.fail(`readme did not start (task state: ${readme ? statusLine(readme) : "missing"})`);
+    const waiting = [TASKS.history, TASKS.label].flatMap((taskId) => {
+      const task = taskOf(session, taskId);
+      if (task?.acceptedResult) return [];
+      const blocked = blockedGate(task?.reviewGate);
+      return [`${taskId} not accepted${blocked ? `: ${blocked}` : ""}`];
+    });
+    check.fail(
+      `readme did not start (task state: ${readme ? statusLine(readme) : "missing"})${waiting.length > 0 ? `; ${waiting.join("; ")}` : ""}`,
+    );
     return check.result("");
   }
   check.note(
