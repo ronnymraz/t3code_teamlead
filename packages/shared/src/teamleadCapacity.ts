@@ -1,9 +1,10 @@
-import type {
-  ProviderInstanceId,
-  TeamleadAttemptRef,
-  TeamleadSession,
-  TeamleadStoredPlan,
-  TeamleadTaskId,
+import {
+  type ProviderInstanceId,
+  type TeamleadAttemptRef,
+  teamleadModelAllowed,
+  type TeamleadSession,
+  type TeamleadStoredPlan,
+  type TeamleadTaskId,
 } from "@t3tools/contracts";
 
 import { active, dependencyInputs, reviewing, teamleadProgress } from "./teamleadProgress.ts";
@@ -11,7 +12,8 @@ import { active, dependencyInputs, reviewing, teamleadProgress } from "./teamlea
 type Launch = TeamleadAttemptRef & { readonly providerInstanceId: ProviderInstanceId };
 
 /**
- * Limits are total concurrent slots for this team, including its existing reservations.
+ * The ceiling counts occupied tasks. Resource and provider limits count individual attempts.
+ * All limits include existing reservations.
  * Omit unknown limits. A known zero prevents new starts.
  */
 export interface TeamleadCapacityOptions {
@@ -31,6 +33,7 @@ export interface TeamleadStart {
 
 export interface TeamleadCapacity {
   readonly occupied: number;
+  /** Refresh pending review results independently. Only verified results can be ready. */
   readonly ready: readonly TeamleadStart[];
   readonly starts: readonly TeamleadStart[];
   readonly limitedBy:
@@ -54,18 +57,22 @@ export function teamleadCapacity(
   const use = (id: ProviderInstanceId) => usage.set(id, (usage.get(id) ?? 0) + 1);
   const count = (launch: Launch) => {
     const key = JSON.stringify([launch.planVersion, launch.taskId, launch.attemptId]);
-    if (attempts.has(key)) return;
+    if (attempts.has(key)) return false;
     attempts.add(key);
     busy.add(launch.taskId);
     use(launch.providerInstanceId);
+    return true;
   };
   for (const task of session.tasks) {
     if (task.currentAttempt && active(task.currentAttempt)) count(task.currentAttempt);
     if (task.reviewGate?.reviewer && reviewing(task)) count(task.reviewGate.reviewer);
   }
-  for (const launch of options.outstandingLaunches ?? []) count(launch);
+  // Progress counts a worker and reviewer on the same task as one occupied task.
+  let occupied = busy.size;
+  for (const launch of options.outstandingLaunches ?? []) {
+    if (count(launch)) occupied++;
+  }
 
-  const occupied = attempts.size;
   const progress = teamleadProgress(session, plan);
   if (progress.status === "unapproved" || progress.status === "halted")
     return { occupied, ready: [], starts: [], limitedBy: progress.status };
@@ -87,6 +94,10 @@ export function teamleadCapacity(
       // A running gate awaiting settlement also shows as starting.
       gate?.status === "pending" &&
       !gate.reviewer &&
+      spec.worker.role === "implementation" &&
+      (!plan.limits ||
+        (teamleadModelAllowed(plan.limits.reviewers, gate.policy) &&
+          gate.policy.autoAccept === plan.limits.autoAccept)) &&
       attempt.status === "completed" &&
       attempt.resultSha &&
       attempt.resultIdentity &&
@@ -106,14 +117,11 @@ export function teamleadCapacity(
     }
   }
 
-  const authorization = Math.min(
-    plan.maxParallelism,
-    session.permissions?.maxParallelism ?? Infinity,
-  );
-  const ceiling = options.hardCeiling ?? Infinity;
-  const resources = options.resourceLimit ?? Infinity;
+  const authorization = plan.maxParallelism - occupied;
+  const ceiling = (options.hardCeiling ?? Infinity) - occupied;
+  const resources = (options.resourceLimit ?? Infinity) - attempts.size;
   const limit = Math.min(authorization, ceiling, resources);
-  const starts = available.slice(0, Math.max(0, limit - occupied));
+  const starts = available.slice(0, Math.max(0, limit));
   let limitedBy: TeamleadCapacity["limitedBy"] = "ready";
   if (starts.length < available.length) {
     limitedBy = limit === ceiling ? "ceiling" : limit === resources ? "resources" : "authorization";

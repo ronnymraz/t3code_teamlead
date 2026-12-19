@@ -17,12 +17,19 @@ const resultSha = "b".repeat(40);
 const primary = ProviderInstanceId.make("primary");
 const other = ProviderInstanceId.make("other");
 const policy = { providerInstanceId: other, model: "m", autoAccept: true };
+const limits = {
+  workers: [primary, other].map((providerInstanceId) => ({ providerInstanceId, model: "m" })),
+  reviewers: [policy],
+  requireReview: false,
+  maxTasks: 8,
+};
 const branches = ["one", "two", "three", "four", "five", "six"];
 const plan = Schema.decodeSync(TeamleadStoredPlan)({
   version: 1,
   brief: "Build",
   baseSha,
   maxParallelism: 8,
+  limits,
   tasks: ["root", ...branches, "join"].map((taskId) => ({
     taskId,
     title: taskId,
@@ -104,7 +111,7 @@ describe("teamleadCapacity", () => {
     ]);
   });
 
-  it("respects plan and grant bounds even with no user ceiling, and requires live approval", () => {
+  it("uses the wider plan a person approved even when a narrower standing grant remains", () => {
     const granted = session(
       {},
       {
@@ -115,21 +122,20 @@ describe("teamleadCapacity", () => {
           projectId: "p",
           mode: "autonomous",
           level: "team",
-          maxParallelism: 2,
+          maxParallelism: 1,
           retries: 1,
-          limits: {
-            workers: [{ providerInstanceId: primary, model: "m" }],
-            reviewers: [],
-            requireReview: false,
-            maxTasks: 8,
-          },
+          limits,
         },
       },
     );
-    expect(teamleadCapacity(granted, plan, { hardCeiling: null })).toMatchObject({
-      starts: [{ taskId: "one" }, { taskId: "two" }],
+    const approved = { ...plan, maxParallelism: 4 };
+    expect(teamleadCapacity(granted, approved, { hardCeiling: null })).toMatchObject({
+      starts: [{ taskId: "one" }, { taskId: "two" }, { taskId: "three" }, { taskId: "four" }],
       limitedBy: "authorization",
     });
+  });
+
+  it("requires live approval and keeps the plan bound under a higher ceiling", () => {
     expect(
       teamleadCapacity(session(), { ...plan, maxParallelism: 1 }, { hardCeiling: 5 }),
     ).toMatchObject({
@@ -216,6 +222,58 @@ describe("teamleadCapacity", () => {
         outstandingLaunches: [reviewer, worker, launch, launch],
       }),
     ).toMatchObject({ occupied: 3, starts: [{ taskId: "four" }], limitedBy: "ceiling" });
+
+    const overlapping = session({
+      one: {
+        currentAttempt: attempt("one"),
+        reviewGate: { status: "running", policy, reviewer },
+      },
+    });
+    expect(
+      teamleadCapacity(
+        overlapping,
+        { ...plan, maxParallelism: 2 },
+        {
+          outstandingLaunches: [reviewer],
+          providerLimits: new Map([[primary, 1]]),
+        },
+      ),
+    ).toMatchObject({ occupied: 1, starts: [{ taskId: "six" }] });
+    expect(teamleadCapacity(overlapping, plan, { resourceLimit: 2 })).toMatchObject({
+      occupied: 1,
+      starts: [],
+      limitedBy: "resources",
+    });
+  });
+
+  it("leaves the slot open for a worker while reviews need verification or violate the plan", () => {
+    const pending = (id: string, overrides: Partial<typeof policy> = {}) => ({
+      currentAttempt: completed(id),
+      reviewGate: { status: "pending" as const, policy: { ...policy, ...overrides } },
+    });
+    const { resultIdentity: _identity, ...unverified } = completed("four");
+    const rows = {
+      one: pending("one", { model: "unapproved" }),
+      two: pending("two", { autoAccept: false }),
+      three: pending("three"),
+      four: { ...pending("four"), currentAttempt: unverified },
+    };
+    const revised = {
+      ...plan,
+      tasks: plan.tasks.map((task) =>
+        task.taskId === "three"
+          ? { ...task, worker: { ...task.worker, role: "review" as const } }
+          : task,
+      ),
+    };
+    expect(teamleadCapacity(session(rows), revised, { hardCeiling: 1 })).toMatchObject({
+      ready: [{ taskId: "five" }, { taskId: "six" }],
+      starts: [{ kind: "worker", taskId: "five" }],
+    });
+    const refreshed = session({ ...rows, four: pending("four") });
+    expect(teamleadCapacity(refreshed, revised, { hardCeiling: 1 }).starts).toEqual([
+      { kind: "review", taskId: "four", providerInstanceId: other },
+    ]);
   });
 
   it("skips constrained providers and unprepared inputs, then refills from fresh resource limits", () => {
