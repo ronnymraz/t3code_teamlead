@@ -1728,6 +1728,11 @@ export function useComposerSend(input: ComposerSendInput) {
         baseBranchForWorktree === undefined && !sendQueuesBehindSetup && isCurrentRouteThread()
           ? beginWorktreeSetup({ environmentId, threadId: threadIdForSend }, true)
           : undefined;
+      const teamLaunch =
+        sentDraftThreadRef && sendsTeamleadRole === "lead" ? sentDraftThreadRef : null;
+      const panels = useRightPanelStore.getState();
+      const panelRevision = teamLaunch ? panels.getUserActionRevision(teamLaunch) : undefined;
+      if (teamLaunch) panels.setTeamleadLaunchPending(teamLaunch, true);
       const launch = startThreadTurn({
         environmentId,
         input: {
@@ -1779,15 +1784,11 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       const startResult = await startPromise;
       if (startResult._tag === "Failure") {
+        if (teamLaunch) panels.setTeamleadLaunchPending(teamLaunch, false);
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        if (sentDraftThreadRef && sendsTeamleadRole === "lead") {
-          // A background launch also owns its panel. A choice made during launch wins.
-          useRightPanelStore
-            .getState()
-            .openProactive(sentDraftThreadRef, { kind: "subagents", key: "teamlead:launch" }, 0);
-        }
+        if (teamLaunch) panels.openLaunchedTeam(teamLaunch, panelRevision);
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

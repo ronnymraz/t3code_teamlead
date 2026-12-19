@@ -434,7 +434,7 @@ function Proposal({
   state: PlanState;
   current: TeamleadStoredPlan | undefined;
 }) {
-  const { scope, setup, selection, leads } = use(Panel)!;
+  const { scope, setup, selection, leads, chat } = use(Panel)!;
   const tasks = useAtomValue(leads.teamAtom(scope), (team) => team?.tasks);
   const rows = new Map(tasks?.map((row) => [row.task.taskId, row]));
   const names = new Map(plan.tasks.map((task, i) => [task.taskId, `${i + 1}. ${task.title}`]));
@@ -514,7 +514,13 @@ function Proposal({
       </ol>
       <TeamleadModels plan={plan} providers={providers} selection={selection} />
       {setup && (state === "initial" || state === "pending") && <UnimportedSetup setup={setup} />}
-      <div className={controls}>
+      <div
+        className={
+          chat && (state === "initial" || state === "pending")
+            ? `${controls} sticky bottom-0 border-t border-border/60 bg-background py-1`
+            : controls
+        }
+      >
         {state === "approved" ? (
           <span className="text-success-foreground">{gt`Approved`}</span>
         ) : state === "stale" ? (
@@ -1035,7 +1041,7 @@ function QuestionControls({
 }: {
   attempt: TeamleadAttempt;
   question: TeamleadQuestion;
-  action: Extract<Action, { _tag: "reserveQuestion" | "releaseQuestion" }>;
+  action: Extract<Action, { _tag: "reserveQuestion" | "releaseQuestion" }> | null;
 }) {
   const gt = useGT();
   const { chat, disabled } = use(Panel)!;
@@ -1048,7 +1054,9 @@ function QuestionControls({
       )}
       {question.blocking && <span>{gt`Blocked`}</span>}
       {reserved && <span>{gt`Reserved for you`}</span>}
-      <Command action={action}>{reserved ? gt`Release to lead` : gt`Reserve for me`}</Command>
+      {action && (
+        <Command action={action}>{reserved ? gt`Release to lead` : gt`Reserve for me`}</Command>
+      )}
       <ChildLink child={question.child} label={gt`Answer in thread`} />
       {chat && (
         <TeamleadQuestionForm
@@ -1422,6 +1430,9 @@ function Attention({
         ? gt({ context: "task status" })`Stopped`
         : gt`Finished without a commit`,
   }[item.kind];
+  const title = taskId && (titles.get(taskId) ?? taskId);
+  const memberTitle =
+    title && "reviewer" in item && item.reviewer ? `${title} · ${gt`Reviewer`}` : title;
   const targetId = prefix + (taskId ?? (proposal ? "/proposal" : ""));
   return (
     <li className={controls}>
@@ -1440,7 +1451,7 @@ function Attention({
           }
         }}
       >
-        {taskId ? <>{titles.get(taskId) ?? taskId} · </> : null}
+        {memberTitle ? <>{memberTitle} · </> : null}
         {label}
       </button>
       {item.kind === "permission" && item.attempt.child && (
@@ -1450,7 +1461,7 @@ function Attention({
             <TeamleadApproval
               child={item.attempt.child}
               request={item.approval}
-              title={titles.get(item.attempt.taskId) ?? item.attempt.taskId}
+              title={memberTitle ?? item.attempt.taskId}
             />
           )}
         </>
@@ -2359,11 +2370,13 @@ export function TeamleadPanel({
           <ChildThreadApprovals
             threadRef={scopeThreadRef(scope.environmentId, scope.leadThreadId)}
             exclude={(entry) =>
-              !!session?.tasks.some(
-                ({ currentAttempt }) =>
-                  currentAttempt?.child?.threadId === entry.thread.threadId &&
-                  currentAttempt.child.environmentId === entry.thread.environmentId &&
-                  currentAttempt.pendingApproval?.requestId === entry.approval.requestId,
+              !!session?.tasks.some(({ currentAttempt, reviewGate }) =>
+                [currentAttempt, reviewGate?.reviewer].some(
+                  (member) =>
+                    member?.child?.threadId === entry.thread.threadId &&
+                    member.child.environmentId === entry.thread.environmentId &&
+                    member.pendingApproval?.requestId === entry.approval.requestId,
+                ),
               )
             }
           />

@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtom, useAtomValue } from "@effect/atom-react";
 import { AuthOrchestrationOperateScope, type TeamleadQuestion } from "@t3tools/contracts";
 import {
   buildPendingUserInputAnswers,
@@ -16,6 +16,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { Atom } from "effect/reactivity";
 import { useGT, useMessages, msg } from "gt-react";
 import { useState } from "react";
 import { useComposerDraftStore } from "~/composerDraftStore";
@@ -29,6 +30,13 @@ import { environmentThreadDetails, threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
+
+const answerDrafts = Atom.family((_request: string) =>
+  Atom.make<{ drafts: Record<string, PendingUserInputDraftAnswer>; saving: boolean }>({
+    drafts: {},
+    saving: false,
+  }).pipe(Atom.keepAlive),
+);
 
 export function TeamleadQuestionForm({
   question,
@@ -56,8 +64,18 @@ export function TeamleadQuestionForm({
   });
   const m = useMessages();
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, PendingUserInputDraftAnswer>>({});
+  const [{ drafts, saving }, setAnswer] = useAtom(
+    answerDrafts(JSON.stringify([environmentId, threadId, question.runId, requestId])),
+  );
+  const edit = (id: string, answer: PendingUserInputDraftAnswer) =>
+    setAnswer((current) =>
+      current.saving
+        ? current
+        : {
+            ...current,
+            drafts: { ...current.drafts, [id]: answer },
+          },
+    );
   const prompt = pending?.userInputs.find((p) => p.requestId === requestId);
   // An answer already being composed in the worker may include citations or files.
   const key = userInputDraftKey(environmentId, threadId, requestId);
@@ -101,10 +119,7 @@ export function TeamleadQuestionForm({
                     variant={selected ? "default" : "outline"}
                     aria-pressed={selected}
                     onClick={() =>
-                      setDrafts({
-                        ...drafts,
-                        [q.id]: togglePendingUserInputOptionSelection(q, draft, value),
-                      })
+                      edit(q.id, togglePendingUserInputOptionSelection(q, draft, value))
                     }
                   >
                     {option.label}
@@ -120,10 +135,7 @@ export function TeamleadQuestionForm({
                 aria-label={q.question}
                 value={draft?.customAnswer ?? ""}
                 onChange={(e) =>
-                  setDrafts({
-                    ...drafts,
-                    [q.id]: setPendingUserInputCustomAnswer(q, draft, e.target.value),
-                  })
+                  edit(q.id, setPendingUserInputCustomAnswer(q, draft, e.target.value))
                 }
               />
             )}
@@ -135,11 +147,13 @@ export function TeamleadQuestionForm({
         disabled={locked || !answers}
         onClick={async () => {
           if (!answers || locked) return;
-          setSaving(true);
+          setAnswer({ drafts, saving: true });
           setError(null);
           const result = await respond({ environmentId, input: { threadId, requestId, answers } });
-          if (result._tag === "Failure") {
-            setSaving(false);
+          if (result._tag === "Success") {
+            setAnswer({ drafts: {}, saving: true });
+          } else {
+            setAnswer({ drafts, saving: false });
             if (!isAtomCommandInterrupted(result)) {
               setError(
                 thrownErrorMessage(squashAtomCommandFailure(result), m) ??

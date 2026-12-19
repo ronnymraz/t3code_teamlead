@@ -455,6 +455,10 @@ it("opens a new team once and keeps live plan decisions in chat after closing th
   await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
   const editor = page.getByTestId("composer-editor");
   await userEvent.click(editor);
+  act(() => {
+    useRightPanelStore.getState().open(ref, "files");
+    useRightPanelStore.getState().close(ref);
+  });
   await insertText("Plan accessible navigation");
   await userEvent.keyboard("{Enter}");
   const toggle = (name: string) => page.getByRole("button", { name, exact: true });
@@ -470,9 +474,15 @@ it("opens a new team once and keeps live plan decisions in chat after closing th
   await expect
     .element(page.getByRole("dialog", { name: "Workspace panel" }))
     .not.toBeInTheDocument();
+  await toggle("Review plan").click();
+  const approve = chat.getByRole("button", { name: "Approve and start" });
+  const bounds = chat.element().getBoundingClientRect();
+  const button = approve.element().getBoundingClientRect();
+  expect(button.top).toBeGreaterThanOrEqual(bounds.top);
+  expect(button.bottom).toBeLessThanOrEqual(bounds.bottom);
   await toggle("Close TeamLead").click();
   await expect.element(page.getByTestId("thread-subagents-panel")).not.toBeInTheDocument();
-  await chat.getByRole("button", { name: "Approve and start" }).click();
+  await approve.click();
   await vi.waitFor(() =>
     expect(calls[0]).toMatchObject({
       scope,
@@ -507,13 +517,13 @@ it("opens a new team once and keeps live plan decisions in chat after closing th
 
 const decodeTeamTask = Schema.decodeSync(TeamleadTask);
 
-it("keeps an existing lead closed and answers live worker prompts only on explicit input", async () => {
-  const lead = { ...threadWithHistory("existing-lead", 1), teamleadRole: "lead" as const };
-  const worker = threadWithHistory("nav-worker", 1);
+it.each(["worker", "reviewer"])("answers live %s prompts with the panel closed", async (role) => {
+  const lead = { ...threadWithHistory(`existing-lead-${role}`, 1), teamleadRole: "lead" as const };
+  const member = threadWithHistory(`nav-${role}`, 1);
   const requestId = RuntimeRequestId.make("choice");
   const approvalId = RuntimeRequestId.make("command");
-  const run = worker.runs[0]!;
-  const child = { environmentId: ENVIRONMENT_ID, threadId: worker.id };
+  const run = member.runs[0]!;
+  const child = { environmentId: ENVIRONMENT_ID, threadId: member.id };
   const request = {
     nodeId: NodeId.make("worker-node"),
     providerTurnId: null,
@@ -530,10 +540,10 @@ it("keeps an existing lead closed and answers live worker prompts only on explic
     [
       lead,
       {
-        ...worker,
+        ...member,
         items: [
           {
-            ...turnItemBase(worker.id, run.id, "choice", 0),
+            ...turnItemBase(member.id, run.id, "choice", 0),
             type: "user_input_request",
             requestId,
             questions: [
@@ -543,10 +553,16 @@ it("keeps an existing lead closed and answers live worker prompts only on explic
                 question: "Choose a palette",
                 options: [{ label: "Dark", description: "Dark theme", value: "dark" }],
               },
+              {
+                id: "notes",
+                header: "Notes",
+                question: "Any constraints?",
+                options: [],
+              },
             ],
           },
           {
-            ...turnItemBase(worker.id, run.id, "command", 1),
+            ...turnItemBase(member.id, run.id, "command", 1),
             type: "approval_request",
             requestId: approvalId,
             requestKind: "command",
@@ -566,6 +582,7 @@ it("keeps an existing lead closed and answers live worker prompts only on explic
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const scope = { environmentId: ENVIRONMENT_ID, leadThreadId: lead.id };
+  const policy = { providerInstanceId: "codex", model: "gpt-5.4", autoAccept: false };
   const plan = decodeTeamPlan({
     version: 1,
     baseSha: "a".repeat(40),
@@ -577,6 +594,7 @@ it("keeps an existing lead closed and answers live worker prompts only on explic
         title: "Navigation",
         brief: "Build navigation",
         dependsOn: [],
+        ...(role === "reviewer" && { reviewer: policy }),
         worker: {
           environmentId: ENVIRONMENT_ID,
           providerInstanceId: "codex",
@@ -586,36 +604,54 @@ it("keeps an existing lead closed and answers live worker prompts only on explic
       },
     ],
   });
+  const promptAttempt = {
+    planVersion: 1,
+    taskId: "nav",
+    attemptId: role,
+    delegationId: "delegate",
+    child,
+    childRunId: run.id,
+    providerInstanceId: "codex",
+    model: "gpt-5.4",
+    status: "waiting",
+    workState: "working",
+    hasPendingChildRuns: false,
+    pendingApproval: { runId: run.id, requestId: approvalId, kind: "command" },
+    questions: [
+      {
+        child,
+        requestId,
+        runId: run.id,
+        blocking: role === "worker",
+        status: "pending",
+        ownership: role === "worker" ? "human-reserved" : "lead-answerable",
+      },
+    ],
+  } as const;
   const task = decodeTeamTask({
     taskId: "nav",
     review: null,
     acceptedResult: null,
     landingCheck: null,
     landingAuthorization: null,
-    currentAttempt: {
-      planVersion: 1,
-      taskId: "nav",
-      attemptId: "first",
-      delegationId: "delegate",
-      child,
-      childRunId: run.id,
-      providerInstanceId: "codex",
-      model: "gpt-5.4",
-      status: "waiting",
-      workState: "working",
-      hasPendingChildRuns: false,
-      pendingApproval: { runId: run.id, requestId: approvalId, kind: "command" },
-      questions: [
-        {
-          child,
-          requestId,
-          runId: run.id,
-          blocking: true,
-          status: "pending",
-          ownership: "human-reserved",
-        },
-      ],
-    },
+    currentAttempt:
+      role === "worker"
+        ? promptAttempt
+        : {
+            ...promptAttempt,
+            attemptId: "implementation",
+            delegationId: "implementation",
+            child: null,
+            childRunId: null,
+            status: "completed",
+            workState: "result_available",
+            resultSha: "b".repeat(40),
+            pendingApproval: null,
+            questions: [],
+          },
+    ...(role === "reviewer" && {
+      reviewGate: { policy, status: "running", reviewer: promptAttempt },
+    }),
   });
   using _plan = answerRpc(ORCHESTRATION_V2_WS_METHODS.teamleadPlan, () => Effect.succeed(plan));
   using _subscribe = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeTeamlead, () =>
@@ -642,21 +678,35 @@ it("keeps an existing lead closed and answers live worker prompts only on explic
   const chat = page.getByRole("region", { name: "TeamLead progress" });
   await expect.element(chat.getByText("Run keyboard tests")).toBeVisible();
   await expect.element(page.getByTestId("thread-subagents-panel")).not.toBeInTheDocument();
+  await expect.element(chat.getByText("Needs you · 2")).toBeVisible();
+  if (role === "reviewer") {
+    await expect.element(chat.getByText("Navigation · Reviewer · Question")).toBeVisible();
+    await expect.element(chat.getByText("Reserve for me")).not.toBeInTheDocument();
+  }
   const send = chat.getByRole("button", { name: "Answer question" });
   await expect.element(send).toBeDisabled();
   await chat.getByRole("button", { name: /Dark theme/ }).click();
+  const notes = chat.getByRole("textbox", { name: "Any constraints?" });
+  await notes.fill("Maintain contrast");
+  await chat.getByRole("button", { name: "Answer in thread" }).click();
+  await expect.element(chat).not.toBeInTheDocument();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${lead.id}` });
+  await expect.element(notes).toHaveValue("Maintain contrast");
+  await expect
+    .element(chat.getByRole("button", { name: /Dark theme/ }))
+    .toHaveAttribute("aria-pressed", "true");
   const responses = () => dispatchedCommands().filter((c) => c.type === "runtime-request.respond");
   expect(responses()).toHaveLength(0);
   await send.click();
   await vi.waitFor(() =>
     expect(responses()).toMatchObject([
-      { threadId: worker.id, requestId, answers: { theme: "dark" } },
+      { threadId: member.id, requestId, answers: { theme: "dark", notes: "Maintain contrast" } },
     ]),
   );
   await chat.getByRole("button", { name: "Approve", exact: true }).click();
   await vi.waitFor(() =>
     expect(responses()[1]).toMatchObject({
-      threadId: worker.id,
+      threadId: member.id,
       requestId: approvalId,
       decision: "accept",
     }),

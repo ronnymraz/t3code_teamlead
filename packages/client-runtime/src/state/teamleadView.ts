@@ -129,14 +129,16 @@ type Attention =
   | { kind: "plan"; planVersion: number }
   | {
       kind: "permission";
+      reviewer: boolean;
       attempt: TeamleadAttempt;
       approval: NonNullable<TeamleadAttempt["pendingApproval"]>;
     }
   | {
       kind: "question";
+      reviewer: boolean;
       attempt: TeamleadAttempt;
       question: TeamleadQuestion;
-      ownershipAction: ReturnType<typeof ownershipAction>;
+      ownershipAction: ReturnType<typeof ownershipAction> | null;
     }
   | {
       kind: "failure" | "limit" | "setup" | "review-blocked" | "inputs-changed" | "stopped";
@@ -238,24 +240,35 @@ export function selectTeamlead(
           if (result) add({ kind, result }, ...id, result.resultSha);
         } else add({ kind, attempt }, ...id, result?.resultSha);
       }
-      const approval = attempt.pendingApproval;
+    }
+    for (const member of [attempt, task.reviewGate?.reviewer]) {
+      if (!member || member.taskId !== task.taskId) continue;
+      const reviewer = member !== attempt;
+      const id = [task.taskId, member.attemptId];
+      const approval = member.pendingApproval;
       if (approval)
-        add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
-      for (const question of attempt.questions) {
-        // The lead answers its questions while the worker runs; one still open after the turn
-        // ended needs a person to answer or dismiss it.
+        add(
+          { kind: "permission", attempt: member, approval, reviewer },
+          ...id,
+          approval.runId,
+          approval.requestId,
+        );
+      for (const question of member.questions) {
+        // Only a worker's questions can be handed to the lead.
         if (
           question.status === "pending" &&
-          (question.blocking ||
+          (reviewer ||
+            question.blocking ||
             question.ownership === "human-reserved" ||
-            teamleadAwaitsAnswer(attempt))
+            teamleadAwaitsAnswer(member))
         ) {
           add(
             {
               kind: "question",
-              attempt,
+              reviewer,
+              attempt: member,
               question,
-              ownershipAction: ownershipAction(attempt, question),
+              ownershipAction: reviewer ? null : ownershipAction(member, question),
             },
             ...id,
             question.child.environmentId,

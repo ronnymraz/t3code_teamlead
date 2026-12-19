@@ -1,6 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import { useLayoutEffect } from "react";
+import { useRightPanelStore } from "~/rightPanelStore";
 import { useProjects, useQuietThreadProjection, useQuietThreadShell } from "~/state/entities";
 import { teamleadEnvironment } from "~/state/teamlead";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -16,6 +18,10 @@ export function TeamleadWorkspace({
 }) {
   const { environmentId, threadId } = threadRef;
   const navigate = useNavigate();
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restore the persisted panel offer when the server lead appears after a reload
+  useLayoutEffect(() => {
+    if (chat) useRightPanelStore.getState().openLaunchedTeam(threadRef);
+  }, [chat, threadRef]);
   const projection = useQuietThreadProjection(threadRef)?.projection;
   const shell = useQuietThreadShell(threadRef);
   const thread = projection?.thread ?? shell?.source;

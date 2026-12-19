@@ -59,6 +59,25 @@ describe("rightPanelStore", () => {
     );
   });
 
+  it("recovers a pending team launch across reloads unless the person already chose a panel", async () => {
+    const store = useRightPanelStore.getState();
+    store.setTeamleadLaunchPending(refA, true);
+    store.setTeamleadLaunchPending(refB, true);
+    store.open(refB, "files");
+    store.close(refB);
+    await reloadRightPanelStore();
+    store.openLaunchedTeam(refA);
+    store.openLaunchedTeam(refB);
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+      "subagents",
+    );
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refB)).toBeNull();
+    store.close(refA);
+    await reloadRightPanelStore();
+    store.openLaunchedTeam(refA);
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBeNull();
+  });
+
   it("records single and bulk tab closes, newest first", () => {
     const store = useRightPanelStore.getState();
     const pr = pullRequestSurface({

@@ -173,6 +173,7 @@ export interface ThreadRightPanelState {
   maximized?: true;
   proactiveDiffTurnId?: RunId;
   proactiveSubagentsKey?: string;
+  pendingTeamleadLaunch?: true;
   proactivePullRequestsKey?: string;
 }
 
@@ -192,6 +193,8 @@ interface RightPanelStoreState {
   /** Panel terminals the server last listed, per thread and terminal manager snapshot. */
   terminalObservationsByThreadKey: Record<string, PanelTerminalObservation>;
   getUserActionRevision: (ref: ScopedThreadRef) => number;
+  setTeamleadLaunchPending: (ref: ScopedThreadRef, pending: boolean) => void;
+  openLaunchedTeam: (ref: ScopedThreadRef, revision?: number) => void;
   markUserAction: (ref: ScopedThreadRef) => number;
   /** Refused if the user chose a panel after expectedUserActionRevision was read. */
   openProactive: (
@@ -536,6 +539,7 @@ const updateThreadStateMap = (
     next.activeSurfaceId === null &&
     next.surfaces.length === 0 &&
     !next.dismissedDeviceSurfaceIds?.length &&
+    !next.pendingTeamleadLaunch &&
     next.proactiveDiffTurnId === undefined &&
     next.proactiveSubagentsKey === undefined &&
     next.proactivePullRequestsKey === undefined
@@ -635,6 +639,12 @@ const userAction = (
   return userActionOnThread(state, threadKey, updater, closesView);
 };
 
+function clearTeamleadLaunch(thread: ThreadRightPanelState) {
+  if (!thread.pendingTeamleadLaunch) return thread;
+  const { pendingTeamleadLaunch: _pending, ...rest } = thread;
+  return rest;
+}
+
 const userActionOnThread = (
   state: RightPanelStoreState,
   threadKey: string,
@@ -642,7 +652,7 @@ const userActionOnThread = (
   closesView: boolean,
 ): Partial<RightPanelStoreState> => {
   const updated = updateThread(state, threadKey, (current) => {
-    const next = updater(current);
+    const next = clearTeamleadLaunch(updater(current));
     if (next === current) return current;
     const removedDevices = current.surfaces.filter(
       (surface) =>
@@ -956,6 +966,9 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                   isOpen,
                   surfaces,
                   activeSurfaceId,
+                  ...(validThreadState?.pendingTeamleadLaunch === true
+                    ? { pendingTeamleadLaunch: true as const }
+                    : {}),
                   ...(typeof validThreadState?.proactiveDiffTurnId === "string"
                     ? { proactiveDiffTurnId: RunId.make(validThreadState.proactiveDiffTurnId) }
                     : {}),
@@ -1037,9 +1050,32 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
       terminalObservationsByThreadKey: {},
       getUserActionRevision: (ref) =>
         get().userActionRevisionByThreadKey[scopedThreadKey(ref)] ?? 0,
+      setTeamleadLaunchPending: (ref, pending) =>
+        set((state) =>
+          automaticUpdate(state, scopedThreadKey(ref), (thread) =>
+            pending ? { ...thread, pendingTeamleadLaunch: true } : clearTeamleadLaunch(thread),
+          ),
+        ),
+      openLaunchedTeam: (ref, revision) => {
+        const panels = get();
+        if (!panels.byThreadKey[scopedThreadKey(ref)]?.pendingTeamleadLaunch) return;
+        // A reload resets revision counters. Any intervening user action cleared the persisted offer.
+        panels.openProactive(
+          ref,
+          { kind: "subagents", key: "teamlead:launch" },
+          revision ?? panels.getUserActionRevision(ref),
+          true,
+        );
+        panels.setTeamleadLaunchPending(ref, false);
+      },
       markUserAction: (ref) => {
         const revision = get().getUserActionRevision(ref) + 1;
         set((state) => ({
+          byThreadKey: updateThreadStateMap(
+            state.byThreadKey,
+            scopedThreadKey(ref),
+            clearTeamleadLaunch,
+          ),
           userActionRevisionByThreadKey: {
             ...state.userActionRevisionByThreadKey,
             [scopedThreadKey(ref)]: revision,
