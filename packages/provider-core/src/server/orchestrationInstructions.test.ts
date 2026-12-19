@@ -5,6 +5,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   T3_TEAMLEAD_INSTRUCTIONS,
+  T3_TEAMLEAD_SECTIONS,
   t3AcpPromptWithInstructions,
   t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
@@ -61,7 +62,7 @@ describe("T3 Teamlead", () => {
   });
 
   it("replaces the ordinary delegation rules only for the lead, even without native subagents", () => {
-    assert.isBelow(new TextEncoder().encode(T3_TEAMLEAD_INSTRUCTIONS).byteLength, 4_000);
+    assert.include(T3_TEAMLEAD_SECTIONS[0], "maxParallelism");
     for (const native of [true, false]) {
       const ordinary = t3CodeOrchestrationSections(native).join("\n");
       const lead = t3CodeOrchestrationSections(native, { teamleadRole: "lead" }).join("\n");
@@ -76,11 +77,12 @@ describe("T3 Teamlead", () => {
       for (const section of sections)
         assert.isBelow(new TextEncoder().encode(section).byteLength, 4000);
       assert.deepEqual(sections, [
-        T3_TEAMLEAD_INSTRUCTIONS,
+        ...T3_TEAMLEAD_SECTIONS,
         ...t3CodeOrchestrationSections(native, options).slice(1),
       ]);
       assert.include(sections.join("\n"), "t3_widget_set");
       assert.include(sections.join("\n"), "t3_theme_read");
+      assert.notInclude(ordinary, T3_TEAMLEAD_SECTIONS[0]);
       assert.notInclude(ordinary, "## T3 Teamlead");
       assert.notInclude(ordinary, "teamlead_chat_decision");
       for (const rule of ["Fix small review findings yourself", "As a subagent or child"]) {
