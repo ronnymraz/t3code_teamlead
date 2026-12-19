@@ -3595,12 +3595,27 @@ const teamleadLayer = (
   };
 };
 
-const chatApprovals = new Map([
-  ["chat decision", "approve plan 1"],
-  ["chat decision dictated", "  YES,  go ahead with Plan 1!  "],
-  ["chat decision start", "looks good, start it"],
-  ["chat decision short", "go ahead"],
-  ["chat decision revised", "go ahead"],
+const chatApprovals = new Map<string, { reply: string; prompt?: string }>([
+  ["chat decision", { reply: "approve plan 1" }],
+  [
+    "chat decision dictated",
+    { reply: "  YES,  go ahead with Plan 1!  ", prompt: "Approve and start plan 1?" },
+  ],
+  [
+    "chat decision start",
+    { reply: "looks good, start it", prompt: "**Approve and start plan 1?**" },
+  ],
+  [
+    "chat decision short",
+    {
+      reply: "go ahead",
+      prompt: "Plan 1:\n\n- one worker at the proposed commit\n\nApprove and start plan 1?",
+    },
+  ],
+  [
+    "chat decision revised",
+    { reply: "go ahead", prompt: "One worker at the proposed commit. Approve and start plan 1?" },
+  ],
 ]);
 
 it.live.each([
@@ -4186,8 +4201,9 @@ it.live.each([
         assert.isUndefined(revoked?.permissions);
         return;
       }
-      const reply = chatApprovals.get(scenario);
-      if (reply) {
+      const chat = chatApprovals.get(scenario);
+      if (chat) {
+        const { reply } = chat;
         const sql = yield* SqlClient.SqlClient;
         yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
           VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
@@ -4303,6 +4319,7 @@ it.live.each([
             ["assent", "yes", true, "Start plan 1?"],
             ["unrelated", "go ahead", true, "Should I explain the tests?"],
             ["competing", "go ahead", true, "Retry the worker? Start plan 1?"],
+            ["separate decisions", "go ahead", true, "Retry the worker?\n\n**Start plan 1?**"],
             ["choice", "go ahead", true, "Should I explain the tests first, or\nstart plan 1?"],
             [
               "negated prompt",
@@ -4323,14 +4340,7 @@ it.live.each([
           assert.equal((yield* execution.chat(approval)).messageId, spoken);
         }
         const superseded = yield* send("superseded", "Approve plan 1", true);
-        const source = yield* send(
-          "ok",
-          reply,
-          true,
-          scenario === "chat decision"
-            ? undefined
-            : "One worker at the proposed commit. Approve and start plan 1?",
-        );
+        const source = yield* send("ok", reply, true, chat.prompt);
         yield* execution.chat(approval, superseded).pipe(Effect.flip);
         assert.equal((yield* execution.chat(approval)).messageId, source);
         if (scenario === "chat decision revised") {

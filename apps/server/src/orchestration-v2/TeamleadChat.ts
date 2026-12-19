@@ -302,12 +302,21 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
       AND m.created_at <= reply.created_at
     ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`;
   if (prior?.role !== "assistant" || prior.streaming || prior.edited) return false;
-  const question = prior.text.trim().toLowerCase().replace(/\s+/gu, " ");
+  if (prior.text.indexOf("?") !== prior.text.lastIndexOf("?")) return false;
+  // A blank line ends a paragraph. A single line break can wrap a choice or negation.
+  const question = prior.text
+    .trim()
+    .split(/\n[ \t\r]*\n|[.!]\s/u)
+    .at(-1)!
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/gu, " ")
+    .replace(/^\*\*(.+)\*\*$/u, "$1");
   const match =
-    /(?:^|[.!] )(?:(?:shall|should) i |(?:do you want|would you like) me to )?(?:approve and start|start|go ahead with) plan (\d+)\?$/u.exec(
+    /^(?:(?:shall|should) i |(?:do you want|would you like) me to )?(?:approve and start|start|go ahead with) plan (\d+)\?$/u.exec(
       question,
     );
-  return match?.[1] === String(action.planVersion) && question.indexOf("?") === question.length - 1;
+  return match?.[1] === String(action.planVersion);
 });
 
 export function confirmsExact(quote: string, words: string) {
