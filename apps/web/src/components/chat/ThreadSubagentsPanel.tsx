@@ -69,7 +69,6 @@ import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
-import { teamleadEnvironment } from "~/state/teamlead";
 import { threadEnvironment, threadFamilies } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -83,8 +82,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
-import { TeamleadPanel } from "./TeamleadPanel";
-import { useTeamleadUnimportedSetup } from "./useTeamleadUnimportedSetup";
+import { TeamleadWorkspace } from "./TeamleadWorkspace";
 import { AgentElapsed, WorkflowMemberElapsed } from "./AgentElapsed";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { phaseElapsed } from "./ThreadLineageWorkflowRow";
@@ -910,10 +908,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const lead = currentShell?.teamleadRole === "lead";
   const currentProject =
     currentThread?.projectId !== undefined ? projectsById.get(currentThread.projectId) : undefined;
-  const unimportedSetup = useTeamleadUnimportedSetup(
-    environmentId,
-    lead ? currentProject : undefined,
-  );
   if (!lead && overview.rows.length === 0) {
     const loadingEmpty =
       familyReadState === "pending" ||
@@ -991,35 +985,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
         <div data-testid="thread-subagents-panel" className="flex h-full min-h-0 flex-col">
           <ScrollArea scrollFade className="min-h-0 flex-1">
             <div className="flex flex-col p-1.5">
-              {lead ? (
-                <TeamleadPanel
-                  leads={teamleadEnvironment}
-                  projectId={currentThread?.projectId}
-                  scope={{ environmentId, leadThreadId: threadId }}
-                  lead={
-                    projection
-                      ? {
-                          interactionMode: projection.thread.interactionMode,
-                          runs: projection.runs,
-                          messages: projection.messages,
-                          turnItems: projection.turnItems,
-                        }
-                      : undefined
-                  }
-                  openChild={openInMain}
-                  setup={unimportedSetup}
-                  openSetup={
-                    unimportedSetup
-                      ? () =>
-                          void navigate({
-                            to: "/settings/projects",
-                            search: unimportedSetup.scope,
-                            hash: "project-actions",
-                          })
-                      : undefined
-                  }
-                />
-              ) : null}
+              {lead ? <TeamleadWorkspace threadRef={threadRef} /> : null}
               <ul aria-label={gt`Subagents`} className="m-0 flex list-none flex-col p-0">
                 {overview.rows.map((row) => (
                   <SubagentRowItem key={row.key} row={row} />

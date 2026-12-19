@@ -16,7 +16,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, Var } from "gt-react";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -62,6 +62,7 @@ interface ChatHeaderProps {
   activeThreadLinkOrigin?: string | null | undefined;
   /** The draft or saved thread has the lead role. */
   onOpenTeam?: (() => void) | undefined;
+  teamOpen?: boolean;
   isTeamleadLead?: boolean | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -90,6 +91,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadTitle,
   activeThreadLinkOrigin,
   onOpenTeam,
+  teamOpen = false,
   isTeamleadLead = false,
   isServerThread,
   activeProject,
@@ -457,11 +459,17 @@ export const ChatHeader = memo(function ChatHeader({
             onOpenTeam ? (
               <button
                 type="button"
-                aria-label={gt`Open TeamLead`}
-                className="inline-flex shrink-0 cursor-pointer rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                aria-label={teamOpen ? gt`Close TeamLead` : gt`Open TeamLead`}
+                aria-expanded={teamOpen}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-info/10 px-1 py-0.5 text-info-foreground ring-1 ring-info/40 ring-inset hover:bg-info/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-expanded:bg-info/25 aria-expanded:ring-info"
                 onClick={onOpenTeam}
               >
                 <TeamleadLabel />
+                {teamOpen ? (
+                  <PanelRightCloseIcon aria-hidden className="size-3.5" />
+                ) : (
+                  <PanelRightOpenIcon aria-hidden className="size-3.5" />
+                )}
               </button>
             ) : (
               <TeamleadLabel />

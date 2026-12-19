@@ -1,3 +1,4 @@
+import { isTeamleadWake } from "./teamleadWake";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -616,8 +617,15 @@ function QueuedMessage(props: {
     attribution === "automation" || attribution === "agent"
       ? assistantCitationsToPlainText(props.previewText).trim()
       : "";
-  const fold =
-    attribution === "automation"
+  const wake = attribution === "t3code" && props.message && isTeamleadWake(props.message);
+  const fold = wake
+    ? {
+        icon: MessagesSquareIcon,
+        label: gt`TeamLead`,
+        fitLabel: true,
+        summary: gt`Details`,
+      }
+    : attribution === "automation"
       ? {
           icon: CalendarClockIcon,
           label: gt`Automation`,
@@ -638,7 +646,7 @@ function QueuedMessage(props: {
 
   return (
     <>
-      {attribution === "t3code" ? (
+      {!wake && attribution === "t3code" ? (
         <p className="me-1 text-2xs text-muted-foreground/70">
           <T>Sent by T3 Code</T>
         </p>

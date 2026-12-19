@@ -158,7 +158,7 @@ const project: OrchestrationProjectShell = {
   updatedAt: "2026-03-17T19:12:28.000Z",
 };
 
-const base = (threadId: ThreadId, runId: RunId, id: string, ordinal: number) => ({
+export const turnItemBase = (threadId: ThreadId, runId: RunId, id: string, ordinal: number) => ({
   id: TurnItemId.make(id),
   threadId,
   runId,
@@ -177,7 +177,7 @@ const base = (threadId: ThreadId, runId: RunId, id: string, ordinal: number) => 
 
 function userItem(threadId: ThreadId, runId: RunId, id: string, ordinal: number, text: string) {
   return {
-    ...base(threadId, runId, id, ordinal),
+    ...turnItemBase(threadId, runId, id, ordinal),
     type: "user_message",
     messageId: MessageId.make(id),
     text,
@@ -197,7 +197,7 @@ function assistantItem(
   streaming = false,
 ) {
   return {
-    ...base(threadId, runId, id, ordinal),
+    ...turnItemBase(threadId, runId, id, ordinal),
     type: "assistant_message",
     messageId: MessageId.make(id),
     text,
@@ -233,6 +233,7 @@ function run(
 }
 
 export interface FakeThread {
+  readonly teamleadRole?: "lead";
   /** Makes this a side chat of that thread. */
   readonly sideChatOf?: ThreadId;
   /** Makes this a subagent the provider started under that thread, which takes no messages. */
@@ -302,6 +303,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     branch: "main",
     worktreePath: null,
     activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
+    ...(thread.teamleadRole && { teamleadRole: thread.teamleadRole }),
     ...(thread.issues === undefined ? {} : { issues: thread.issues }),
     ...(thread.pullRequests === undefined ? {} : { pullRequests: thread.pullRequests }),
     ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
@@ -361,6 +363,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
       activeProviderThreadId: shell.activeProviderThreadId,
       lineage: shell.lineage,
       forkedFrom: null,
+      ...(shell.teamleadRole && { teamleadRole: shell.teamleadRole }),
       ...(shell.linkOrigin === undefined ? {} : { linkOrigin: shell.linkOrigin }),
       ...(shell.delegatedFrom === undefined ? {} : { delegatedFrom: shell.delegatedFrom }),
       createdBy: shell.createdBy,
@@ -703,4 +706,10 @@ export function answerRpc(method: string, handler: (input: never) => unknown): D
       else delete handlers[method];
     },
   };
+}
+
+export function publishLaunchedThread(thread: FakeThread) {
+  threads = [...threads, thread];
+  publishSnapshots();
+  return { threadId: thread.id, projection: projectionOf(thread), resumed: false, sequence };
 }

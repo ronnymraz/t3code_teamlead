@@ -4,6 +4,7 @@ import { RightPanelTabs, type RightPanelTabsProps } from "../RightPanelTabs";
 
 type ChatRightPanelProps = Omit<RightPanelTabsProps, "mode" | "inlineSize" | "maximized"> & {
   readonly sheet: boolean;
+  readonly dockTeam: boolean;
   readonly maximized: boolean;
   readonly workspaceLayoutElement: HTMLElement | null;
   readonly widthStorageKey: string;
@@ -19,6 +20,7 @@ type ChatRightPanelProps = Omit<RightPanelTabsProps, "mode" | "inlineSize" | "ma
 export function ChatRightPanel(props: ChatRightPanelProps) {
   const {
     sheet,
+    dockTeam,
     workspaceLayoutElement,
     widthStorageKey,
     sheetAnimationDurationMs,
@@ -31,6 +33,19 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
     container: workspaceLayoutElement,
     widthStorageKey,
   });
+  // A modal sheet would take focus from the composer and cover the lead's live decisions.
+  if (dockTeam) {
+    return (
+      <div className="h-1/3 min-h-0 shrink-0 border-t">
+        <RightPanelTabs
+          {...tabs}
+          mode="sheet"
+          inlineSize={inlineSize}
+          layoutControls={layoutControls}
+        />
+      </div>
+    );
+  }
   if (!sheet) {
     return <RightPanelTabs {...tabs} mode="inline" maximized={maximized} inlineSize={inlineSize} />;
   }

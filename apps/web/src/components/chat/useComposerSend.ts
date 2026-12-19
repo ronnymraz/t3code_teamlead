@@ -1,3 +1,4 @@
+import { useRightPanelStore } from "~/rightPanelStore";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -1781,6 +1782,12 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (sentDraftThreadRef && sendsTeamleadRole === "lead") {
+          // A background launch also owns its panel. A choice made during launch wins.
+          useRightPanelStore
+            .getState()
+            .openProactive(sentDraftThreadRef, { kind: "subagents", key: "teamlead:launch" }, 0);
+        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,
