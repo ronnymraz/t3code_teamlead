@@ -1394,9 +1394,16 @@ it.effect.each([
       return;
     }
     if (scenario === "restart") {
+      // These workers never deliver a wake, so the lead still owes its acceptances.
+      assert.deepEqual(yield* store.listLaunchable(scope.environmentId), [
+        { scope, reconcile: false },
+      ]);
+      const sql = yield* SqlClient.SqlClient;
+      for (const { key } of (yield* store.owedDecisions(scope)).owed)
+        yield* sql`INSERT INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
+          VALUES (${scope.environmentId},${scope.leadThreadId},${key},'')`;
       assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
       const before = checks;
-      const sql = yield* SqlClient.SqlClient;
       yield* sql`UPDATE teamlead_sessions SET launchable=1`;
       yield* restart;
       assert.equal(checks, before);
@@ -2151,6 +2158,9 @@ it.effect.each(correctionFaults)(
   },
 );
 
+const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
+const completeLine =
+  "The team is complete: every task in plan version 1 has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.";
 const wakeScenarios = [
   "restart",
   "duplicate observations",
@@ -2341,6 +2351,13 @@ it.effect.each(wakeScenarios)(
         assert.equal(checks, before.checks);
       });
       const wakesFor = () => wakes.map((wake) => wake.text.split("\n").slice(1));
+      const acceptedLine = (taskId: string) =>
+        task(taskId).pipe(
+          Effect.map(({ acceptedResult: r }) => {
+            const at = `attempt ${r!.attemptId} was accepted at ${r!.resultSha}`;
+            return `- ${taskId}: ${at} (review approved: Checked this commit.). Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
+          }),
+        );
       yield* send({ _tag: "propose", plan: gated }, lead);
       if (scenario === "restart") work.set("first", "running");
       if (scenario === "duplicate observations") verdicts.set("first", "running");
@@ -2356,7 +2373,9 @@ it.effect.each(wakeScenarios)(
         // The server stops after the worker's last event and reads it on startup.
         yield* restart;
         assert.deepEqual(wakesFor(), [
-          [`- first: attempt ${launches[0]} failed. Retry with notes, or revise.`],
+          [
+            `- first: attempt ${launches[0]} failed. Retry with notes, or revise. Tell the user what failed and what happens next.`,
+          ],
         ]);
         yield* replay;
         yield* idle;
@@ -2385,7 +2404,7 @@ it.effect.each(wakeScenarios)(
           const rejected = (yield* task("first")).currentAttempt!.attemptId;
           assert.deepEqual(wakesFor(), [
             [
-              `- first: changes were requested on attempt ${rejected}. Retry with notes, or revise.`,
+              `- first: changes were requested on attempt ${rejected}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`,
             ],
           ]);
         } else {
@@ -2407,7 +2426,7 @@ it.effect.each(wakeScenarios)(
         assert.equal((yield* task("first")).rejectionCount, 2);
         assert.deepEqual(wakesFor(), [
           [
-            `- first: changes were requested on attempt ${firstAttempt.attemptId}. Retry with notes, or revise.`,
+            `- first: changes were requested on attempt ${firstAttempt.attemptId}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`,
           ],
           [
             `- first: attempt ${second.attemptId} reached the correction limit. Report it to the user and wait.`,
@@ -2430,13 +2449,19 @@ it.effect.each(wakeScenarios)(
       }
       if (scenario === "changed dependency") {
         assert.isTrue(accepted(yield* task("dependent")));
-        assert.isEmpty(wakes);
+        // Acceptances that land together, and the completion they make, reach the lead together.
+        const completed = [
+          yield* acceptedLine("first"),
+          yield* acceptedLine("dependent"),
+          `- ${completeLine}`,
+        ];
+        assert.deepEqual(wakesFor(), [completed]);
         shas.set("first", "f".repeat(40));
         yield* followed(execution.reconcile(scope));
         const moved = yield* task("first");
         assert.equal(moved.reviewGate?.reasonCode, "result-changed");
         assert.isTrue((yield* task("dependent")).inputsChanged);
-        assert.isEmpty(wakes);
+        assert.deepEqual(wakesFor(), [completed]);
         yield* send({
           _tag: "attachReviewer",
           result: resultOf(moved.currentAttempt!),
@@ -2444,9 +2469,13 @@ it.effect.each(wakeScenarios)(
         });
         assert.isTrue(accepted(yield* task("first")));
         const dependent = (yield* task("dependent")).currentAttempt!;
+        // The new acceptance is a milestone of its own; the completion was already reported.
         assert.deepEqual(wakesFor(), [
+          completed,
           [
             `- dependent: its prerequisite results changed after attempt ${dependent.attemptId} started. Retry it, or revise.`,
+            milestoneHeader,
+            yield* acceptedLine("first"),
           ],
         ]);
         yield* replay;
@@ -2460,6 +2489,9 @@ it.effect.each(wakeScenarios)(
         assert.deepEqual(wakesFor(), [
           [
             "- dependent is held: the accepted result of second conflicts with its other prerequisites in 1 files. Revise to add a task with a reviewer that merges them and add it to dependent's dependsOn, or report it to the user.",
+            milestoneHeader,
+            yield* acceptedLine("first"),
+            yield* acceptedLine("second"),
           ],
         ]);
         yield* replay;

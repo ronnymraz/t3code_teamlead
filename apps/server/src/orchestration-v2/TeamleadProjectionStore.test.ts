@@ -893,7 +893,9 @@ it.effect(
         { concurrency: 2 },
       );
       assert.sameMembers(results, [2, "stale-revision"]);
-      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [
+        { scope, reconcile: true },
+      ]);
       assert.isEmpty(yield* store.listLaunchable(other.environmentId));
       yield* store.reserveLaunch(scope, 2, queued);
       assert.isEmpty(yield* store.listLaunchable(scope.environmentId));
@@ -913,9 +915,13 @@ it.effect(
       });
       yield* Effect.flip(store.commitCommand(command(4, { _tag: "cancel", attempt: ref }), actor));
       // The lead decides on a failure, so startup reconciles the session to ask it.
-      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [
+        { scope, reconcile: true },
+      ]);
       yield* store.commitCommand(command(4, { _tag: "retry", attempt: ref }), actor);
-      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [
+        { scope, reconcile: true },
+      ]);
       const retry = {
         ...queued,
         correction: { from: ref, by: "user" } as const,
@@ -929,14 +935,18 @@ it.effect(
         attemptId: retry.attemptId,
         delegationId: retry.delegationId,
       });
-      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [
+        { scope, reconcile: true },
+      ]);
       const retried = { ...result, attemptId: retry.attemptId };
       yield* store.commitCommand(
         command(7, { _tag: "review", review: { result: retried, verdict: "approved" } }),
         actor,
       );
       yield* store.commitCommand(command(8, { _tag: "accept", result: retried }), actor);
-      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [scope]);
+      assert.deepStrictEqual(yield* store.listLaunchable(scope.environmentId), [
+        { scope, reconcile: true },
+      ]);
     }).pipe(Effect.provide(memory)),
 );
 

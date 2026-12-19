@@ -3877,8 +3877,8 @@ const make = Effect.gen(function* () {
           thread.deletedAt !== null
         )
           return;
-        // The turn start replaces this text with the decisions owed when the wake starts.
-        const text = "TeamLead needs your decision. Check teamlead_status, then act.";
+        // The turn start replaces this text with the decisions and milestones owed when the wake starts.
+        const text = "TeamLead has an update. Check teamlead_status.";
         yield* threadManagement
           .dispatch({
             type: "message.dispatch",
@@ -3889,7 +3889,7 @@ const make = Effect.gen(function* () {
             notification: {
               source: { kind: "system" },
               outcome: "updated",
-              summary: "TeamLead needs a decision",
+              summary: "TeamLead update",
               detail: text,
             },
             attachments: [],

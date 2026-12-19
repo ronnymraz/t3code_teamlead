@@ -19,6 +19,7 @@ import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.t
 import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import {
+  isTeamleadMilestone,
   teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
@@ -86,6 +87,7 @@ import {
   type TeamleadResultRef,
   type TeamleadScope,
   type TeamleadSnapshot,
+  type TeamleadTask,
   TeamleadTaskId,
   type TeamleadUpdate,
   type TeamleadCommand,
@@ -4695,7 +4697,7 @@ it.live.each([
                 notification: {
                   source: { kind: "system" },
                   outcome: "updated",
-                  summary: "TeamLead needs a decision",
+                  summary: "TeamLead update",
                   detail: "Decide on the failed attempt",
                 },
                 attachments: [],
@@ -6706,13 +6708,16 @@ it.live.each([
           // The lead's own first turn is still running, so every wake waits. The person's rejection
           // and the reviewer replaced the unreviewed result's question, and only a rejection
           // leaves the lead anything to decide.
+          // An accepted result is reported once the lead's turn ends, with the completion it makes.
           assert.deepEqual(
             yield* leadWakes,
             scenario === "review correction"
               ? [
-                  `- ${settled.taskId}: changes were requested on attempt ${ref.attemptId}. Retry with notes, or revise.`,
+                  `- ${settled.taskId}: changes were requested on attempt ${ref.attemptId}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`,
                 ]
-              : [],
+              : settled.acceptedResult
+                ? [acceptedWake(settled), completeWake((yield* session).planVersion)]
+                : [],
           );
           if (scenario === "review correction") {
             assert.equal(settled.review?.verdict, "changes-requested");
@@ -6779,7 +6784,7 @@ it.live.each([
             yield* execution.observe(crashed.threadId)!;
             assert.equal((yield* session).tasks[0]?.failureCount, 1);
             assert.deepEqual(yield* leadWakes, [
-              `- ${settled.taskId}: attempt ${successor.attemptId} failed. Retry with notes, or revise.`,
+              `- ${settled.taskId}: attempt ${successor.attemptId} failed. Retry with notes, or revise. Tell the user what failed and what happens next.`,
             ]);
             const failedRef = { ...ref, attemptId: successor.attemptId };
             const resumed = yield* correct(failedRef);
@@ -12301,6 +12306,16 @@ const stackedClient = McpSchema.McpServerClient.of({
 });
 
 const wakeHeader = "TeamLead needs your decision.";
+const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
+const completeWake = (planVersion = 1) =>
+  `- The team is complete: every task in plan version ${planVersion} has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+const acceptedWake = (task: TeamleadTask) => {
+  const { attemptId, resultSha } = task.acceptedResult!;
+  const verdict = task.review
+    ? `review ${task.review.verdict}${task.review.summary ? `: ${task.review.summary}` : ""}`
+    : "accepted without independent review";
+  return `- ${task.taskId}: attempt ${attemptId} was accepted at ${resultSha} (${verdict}). Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
+};
 
 /**
  * A team whose lead's first turn is running, served by a TeamLead runtime whose worker follows
@@ -12639,8 +12654,13 @@ describe("lead wakes, counted at the lead's provider", () => {
       assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
       yield* story.command({ _tag: "review", review: { result: a, verdict: "approved" } });
       yield* story.command({ _tag: "accept", result: a });
+      // A person's acceptance, and the completion it makes, reach the idle lead in one turn.
+      const reported = [milestoneHeader, acceptedWake(yield* story.team.task("a")), completeWake()];
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), reported.join("\n")]);
+      yield* story.endTurn;
       yield* story.restart;
-      assert.deepEqual(yield* story.sent, [plan, story.review(a)]);
+      yield* story.restart;
+      assert.deepEqual(yield* story.sent, [plan, story.review(a), reported.join("\n")]);
     }),
   );
 
@@ -12916,7 +12936,7 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.stop;
       const { attemptId, status } = (yield* story.team.task("a")).currentAttempt!;
       assert.equal(status, "interrupted");
-      const retry = `- a: attempt ${attemptId} interrupted. Retry with notes, or revise.`;
+      const retry = `- a: attempt ${attemptId} interrupted. Retry with notes, or revise. Tell the user what failed and what happens next.`;
       yield* story.restart;
       yield* story.releaseQueue;
       assert.deepEqual(yield* story.sent, [plan]);
@@ -12946,7 +12966,7 @@ describe("lead wakes, counted at the lead's provider", () => {
   );
 
   // t52-1: the composer's Resume of a lead whose wake a restart cut.
-  const placeholder = "TeamLead needs your decision. Check teamlead_status, then act.";
+  const placeholder = "TeamLead has an update. Check teamlead_status.";
   const cutWake = Effect.fn("Story.cutWake")(function* (
     story: Effect.Success<ReturnType<typeof wakeStory>>,
     at: "provider" | "running write",
@@ -13223,7 +13243,7 @@ describe("lead wakes, counted at the lead's provider", () => {
         });
         assert.deepEqual(yield* story.sent, [
           plan,
-          `- b: changes were requested on attempt ${b.attemptId}. Retry with notes, or revise.`,
+          `- b: changes were requested on attempt ${b.attemptId}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`,
         ]);
       }),
     { tasks: ["a", "b"] },
@@ -13309,7 +13329,7 @@ describe("lead wakes, counted at the lead's provider", () => {
   const resent = (decisions: string, ...actions: readonly string[]) =>
     [decisions, resentHeader, ...actions.map((action) => `- ${action}`)].join("\n");
   const correction = (result: TeamleadResultRef) =>
-    `- ${result.taskId}: changes were requested on attempt ${result.attemptId}. Retry with notes, or revise.`;
+    `- ${result.taskId}: changes were requested on attempt ${result.attemptId}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`;
   const lead = (story: Effect.Success<ReturnType<typeof wakeStory>>) =>
     ({ kind: "agent", id: story.team.threadId }) as const;
   const commandAs = (
@@ -13920,7 +13940,12 @@ describe("lead wakes, counted at the lead's provider", () => {
               active.filter((text) => text.includes(story.review(a))),
               result === "open" ? 1 : 0,
             );
-            assert.lengthOf(active, result === "open" ? 2 : 1);
+            // A person's acceptance is reported to the lead in a turn of its own.
+            assert.lengthOf(
+              active.filter((text) => text.startsWith(milestoneHeader)),
+              result === "open" ? 0 : 1,
+            );
+            assert.lengthOf(active, 2);
           }),
         { stopsBeforeWake: true },
       );
@@ -14096,7 +14121,7 @@ describe("lead wakes, counted at the lead's provider", () => {
       return teamleadLeadHold(
         teamleadProgress(session, story.team.plan),
         { ...projection, interactionMode: projection.thread.interactionMode },
-        owed.map((decision) => decision.taskId),
+        owed.flatMap((message) => (isTeamleadMilestone(message) ? [] : [message.taskId])),
       );
     });
   // What the panel reads: the snapshot names the tasks whose decision the lead has not received.
@@ -14198,7 +14223,7 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.endTurn;
       yield* story.stop;
       const { attemptId } = (yield* story.team.task("a")).currentAttempt!;
-      const retry = `- a: attempt ${attemptId} interrupted. Retry with notes, or revise.`;
+      const retry = `- a: attempt ${attemptId} interrupted. Retry with notes, or revise. Tell the user what failed and what happens next.`;
       assert.equal(yield* holdOf(story), "stopped");
       // Resume only lets the queue go: the Stop still holds the wake.
       yield* story.releaseQueue;

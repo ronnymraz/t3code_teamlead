@@ -311,6 +311,44 @@ describe("teamleadProgress", () => {
     ).toEqual([["review", `first:review:1:first-1:${resultSha}`]]);
   });
 
+  it("reports each accepted result and the completed team once, and none while held", () => {
+    const acceptedTask = (taskId: string, fields: Record<string, unknown> = {}) => {
+      const current = attempt(taskId, fields);
+      const result = { planVersion: 1, taskId, attemptId: current.attemptId, resultSha };
+      return {
+        currentAttempt: current,
+        review: { verdict: "approved" as const, result, summary: "Checks pass." },
+        acceptedResult: result,
+      };
+    };
+    const milestones = (value: TeamleadSession, options?: { ignoreHolds: true }) =>
+      teamleadProgress(value, plan, options).milestones.map(({ kind, key }) => [kind, key]);
+    const first = ["accepted", `first:accepted:1:first-1:${resultSha}`];
+    expect(milestones(session({ first: acceptedTask("first") }))).toEqual([first]);
+    const all = session({
+      first: acceptedTask("first"),
+      second: acceptedTask("second"),
+      dependent: acceptedTask("dependent"),
+    });
+    expect(summary(all).status).toBe("complete");
+    expect(milestones(all)).toEqual([
+      first,
+      ["accepted", `second:accepted:1:second-1:${resultSha}`],
+      ["accepted", `dependent:accepted:1:dependent-1:${resultSha}`],
+      ["complete", `complete:dependent@${resultSha},first@${resultSha},second@${resultSha}`],
+    ]);
+    // A halt or a person's control withholds them; they are owed again once the hold ends.
+    const halted = session({ first: acceptedTask("first") }, { halted: true });
+    expect(milestones(halted)).toEqual([]);
+    expect(milestones(halted, { ignoreHolds: true })).toEqual([first]);
+    const held = session({ first: acceptedTask("first", { control: "user" }) });
+    expect(milestones(held)).toEqual([]);
+    expect(milestones(held, { ignoreHolds: true })).toEqual([first]);
+    expect(milestones(session({ first: acceptedTask("first") }, { startApproval: null }))).toEqual(
+      [],
+    );
+  });
+
   it("reports complete and stranded sessions without a step for anyone", () => {
     const cancel = (ids: readonly string[]) => ({
       ...plan,
