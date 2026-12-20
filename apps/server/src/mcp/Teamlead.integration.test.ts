@@ -4551,6 +4551,37 @@ it.live.each([
           ),
           [{ messageId: source, quote: reply }],
         );
+        if (scenario === "chat decision") {
+          for (const _tag of ["halt", "resume"] as const) {
+            const before = (yield* store.getSession(owner))!;
+            const worker = before.tasks[0]!.currentAttempt!;
+            const action = { _tag, planVersion: 1 };
+            const command = {
+              ...approval,
+              action,
+              commandId: CommandId.make("control-" + _tag),
+              expectedRevision: before.revision,
+            };
+            const id = yield* send("control-" + _tag, TeamleadChat.decisionWords(action)!, true);
+            const progressed = yield* store.recordAttempt(owner, before.revision, {
+              ...worker,
+              hasPendingChildRuns: !worker.hasPendingChildRuns,
+            });
+            assert.isAbove(progressed, before.revision);
+            const preview = yield* decision(undefined, {
+              ...command,
+              expectedRevision: progressed,
+            });
+            assert.deepInclude(preview.structuredContent, { messageId: id }, _tag);
+            const receipt = yield* decision(id, command);
+            assert.isNotTrue(receipt.isError, JSON.stringify(receipt));
+            assert.deepEqual(
+              (yield* decision(id, command)).structuredContent,
+              receipt.structuredContent,
+            );
+            assert.equal((yield* store.getSession(owner))!.halted, _tag === "halt");
+          }
+        }
         if (scenario === "chat decision short") {
           const worker = session.tasks[0]!.currentAttempt!;
           yield* execution.command(
@@ -4588,9 +4619,35 @@ it.live.each([
           assert.equal((yield* store.getSession(owner))!.proposedPlanVersion, 2);
 
           yield* store.recordAttempt(owner, yield* revision, worker);
+          assert.isTrue((yield* decision(ambiguous, approveRevision(yield* revision))).isError);
+          const replaced = yield* send("control-changed", "Approve plan 2", true);
+          const { planVersion, taskId, attemptId } = worker;
+          for (const _tag of ["takeControl", "releaseControl"] as const) {
+            yield* store.commitCommand(
+              {
+                scope: owner,
+                commandId: CommandId.make(_tag),
+                expectedRevision: yield* revision,
+                action: { _tag, attempt: { planVersion, taskId, attemptId } },
+              },
+              { kind: "user", id: "human" },
+            );
+          }
           const clear = approveRevision(yield* revision);
-          assert.isTrue((yield* decision(ambiguous, clear)).isError);
+          assert.isUndefined((yield* execution.chat(clear)).messageId);
+          assert.isTrue((yield* decision(replaced, clear)).isError);
           const fresh = yield* send("clear", reply, true, prompt);
+          const progressed = yield* store.recordAttempt(owner, yield* revision, {
+            ...worker,
+            hasPendingChildRuns: !worker.hasPendingChildRuns,
+          });
+          assert.isAbove(progressed, clear.expectedRevision);
+          assert.deepInclude(
+            (yield* decision(undefined, approveRevision(progressed))).structuredContent,
+            {
+              messageId: fresh,
+            },
+          );
           assert.equal((yield* execution.chat(clear)).messageId, fresh);
           const recorded = yield* decision(fresh, clear);
           assert.isNotTrue(recorded.isError, JSON.stringify(recorded));

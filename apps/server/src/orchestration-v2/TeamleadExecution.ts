@@ -1852,7 +1852,7 @@ const make = Effect.gen(function* () {
       }
       const session = yield* store.getSession(scope);
       const expectedRevision =
-        actor.citation && TeamleadChat.decisionTask(action)
+        actor.citation && TeamleadChat.revalidates(action)
           ? (chatRevision ?? input.expectedRevision)
           : input.expectedRevision;
       if ((session?.revision ?? 0) !== expectedRevision) {
@@ -2218,15 +2218,14 @@ const make = Effect.gen(function* () {
           )
         : evidence && TeamleadChat.confirmsExact(evidence.body.trim(), words);
       let eligible = evidence?.usedBy === null && (approval || !!matches);
-      if (approval && evidence && eligible) {
-        const session = yield* store.getSession(scope);
-        const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
-        eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
-      }
       let chatRevision: number | undefined;
-      if (evidence && eligible && TeamleadChat.decisionTask(action)) {
+      if (evidence && eligible && TeamleadChat.revalidates(action)) {
         const session = yield* store.getSession(scope);
-        eligible = yield* TeamleadChat.unchangedTask(sql, input, evidence, session);
+        eligible = yield* TeamleadChat.unchangedDecision(sql, input, evidence, session);
+        if (eligible && approval) {
+          const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
+          eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
+        }
         if (merge && !merge.exact && workers.strictMerge && (yield* workers.strictMerge))
           eligible = false;
         if (eligible && merge && !messageId && session)
@@ -2279,7 +2278,7 @@ const make = Effect.gen(function* () {
           if (
             !live ||
             live.revision <= revision ||
-            !(yield* TeamleadChat.unchangedTask(sql, input, evidence, live)) ||
+            !(yield* TeamleadChat.unchangedDecision(sql, input, evidence, live)) ||
             !NodeUtil.isDeepStrictEqual(evidence, yield* TeamleadChat.latestMessage(sql, input))
           )
             return yield* error;

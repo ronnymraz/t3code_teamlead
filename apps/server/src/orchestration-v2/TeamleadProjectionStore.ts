@@ -1110,7 +1110,7 @@ const make = Effect.gen(function* () {
     // inspected by the decision service, with the citation checked again below.
     const previous = yield* current(
       scope,
-      actor.citation && TeamleadChat.decisionTask(action)
+      actor.citation && TeamleadChat.revalidates(action)
         ? (inspectedChatRevision ?? expectedRevision)
         : expectedRevision,
     );

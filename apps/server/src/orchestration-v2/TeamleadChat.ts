@@ -401,9 +401,8 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
       )?.landingCheck?.target
     : undefined;
-  const planDecision =
-    !!planReply(body, session.proposedPlanVersion ?? session.planVersion) ||
-    /^decline plan /iu.test(body);
+  const planResponse = planReply(body, session.proposedPlanVersion ?? session.planVersion);
+  const planDecision = !!planResponse || /^decline plan /iu.test(body);
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
     merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
@@ -480,6 +479,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   }
   if (
     !canApprove ||
+    (planResponse === "short" && (!prior || competingPlanDecision(session, plan))) ||
     (!targets.length &&
       !planDecision &&
       !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck)\b/iu.test(
@@ -493,9 +493,9 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     targets: operation === "exact" ? referencedTasks(body, plan, session) : targets,
     merge,
     plan: planDecision,
-    ...(merge &&
-      prior &&
-      /^(?:yes\b|.*\b(?:it|them|these|those|both|that|this)\b)/iu.test(body) && {
+    ...(prior &&
+      (planResponse === "short" ||
+        (merge && /^(?:yes\b|.*\b(?:it|them|these|those|both|that|this)\b)/iu.test(body))) && {
         prior: { id: prior.id, updated: prior.updated },
       }),
   });
@@ -523,7 +523,7 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
   { scope, action, expectedRevision, commandId }: TeamleadCommand,
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
-  const revision = decisionTask(action)
+  const revision = revalidates(action)
     ? sql`h.revision<=${expectedRevision}`
     : sql`h.revision=${expectedRevision}`;
   const [row] = yield* sql<{
@@ -585,7 +585,11 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
   }
 });
 
-export function decisionTask(action: TeamleadCommand["action"]) {
+export function revalidates(action: TeamleadCommand["action"]) {
+  return "planVersion" in action || decisionTask(action) !== undefined;
+}
+
+function decisionTask(action: TeamleadCommand["action"]) {
   if ("attempt" in action) return action.attempt.taskId;
   if ("result" in action) return action.result.taskId;
   if ("target" in action) return action.target.result.taskId;
@@ -594,7 +598,7 @@ export function decisionTask(action: TeamleadCommand["action"]) {
 }
 
 // Check every member of the original decision at preview and again in the write transaction.
-export const unchangedTask = Effect.fn("TeamleadChat.unchangedTask")(function* (
+export const unchangedDecision = Effect.fn("TeamleadChat.unchangedDecision")(function* (
   sql: SqlClient.SqlClient,
   { scope, action, expectedRevision }: TeamleadCommand,
   message: { revision: number; merge: TeamleadMergeConsent | undefined },
@@ -607,6 +611,31 @@ export const unchangedTask = Effect.fn("TeamleadChat.unchangedTask")(function* (
     expectedRevision > session.revision
   )
     return false;
+  if ("planVersion" in action) {
+    if (action._tag === "halt" || action._tag === "resume") {
+      if (
+        !session.startApproval ||
+        session.planVersion !== action.planVersion ||
+        !!session.halted !== (action._tag === "resume")
+      )
+        return false;
+    } else if (
+      action.planVersion !==
+      (session.startApproval ? session.proposedPlanVersion : session.planVersion)
+    )
+      return false;
+    if (message.revision === session.revision) return true;
+    // Only worker progress and landing activity can intervene. Even a restored
+    // proposal, permission or control state must invalidate the old decision.
+    const [row] = yield* sql<{ preserved: number }>`
+      SELECT count(*) AS preserved FROM teamlead_history
+      WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId}
+        AND revision > ${message.revision} AND revision <= ${session.revision}
+        AND (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','verification','delivery','landingCheck')
+          OR (json_extract(entry_json,'$.change._tag')='command'
+            AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','checkLanding','authorizeLanding','revokeLanding')))`;
+    return row?.preserved === session.revision - message.revision;
+  }
   if (action._tag === "authorizeLanding") {
     if (session.halted) return false;
     for (const { target } of message.merge?.bindings ?? [action]) {
@@ -816,6 +845,21 @@ function planReply(body: string, version: number) {
     : undefined;
 }
 
+function competingPlanDecision(session: TeamleadSession, currentPlan: TeamleadStoredPlan | null) {
+  if (!session.startApproval) return false;
+  if (!currentPlan) return true;
+  const progress = teamleadProgress(session, currentPlan);
+  return session.tasks.some((task) => {
+    const state = progress.tasks.get(task.taskId);
+    return (
+      state?.kind === "lead" ||
+      state?.kind === "user" ||
+      (task.landingCheck?.status === "ready" && !task.landingCheck.landing) ||
+      task.currentAttempt?.questions.some((q) => q.status === "pending")
+    );
+  });
+}
+
 // A short reply needs a question about this version in the conversation itself.
 // A pending plan alone cannot tell us what the person is saying "go ahead" to.
 export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
@@ -830,38 +874,21 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
     action._tag !== "approveAndStart" ||
     !session ||
     session.halted ||
-    session.revision !== command.expectedRevision ||
     action.planVersion !==
       (session.startApproval ? session.proposedPlanVersion : session.planVersion)
   )
     return false;
   const reply = planReply(message.body, action.planVersion);
   if (reply !== "short") return reply === "named";
-  if (session.startApproval) {
-    if (!currentPlan) return false;
-    const progress = teamleadProgress(session, currentPlan);
-    if (
-      session.tasks.some((task) => {
-        const state = progress.tasks.get(task.taskId);
-        return (
-          state?.kind === "lead" ||
-          state?.kind === "user" ||
-          (task.landingCheck?.status === "ready" && !task.landingCheck.landing) ||
-          task.currentAttempt?.questions.some((q) => q.status === "pending")
-        );
-      })
-    )
-      return false;
-  }
-  const [prior] = yield* sql<{ role: string; text: string; streaming: number; edited: number }>`
-    SELECT m.role, json_extract(m.payload_json,'$.text') AS text, m.streaming,
-      m.updated_at > reply.created_at AS edited
-    FROM orchestration_v2_projection_messages reply
-    JOIN orchestration_v2_projection_messages m ON m.thread_id=reply.thread_id
-    WHERE reply.message_id=${message.messageId} AND m.rowid < reply.rowid
-      AND m.created_at <= reply.created_at
-    ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`;
-  if (prior?.role !== "assistant" || prior.streaming || prior.edited) return false;
+  if (competingPlanDecision(session, currentPlan)) return false;
+  const [prior] = yield* sql<{ text: string }>`
+    SELECT json_extract(m.payload_json,'$.text') AS text
+    FROM teamlead_human_messages h
+    JOIN orchestration_v2_projection_messages m ON m.thread_id=h.lead_id
+      AND m.message_id=json_extract(h.decision_json,'$.prior.id')
+      AND m.updated_at=json_extract(h.decision_json,'$.prior.updated')
+    WHERE h.message_id=${message.messageId} AND m.role='assistant' AND NOT m.streaming`;
+  if (!prior) return false;
   if (prior.text.indexOf("?") !== prior.text.lastIndexOf("?")) return false;
   // A blank line ends a paragraph. A single line break can wrap a choice or negation.
   const question = prior.text
@@ -925,8 +952,8 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
   )
     return yield* invalidCitation();
   if (
-    decisionTask(command.action) &&
-    (actor.grant || !(yield* unchangedTask(sql, command, message, session)))
+    revalidates(command.action) &&
+    (actor.grant || !(yield* unchangedDecision(sql, command, message, session)))
   )
     return yield* invalidCitation();
   yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId} WHERE message_id=${message.messageId}`;
