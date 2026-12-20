@@ -207,12 +207,13 @@ function pullNumber(text: string) {
     return (tens.indexOf(ten!) + 2) * 10 + ones;
 }
 
+const withDestination = /^(.+) into ([a-z0-9._/-]+)$/u;
 const singular = /^(?:it|this|that|this one|that one|(?:this|that|the) (?:pr|pull request))$/u;
 const plural = /^(?:them|(?:both|these|those|these two|those two)(?: (?:prs|pull requests))?)$/u;
 
 function select(text: string, context: MergeContext): readonly Choice[] | "ambiguous" | undefined {
   const { choices, focus, competingDecision } = context;
-  const destination = /^(.+) into ([a-z0-9._/-]+)$/u.exec(text);
+  const destination = withDestination.exec(text);
   if (destination) {
     if (destination[1]!.includes(" into ")) return;
     const selected = select(destination[1]!, context);
@@ -448,7 +449,8 @@ function request(body: string, context: MergeContext) {
   const requested = target.replace(/,? for me$/u, "");
   const choices = select(pullNumber(requested) === undefined ? target : requested, context);
   if (!choices || choices === "ambiguous") return choices;
-  const usesPrompt = singular.test(match[1]!) || plural.test(match[1]!);
+  const subject = withDestination.exec(target)?.[1] ?? target;
+  const usesPrompt = singular.test(subject) || plural.test(subject);
   if (context.precedingQuestion && usesPrompt && !Equal.equals(mergeQuestion(context), choices))
     return "ambiguous";
   return { choices, condition, deferCi, usesPrompt };

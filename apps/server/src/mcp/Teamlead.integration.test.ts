@@ -14643,11 +14643,13 @@ it.live.each(chatDecisionCases)(
             reply,
           );
         }
-        const answer = yield* send("prompt-edit", "Sure", "Should I merge PR #19?");
-        assert.equal((yield* execution.chat(yield* input)).messageId, answer);
-        yield* sql`UPDATE orchestration_v2_projection_messages SET updated_at='2099-01-01T00:00:00Z'
-          WHERE thread_id=${threadId} AND message_id='question-prompt-edit'`;
-        yield* refuse(answer);
+        for (const reply of ["Sure", "Merge it into main."]) {
+          const answer = yield* send("edit-" + reply, reply, "Should I merge PR #19?");
+          assert.equal((yield* execution.chat(yield* input)).messageId, answer);
+          yield* sql`UPDATE orchestration_v2_projection_messages SET updated_at='2099-01-01T00:00:00Z'
+            WHERE thread_id=${threadId} AND message_id=${"question-" + answer}`;
+          yield* refuse(answer);
+        }
         const group = yield* send("group", "Merge PRs #19 and #21.");
         const repeated = yield* send("repeat", "Merge PR #19.");
         const second = { ...(yield* input), action: { ...action, target: prTarget } };
