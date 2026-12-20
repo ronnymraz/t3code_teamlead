@@ -1583,15 +1583,40 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
   if (change._tag === "delivery")
     return (
-      <strong>
-        {change.taskId} · {change.outcome.status} · {change.outcome.result.resultSha}
-      </strong>
+      <>
+        <strong>
+          {change.taskId} ·{" "}
+          {
+            {
+              "access-held": gt`Delivery blocked by permissions`,
+              "push-deferred": gt`Push deferred`,
+              "check-held": gt`Project check did not pass`,
+              "check-pending": gt`Retrying project check`,
+              "already-present": gt`Already on remote`,
+              "push-held": gt`Push blocked or failed`,
+              pushed: gt`Branch pushed`,
+              "pr-held": gt`Pull request blocked or failed`,
+              "pr-opened": gt`Pull request opened`,
+            }[change.outcome.status]
+          }
+        </strong>
+        <Field label={gt`Result`}>{change.outcome.result.resultSha}</Field>
+      </>
     );
   if (change._tag === "verification")
     return (
       <strong>
         {change.taskId} · {change.run.requested.map(({ id }) => id).join(", ")} ·{" "}
-        {change.run.status}
+        {
+          {
+            pending: gt`Pending`,
+            running: gt`Running`,
+            failed: gt`Failed`,
+            cancelled: gt`Cancelled`,
+            passed: gt`Passed`,
+            partial: gt`Checks incomplete`,
+          }[change.run.status]
+        }
         {change.accepted && <> · {gt`Accepted`}</>}
       </strong>
     );
