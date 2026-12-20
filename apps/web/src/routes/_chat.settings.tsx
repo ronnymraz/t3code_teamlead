@@ -192,6 +192,7 @@ function SettingsRouteLayout() {
       search={rawSearch}
       singleEnvironment={
         pathname === "/settings/providers" ||
+        pathname === "/settings/teamlead" ||
         pathname === "/settings/secrets" ||
         pathname === "/settings/tools"
       }

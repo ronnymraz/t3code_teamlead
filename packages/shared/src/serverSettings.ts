@@ -658,6 +658,9 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
+    ...(patch.teamlead !== undefined
+      ? { teamlead: { ...current.teamlead, ...patch.teamlead } }
+      : {}),
     ...(patch.defaultModelSelection !== undefined
       ? { defaultModelSelection: patch.defaultModelSelection }
       : {}),

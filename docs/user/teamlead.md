@@ -2,6 +2,15 @@
 
 Use TeamLead when you want one agent to plan work with you, assign tasks to workers and review their changes. You can follow the whole team from the lead thread.
 
+## Save team preferences
+
+Open **Settings → TeamLead** on desktop or web and choose an environment. The preferences are shared across its projects and devices. This version saves them for future scheduling and assignments. Until then, check parallelism, models and review rules in the plan and set retry permissions in the team panel.
+
+- **Concurrent workers per team** starts on **Auto**, which leaves parallelism to the plan. Enter a positive whole number for a hard ceiling per team. Workers and reviewers count together, and the lead doesn’t count. Clear the field or use its reset button to return to Auto.
+- **Models and effort** lets you choose a provider and model separately for the lead, workers and reviewers. Choose an effort level if the model offers one. Reset a role to clear both choices.
+- **Retries and reviews** records a retry limit from 0 to 100 and how independent a reviewer should be. Zero means you want to handle retries yourself. Saving preferences never grants permission to retry, approve, publish or merge.
+- **Worktree setup** links to project actions and worktree settings. Open project actions and select a project to review and import its setup scripts. Automatic setup requires Full access.
+
 ## Start a team
 
 If your project provides a [worktree setup action in `teamlead.json`](./teamlead-json.md#project-actions-scripts), review and import it in **Settings → Projects → Actions** before starting a team. Automatic setup requires **Full access**. While the action is not imported, workers' worktrees skip setup, and **Needs you** and the plan waiting for approval show a warning with a link to the project's actions. You can still approve and start the plan.

@@ -37,6 +37,31 @@ const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodeServerSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
 
+describe("TeamLead preferences", () => {
+  it("leaves existing environments on Auto and rejects invalid preferences in files and patches", () => {
+    expect(decodeServerSettings({}).teamlead).toEqual({
+      maxWorkers: null,
+      lead: null,
+      worker: null,
+      reviewer: null,
+      retries: null,
+      reviewIndependence: null,
+    });
+    for (const teamlead of [
+      ...[0, -1, 1.5, "4", Number.MAX_SAFE_INTEGER + 1].map((maxWorkers) => ({ maxWorkers })),
+      { retries: -1 },
+      { retries: 101 },
+      { reviewIndependence: "none" },
+      { worker: { instanceId: "codex", model: " " } },
+      { lead: { instanceId: "codex", model: "a", effort: "" } },
+      { reviewer: { model: "a" } },
+    ]) {
+      expect(() => decodeServerSettingsPatch({ teamlead })).toThrow();
+      expect(() => decodeServerSettings({ teamlead })).toThrow();
+    }
+  });
+});
+
 describe("storage cleanup settings", () => {
   it("keeps cleanup disabled for existing installations", () => {
     expect(decodeServerSettings({}).worktreeCleanup).toBeNull();
