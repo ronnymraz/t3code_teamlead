@@ -3644,7 +3644,30 @@ const teamleadLayer = (
   };
 };
 
+const plainWithdrawals = [
+  "Stop, I found a bug.",
+  "Remove my approval.",
+  "I didn't mean that.",
+  "Maybe not.",
+  "Stop, stop!",
+  "Not approved.",
+  "stop, wait",
+  "please stop, the tests are failing",
+  "cancel, i found a problem",
+  "abort, the build is broken",
+  "disregard",
+  "I found a regression.",
+  "The checks are failing.",
+  "Something is broken.",
+  "Stop because the checks failed.",
+  "please stop i found something",
+  "Stop stop",
+  "Stop what you're doing.",
+  "I don't approve.",
+];
+
 const pendingWithdrawals = [
+  ...plainWithdrawals,
   "Halt.",
   "Retract that.",
   "I retract my approval.",
@@ -14156,6 +14179,11 @@ it.live.each(chatDecisionCases)(
         const original = yield* send("original");
         yield* send("competing", "Wait");
         yield* refuse(original);
+        for (const withdrawal of plainWithdrawals) {
+          const id = yield* send("push-" + withdrawal);
+          yield* send("stop-push-" + withdrawal, withdrawal);
+          yield* refuse(id);
+        }
         const deferred = yield* send("deferred-push");
         yield* send("hold-push", "Push it tomorrow.");
         yield* refuse(deferred);
@@ -14347,6 +14375,11 @@ it.live.each(chatDecisionCases)(
           yield* refuse(id);
         }
         for (const correction of [
+          "Exclude #19.",
+          "Everything but #19.",
+          "All except PR #19.",
+          "There is a regression in a.",
+          "a needs changes.",
           "Retract approval for PR #19.",
           "Nevermind #19.",
           "Drop #19.",
@@ -14413,6 +14446,14 @@ it.live.each(chatDecisionCases)(
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         for (const followup of [
+          "Thanks!",
+          "Are the tests passing?",
+          "Are the tests failing?",
+          "Is there a problem with PR #21?",
+          "I found a typo in the docs.",
+          "I found no issues.",
+          "No problems with PR #19.",
+          "Remove the unused import from PR #21.",
           "I like the new header.",
           "The sidebar feels a bit cramped.",
           "good morning",
@@ -14633,6 +14674,8 @@ it.live.each(chatDecisionCases)(
         }
 
         for (const correction of [
+          "Everything but #2.",
+          "Exclude task b.",
           "Actually, only task a.",
           "Just a, not b.",
           "Not b.",

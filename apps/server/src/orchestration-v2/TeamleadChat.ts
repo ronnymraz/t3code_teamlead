@@ -201,7 +201,7 @@ function progressReportOrInquiry(directive: string) {
       directive,
     ) ||
     /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
-    /^(?:is|are) [^,]+ (?:merged|pushed|ready|done|running|going|blocked|finished|passing|green|pending)(?: yet| now)?$/u.test(
+    /^(?:is|are) [^,]+ (?:merged|pushed|ready|done|running|going|blocked|finished|passing|failing|green|pending)(?: yet| now)?$/u.test(
       directive,
     ) ||
     /^(?:task|step|pr|pull request) #?\S+ (?:is not|isn['’]t|hasn['’]t been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
@@ -215,10 +215,38 @@ function progressReportOrInquiry(directive: string) {
 }
 
 const withdrawalVerb =
-  /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|retract|rescind|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
+  /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|exclude|abort|ignore|retract|rescind|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
 
-// A target or a pronoun tells us which decision a correction affects.
-// Neither a mention nor an unfamiliar sentence is itself a correction.
+// A bare command still stands when followed by a reason. A separate object
+// ("stop the dev server", "ignore a lint warning") needs a decision reference.
+function standaloneWithdrawal(reply: string) {
+  const verb = withdrawalVerb.exec(reply);
+  if (verb?.index !== 0) return false;
+  const rest = reply.slice(verb[0].length).trimStart();
+  return (
+    !rest ||
+    withdrawalVerb.exec(rest)?.index === 0 ||
+    /^[,:-]|^(?:please|now|right|immediately|for|until|because|while|before|as|i|we|there|something|what|(?:a|one) (?:minute|moment|bit|second|while))\b/u.test(
+      rest,
+    ) ||
+    reportsProblem(rest)
+  );
+}
+
+const objection =
+  /\b(?:freeze|wrong|broken|bugs?|regressions?|problems?|issues?|errors?|security hole|vulnerable|unsafe|fail(?:s|ed|ing|ure)?|premature|mistake|needs? (?:more )?(?:work|changes?|fixes|review)|can wait|postponing)\b/u;
+
+// A correction can be implicit even when the user doesn't repeat the target.
+// Distinguish a report about the pending work from one about a separate subject.
+function reportsProblem(reply: string) {
+  return (
+    objection.test(reply) &&
+    /^(?:(?:i|we)(?:'ve| have)? (?:just )?(?:found|noticed|spotted|see|saw|made)|there(?:'s| is| are)|something|(?:the )?(?:build|checks?|tests?|ci|review)|(?:a |an )?(?:bug|regression|problem|issue|error|mistake))\b/u.test(
+      reply,
+    )
+  );
+}
+
 function changesDecision(directive: string, scoped: boolean) {
   const reply = directive
     .replaceAll("’", "'")
@@ -228,7 +256,10 @@ function changesDecision(directive: string, scoped: boolean) {
     /^(?:no(?:pe)?|nah)(?:$|,? (?:no|stop|cancel|wait|i|we|please|don't|keep|not)\b)/u.test(
       reply,
     ) ||
-    /^(?:not|don't|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please|sure|ready)\b)/u.test(
+    /^(?:(?:maybe|probably|definitely|absolutely) )?not\b(?! (?:a problem|an issue|bad)\b)/u.test(
+      reply,
+    ) ||
+    /^(?:don't|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please|sure|ready)\b)/u.test(
       reply,
     ) ||
     /^(?:nvm|never ?mind|wait(?! time)|hang on|hold up|hold your horses|give me (?:a|one) (?:minute|moment|sec|second)|i need another look|let me (?:read|check|review|look at) (?:it|this|that)|are we sure about this)\b/u.test(
@@ -237,31 +268,29 @@ function changesDecision(directive: string, scoped: boolean) {
     /\b(?:stand down|do nothing|don't ship|do not ship|release freeze|spoke too soon|jumped the gun|sleep on it|second thoughts|don't think so|rather not|(?:rather|prefer) you (?:did|would)n't)\b/u.test(
       reply,
     ) ||
-    /^(?:(?:i(?:'m| am) )?(?:not (?:so |too )?(?:sure|certain)|unsure)(?: anymore| now)?|something feels wrong)$/u.test(
+    /^(?:i(?:'m| am) )?(?:not (?:so |too )?(?:sure|certain)|unsure)(?: anymore| now)?$/u.test(
       reply,
     ) ||
     /\b(?:halt|retract|rescind|reconsider|hold off|on hold|take (?:it|that|this) back|think about it|call (?:it |this |that |them )?off)\b/u.test(
       reply,
     ) ||
-    /^(?:stop|hold|cancel|pause|abort|revoke|withdraw|forget|delay|postpone|drop|undo|scratch|belay|scrap)(?:,? please| (?:right )?now| immediately| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
-      reply,
-    ) ||
-    /^(?:stop (?:right|there)|hold on(?!, i also want )|forget what i said|wrong (?:branch|target)|(?:maybe )?later|tomorrow|next (?:week|month|time))\b/u.test(
+    /^(?:hold on(?!, i also want )|wrong (?:branch|target)|(?:maybe )?later|tomorrow|next (?:week|month|time))\b/u.test(
       reply,
     ) ||
     /\b(?:checks?|ci|tests?|review|approval|confirmation)\b.*\bfirst$/u.test(reply)
   )
     return true;
 
-  if (!scoped) return false;
+  if (!scoped) return standaloneWithdrawal(reply) || reportsProblem(reply);
   return (
     withdrawalVerb.test(reply) ||
+    /\b(?:(?:remove|no) (?:my |the |that )?(?:approvals?|permission|consent|authorization)|except|(?:everything|all|both) but)\b/u.test(
+      reply,
+    ) ||
     /\b(?:\w+n't|cannot|no longer|never|not|no more|against|abandon|reject|close|revert|request changes|send .+ back|keep .+ (?:open|out of))\b/u.test(
       reply,
     ) ||
-    /\b(?:freeze|wrong|broken|bug|security hole|vulnerable|unsafe|fails?|failed|premature|mistake|needs? (?:more )?work|can wait|postponing)\b/u.test(
-      reply,
-    ) ||
+    objection.test(reply) ||
     /\b(?:before|first|until|unless|only|later|tomorrow|next (?:week|month|time)|another day|manually|myself)\b/u.test(
       reply,
     ) ||
@@ -299,7 +328,7 @@ function decisionReference(action: string) {
     if (
       negative ||
       withdrawalVerb.test(verb!) ||
-      /^(?:merge|merging|land|push|pushing|publish|start|accept|approve|ship|cherry-pick|do|handle|reject|close|revert|reconsider|take|put|keep|call|off|want|about|not|never|nvm|mind|nevermind)$/u.test(
+      /^(?:merge|merging|land|push|pushing|publish|start|accept|approve|ship|cherry-pick|do|handle|reject|close|revert|reconsider|take|put|keep|call|off|want|mean|about|not|never|nvm|mind|nevermind)$/u.test(
         verb!,
       )
     )
@@ -317,6 +346,9 @@ function neutralFollowup(directive: string) {
   }
   return (
     /^(?:(?:the )?(?:checks|tests) for )?(?:(?:task|step|pr|pull request) )?#?\S+ (?:looks (?:good|great)|is (?:ready|pending|merged|pushed|running|passing|green)|passed(?: with no issues)?|ready yet)$/u.test(
+      report,
+    ) ||
+    /^(?:(?:is|are) there (?:any |a |an )?|(?:(?:(?:i|we) found|there (?:are|is)) )?no )(?:issues?|problems?|errors?|bugs?|regressions?|failures?)(?: (?:with|in|on|for) (?:pr|task|step|pull request) #?\S+)?$/u.test(
       report,
     ) ||
     /^(?:nice|great|good) work on (?:task|step|pr|pull request) #?\S+$/u.test(report) ||
@@ -415,7 +447,7 @@ function pendingConflict(
     tasks.length > 0 ||
     !!reference ||
     operations.length > 0 ||
-    /\b(?:approval|permission|consent|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
+    /\b(?:approve[ds]?|approvals?|authoriz(?:e[ds]?|ation)|permission|consent|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
       action,
     );
   const condition =
