@@ -55,8 +55,6 @@ export {
   accepted,
   active,
   dependencyInputs,
-  eligibleTask,
-  occupied,
   reviewing,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";

@@ -104,6 +104,8 @@ export const makeBackgroundWait = Effect.fn("evaluateMcpToolUse.makeBackgroundWa
         Layer.mock(TeamleadExecution)({
           observe: () => undefined,
           landing: {
+            backup: () => Effect.die("Unexpected worker branch backup"),
+            needsConfirmation: () => Effect.die("Unexpected merge confirmation check"),
             publicationTip: () => Effect.die("Unexpected publication"),
             confirmMerge: () => Effect.die("Unexpected merge confirmation"),
             request: () => Effect.die("Unexpected landing request"),
