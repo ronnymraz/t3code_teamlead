@@ -160,23 +160,26 @@ export const make = Effect.gen(function* () {
       return "failed" as const;
     return "passed" as const;
   });
+  const dependencies = Schema.Struct({ "vite-plus": Schema.optionalKey(Schema.String) });
   const manifest = Schema.decodeEffect(
     Schema.fromJsonString(
       Schema.Struct({
+        dependencies: Schema.optionalKey(dependencies),
+        devDependencies: Schema.optionalKey(dependencies),
         scripts: Schema.optionalKey(
           Schema.Struct({ "check:changed": Schema.optionalKey(Schema.String) }),
         ),
       }),
     ),
   );
-  const hasChangedCheck = Effect.fn("TeamleadVerifier.hasChangedCheck")(function* (
+  const hasVitePlusCheck = Effect.fn("TeamleadVerifier.hasVitePlusCheck")(function* (
     cwd: string,
     sha: string,
   ) {
     const read = (args: string[]) =>
       git
         .execute({
-          operation: "TeamleadVerifier.hasChangedCheck",
+          operation: "TeamleadVerifier.hasVitePlusCheck",
           cwd,
           args: ["--no-replace-objects", ...args],
         })
@@ -189,7 +192,11 @@ export const make = Effect.gen(function* () {
         );
     if (!(yield* read(["ls-tree", "--name-only", sha, "--", "package.json"]))) return false;
     const pkg = yield* manifest(yield* read(["show", sha + ":package.json"]));
-    return pkg.scripts?.["check:changed"] !== undefined;
+    return (
+      pkg.scripts?.["check:changed"] !== undefined &&
+      (pkg.devDependencies?.["vite-plus"] !== undefined ||
+        pkg.dependencies?.["vite-plus"] !== undefined)
+    );
   });
   const deliver = Effect.fn("TeamleadVerifier.deliver")(function* (
     session: TeamleadSession,
@@ -298,7 +305,12 @@ export const make = Effect.gen(function* () {
           evidence?.status === "verified" &&
           evidence.run.target.reviewRevision === task.review?.revision &&
           evidence.run.target.required?.some((check) => check.id === "check:changed");
-        if (!passedChanged && !ranChanged && (yield* hasChangedCheck(cwd, result.resultSha))) {
+        if (
+          !passedChanged &&
+          !ranChanged &&
+          (spec.requiredChecks?.includes("check:changed") ||
+            (yield* hasVitePlusCheck(cwd, result.resultSha)))
+        ) {
           if (!(yield* permitted(scope, "delivery"))) return yield* hold("Publication stopped.");
           if ((yield* execute("check:changed", cwd, base, result.resultSha)) !== "passed")
             return "check-held" as const;

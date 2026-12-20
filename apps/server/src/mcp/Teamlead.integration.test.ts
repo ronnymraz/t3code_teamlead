@@ -10668,7 +10668,10 @@ it.live.each(["before", "after"])(
             "package.json",
             JSON.stringify({
               name: id,
-              scripts: { "check:changed": "git rev-parse HEAD >> checked && echo" },
+              ...(id === "a" && { devDependencies: { "vite-plus": "catalog:" } }),
+              scripts: {
+                "check:changed": id === "a" ? "git rev-parse HEAD >> checked && echo" : "exit 1",
+              },
             }),
           ),
         ),
@@ -10702,7 +10705,8 @@ it.live.each(["before", "after"])(
           (yield* team.git(cwd, "--git-dir=" + origin, "rev-parse", ref)).stdout.trim(),
           result.resultSha,
         );
-        assert.equal(yield* team.read(cwd, "checked"), result.resultSha + "\n");
+        if (result.taskId === "a")
+          assert.equal(yield* team.read(cwd, "checked"), result.resultSha + "\n");
         const opening = { base: "main", crossRepository: false };
         yield* execution.landing.push(team.threadId)(cwd, "origin", ref, opening).pipe(Effect.flip);
         yield* execution.landing.push()(cwd, "origin", ref, opening).pipe(Effect.flip);
@@ -10796,7 +10800,10 @@ it.live.each(["git:diff", "check:changed"])(
           ? team.write("b.txt", "reviewed")
           : team.write(
               "package.json",
-              JSON.stringify({ scripts: { "check:changed": "git rev-parse HEAD" } }),
+              JSON.stringify({
+                devDependencies: { "vite-plus": "catalog:" },
+                scripts: { "check:changed": "git rev-parse HEAD" },
+              }),
             ),
       );
       yield* team.settleReview(
@@ -10962,6 +10969,7 @@ it.live.each(deliveryCases)(
           : team.write(
               "package.json",
               JSON.stringify({
+                ...(deliveryCheck && { devDependencies: { "vite-plus": "catalog:" } }),
                 scripts: {
                   "check:changed":
                     mode === "deferred-script"
@@ -15849,7 +15857,10 @@ describe("lead wakes, counted at the lead's provider", () => {
             yield* team.put(
               cwd,
               "package.json",
-              JSON.stringify({ scripts: { "check:changed": "exit 1" } }),
+              JSON.stringify({
+                dependencies: { "vite-plus": "1.9.0" },
+                scripts: { "check:changed": "exit 1" },
+              }),
             );
           const result = yield* story.finish("a");
           const { execution } = story.server();
