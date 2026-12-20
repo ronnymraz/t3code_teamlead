@@ -1,3 +1,4 @@
+import { hasProviderAuthentication } from "@t3tools/client-runtime/provider-clients";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -20,7 +21,6 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   defaultInstanceIdForDriver,
-  isManagedDriverAllowed,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
   PROVIDER_DISPLAY_NAMES,
@@ -100,11 +100,7 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import {
-  AddProviderAccountDialog,
-  isAccountDriver,
-  type AccountDriver,
-} from "./AddProviderAccountDialog";
+import { AddProviderAccountDialog, canAddSeparateAccount } from "./AddProviderAccountDialog";
 import { ProviderAccountSettings } from "./ProviderAccountSettings";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
@@ -624,7 +620,7 @@ export function EnvironmentProviderSettings({
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
   const [accountSource, setAccountSource] = useState<{
-    driver: AccountDriver;
+    driver: ProviderDriverKind;
     instanceId: ProviderInstanceId;
   } | null>(null);
   const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
@@ -798,9 +794,7 @@ export function EnvironmentProviderSettings({
     if (
       hasDefaultSlot &&
       !slotTakenByOtherDriver &&
-      (driver === "codex" ||
-        driver === "claudeAgent" ||
-        isDirty ||
+      (isDirty ||
         resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
         defaultInstanceId === targetInstanceId)
     ) {
@@ -911,15 +905,17 @@ export function EnvironmentProviderSettings({
 
   const deleteInstance = useStableCallback(
     async (instanceId: ProviderInstanceId, instance: ProviderInstanceConfig) => {
-      const account = isAccountDriver(instance.driver);
+      const live = serverProviders.find((provider) => provider.instanceId === instanceId);
+      const canLogout = live?.auth.canLogout ?? live?.setup?.canAuthenticate;
       const confirmed = await confirmProviderInstanceRemoval(
         gt`Remove the ${{ provider: providerInstanceName(instance) }} provider instance?`,
-        account ? " " + gt`Sign out first if you also want to disconnect the account.` : "",
+        canLogout && live?.auth.status === "authenticated"
+          ? " " + gt`Sign out first if you also want to disconnect the account.`
+          : "",
       );
       if (!confirmed || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
       const remove = { operation: "remove", instanceId } as const;
       const updateResult =
-        account &&
         settings.defaultModelSelection?.instanceId === instanceId &&
         readEnvironmentScope(environmentId, AuthSettingsWriteScope)
           ? await persistProviderInstance(remove, { defaultModelSelection: null })
@@ -1016,16 +1012,26 @@ export function EnvironmentProviderSettings({
   // resolveModelPreferences falls back to a fresh `[]`; keep it stable for the rows.
   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
 
+  const accountSetup = providerClients.get(accountSource?.driver)?.separateAccount;
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
     const driver = row.driver;
+    const client = providerClients.get(driver);
+    const account = client?.separateAccount;
+    const liveProvider = serverProviders.find(
+      (candidate) => candidate.instanceId === row.instanceId,
+    );
     return (
       <ProviderInstanceRow
         defaultForNewThreads={settings.defaultModelSelection?.instanceId === row.instanceId}
         accountSettings={
-          mode === "editor" && isAccountDriver(driver) ? (
+          mode === "editor" &&
+          (account ||
+            (liveProvider && hasProviderAuthentication(liveProvider)) ||
+            liveProvider?.usageLimits ||
+            client?.canRefreshUsageLimits) ? (
             <ProviderAccountSettings
               environmentId={environmentId}
               instanceId={row.instanceId}
@@ -1033,7 +1039,7 @@ export function EnvironmentProviderSettings({
               providers={serverProviders}
               canWriteSettings={canWriteSettings}
               onAdd={
-                canAddProvider && isManagedDriverAllowed(managedPolicy, driver)
+                canAddProvider && account && canAddSeparateAccount(managedPolicy, driver, account)
                   ? () => setAccountSource({ driver, instanceId: row.instanceId })
                   : undefined
               }
@@ -1052,7 +1058,7 @@ export function EnvironmentProviderSettings({
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         readOnly={!canManageProviders}
         canWriteSettings={canWriteSettings}
-        liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
+        liveProvider={liveProvider}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
         showProjectOverride={showProjectOverride}
         projectOverrideValue={
@@ -1306,8 +1312,9 @@ export function EnvironmentProviderSettings({
         <CompactIdleThreadsRow />
       </SettingsSection>
 
-      {accountSource && canManageProviders ? (
+      {accountSource && accountSetup && canManageProviders ? (
         <AddProviderAccountDialog
+          account={accountSetup}
           driver={accountSource.driver}
           sourceId={accountSource.instanceId}
           environmentId={environmentId}
@@ -1532,8 +1539,7 @@ function ProviderInstanceRow({
         ) : mode === "editor" &&
           !readOnly &&
           liveProvider &&
-          (liveProvider.setup?.canAuthenticate ||
-            (liveProvider.driver === "acpRegistry" && liveProvider.installed)) ? (
+          hasProviderAuthentication(liveProvider) ? (
           <ProviderAuthenticationSection
             key={`${environmentId}:${instanceId}`}
             environmentId={environmentId}

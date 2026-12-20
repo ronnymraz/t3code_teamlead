@@ -24,6 +24,21 @@ export type HandoffTimelineRun = Pick<
 
 export type HandoffEndpoints = ReturnType<typeof resolveHandoffEndpoints>;
 
+/** A driver match alone does not grant another instance access to the native session. */
+export function sharesProviderContinuation(
+  source: ServerProvider | undefined,
+  target: ServerProvider | undefined,
+) {
+  return (
+    source !== undefined &&
+    target !== undefined &&
+    source.driver === target.driver &&
+    (source.instanceId === target.instanceId ||
+      (source.continuation !== undefined &&
+        source.continuation.groupKey === target.continuation?.groupKey))
+  );
+}
+
 export function resolvePendingHandoff(
   projection: Pick<ThreadStructure, "runs" | "visibleTurnItems"> | null | undefined,
   selection: ModelSelection | null | undefined,
@@ -62,10 +77,7 @@ export function resolvePendingHandoff(
   const source = providers.find((provider) => provider.instanceId === from.instanceId);
   const target = providers.find((provider) => provider.instanceId === selection.instanceId);
   const needsHandoff =
-    from.instanceId !== selection.instanceId &&
-    (source?.continuation?.groupKey === undefined ||
-      source.driver !== target?.driver ||
-      source.continuation.groupKey !== target.continuation?.groupKey);
+    from.instanceId !== selection.instanceId && !sharesProviderContinuation(source, target);
   return needsHandoff ? { from: [from], to: selection } : null;
 }
 

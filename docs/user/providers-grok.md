@@ -8,7 +8,9 @@ Run Grok Build locally in T3 Code through the bundled Cursor SDK.
 - A **paid Grok Build plan** via browser sign-in or `CURSOR_API_KEY`.
 - Open **Settings → Providers → Grok Build** and choose **Sign in** (works on remote environments and configured mobile instances too).
 
-Each Grok Build instance keeps its own login separate from the desktop app and CLI. A configured `CURSOR_API_KEY` overrides browser sign-in. **Change account** or **Sign out** stops running threads for that instance while keeping history (to revoke a key early, delete it in your account dashboard).
+On web and desktop, choose **Add account** to keep another Grok Build sign-in. Give it a name and sign in with the other account. Select **Set as default** to use it for new threads. Existing threads keep their account.
+
+Each Grok Build instance keeps its own login separate from the desktop app and CLI. A configured `CURSOR_API_KEY` overrides browser sign-in. **Reconnect account** (**Change account** on mobile) or **Sign out** stops running threads for that instance while keeping history. To revoke a key early, delete it in your account dashboard. Sign out before removing an instance if you also want to disconnect it.
 
 ## Upgrading
 

@@ -1,7 +1,7 @@
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { threadAllowsProviderSwitch } from "./thread-provider-switching";
+import { threadAllowsProviderSwitch } from "@t3tools/client-runtime/state/thread-workflows";
 
 const startedThread = {
   latestRun: { id: "run-1" },

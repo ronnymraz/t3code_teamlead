@@ -3,6 +3,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   resolveProjectProviderInstanceEnabled,
+  isProviderAvailable,
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
@@ -31,6 +32,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { RefreshIcon } from "../ui/refresh-icon";
+import { providerClients } from "./providerDriverMeta";
 import { SettingsRow } from "./settingsLayout";
 
 function sameAccount(provider: ServerProvider, other: ServerProvider) {
@@ -82,7 +84,8 @@ export function ProviderAccountSettings({
   const model =
     entry &&
     isProviderInstancePickerReady(entry) &&
-    provider?.auth.status === "authenticated" &&
+    provider?.installed &&
+    provider.auth.status === "authenticated" &&
     resolveProjectProviderInstanceEnabled(settings, null, instanceId)
       ? resolveAppModelSelectionForInstance(
           instanceId,
@@ -172,15 +175,22 @@ function AccountUsage({
     );
   };
   const limits = provider?.usageLimits;
-  const signedIn = provider?.enabled && provider.auth.status === "authenticated";
+  const canProbe = providerClients.get(provider?.driver)?.canRefreshUsageLimits === true;
+  if (!limits && !canProbe) return null;
+  const available = provider?.enabled && provider.installed && isProviderAvailable(provider);
+  // Some adapters report windows during a turn without a separate auth signal.
+  const hasUsage =
+    available &&
+    provider.auth.status !== "unauthenticated" &&
+    (provider.auth.status === "authenticated" || !!limits);
   const unsupported = usesChatGptSharing(provider) || limits?.unavailable?.reason === "unsupported";
   // The server gates history and credential reads separately from CLI-reported limits.
   const needsAccess = limits?.needsUsageAccess;
-  const notice = !provider?.enabled
+  const notice = !available
     ? gt`Unavailable`
     : provider.auth.status === "unauthenticated"
       ? gt`Sign in to use it here.`
-      : !signedIn
+      : !hasUsage
         ? gt`Unavailable`
         : unsupported
           ? gt`Usage limits are unavailable for this provider`
@@ -191,7 +201,7 @@ function AccountUsage({
               : limits
                 ? limitsNotice(limits, m)
                 : gt`Not checked`;
-  const visible = signedIn && !unsupported && limits && !needsAccess ? limits : null;
+  const visible = hasUsage && !unsupported && limits && !needsAccess ? limits : null;
   const stale = visible && (notice || now - Date.parse(visible.checkedAt) >= 15 * 60_000);
   return (
     <SettingsRow
@@ -202,7 +212,7 @@ function AccountUsage({
           : undefined
       }
       control={
-        signedIn && !unsupported && !needsAccess && canRefresh ? (
+        hasUsage && !unsupported && !needsAccess && canProbe && canRefresh ? (
           <Button
             size="icon-xs"
             variant="ghost-muted"
@@ -223,6 +233,11 @@ function AccountUsage({
                 return (
                   <div key={window.id} className="flex flex-wrap items-baseline gap-x-2">
                     <span className="font-medium text-foreground">{window.label}</span>
+                    {window.modelIds?.length ? (
+                      <span className="[overflow-wrap:anywhere]" dir="auto">
+                        {window.modelIds.join(", ")}
+                      </span>
+                    ) : null}
                     <span>
                       {expired
                         ? gt`Unavailable`

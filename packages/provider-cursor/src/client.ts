@@ -9,6 +9,16 @@ export const cursorClient = defineProviderClient({
   modelFamilies: ["Grok "],
   acpRegistryAgentIds: ["cursor", "grok-build"],
   settingsSchema: CursorSettings,
+  separateAccount: {
+    product: "Grok Build",
+    config: () => ({}),
+    // Both status and quota probes must use this instance's browser credential.
+    environment: [
+      { name: "CURSOR_API_KEY", value: "", sensitive: true },
+      { name: "CURSOR_AUTH_TOKEN", value: "", sensitive: true },
+    ],
+  },
+  canRefreshUsageLimits: true,
   environmentFields: [
     {
       name: "CURSOR_API_KEY",

@@ -171,10 +171,12 @@ function setup() {
 describe("AddProviderInstanceDialog environment routing", () => {
   it.each([
     ["codex", "Codex", "windows"],
+    ["cursor", "Grok Build", "linux"],
     ["claudeAgent", "Claude", "darwin"],
   ])("creates a private %s login for %s on %s", async (driver, label, os) => {
     setup();
     actions.os = os;
+    const product = driver === "claudeAgent" ? "Claude Code" : label;
     settingsHooks.read.mockReturnValue({
       providerInstances: {
         [driver]: {
@@ -185,7 +187,7 @@ describe("AddProviderInstanceDialog environment routing", () => {
             homePath: "/custom/home",
             launchArgs: "--profile work",
           },
-          displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Work`,
+          displayName: `${product} - Work`,
         },
       },
     });
@@ -201,7 +203,7 @@ describe("AddProviderInstanceDialog environment routing", () => {
       });
     });
     await using screen = await render(dialog());
-    if (driver === "claudeAgent") await userEvent.click(screen.getByRole("radio", { name: label }));
+    if (driver !== "codex") await userEvent.click(screen.getByRole("radio", { name: label }));
     await click(`Sign in to ${label}`);
     await type('[aria-label="Account name"]', "work");
     expect(button("Continue").disabled).toBe(true);
@@ -214,16 +216,26 @@ describe("AddProviderInstanceDialog environment routing", () => {
       operation: "create",
       instance: {
         driver,
-        displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Home`,
-        config: {
-          binaryPath: "/custom/cli",
-          homePath: `~/.t3-provider-accounts/${mutation.instanceId}`,
-          ...(driver === "codex"
-            ? { setupMode: "existing", launchArgs: `-c 'cli_auth_credentials_store="file"'` }
-            : {}),
-        },
+        displayName: `${product} - Home`,
+        ...(driver === "cursor"
+          ? {
+              environment: [
+                { name: "CURSOR_API_KEY", value: "", sensitive: true },
+                { name: "CURSOR_AUTH_TOKEN", value: "", sensitive: true },
+              ],
+            }
+          : {
+              config: {
+                binaryPath: "/custom/cli",
+                homePath: `~/.t3-provider-accounts/${mutation.instanceId}`,
+                ...(driver === "codex"
+                  ? { setupMode: "existing", launchArgs: `-c 'cli_auth_credentials_store="file"'` }
+                  : {}),
+              },
+            }),
       },
     });
+    if (driver === "cursor") expect(mutation).toHaveProperty("instance.config", {});
     expect(mutation).not.toHaveProperty("instance.config.shadowHomePath");
     expect(signInStep()).toBeNull();
     await act(async () =>
@@ -287,30 +299,36 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(actions.onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("removes the new instance without signing in if the server dropped the private home", async () => {
-    setup();
-    settingsHooks.mutate.mockImplementationOnce((mutation: ProviderInstanceMutation) => {
-      if (mutation.operation !== "create") throw new Error("Expected a new instance");
-      return Promise.resolve({
-        _tag: "Success",
-        value: {
-          providerInstances: {
-            [mutation.instanceId]: { ...mutation.instance, config: {} },
+  it.each(["Codex", "Grok Build"])(
+    "rolls back %s if the server dropped isolation settings",
+    async (label) => {
+      setup();
+      settingsHooks.mutate.mockImplementationOnce((mutation: ProviderInstanceMutation) => {
+        if (mutation.operation !== "create") throw new Error("Expected a new instance");
+        return Promise.resolve({
+          _tag: "Success",
+          value: {
+            providerInstances: {
+              [mutation.instanceId]: { ...mutation.instance, config: {}, environment: [] },
+            },
           },
-        },
+        });
       });
-    });
-    await using _screen = await render(dialog());
-    await click("Sign in to Codex");
-    await type('[aria-label="Account name"]', "Home");
-    await click("Continue");
-    expect(signInStep()).toBeNull();
-    expect(document.body.textContent).toContain("This environment does not support this setting.");
-    expect(settingsHooks.mutate).toHaveBeenNthCalledWith(2, {
-      operation: "remove",
-      instanceId: settingsHooks.mutate.mock.calls[0]![0].instanceId,
-    });
-  });
+      await using screen = await render(dialog());
+      if (label !== "Codex") await userEvent.click(screen.getByRole("radio", { name: label }));
+      await click(`Sign in to ${label}`);
+      await type('[aria-label="Account name"]', "Home");
+      await click("Continue");
+      expect(signInStep()).toBeNull();
+      expect(document.body.textContent).toContain(
+        "This environment does not support this setting.",
+      );
+      expect(settingsHooks.mutate).toHaveBeenNthCalledWith(2, {
+        operation: "remove",
+        instanceId: settingsHooks.mutate.mock.calls[0]![0].instanceId,
+      });
+    },
+  );
 
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();

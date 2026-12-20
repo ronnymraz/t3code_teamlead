@@ -12,7 +12,7 @@ import {
   ProviderSessionId,
   ThreadId,
 } from "@t3tools/contracts";
-import { providerAccountConfig } from "@t3tools/shared/providerAccount";
+import { codexAccount } from "@t3tools/shared/providerAccount";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -533,7 +533,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const accounts = yield* Effect.forEach(["work", "personal"], (name) => {
           const id = ProviderInstanceId.make(`codex_${name}`);
           const home = path.join(tempDir, ".t3-provider-accounts", id);
-          return decodeCodex(providerAccountConfig("codex", id)).pipe(
+          return decodeCodex(codexAccount.config(id)).pipe(
             Effect.map((config) => ({ id, name, home, config })),
           );
         });

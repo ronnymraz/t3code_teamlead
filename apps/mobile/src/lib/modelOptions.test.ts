@@ -145,6 +145,7 @@ describe("mobile model options", () => {
         { instanceId: "codex_work", driver: "codex", continuation: { groupKey: "shared" } },
         { instanceId: "codex_other", driver: "codex", continuation: { groupKey: "other" } },
         { instanceId: "claude", driver: "claudeAgent", continuation: { groupKey: "shared" } },
+        { instanceId: "codex_private", driver: "codex" },
       ].map((provider) => ({
         ...provider,
         enabled: true,
@@ -158,6 +159,11 @@ describe("mobile model options", () => {
         (option) => option.providerKey,
       ),
     ).toEqual(["codex", "codex_work"]);
+    expect(
+      buildModelOptions(config, null, ProviderInstanceId.make("codex_private"), null).map(
+        (option) => option.providerKey,
+      ),
+    ).toEqual(["codex_private"]);
   });
 
   it.each(["disabled", "unavailable", "missing"] as const)(

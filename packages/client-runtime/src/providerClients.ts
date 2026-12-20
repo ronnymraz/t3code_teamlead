@@ -4,10 +4,13 @@ import {
   CodexSettings,
   isProviderDriverKind,
   ProviderDriverKind,
+  type ProviderAuthState,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
 import { makeProviderClientRegistry, type ProviderIcon } from "@t3tools/provider-core/client";
 import { modelShortName } from "@t3tools/provider-core/modelShortName";
+import { claudeAccount, codexAccount } from "@t3tools/shared/providerAccount";
 import { cursorClient } from "@t3tools/provider-cursor/client";
 import { fxClient } from "@t3tools/provider-fx/client";
 import { kiroClient } from "@t3tools/provider-kiro/client";
@@ -54,6 +57,8 @@ export const providerClients = makeProviderClientRegistry([
     modelFamilies: ["GPT-", "GPT "],
     acpRegistryAgentIds: ["codex-acp"],
     settingsSchema: CodexSettings,
+    separateAccount: codexAccount,
+    canRefreshUsageLimits: true,
   },
   {
     driverKind: ProviderDriverKind.make("claudeAgent"),
@@ -61,6 +66,9 @@ export const providerClients = makeProviderClientRegistry([
     modelFamilies: ["Claude "],
     acpRegistryAgentIds: ["claude-acp"],
     settingsSchema: ClaudeSettings,
+    separateAccount: claudeAccount,
+    authentication: { callbackCode: true },
+    canRefreshUsageLimits: true,
   },
   cursorClient,
   fxClient,
@@ -71,6 +79,8 @@ export const providerClients = makeProviderClientRegistry([
     modelFamilies: ["Gemini "],
     acpRegistryAgentIds: ["antigravity-acp"],
     settingsSchema: AntigravitySettings,
+    authentication: { credentialTypes: ["gemini-api-key", "agent-platform"] },
+    canRefreshUsageLimits: true,
     nativeCommandsShadowSkills: true,
   },
   kiroClient,
@@ -81,6 +91,47 @@ export const providerClients = makeProviderClientRegistry([
 
 export function getProviderClient(driver: string | null | undefined) {
   return isProviderDriverKind(driver) ? providerClients.get(driver) : undefined;
+}
+
+export function hasProviderAuthentication(provider: ServerProvider) {
+  return Boolean(
+    provider.setup?.canAuthenticate ||
+    provider.auth.canLogout ||
+    (provider.installed && providerClients.get(provider.driver)?.authentication?.discoverMethods),
+  );
+}
+
+export function providerAuthenticationState(
+  provider: ServerProvider,
+  state: ProviderAuthState | null | undefined,
+) {
+  const client = providerClients.get(provider.driver);
+  const presentation = client?.authentication;
+  const active =
+    state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
+  const signedIn =
+    provider.auth.status === "authenticated" ||
+    (provider.auth.status === "unknown" && state?.phase === "succeeded");
+  const discovering = presentation?.discoverMethods === true && state?.methods === undefined;
+  const canAuthenticate =
+    (provider.setup?.canAuthenticate ?? (state?.methods?.length ?? 0) > 0) &&
+    state?.methods?.length !== 0 &&
+    !discovering;
+  const callbackKind =
+    state?.interaction?.type === "browser" ? state.interaction.callbackKind : undefined;
+  return {
+    active,
+    signedIn,
+    canAuthenticate,
+    canSignOut:
+      !active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) === true,
+    discovering: !active && !signedIn && discovering,
+    needsExternalSetup: !active && !signedIn && !canAuthenticate && !discovering,
+    reconnect: signedIn && !!client?.separateAccount,
+    usesCredentials: presentation?.credentialTypes?.includes(provider.auth.type ?? ""),
+    callbackIsCode:
+      callbackKind === undefined ? presentation?.callbackCode === true : callbackKind === "code",
+  };
 }
 
 export function resolveModelShortName(

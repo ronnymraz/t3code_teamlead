@@ -1,3 +1,4 @@
+import { sharesProviderContinuation } from "@t3tools/client-runtime/handoff";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
@@ -76,17 +77,23 @@ export function buildModelOptions(
   config: ServerConfig | null,
   current: ModelSelection | null,
   projectId: ProjectId | null,
+  lockedInstanceId?: ModelSelection["instanceId"],
 ): ReadonlyArray<ModelOption> {
-  if (config === null) return computeModelOptions(config, current, projectId);
+  if (config === null) return computeModelOptions(config, current, projectId, lockedInstanceId);
   let byArguments = modelOptionsCache.get(config);
   if (!byArguments) {
     byArguments = new Map();
     modelOptionsCache.set(config, byArguments);
   }
-  const key = JSON.stringify([current?.instanceId ?? null, current?.model ?? null, projectId]);
+  const key = JSON.stringify([
+    current?.instanceId ?? null,
+    current?.model ?? null,
+    projectId,
+    lockedInstanceId,
+  ]);
   let options = byArguments.get(key);
   if (!options) {
-    options = computeModelOptions(config, current, projectId);
+    options = computeModelOptions(config, current, projectId, lockedInstanceId);
     byArguments.set(key, options);
   }
   return options;
@@ -101,9 +108,12 @@ function computeModelOptions(
   config: ServerConfig | null,
   current: ModelSelection | null,
   projectId: ProjectId | null,
+  lockedInstanceId?: ModelSelection["instanceId"],
 ): ReadonlyArray<ModelOption> {
   const options = new Map<string, ModelOption>();
+  const locked = config?.providers.find((provider) => provider.instanceId === lockedInstanceId);
   const usable = (provider: Provider) =>
+    (lockedInstanceId === undefined || sharesProviderContinuation(locked, provider)) &&
     (!isProviderDriverKind(provider.driver) ||
       isManagedDriverAllowed(config?.managedPolicy, provider.driver)) &&
     (config?.settings
@@ -111,7 +121,7 @@ function computeModelOptions(
       : provider.enabled) &&
     provider.installed &&
     provider.auth.status !== "unauthenticated" &&
-    !(provider.driver === "antigravity" && provider.availability === "unavailable");
+    provider.availability !== "unavailable";
 
   for (const provider of config?.providers ?? []) {
     if (!usable(provider)) continue;

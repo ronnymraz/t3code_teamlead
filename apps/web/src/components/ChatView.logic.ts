@@ -1,3 +1,4 @@
+import { sharesProviderContinuation } from "@t3tools/client-runtime/handoff";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
@@ -566,20 +567,16 @@ export function resolveComposerProviderSelection(input: {
     input.entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
     input.entries[0]?.driverKind ??
     ProviderDriverKind.make("unconfigured");
-  const lockedContinuationGroupKey = input.lockedProvider
-    ? (input.entries.find((entry) => entry.instanceId === input.lockedInstanceId)
-        ?.continuationGroupKey ?? null)
-    : null;
-  // Missing metadata must not move Antigravity history into another Google profile.
-  const requiresExactInstance =
-    input.lockedProvider === "antigravity" &&
-    input.lockedInstanceId != null &&
-    lockedContinuationGroupKey === null;
+  const lockedEntry = input.lockedProvider
+    ? input.entries.find((entry) => entry.instanceId === input.lockedInstanceId)
+    : undefined;
+  const lockedContinuationGroupKey = lockedEntry?.continuationGroupKey ?? null;
   const compatibleEntries = input.entries.filter(
     (entry) =>
-      (!input.lockedProvider || entry.driverKind === input.lockedProvider) &&
-      (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
-      (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
+      !input.lockedProvider ||
+      (entry.driverKind === input.lockedProvider &&
+        (input.lockedInstanceId == null ||
+          sharesProviderContinuation(lockedEntry?.snapshot, entry.snapshot))),
   );
   const selectedProviderEntry =
     input.candidateInstanceIds

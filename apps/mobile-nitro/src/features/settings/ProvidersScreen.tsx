@@ -1,3 +1,7 @@
+import {
+  hasProviderAuthentication,
+  providerAuthenticationState,
+} from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -55,22 +59,16 @@ export function ProvidersScreen() {
   );
 }
 
-function canManageProvider(provider: ServerProvider) {
-  return Boolean(
-    provider.setup?.canAuthenticate || (provider.driver === "acpRegistry" && provider.installed),
-  );
-}
-
 function EnvironmentProviders(props: {
   readonly target: SettingsTarget;
   readonly providers: ReadonlyArray<ServerProvider>;
 }) {
   const m = useMessages();
   const canManage = useEnvironmentScope(props.target.environmentId, AuthProvidersManageScope);
-  const accounts = props.providers.filter(canManageProvider);
+  const accounts = props.providers.filter(hasProviderAuthentication);
   // Claude on an older server has no in-app sign-in; each account is its own instance on a signed-in config folder.
   const claudeAccounts = props.providers.filter(
-    (provider) => provider.driver === CLAUDE_DRIVER && !canManageProvider(provider),
+    (provider) => provider.driver === CLAUDE_DRIVER && !hasProviderAuthentication(provider),
   );
   const canAddClaude = isManagedDriverAllowed(
     props.target.serverConfig.managedPolicy,
@@ -140,25 +138,16 @@ function ProviderAccount(props: {
   const setField = (name: string, value: string) =>
     setValues({ id: draftId, fields: { ...fields, [name]: value } });
 
-  const active =
-    state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
-  const signedIn =
-    provider.auth.status === "authenticated" ||
-    (provider.auth.status === "unknown" && state?.phase === "succeeded");
-  const discovering =
-    provider.driver === "acpRegistry" &&
-    !active &&
-    !signedIn &&
-    authError === null &&
-    state?.methods === undefined;
-  const needsExternalSetup =
-    !active &&
-    !signedIn &&
-    (provider.setup?.canAuthenticate === false ||
-      (provider.driver === "acpRegistry" && state?.methods?.length === 0));
-  const canSignIn = !active && !needsExternalSetup && provider.enabled && provider.installed;
-  const canSignOut =
-    !active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) === true;
+  const {
+    active,
+    signedIn,
+    canAuthenticate,
+    canSignOut,
+    discovering,
+    needsExternalSetup,
+    callbackIsCode,
+  } = providerAuthenticationState(provider, state);
+  const canSignIn = !active && canAuthenticate && provider.enabled && provider.installed;
   const disabled = pending || authError !== null || discovering || state === null;
   const url: string | null =
     (interaction?.type === "browser" || interaction?.type === "deviceCode"
@@ -169,7 +158,6 @@ function ProviderAccount(props: {
   const showCallback =
     url !== null &&
     (interaction?.type === "browser" ? interaction.acceptsCallback === true : !interaction);
-  const callbackIsCode = interaction?.type === "browser" && interaction.callbackKind === "code";
 
   const run = async (command: () => Promise<AtomCommandResult<unknown, unknown>>) => {
     if (pending) return false;
@@ -219,7 +207,7 @@ function ProviderAccount(props: {
 
   const status =
     active || state?.phase === "failed" || state?.phase === "cancelled"
-      ? state.message
+      ? (state?.message ?? null)
       : !provider.enabled
         ? m(msg("Turned off"))
         : signedIn
@@ -365,7 +353,7 @@ function ProviderAccount(props: {
           />
         </>
       ) : null}
-      {active && state.flowId ? (
+      {active && state?.flowId ? (
         <ActionRow
           icon="xmark.circle"
           title={m(msg`Cancel ${{ provider: name }} sign-in`)}

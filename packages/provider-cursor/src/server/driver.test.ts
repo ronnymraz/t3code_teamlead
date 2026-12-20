@@ -30,6 +30,7 @@ import {
 } from "@t3tools/provider-core/server/handoffBudget";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { cursorClient } from "../client.ts";
 import { CursorDriver } from "./driver.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorSdk from "./CursorSdk.ts";
@@ -95,7 +96,11 @@ it.layer(layerTest)("CursorDriver", (it) => {
                       createdAt: "2026-01-01T00:00:00.000Z",
                       userEmail: "cursor@example.com",
                     }
-                  : { items: [{ id: "auto", displayName: "Auto" }] },
+                  : request.url.endsWith("/auth/exchange_user_api_key")
+                    ? { accessToken: "fixture-usage-token" }
+                    : request.url.endsWith("/GetCurrentPeriodUsage")
+                      ? { planUsage: { totalPercentUsed: 43 } }
+                      : { items: [{ id: "auto", displayName: "Auto" }] },
               ),
             ),
           );
@@ -105,11 +110,13 @@ it.layer(layerTest)("CursorDriver", (it) => {
             login.mockRestore();
           }),
         );
+        let usageAllowed = false;
         const input = {
+          usageAccess: Effect.sync(() => usageAllowed),
           instanceId: ProviderInstanceId.make("cursor-browser-persisted"),
           displayName: "Personal Cursor",
           enabled: true,
-          environment: [{ name: "CURSOR_API_KEY", value: "", sensitive: true }],
+          environment: cursorClient.separateAccount.environment,
           config: CursorDriver.defaultConfig(),
         };
         const openedKeys: Array<string | undefined> = [];
@@ -153,6 +160,25 @@ it.layer(layerTest)("CursorDriver", (it) => {
           },
           setup: { canAuthenticate: true, canInstall: false },
         });
+        const exchanges = () =>
+          requests.filter(({ url }) => url.endsWith("/auth/exchange_user_api_key"));
+        expect(exchanges()).toHaveLength(0);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.needsUsageAccess).toBe(true);
+        usageAllowed = true;
+        yield* instance.snapshot.refreshUsage!({ fresh: true });
+        expect(exchanges().map(({ authorization }) => authorization)).toEqual([
+          "Bearer instance-browser-key",
+        ]);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+          43,
+        );
+        usageAllowed = false;
+        yield* instance.snapshot.refreshUsage!({ fresh: true });
+        expect(exchanges()).toHaveLength(1);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits).toMatchObject({
+          needsUsageAccess: true,
+          windows: [],
+        });
         const threadId = ThreadId.make("cursor-browser-thread");
         const modelSelection = { instanceId: input.instanceId, model: "auto" };
         const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
@@ -173,6 +199,12 @@ it.layer(layerTest)("CursorDriver", (it) => {
           Effect.provideService(HttpClient.HttpClient, client),
         );
         expect((yield* recreated.snapshot.refresh).auth.status).toBe("authenticated");
+        const other = yield* CursorDriver.create({
+          ...input,
+          instanceId: ProviderInstanceId.make("cursor-browser-other"),
+        }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+        expect((yield* other.snapshot.refresh).auth.status).toBe("unauthenticated");
+        expect(other.continuationIdentity).not.toEqual(instance.continuationIdentity);
         yield* instance.auth!.logout(Effect.void);
         expect(closed).toBe(1);
         expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");

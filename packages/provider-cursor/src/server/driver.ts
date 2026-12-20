@@ -12,6 +12,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import { cursorRateModel } from "./accountUsage.ts";
+import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
 import { readCursorUsageLimits } from "./usageLimits.ts";
 
 import {
@@ -98,6 +99,7 @@ export const CursorDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     const host = yield* ProviderHost.ProviderHost;
@@ -233,6 +235,9 @@ export const CursorDriver: ProviderDriver<
       ),
     });
 
+    const limitsForKey = (apiKey: string | undefined) =>
+      readCursorUsageLimits(effectiveConfig, { ...processEnv, CURSOR_API_KEY: apiKey });
+
     const checkProvider = auth.readApiKey.pipe(
       Effect.orElseSucceed(() => undefined),
       Effect.flatMap((apiKey) =>
@@ -252,10 +257,9 @@ export const CursorDriver: ProviderDriver<
                 snapshot.auth.status === "authenticated"
               ),
             (snapshot) =>
-              readCursorUsageLimits(effectiveConfig, {
-                ...processEnv,
-                CURSOR_API_KEY: apiKey,
-              }).pipe(Effect.map((usageLimits) => ({ ...snapshot, usageLimits }))),
+              withUsageAccess(usageAccess, limitsForKey(apiKey)).pipe(
+                Effect.map((usageLimits) => ({ ...snapshot, usageLimits })),
+              ),
           ),
         ),
       ),
@@ -294,15 +298,13 @@ export const CursorDriver: ProviderDriver<
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
-    const checkUsageLimits = auth.readApiKey.pipe(
-      Effect.orElseSucceed(() => undefined),
-      Effect.flatMap((apiKey) =>
-        readCursorUsageLimits(effectiveConfig, {
-          ...processEnv,
-          CURSOR_API_KEY: apiKey,
-        }),
+    const checkUsageLimits = withUsageAccess(
+      usageAccess,
+      auth.readApiKey.pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.flatMap(limitsForKey),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
       ),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);

@@ -1,27 +1,47 @@
 import type { ProviderInstanceConfig, ProviderInstanceId } from "@t3tools/contracts";
 
+export interface SeparateProviderAccount {
+  readonly product: string;
+  /** Only non-secret, scalar fields that must survive a settings round trip. */
+  readonly config: (
+    id: ProviderInstanceId,
+    source?: ProviderInstanceConfig,
+  ) => Readonly<Record<string, string>>;
+  readonly conflictingConfigKeys?: readonly string[];
+  /** Empty overrides prevent ambient credentials from taking precedence over sign-in. */
+  readonly environment?: readonly {
+    readonly name: string;
+    readonly value: "";
+    readonly sensitive: true;
+  }[];
+}
+
 export const providerAccountHome = (id: ProviderInstanceId) => `~/.t3-provider-accounts/${id}`;
 
-export function providerAccountConfig(
-  driver: "codex" | "claudeAgent",
-  id: ProviderInstanceId,
-  source?: ProviderInstanceConfig,
-) {
-  // Only reuse the executable. A shared Codex home can conflict on restart when
-  // both CLIs have created their own runtime files, and launch flags can carry credentials.
-  const config = source?.driver === driver ? source.config : undefined;
+function privateHome(id: ProviderInstanceId, source?: ProviderInstanceConfig) {
+  // Only reuse the executable. Launch flags and environment variables can carry credentials.
+  const config = source?.config;
   const binaryPath =
     config && typeof config === "object" && "binaryPath" in config ? config.binaryPath : undefined;
-  const account = {
+  return {
     ...(typeof binaryPath === "string" && binaryPath.trim()
       ? { binaryPath: binaryPath.trim() }
       : {}),
     homePath: providerAccountHome(id),
   };
-  if (driver === "claudeAgent") return account;
-  return {
-    ...account,
-    setupMode: "existing" as const,
-    launchArgs: `-c 'cli_auth_credentials_store="file"'`,
-  };
 }
+
+export const claudeAccount = {
+  product: "Claude Code",
+  config: privateHome,
+} satisfies SeparateProviderAccount;
+
+export const codexAccount = {
+  product: "Codex",
+  conflictingConfigKeys: ["shadowHomePath"],
+  config: (id, source?: ProviderInstanceConfig) => ({
+    ...privateHome(id, source),
+    setupMode: "existing",
+    launchArgs: `-c 'cli_auth_credentials_store="file"'`,
+  }),
+} satisfies SeparateProviderAccount;

@@ -1,3 +1,7 @@
+import {
+  hasProviderAuthentication,
+  providerAuthenticationState,
+} from "@t3tools/client-runtime/provider-clients";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useMessages, T, useGT, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
@@ -92,10 +96,10 @@ function EnvironmentProviders({
   readonly environment: SettingsTarget;
   readonly providers: ReadonlyArray<ServerProvider>;
 }) {
-  const accounts = providers.filter(canManageProvider);
+  const accounts = providers.filter(hasProviderAuthentication);
   // Claude on an older server has no in-app sign-in; each account is its own instance on a signed-in config folder.
   const claudeAccounts = providers.filter(
-    (provider) => provider.driver === CLAUDE_DRIVER && !canManageProvider(provider),
+    (provider) => provider.driver === CLAUDE_DRIVER && !hasProviderAuthentication(provider),
   );
   const canAddClaude = isManagedDriverAllowed(
     environment.serverConfig.managedPolicy,
@@ -139,12 +143,6 @@ function managedProviders(
   );
 }
 
-function canManageProvider(provider: ServerProvider) {
-  return Boolean(
-    provider.setup?.canAuthenticate || (provider.driver === "acpRegistry" && provider.installed),
-  );
-}
-
 function ProviderAccount({
   environment,
   provider,
@@ -180,22 +178,17 @@ function ProviderAccount({
   const interaction = state?.interaction;
   const draftId = `${state?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
-  const active =
-    state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
-  const signedIn =
-    provider.auth.status === "authenticated" ||
-    (provider.auth.status === "unknown" && state?.phase === "succeeded");
-  const isDiscovering =
-    provider.driver === "acpRegistry" &&
-    !active &&
-    !signedIn &&
-    !auth.error &&
-    state?.methods === undefined;
-  const needsExternalSetup =
-    !active &&
-    !signedIn &&
-    (provider.setup?.canAuthenticate === false ||
-      (provider.driver === "acpRegistry" && state?.methods?.length === 0));
+  const {
+    active,
+    signedIn,
+    canAuthenticate,
+    canSignOut,
+    discovering,
+    needsExternalSetup,
+    callbackIsCode,
+    usesCredentials,
+  } = providerAuthenticationState(provider, state);
+  const isDiscovering = discovering && !auth.error;
   const url =
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
@@ -229,7 +222,6 @@ function ProviderAccount({
       }),
     );
   }
-  const callbackIsCode = interaction?.type === "browser" && interaction.callbackKind === "code";
   function field(name: string, label: string, secret: boolean) {
     const oneTimeCode = name === "callback" && callbackIsCode;
     return (
@@ -256,23 +248,13 @@ function ProviderAccount({
   const email = signedIn && !active && provider.enabled ? provider.auth.email?.trim() : undefined;
   const methods = state?.methods ?? [];
   // The status line says why a provider that is missing or turned off can't sign in.
-  const canSignIn =
-    !active &&
-    !needsExternalSetup &&
-    provider.setup?.canAuthenticate !== false &&
-    provider.enabled &&
-    provider.installed;
+  const canSignIn = !active && canAuthenticate && provider.enabled && provider.installed;
   const signInDisabled = disabled || state === null;
-  const canSignOut =
-    !active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate);
   const showCallback =
     Boolean(url) && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction);
-  const usesCredentials =
-    provider.driver === "antigravity" &&
-    (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
   const status =
     active || state?.phase === "failed" || state?.phase === "cancelled"
-      ? state.message
+      ? (state?.message ?? null)
       : !provider.enabled
         ? gt`Turned off`
         : signedIn

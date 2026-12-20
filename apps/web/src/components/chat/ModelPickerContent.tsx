@@ -567,11 +567,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
 
   const entryByInstanceId = new Map(instanceEntries.map((entry) => [entry.instanceId, entry]));
   const matchesLockedProvider = (
-    entry: Pick<ProviderInstanceEntry, "driverKind" | "continuationGroupKey">,
+    entry: Pick<ProviderInstanceEntry, "instanceId" | "driverKind" | "continuationGroupKey">,
   ): boolean => {
     if (lockedProvider === null) return true;
     if (entry.driverKind !== lockedProvider) return false;
-    if (!lockedContinuationGroupKey) return true;
+    if (!lockedContinuationGroupKey) return entry.instanceId === props.activeInstanceId;
     return entry.continuationGroupKey === lockedContinuationGroupKey;
   };
 

@@ -39,6 +39,27 @@ ACP text generation and user-hosted HTTP quota sources, are welcome.
 A misleading permission guarantee in T3 is a T3 bug. Correct the shared behavior so the capability
 and permission claims match what the protocol can enforce.
 
+## Adding account support
+
+Multiple instances can share one CLI login. Advertise `separateAccount` in the
+[client definition](../../packages/provider-core/src/client.ts) only when a fresh instance can
+sign in independently. Its factory receives a new ID. Select safe settings explicitly, exclude
+conflicting home overrides and clear any ambient credentials that could select another account.
+The wizard checks the persisted settings before opening sign-in. Keep the actual credential store,
+login flow and session invalidation in the adapter. Publish sign-in methods, callback kind and
+logout support for the instance, including when a configured key disables browser sign-in.
+
+Credential sharing and conversation compatibility are independent. Bind auth controllers that
+share credentials together so a login change stops all affected sessions. Publish a shared
+continuation group only when the same driver can resume native history across those instances.
+A missing group keeps a locked thread on its instance. A portable handoff starts a new session.
+
+Map provider reports to `usageLimits` on the owning instance. Give each window a stable ID and a
+label that identifies its allowance. Include model scope and reset times when reported. Declare
+`canRefreshUsageLimits` only for a real limits probe. A provider that reports limits during turns
+can display those windows without offering refresh. Test two instances with different reports
+and confirm that refreshing, reconnecting or removing one leaves the other intact.
+
 ## Honest capabilities and permissions
 
 - **Declare only what the provider actually supports.** Turn off fork, rollback, steering, or
