@@ -202,7 +202,21 @@ export function effectiveChecks(
       else outstanding.push(id);
     }
   }
-  if (outstanding.length) return { status: "incomplete", outstanding } as const;
+  if (outstanding.length) {
+    // A later passing member can hide an earlier failure in the latest run. Only the full
+    // dispatch history distinguishes a never-run evaluation from a failed or partial run.
+    const unrunOnly = outstanding.every((id) => {
+      const state = checks.get(id)!;
+      return (
+        state.required &&
+        state.kind === "model-eval" &&
+        !state.pending &&
+        state.lastFailure === 0 &&
+        state.lastPass === 0
+      );
+    });
+    return { status: "incomplete", outstanding, ...(unrunOnly && { unrunOnly: true }) } as const;
+  }
   if (reliesOnReport) return { status: "reported-complete" } as const;
   return { status: "verified" } as const;
 }

@@ -555,6 +555,7 @@ export const TeamleadTask = Schema.Struct({
     Schema.Struct({
       status: Schema.Literals(["verified", "incomplete", "unresolved", "reported-complete"]),
       outstanding: Schema.Array(Schema.String),
+      unrunOnly: Schema.optionalKey(Schema.Boolean),
       run: TeamleadVerificationRun,
     }),
   ),

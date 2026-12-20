@@ -445,6 +445,28 @@ it("requires SHA-bound checks both at submission and at use, and distinguishes a
   assert.isUndefined(decideMerge({ ...request, observations: choices }));
   const first = observations[0]!;
   assert.isTrue(mergeEvidenceStillMatches(decision, first));
+  const unrun = { ...first, localChecks: { ...first.localChecks, state: "unrun" as const } };
+  const unconditional = decideMerge({
+    ...input("merge #19"),
+    context: { ...context, choices: [unrun] },
+    observations: [unrun],
+  })!;
+  assert.isTrue(mergeEvidenceStillMatches(unconditional, unrun));
+  assert.isFalse(mergeEvidenceStillMatches(decision, unrun));
+  for (const state of ["pending", "failing"] as const) {
+    assert.isFalse(
+      mergeEvidenceStillMatches(unconditional, {
+        ...first,
+        localChecks: { ...first.localChecks, state },
+      }),
+    );
+    assert.isFalse(
+      mergeEvidenceStillMatches(unconditional, {
+        ...unrun,
+        pull: { ...first.pull, checksState: state },
+      }),
+    );
+  }
   assert.isFalse(mergeEvidenceStillMatches(decision, retry));
   for (const changed of [
     { ...first, localChecks: { ...first.localChecks, sha: "a".repeat(40) } },

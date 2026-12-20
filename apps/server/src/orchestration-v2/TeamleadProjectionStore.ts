@@ -129,6 +129,38 @@ export const projectTeams = (
     AND (t.project_id=${projectId} OR json_extract(s.state_json,'$.projectPermissions.projectId')=${projectId})
     ORDER BY s.lead_id`;
 
+const verificationRuns = Effect.fn("TeamleadProjectionStore.verificationRuns")(function* (
+  sql: SqlClient.SqlClient,
+  { scope, result }: TeamleadVerificationRun["target"],
+) {
+  const { taskId } = result;
+  const rows = yield* sql<{
+    entry_json: string;
+  }>`SELECT entry_json FROM teamlead_history WHERE ${ownedIn(sql, scope)}
+      AND json_extract(entry_json,'$.change._tag')='verification'
+      AND json_extract(entry_json,'$.change.taskId')=${taskId}
+      AND json_extract(entry_json,'$.change.run.target.result.attemptId')=${result.attemptId} ORDER BY revision`;
+  const runs = new Map<number, TeamleadVerificationRun>();
+  for (const row of rows) {
+    const { change } = yield* decodeEntry(row.entry_json);
+    if (change._tag === "verification") runs.set(change.run.sequence, change.run);
+  }
+  return runs;
+});
+
+function verificationOutcome(
+  task: TeamleadTask,
+  target: TeamleadVerificationRun["target"],
+  runs: Map<number, TeamleadVerificationRun>,
+) {
+  const context = { ...target, reviewInputsDigest: null };
+  return effectiveChecks(
+    task,
+    context,
+    Array.from(runs.values(), (r) => ({ ...r, mode: "execute", source: serverCheckSource })),
+  );
+}
+
 const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
 export const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
   sql: SqlClient.SqlClient,
@@ -151,13 +183,30 @@ export const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
     const attempt = yield* decodeAttempt(row.attempt_json);
     attempts.set(attempt.taskId, attempt);
   }
-  const session = {
-    ...state,
-    tasks: state.tasks.map((task) => ({
-      ...task,
-      currentAttempt: attempts.get(task.taskId) ?? null,
-    })),
-  };
+  const tasks: TeamleadTask[] = [];
+  for (const stored of state.tasks) {
+    const task = { ...stored, currentAttempt: attempts.get(stored.taskId) ?? null };
+    const evidence = task.verification;
+    // Older projections only stored the last run. Rebuild the distinction from the audit
+    // history before allowing an explicit merge, never from the last passing member alone.
+    if (
+      evidence?.status === "incomplete" &&
+      evidence.unrunOnly === undefined &&
+      Equal.equals(scope, evidence.run.target.scope) &&
+      evidence.run.status === "passed"
+    ) {
+      const { run } = evidence;
+      const runs = yield* verificationRuns(sql, run.target);
+      const outcome = verificationOutcome(task, run.target, runs);
+      const unrunOnly =
+        outcome.status === "incomplete" &&
+        outcome.unrunOnly === true &&
+        Equal.equals(runs.get(run.sequence), run) &&
+        Equal.equals(outcome.outstanding, evidence.outstanding);
+      tasks.push({ ...task, verification: { ...evidence, unrunOnly } });
+    } else tasks.push(task);
+  }
+  const session = { ...state, tasks };
   if (row.plan_json === null) return { session, plan: null };
   const id = key(scope);
   let cached = plans?.get(id);
@@ -1257,17 +1306,7 @@ const make = Effect.gen(function* () {
         code: "stale-result",
         message: "Required checks changed.",
       });
-    const rows = yield* sql<{
-      entry_json: string;
-    }>`SELECT entry_json FROM teamlead_history WHERE ${owned(scope)}
-      AND json_extract(entry_json,'$.change._tag')='verification'
-      AND json_extract(entry_json,'$.change.taskId')=${taskId}
-      AND json_extract(entry_json,'$.change.run.target.result.attemptId')=${result.attemptId} ORDER BY revision`;
-    const runs = new Map<number, TeamleadVerificationRun>();
-    for (const row of rows) {
-      const { change } = yield* decodeEntry(row.entry_json);
-      if (change._tag === "verification") runs.set(change.run.sequence, change.run);
-    }
+    const runs = yield* verificationRuns(sql, run.target);
     const prior = runs.get(run.sequence);
     if (
       prior &&
@@ -1282,14 +1321,11 @@ const make = Effect.gen(function* () {
     )
       return;
     runs.set(run.sequence, run);
-    const effective = effectiveChecks(
-      task,
-      context,
-      Array.from(runs.values(), (r) => ({ ...r, mode: "execute", source: serverCheckSource })),
-    );
+    const effective = verificationOutcome(task, run.target, runs);
     const verification = {
       status: effective.status,
-      outstanding: effective.outstanding ?? [],
+      unrunOnly: effective.status === "incomplete" && effective.unrunOnly === true,
+      outstanding: effective.status === "incomplete" ? effective.outstanding : [],
       run:
         task.verification &&
         task.verification.run.sequence > run.sequence &&

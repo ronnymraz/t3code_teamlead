@@ -4,6 +4,7 @@ import {
   matchesTarget,
   ciState,
   localProof,
+  localCheckHold,
   type MergeObservation,
 } from "./TeamleadMergeDecision.ts";
 import { resolveSshRemoteUrl } from "../project/RepositoryIdentityResolver.ts";
@@ -1185,6 +1186,7 @@ const make = Effect.gen(function* () {
       yield* unheld(repository, target.destinationRef);
       const member = latest.tasks.find((t) => t.taskId === target.result.taskId)!;
       const consent = member.landingCheck?.consent;
+      const proof = localProof(member);
       if (
         target.operation === "merge" &&
         !mergeEvidenceStillMatches(
@@ -1199,11 +1201,14 @@ const make = Effect.gen(function* () {
             pull: null,
             destinationTipSha: tip,
             sourceBranch: observed.sourceBranch,
-            ...localProof(member),
+            ...proof,
           },
         )
       )
-        return yield* blocked("Check the remaining local merges again and obtain fresh consent.");
+        return yield* blocked(
+          localCheckHold(target, proof.localChecks) ??
+            "Check the remaining local merges again and obtain fresh consent.",
+        );
       // The final observation read the destination at the authorized tip. An empty replay onto it
       // is refused; a tip that already contains the result is already landed. Neither is claimed.
       if (empty)
@@ -1567,6 +1572,9 @@ const make = Effect.gen(function* () {
         );
       const member = session.tasks.find((t) => t.taskId === target.result.taskId)!;
       const consent = member.landingCheck?.consent;
+      const proof = localProof(member);
+      const hold = localCheckHold(target, proof.localChecks);
+      if (hold) return yield* blocked(hold);
       if (target.pullNumber && target.pullNumber !== input.number)
         return yield* blocked("Pull request number changed.");
       const sha = target.result.resultSha;
@@ -1590,7 +1598,7 @@ const make = Effect.gen(function* () {
               sourceBranch,
               destinationTipSha: target.destinationTipSha,
               pull: { ...now, sourceRepositoryId: key(source) },
-              ...localProof(member),
+              ...proof,
             },
           );
         }),

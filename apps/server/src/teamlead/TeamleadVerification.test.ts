@@ -164,6 +164,19 @@ it("does not count a grader test, dry run or empty model eval as a real evaluati
     ]).status;
   const real = { ...run, covered: [{ id: evaluation.id, modelSamples: 1 }] };
   const withoutEval = { ...pass, target: evalTarget };
+  assert.deepEqual(effectiveChecks(task, withEval, [withoutEval]), {
+    status: "incomplete",
+    outstanding: [evaluation.id],
+    unrunOnly: true,
+  });
+  for (const status of ["failed", "pending", "running", "cancelled", "partial"] as const) {
+    const earlier = { ...run, target: evalTarget, status, covered: [] };
+    const later = { ...withoutEval, sequence: 3 };
+    assert.deepEqual(effectiveChecks(task, withEval, [later, earlier]), {
+      status: "incomplete",
+      outstanding: [evaluation.id],
+    });
+  }
   assert.equal(effectiveChecks(complete, withEval, [withoutEval]).status, "reported-complete");
   assert.equal(verify(single(2, { id: "test:mcp-tool-use", kind: "check" })), "incomplete");
   assert.equal(verify(run), "incomplete");

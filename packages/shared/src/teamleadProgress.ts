@@ -78,12 +78,11 @@ export function reviewGapsMapped(task: TeamleadTask, ids: readonly string[]) {
   );
 }
 
-export function verifiedReview(task: TeamleadTask) {
+export function currentReviewEvidence(task: TeamleadTask) {
   const evidence = task.verification;
   return (
     evidence?.run.target.reviewRevision === task.review?.revision &&
     !!evidence &&
-    evidence.status === "verified" &&
     evidence.run.target.workerRunId === task.currentAttempt?.resultIdentity?.runId &&
     evidence.run.target.dependencyDigest === (task.currentAttempt?.inputs?.digest ?? null) &&
     evidence.run.target.reviewerRunId === task.reviewGate?.reviewer?.childRunId &&
@@ -97,6 +96,9 @@ export function verifiedReview(task: TeamleadTask) {
     ) &&
     Equal.equals(evidence.run.target.result, task.review?.result)
   );
+}
+export function verifiedReview(task: TeamleadTask) {
+  return task.verification?.status === "verified" && currentReviewEvidence(task);
 }
 export function reviewChecksSatisfied(task: TeamleadTask) {
   const evidence = task.verification;

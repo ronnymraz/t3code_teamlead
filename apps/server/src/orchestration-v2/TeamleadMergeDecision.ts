@@ -8,7 +8,7 @@ import type {
   TeamleadTaskId,
 } from "@t3tools/contracts";
 import {
-  verifiedReview,
+  currentReviewEvidence,
   accepted,
   teamleadWakePrefix,
   userControlled,
@@ -63,10 +63,10 @@ export type MergeObservation = {
   readonly sourceBranch: string;
   readonly pull: Pull | null;
   readonly mergeCi?: ReturnType<typeof ciState> | undefined;
-  // Server-run checks for this repository, attempt and exact head. Omit when unverified.
+  // Omit only when there is no server evidence for this attempt.
   readonly localChecks?: {
     readonly sha: string;
-    readonly state: "passing" | "pending" | "failing";
+    readonly state: "passing" | "pending" | "failing" | "unrun";
   };
 };
 
@@ -153,18 +153,25 @@ export function matchesTarget(
   );
 }
 
+export function localCheckHold(
+  target: TeamleadLandingTarget,
+  checks: MergeObservation["localChecks"],
+) {
+  if (!checks) return;
+  if (checks.sha !== target.result.resultSha) return "The local checks cover a different commit.";
+  if (checks.state === "pending") return "Wait for the local checks to finish before merging.";
+  if (checks.state === "failing")
+    return "Rerun the failed or incomplete local checks before merging.";
+}
+
 function checksAllow(observation: MergeObservation, condition: Condition, deferCi: boolean) {
   const { target, pull, localChecks } = observation;
-  if (
-    localChecks &&
-    (localChecks.sha !== target.result.resultSha || localChecks.state !== "passing")
-  )
-    return false;
-  if (condition === "local" && !localChecks) return false;
+  if (localCheckHold(target, localChecks)) return false;
+  const passed = localChecks?.state === "passing";
+  if (condition === "local" && !passed) return false;
+  if (condition === "checks" && localChecks?.state === "unrun") return false;
   if (!pull)
-    return (
-      condition !== "ci" && (condition !== "checks" || !!localChecks) && (!deferCi || !!localChecks)
-    );
+    return condition !== "ci" && (condition !== "checks" || passed) && (!deferCi || passed);
   if (
     pull.mergeability === "conflicting" ||
     (pull.reviewDecision && pull.reviewDecision !== "approved")
@@ -172,7 +179,7 @@ function checksAllow(observation: MergeObservation, condition: Condition, deferC
     return false;
   const ci = observation.mergeCi ?? ciState(pull);
   if (condition === "ci" || condition === "checks") return ci === "passing";
-  return ci === "passing" || (ci === "absent" && (!deferCi || !!localChecks));
+  return ci === "passing" || (ci === "absent" && (!deferCi || passed));
 }
 
 const normalize = (s: string) =>
@@ -354,17 +361,18 @@ export function submissionContext(
 }
 
 export function localProof(task: TeamleadTask): Pick<MergeObservation, "localChecks"> {
-  if (!task.verification) return {};
-  return {
-    localChecks: {
-      sha: task.verification.run.target.result.resultSha,
-      state: verifiedReview(task)
-        ? "passing"
-        : task.verification.run.status === "running"
-          ? "pending"
-          : "failing",
-    },
-  };
+  const evidence = task.verification;
+  if (!evidence) return {};
+  const { run } = evidence;
+  const sha = run.target.result.resultSha;
+  if (run.status === "running" || run.status === "pending")
+    return { localChecks: { sha, state: "pending" } };
+  if (run.status === "passed" && currentReviewEvidence(task)) {
+    if (evidence.status === "verified") return { localChecks: { sha, state: "passing" } };
+    if (evidence.status === "incomplete" && evidence.unrunOnly && accepted(task))
+      return { localChecks: { sha, state: "unrun" } };
+  }
+  return { localChecks: { sha, state: "failing" } };
 }
 
 function mergeQuestion(context: MergeContext) {

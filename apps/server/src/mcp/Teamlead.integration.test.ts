@@ -10575,6 +10575,60 @@ const landingTarget = (
   }) as const;
 
 it.live(
+  "allows a separately authorized merge with an unrun model eval after manual acceptance",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam(
+        [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff", "model-eval"] }],
+        1,
+      );
+      const human = { kind: "user", id: "person" } as const;
+      yield* team.start(execution);
+      const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
+      yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", [
+        { id: "model-eval", reason: "Live eval missing" },
+      ]);
+      yield* execution.drainVerification;
+      const held = yield* team.task("b");
+      assert.isNull(held.acceptedResult);
+      assert.equal(held.verification?.run.status, "passed");
+      assert.deepEqual(held.verification?.outstanding, ["model-eval"]);
+      assert.isTrue(held.verification?.unrunOnly);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE teamlead_sessions SET state_json=json_remove(state_json,'$.tasks[0].verification.unrunOnly')
+      WHERE lead_id=${team.threadId}`;
+      assert.deepEqual((yield* team.task("b")).verification, held.verification);
+      yield* team.command(execution, { _tag: "accept", result }, human);
+      const target = { ...landingTarget(team, result), operation: "merge" } as const;
+      yield* team.command(execution, { _tag: "checkLanding", target }, human);
+      yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+      yield* team.git(team.workspaceRoot, "checkout", "--detach");
+      const store = yield* Store.TeamleadProjectionStore;
+      const run = held.verification!.run;
+      const sequence = (yield* team.session).revision + 1;
+      const retry = { ...run, sequence, covered: [], status: "running" } as const;
+      yield* store.recordVerification(retry, sequence - 1);
+      const refuse = execution.landing.land(team.owner, target).pipe(Effect.flip);
+      assert.include((yield* refuse).message, "local checks");
+      yield* store.recordVerification(
+        { ...retry, status: "failed" },
+        (yield* team.session).revision,
+      );
+      assert.include((yield* refuse).message, "local checks");
+      const next = (yield* team.session).revision + 1;
+      yield* store.recordVerification({ ...retry, sequence: next }, next - 1);
+      yield* store.recordVerification({ ...run, sequence: next }, next);
+      yield* execution.landing.land(team.owner, target);
+      const merged = yield* team.task("b");
+      assert.equal(merged.landingCheck?.landing?.state, "landed");
+      assert.equal(merged.verification?.status, "incomplete");
+      assert.deepEqual(merged.verification?.outstanding, ["model-eval"]);
+      assert.deepEqual(merged.review, held.review);
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live(
   "withdraws results recorded without the prerequisite results they require, at both landing verifiers and on startup",
   () =>
     Effect.gen(function* () {
