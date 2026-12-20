@@ -226,6 +226,15 @@ export function totalTaskCap(grant: TeamleadPermissions) {
   return grant.totalTaskCap === undefined ? grant.limits.maxTasks : grant.totalTaskCap;
 }
 
+export function growthExtension(grant: TeamleadPermissions | undefined, plan: TeamleadStoredPlan) {
+  if (!grant || coversPlan(grant, plan)) return;
+  const previous = totalTaskCap(grant);
+  const total = previous === null ? null : Math.max(plan.tasks.length, previous);
+  const parallelism = Math.max(grant.maxParallelism, plan.maxParallelism);
+  if (coversPlan({ ...grant, totalTaskCap: total, maxParallelism: parallelism }, plan))
+    return { grant: grant.commandId, totalTaskCap: total, maxParallelism: parallelism };
+}
+
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
   const limits = plan.limits;
   const granted = permissions.limits;

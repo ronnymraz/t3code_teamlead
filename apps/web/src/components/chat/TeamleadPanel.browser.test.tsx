@@ -208,6 +208,23 @@ it("saves and revokes a project grant in chat at the displayed revision with liv
   await expect
     .element(screen.getByText(/TeamLead permissions · Autonomous · This team/))
     .toBeVisible();
+  await screen.getByRole("combobox", { name: "TeamLead permissions" }).click();
+  await page.getByRole("option", { name: "Full trust" }).click();
+  const cap = screen.getByRole("textbox", { name: "Total task cap" });
+  await expect.element(cap).toHaveValue("");
+  await cap.fill("22");
+  await screen.getByRole("checkbox", { name: /Back up committed work/ }).click();
+  await screen.getByRole("textbox", { name: /Backup repository/ }).fill("file:/tmp/fixture.git");
+  await save.click();
+  expect(calls[2]).toMatchObject({
+    expectedRevision: 3,
+    action: {
+      level: "team",
+      mode: "full-trust",
+      totalTaskCap: 22,
+      backupRepositoryId: "file:/tmp/fixture.git",
+    },
+  });
 });
 
 it("gates a versioned start and exact landing target on live owner state", async () => {
@@ -1427,6 +1444,45 @@ it("opens a correction limit from Needs you, sends retry notes and keeps the sup
       },
     },
   ]);
+  registry.set(readerAtom, {
+    snapshot: () => Effect.never,
+    plan: () => Effect.succeed(approved),
+    history: () => Effect.never,
+    subscribe: () =>
+      Stream.concat(
+        Stream.succeed<TeamleadUpdate>({
+          _tag: "snapshot",
+          scope,
+          session: {
+            scope,
+            revision: 14,
+            planVersion: 3,
+            startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+            permissions: decodePermissions({
+              projectId: "project",
+              level: "team",
+              mode: "full-trust",
+              retries: "unlimited",
+              totalTaskCap: null,
+              limits: approved.limits!,
+              maxParallelism: 2,
+              grantedBy: "owner",
+              commandId: "unlimited",
+              leadThreadId: scope.leadThreadId,
+            }),
+            tasks: [task],
+          },
+        }),
+        Stream.never,
+      ),
+  });
+  await expect
+    .element(screen.getByRole("status").filter({ hasText: "Retry scheduled" }))
+    .toBeVisible();
+  await expect.element(button("Request correction")).not.toBeInTheDocument();
+  await expect.element(button("Build UI · Correction limit reached")).not.toBeInTheDocument();
+  await screen.rerender(surface(false));
+  await expect.element(screen.getByText("Retry scheduled").first()).toBeVisible();
   await screen.unmount();
   registry.dispose();
 });

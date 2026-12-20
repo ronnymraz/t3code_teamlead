@@ -4023,6 +4023,23 @@ const make = Effect.gen(function* () {
         const provider = providers.find((p) => p.instanceId === inherited.instanceId);
         const advertised = provider && advertisedModel(provider, inherited.model);
         const previous = new Map(prior?.tasks.map((task) => [task.taskId, task]));
+        const preferences = (yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() =>
+            failure("orchestration_error", "Cannot load TeamLead preferences."),
+          ),
+        )).teamlead;
+        const preferred = preferences.reviewer;
+        const reviewers = preferred
+          ? [...limits.reviewers].sort((a, b) => {
+              const score = (item: TeamleadModelChoice) =>
+                item.providerInstanceId === preferred.instanceId && item.model === preferred.model
+                  ? item.effort?.value === preferred.effort
+                    ? 2
+                    : 1
+                  : 0;
+              return score(b) - score(a);
+            })
+          : limits.reviewers;
         // Freeze inheritance before approval. An existing default must survive unrelated edits.
         const pin = <T extends TeamleadModelChoice>(
           choice: T,
@@ -4052,12 +4069,28 @@ const make = Effect.gen(function* () {
           tasks: plan.tasks.map((task) => {
             if (started.has(task.taskId) || task.cancelled) return task;
             const old = previous.get(task.taskId);
-            const worker = pin(task.worker, limits.workers, old?.worker);
+            const preference = preferences.worker;
+            const effort =
+              !old &&
+              !task.worker.effort &&
+              preference?.instanceId === task.worker.providerInstanceId &&
+              preference.model === task.worker.model &&
+              preference.effort
+                ? limits.workers.find(
+                    (w) =>
+                      w.providerInstanceId === task.worker.providerInstanceId &&
+                      w.model === task.worker.model &&
+                      w.effort?.value === preference.effort,
+                  )?.effort
+                : undefined;
+            const worker = effort
+              ? { ...task.worker, effort }
+              : pin(task.worker, limits.workers, old?.worker);
             const driver = drivers.get(worker.providerInstanceId);
             const choice =
               task.reviewer ??
               (driver && worker.role === "implementation"
-                ? limits.reviewers.find((review) => {
+                ? reviewers.find((review) => {
                     const other = drivers.get(review.providerInstanceId);
                     return (
                       other &&

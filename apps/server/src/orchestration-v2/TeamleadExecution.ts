@@ -1815,6 +1815,8 @@ const make = Effect.gen(function* () {
               .holdRetry(scope, latest.revision, row.taskId, current.hold)
               .pipe(Effect.asVoid);
           if (yield* workers.leadStopped(scope)) return;
+          const available = yield* capacity(latest, plan);
+          if (available.occupied >= available.limit) return;
           yield* command(
             {
               scope,

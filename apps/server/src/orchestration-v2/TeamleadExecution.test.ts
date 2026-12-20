@@ -3322,7 +3322,21 @@ it.effect("keeps eight active slots across Full trust growth and permission edit
       yield* send({ ...grant, totalTaskCap: null }, human);
       yield* add(24);
       assert.equal((yield* read).tasks.length, 24);
-      yield* send({ _tag: "halt", planVersion: 5 }, human);
+      yield* send({ ...grant, totalTaskCap: 24 }, human);
+      yield* add(25);
+      const cap = (yield* read).permissions!;
+      yield* send(
+        {
+          _tag: "approveAndStart",
+          planVersion: 6,
+          confirmedBaseSha: baseSha,
+          confirmReviewers: true,
+          extend: { grant: cap.commandId, totalTaskCap: 25, maxParallelism: 8 },
+        },
+        human,
+      );
+      assert.equal((yield* read).permissions?.totalTaskCap, 25);
+      yield* send({ _tag: "halt", planVersion: 6 }, human);
       yield* send({ ...grant, retries: 4 }, human);
       assert.isTrue((yield* read).halted);
       assert.deepEqual(yield* activeIds(), ids);

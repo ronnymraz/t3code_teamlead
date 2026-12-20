@@ -8654,7 +8654,9 @@ it.live.each([
         assert.deepEqual(yield* session, committed);
         yield* restore;
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
-        assert.deepEqual(yield* execution.status(owner), committed);
+        const status = yield* execution.status(owner);
+        assert.isDefined(status?.capacity);
+        assert.deepEqual(status, { ...committed, capacity: status!.capacity! });
         assert.deepEqual(yield* session, committed);
         yield* TeamleadExecution.pipe(
           Effect.flatMap((runtime) => runtime.recover),

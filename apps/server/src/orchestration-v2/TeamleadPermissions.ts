@@ -2,6 +2,7 @@ import {
   type TeamleadActor,
   type TeamleadCommand,
   type TeamleadPermissions,
+  type TeamleadModelChoice,
   type TeamleadSession,
   type TeamleadStoredPlan,
   type TeamleadLandingTarget,
@@ -107,7 +108,27 @@ function restrictProject(previous: TeamleadPermissions, next: TeamleadPermission
   const ceiling = Math.min(previous.workerCeiling ?? Infinity, next.workerCeiling ?? Infinity);
   const old = previous.limits;
   const limits = next.limits;
-  const workers = limits.workers.filter((choice) => grantCoversModel(old.workers, choice));
+  const intersect = (
+    before: readonly TeamleadModelChoice[],
+    after: readonly TeamleadModelChoice[],
+  ) => {
+    const common = after.filter((c) => grantCoversModel(before, c));
+    // A default-only entry in a grant is a wildcard. If the intersection would
+    // discard its last explicit effort, omit the model instead of broadening it.
+    return common.filter(
+      (c) =>
+        c.effort ||
+        !before
+          .concat(after)
+          .some(
+            (x) => x.effort && x.providerInstanceId === c.providerInstanceId && x.model === c.model,
+          ) ||
+        common.some(
+          (x) => x.effort && x.providerInstanceId === c.providerInstanceId && x.model === c.model,
+        ),
+    );
+  };
+  const workers = intersect(old.workers, limits.workers);
   if (!workers.length || previous.projectId !== next.projectId) return;
   const retries =
     previous.retries === next.retries || previous.retries === "unlimited"
@@ -134,7 +155,7 @@ function restrictProject(previous: TeamleadPermissions, next: TeamleadPermission
     limits: {
       ...limits,
       workers,
-      reviewers: limits.reviewers.filter((choice) => grantCoversModel(old.reviewers, choice)),
+      reviewers: intersect(old.reviewers, limits.reviewers),
       correctionCycles: Math.min(old.correctionCycles, limits.correctionCycles),
       requireReview: old.requireReview || limits.requireReview,
       autoAccept: old.autoAccept && limits.autoAccept,

@@ -32,6 +32,7 @@ import {
   active,
   coversPlan,
   totalTaskCap,
+  growthExtension,
   correctionLimitReached,
   correctionStep,
   automaticRetry,
@@ -517,8 +518,32 @@ export function projectCommand(
         });
       if (plan.tasks.some((spec) => spec.reviewer) && !action.confirmReviewers)
         return invalid("Confirm the assigned reviewers before starting.");
+      let approved = rest;
+      if (action.extend) {
+        const grant = session.permissions;
+        if (
+          !grant ||
+          actor.kind !== "user" ||
+          !Equal.equals(action.extend, growthExtension(grant, plan))
+        )
+          return invalid("Refresh the requested task and worker limits.");
+        approved = changePermissions(
+          rest,
+          "team",
+          {
+            ...grant,
+            level: "team",
+            maxParallelism: action.extend.maxParallelism,
+            totalTaskCap: action.extend.totalTaskCap,
+            commandId: command.commandId,
+            leadThreadId: scope.leadThreadId,
+            grantedBy: actor.id,
+          },
+          true,
+        );
+      }
       return {
-        ...rest,
+        ...approved,
         planVersion: plan.version,
         tasks: tasksForPlan(plan, session),
         startApproval: {

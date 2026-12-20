@@ -46,6 +46,7 @@ import {
   coversPlan,
   correctionStep,
   totalTaskCap,
+  growthExtension,
   workerLimit,
 } from "@t3tools/shared/teamleadProgress";
 import { groupBy } from "effect/Array";
@@ -324,17 +325,39 @@ type PlanState = "approved" | "initial" | "pending" | "stale";
 
 function ApproveAndStart({ plan, disabled }: { plan: TeamleadStoredPlan; disabled: boolean }) {
   const gt = useGT();
+  const { scope, leads } = use(Panel)!;
+  const grant = useAtomValue(leads.teamAtom(scope), (team) => team?.session.permissions);
+  const extend = growthExtension(grant, plan);
   return (
-    <Command
-      primary
-      disabled={disabled}
-      action={{
-        _tag: "approveAndStart",
-        planVersion: plan.version,
-        confirmedBaseSha: plan.baseSha,
-        ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
-      }}
-    >{gt`Approve and start`}</Command>
+    <>
+      {extend && grant && (
+        <div>
+          {extend.totalTaskCap !== totalTaskCap(grant) && (
+            <p>
+              {gt`Total task cap`} · {totalTaskCap(grant)} → {extend.totalTaskCap}
+            </p>
+          )}
+          {extend.maxParallelism !== grant.maxParallelism && (
+            <p>
+              {gt`Parallel workers`} · {grant.maxParallelism} → {extend.maxParallelism}
+            </p>
+          )}
+        </div>
+      )}
+      <Command
+        primary
+        disabled={disabled}
+        action={{
+          _tag: "approveAndStart",
+          ...(extend && { extend }),
+          planVersion: plan.version,
+          confirmedBaseSha: plan.baseSha,
+          ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
+        }}
+      >
+        {extend ? gt`Extend team limits and start` : gt`Approve and start`}
+      </Command>
+    </>
   );
 }
 

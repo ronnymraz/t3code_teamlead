@@ -60,6 +60,7 @@ import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
+import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 
 export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
@@ -187,7 +188,27 @@ export function createNewThreadHandler(router: AnyRouter) {
       project?.id ?? null,
       project,
     );
-    const configuredDefaultModelSelection = projectSettings.settings.defaultModelSelection ?? null;
+    const preferredLead =
+      options?.teamleadRole === "lead" ? targetServerSettings.teamlead?.lead : null;
+    const preferredModel =
+      preferredLead &&
+      environmentServerConfigs
+        .get(projectRef.environmentId)
+        ?.providers.find((p) => p.enabled && p.instanceId === preferredLead.instanceId)
+        ?.models.find((m) => m.slug === preferredLead.model);
+    const descriptor = preferredModel?.capabilities?.optionDescriptors?.find(isReasoningSelect);
+    const configuredDefaultModelSelection =
+      preferredLead && preferredModel
+        ? {
+            instanceId: preferredLead.instanceId,
+            model: preferredLead.model,
+            ...(preferredLead.effort &&
+              descriptor?.options.some((o) => o.id === preferredLead.effort) &&
+              !descriptor.promptInjectedValues?.includes(preferredLead.effort) && {
+                options: [{ id: descriptor.id, value: preferredLead.effort }],
+              }),
+          }
+        : (projectSettings.settings.defaultModelSelection ?? null);
     const fallbackResolution = resolveNewThreadModelSelection({
       defaultSelection:
         configuredDefaultModelSelection ??

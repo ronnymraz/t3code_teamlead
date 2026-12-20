@@ -826,7 +826,16 @@ const personOnly = [
     ...questionTarget,
     answers: Schema.Record(Identifier, Text),
   }),
-  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("approveAndStart", {
+    ...TeamleadStartApproval.fields,
+    extend: Schema.optionalKey(
+      Schema.Struct({
+        grant: CommandId,
+        totalTaskCap: Schema.NullOr(PositiveInt),
+        maxParallelism: PositiveInt,
+      }),
+    ),
+  }),
   Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
   Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
   Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),

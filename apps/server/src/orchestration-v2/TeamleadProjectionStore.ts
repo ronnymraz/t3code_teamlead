@@ -1158,8 +1158,10 @@ const make = Effect.gen(function* () {
     const boundProject =
       action._tag === "setPermissions"
         ? action.projectId
-        : (actor.grant?.projectId ??
-          (action._tag === "revise" ? previous?.permissions?.projectId : undefined));
+        : action._tag === "approveAndStart" && action.extend
+          ? previous?.permissions?.projectId
+          : (actor.grant?.projectId ??
+            (action._tag === "revise" ? previous?.permissions?.projectId : undefined));
     if (boundProject) {
       if (boundProject !== (yield* leadProject(scope)))
         return yield* new TeamleadError({

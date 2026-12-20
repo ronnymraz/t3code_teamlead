@@ -209,7 +209,11 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
       )?.landingCheck?.target
     : undefined;
   const version = session.proposedPlanVersion ?? session.planVersion;
-  const planResponse = !merge && planReply(body, version);
+  const planResponse =
+    !merge &&
+    (body.startsWith("Approve plan " + version + " and extend team limits to ")
+      ? "named"
+      : planReply(body, version));
   const planDecision = !!planResponse || /^decline plan /iu.test(body);
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
@@ -256,7 +260,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     (planDecision && !explicitPlan) ||
     (!targets.length &&
       !planDecision &&
-      !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck)\b/iu.test(
+      !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck|use)\b/iu.test(
         body,
       ))
   )
@@ -568,7 +572,17 @@ export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince
 export function decisionWords(action: TeamleadCommand["action"]) {
   switch (action._tag) {
     case "approveAndStart":
-      return "Approve plan " + action.planVersion;
+      return (
+        "Approve plan " +
+        action.planVersion +
+        (action.extend
+          ? " and extend team limits to " +
+            (action.extend.totalTaskCap ?? "unlimited") +
+            " total tasks and " +
+            action.extend.maxParallelism +
+            " slots"
+          : "")
+      );
     case "declineProposal":
       return "Decline plan " + action.planVersion;
     case "halt":
@@ -639,12 +653,9 @@ export function decisionWords(action: TeamleadCommand["action"]) {
       ].join(" ");
     }
     case "setPermissions":
+      if (action.change === "inherit") return "Use project defaults for this team";
       return (
-        (action.change === "inherit"
-          ? "Use project defaults for "
-          : action.mode === "supervised" && !action.change
-            ? "Revoke and halt "
-            : "Set ") +
+        (action.mode === "supervised" && !action.change ? "Revoke and halt " : "Set ") +
         action.level +
         " permissions to " +
         action.mode.replace("-", " ") +
@@ -749,6 +760,7 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
       (session.startApproval ? session.proposedPlanVersion : session.planVersion)
   )
     return false;
+  if (action.extend) return confirmsExact(message.body, decisionWords(action)!);
   const reply = planReply(message.body, action.planVersion);
   if (reply !== "short") return reply === "named";
   if (competingPlanDecision(session, currentPlan)) return false;
