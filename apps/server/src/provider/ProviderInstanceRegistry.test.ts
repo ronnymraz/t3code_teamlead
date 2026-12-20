@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { claudeAccount } from "@t3tools/shared/providerAccount";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -30,6 +31,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -450,6 +452,64 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         installed: true,
         version: "2.1.219",
       });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("uses only the named Claude account's auth environment", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const home = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const instanceId = ProviderInstanceId.make("claudeAgent_work");
+      const configDir = path.join(home, ".t3-provider-accounts", instanceId);
+      const ambient = {
+        ANTHROPIC_API_KEY: "ambient-key",
+        ANTHROPIC_AUTH_TOKEN: "ambient-token",
+        ANTHROPIC_BASE_URL: "https://ambient.example.test",
+        CLAUDE_CODE_OAUTH_TOKEN: "ambient-login",
+        CLAUDE_CODE_USE_BEDROCK: "1",
+        CLAUDE_CODE_USE_VERTEX: "1",
+        CLAUDE_CODE_USE_FOUNDRY: "1",
+      };
+      const host = { HOME: home, CLAUDE_CONFIG_DIR: path.join(home, "source"), ...ambient };
+      const launches: Array<ChildProcess.CommandOptions["env"]> = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) launches.push(command.options.env);
+        return Effect.die("Stop after recording the Claude launch");
+      });
+      const launch = Effect.fnUntraced(
+        function* (homePath: string, environment: ResolvedProviderInstanceEnvironment = []) {
+          const instance = yield* ClaudeDriver.create({
+            instanceId,
+            displayName: "Work",
+            enabled: false,
+            environment,
+            config: makeClaudeConfig({ homePath }),
+          });
+          yield* instance.textGeneration
+            .generateThreadTitle({
+              cwd: home,
+              message: "Name this thread",
+              modelSelection: { instanceId, model: "synthetic-model" },
+            })
+            .pipe(Effect.exit);
+          expect(launches).toHaveLength(1);
+          return launches.pop()!;
+        },
+        Effect.scoped,
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, host),
+      );
+      const account = yield* launch(claudeAccount.config(instanceId).homePath);
+      expect(account.HOME).toBe(home);
+      expect(account.CLAUDE_CONFIG_DIR).toBe(configDir);
+      for (const name of Object.keys(ambient)) expect(account[name]).toBeUndefined();
+      const restored = yield* launch(configDir, [
+        { name: "ANTHROPIC_API_KEY", value: "configured-key", sensitive: true },
+      ]);
+      expect(restored.ANTHROPIC_API_KEY).toBe("configured-key");
+      expect(restored.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(yield* launch("")).toMatchObject(host);
     }).pipe(Effect.provide(layerTest)),
   );
 

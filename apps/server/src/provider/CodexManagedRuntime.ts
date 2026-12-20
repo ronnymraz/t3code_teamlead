@@ -1,3 +1,4 @@
+import { withoutAccountOverrides } from "./accountEnvironment.ts";
 import { resolveManagedCodexHomeLayout } from "./CodexManagedHome.ts";
 import { CodexSettings, ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -120,13 +121,9 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     );
     // Ambient CLI overrides cannot redirect a T3-owned token to a different provider.
     const environment: NodeJS.ProcessEnv = {
-      ...options.environment,
+      ...(yield* withoutAccountOverrides("codex", options.environment)),
       CODEX_HOME: homePath,
     };
-    delete environment.ACCESS_TOKEN;
-    delete environment.TEAMLEAD_APP_CODEX_LAUNCH_ARGS;
-    delete environment.OPENAI_API_KEY;
-    delete environment.OPENAI_BASE_URL;
     return {
       config: decodeSettings({
         enabled: options.enabled,

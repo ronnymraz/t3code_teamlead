@@ -33,6 +33,7 @@ import {
   CodexProviderCapabilities,
   type CodexAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import { isProviderAccountHome, withoutAccountOverrides } from "../accountEnvironment.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import {
@@ -84,7 +85,6 @@ import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { providerAccountHome } from "@t3tools/shared/providerAccount";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -230,8 +230,13 @@ export const CodexDriver: ProviderDriver<
     const installation = yield* CodexInstallation.CodexInstallation;
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
+    const privateHome = yield* isProviderAccountHome(instanceId, config.homePath);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const launchEnvironment = privateHome
+      ? yield* withoutAccountOverrides("codex", hostEnvironment)
+      : hostEnvironment;
     const processEnv = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
+      yield* mergeProviderInstanceEnvironment(environment, launchEnvironment),
     );
     const environmentHome = processEnv.CODEX_HOME;
     const homeConfig =
@@ -257,7 +262,7 @@ export const CodexDriver: ProviderDriver<
       },
     });
     // Codex expects an explicit CODEX_HOME to exist before its first launch.
-    if (homeLayout.mode === "direct" && config.homePath === providerAccountHome(instanceId)) {
+    if (homeLayout.mode === "direct" && privateHome) {
       yield* fileSystem
         .makeDirectory(homeLayout.sharedHomePath, { recursive: true, mode: 0o700 })
         .pipe(
@@ -335,7 +340,7 @@ export const CodexDriver: ProviderDriver<
             ),
             compatibility: installation.compatibility,
           },
-        ),
+        ).pipe(Effect.provideService(HostProcess.Environment, launchEnvironment)),
     });
 
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory

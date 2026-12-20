@@ -84,6 +84,7 @@ import {
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
 } from "@t3tools/provider-core/server/instanceEnvironment";
+import { accountOverrideNames, isProviderAccountHome } from "../provider/accountEnvironment.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
@@ -2072,10 +2073,7 @@ interface TerminalManagerOptions {
 
 interface ProviderInstanceTerminalEnvironment {
   readonly env: Record<string, string>;
-  /**
-   * Names the instance sets from a secret reference. Terminals are not given secret values, and
-   * the host's value of the same name must not stand in for the instance's, so they are unset.
-   */
+  /** Host values to omit before applying explicit terminal and instance settings. */
   readonly unset: ReadonlyArray<string>;
 }
 
@@ -2098,11 +2096,20 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   }
 
   let resolved = yield* mergeProviderInstanceEnvironment(instance.environment, input.env ?? {});
+  // Terminals never receive resolved secrets or a host value in their place.
+  const unset = (instance.environment ?? []).flatMap((variable) =>
+    typeof variable.value === "string" ? [] : [variable.name],
+  );
+  const isAccountHome = (homePath: string) =>
+    isProviderAccountHome(providerInstanceId, homePath).pipe(
+      Effect.provideService(Path.Path, input.path),
+    );
   let vendorCli = instance.driver === "antigravity";
   if (instance.driver === "codex") {
     const config = decodeCodexSettings(instance.config ?? {});
     if (Option.isSome(config)) {
       vendorCli = config.value.setupMode !== "managed";
+      if (yield* isAccountHome(config.value.homePath)) unset.push(...accountOverrideNames.codex);
       const layout = yield* resolveCodexHomeLayout(config.value).pipe(
         Effect.provideService(Path.Path, input.path),
       );
@@ -2113,6 +2120,8 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     vendorCli = true;
     const config = decodeClaudeSettings(instance.config ?? {});
     if (Option.isSome(config)) {
+      if (yield* isAccountHome(config.value.homePath))
+        unset.push(...accountOverrideNames.claudeAgent);
       resolved = yield* makeClaudeEnvironment(config.value, resolved).pipe(
         Effect.provideService(Path.Path, input.path),
       );
@@ -2137,9 +2146,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     env: Object.fromEntries(
       Object.entries(resolved).filter((entry): entry is [string, string] => entry[1] !== undefined),
     ),
-    unset: (instance.environment ?? []).flatMap((variable) =>
-      typeof variable.value === "string" ? [] : [variable.name],
-    ),
+    unset,
   } satisfies ProviderInstanceTerminalEnvironment;
 });
 
