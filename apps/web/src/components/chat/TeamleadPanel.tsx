@@ -440,59 +440,65 @@ function Proposal({
     test: gt`Test`,
     general: gt`General`,
   };
+  const taskItems = plan.tasks.map((spec) => {
+    const { taskId, title, worker, brief, dependsOn, reviewer, cancelled } = spec;
+    const row = rows.get(taskId);
+    return (
+      <li key={taskId} className="space-y-1 py-2">
+        <strong>
+          {names.get(taskId) ?? title}
+          {cancelled ? (
+            <> · {gt`Cancelled`}</>
+          ) : state === "approved" || Equal.equals(row?.spec, spec) ? (
+            <PlanTaskStatus row={row} />
+          ) : (
+            <> · {state === "initial" ? gt`Not started` : gt`Proposal`}</>
+          )}
+        </strong>
+        {reviewer && (
+          <>
+            <ReviewerPolicy policy={reviewer} />
+            {plan.limits && <ReviewLevel level={level(worker, reviewer)} />}
+          </>
+        )}
+        {dependsOn.length > 0 && (
+          <Field label={gt`Depends on`}>
+            {dependsOn.map((id) => names.get(id) ?? id).join(", ")}
+          </Field>
+        )}
+        {brief.length <= 180 && (
+          <p className="whitespace-pre-wrap" dir="auto">
+            {brief}
+          </p>
+        )}
+        <details className="group/task">
+          <summary className={summaryClass}>
+            {gt`Details`}
+            <span className="font-normal text-muted-foreground group-open/task:hidden">
+              {" "}
+              · {roles[worker.role]} · {worker.model}
+            </span>
+          </summary>
+          <div className="space-y-1">
+            {brief.length > 180 && (
+              <p className="whitespace-pre-wrap" dir="auto">
+                {brief}
+              </p>
+            )}
+            <p className="text-muted-foreground">
+              {roles[worker.role]} · {worker.providerInstanceId} · {worker.model} ·{" "}
+              {worker.environmentId}
+            </p>
+            <code>{taskId}</code>
+          </div>
+        </details>
+      </li>
+    );
+  });
   return (
     <div className="space-y-2 pb-2">
       <ScopeDetails plan={plan} current={current} />
-      <ol className="divide-y divide-border/60">
-        {plan.tasks.map((spec) => {
-          const { taskId, title, worker, brief, dependsOn, reviewer, cancelled } = spec;
-          const row = rows.get(taskId);
-          return (
-            <li key={taskId} className="space-y-1 py-2">
-              <strong>
-                {names.get(taskId) ?? title}
-                {cancelled ? (
-                  <> · {gt`Cancelled`}</>
-                ) : state === "approved" || Equal.equals(row?.spec, spec) ? (
-                  <PlanTaskStatus row={row} />
-                ) : (
-                  <> · {state === "initial" ? gt`Not started` : gt`Proposal`}</>
-                )}
-              </strong>
-              <p className="text-muted-foreground">
-                {roles[worker.role]} · {worker.model}
-              </p>
-              {reviewer && (
-                <>
-                  <ReviewerPolicy policy={reviewer} />
-                  {plan.limits && <ReviewLevel level={level(worker, reviewer)} />}
-                </>
-              )}
-              {dependsOn.length > 0 && (
-                <Field label={gt`Depends on`}>
-                  {dependsOn.map((id) => names.get(id) ?? id).join(", ")}
-                </Field>
-              )}
-              {brief.length <= 180 && (
-                <p className="whitespace-pre-wrap" dir="auto">
-                  {brief}
-                </p>
-              )}
-              <details>
-                <summary className={summaryClass}>{gt`Details`}</summary>
-                {brief.length > 180 && (
-                  <p className="whitespace-pre-wrap" dir="auto">
-                    {brief}
-                  </p>
-                )}
-                <code>
-                  {taskId} · {worker.providerInstanceId} · {worker.environmentId}
-                </code>
-              </details>
-            </li>
-          );
-        })}
-      </ol>
+      <ol className="divide-y divide-border/60">{taskItems}</ol>
       <TeamleadModels
         plan={plan}
         providers={providers}
@@ -917,30 +923,29 @@ function Reviewer({ row }: { row: Task }) {
 function Acceptance({ row }: { row: Task }) {
   const gt = useGT();
   const { drafts, markAccepting, accepting } = use(ReviewNotes)!;
-  const { result, checksNotRun, summary } = row;
+  const { result, unchecked, summary } = row;
   if (!result || row.acceptance !== "required") return null;
+  const checksConfirmed = !unchecked && row.checksNotRun !== undefined;
   const unsaved = !row.task.reviewGate && !!drafts[resultKey(result)]?.trim();
   return (
     <div className="min-w-0 w-full space-y-1">
       <p className="font-medium">
-        {gt`Approved`} · {row.unchecked ? gt`Checks not confirmed` : gt`Manual acceptance required`}
+        {gt`Approved`} · {unchecked ? gt`Checks not confirmed` : gt`Manual acceptance required`}
       </p>
       <div>
         <span className="text-muted-foreground">{gt`Changes and risks`}</span>
         {summary ? <ExpandableText text={summary} /> : <p>{gt`No review summary provided.`}</p>}
       </div>
       {row.task.reviewGate && (
-        <div
-          className={checksNotRun === null ? "text-muted-foreground" : "text-warning-foreground"}
-        >
-          {checksNotRun === null ? (
+        <div className={checksConfirmed ? "text-muted-foreground" : "text-warning-foreground"}>
+          {checksConfirmed ? (
             gt`All required checks ran.`
-          ) : checksNotRun === undefined ? (
+          ) : unchecked?.reason === undefined ? (
             gt`Required checks were not reported.`
           ) : (
             <>
               <span>{gt`Checks not run`}</span>
-              <ExpandableText text={checksNotRun} />
+              <ExpandableText text={unchecked.reason} />
             </>
           )}
         </div>
