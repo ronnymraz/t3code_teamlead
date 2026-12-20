@@ -1,0 +1,238 @@
+import { assert, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  NodeId,
+  RunId,
+  TeamleadAttemptId,
+  TeamleadTask,
+  TeamleadTaskId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { accepted, uncheckedApproval } from "@t3tools/shared/teamleadProgress";
+import * as Schema from "effect/Schema";
+
+import {
+  effectiveChecks,
+  serverCheckSource,
+  verificationTarget,
+  type TeamleadCheckRun as Run,
+} from "./TeamleadVerification.ts";
+
+const browser = { id: "browser:settings", kind: "check" } as const;
+const changed = { id: "check:changed", kind: "check" } as const;
+const required = [browser, changed];
+const context = {
+  required,
+  scope: { environmentId: EnvironmentId.make("local"), leadThreadId: ThreadId.make("lead") },
+  repositoryId: "github.com/acme/app",
+  inputsDigest: "a".repeat(64),
+};
+const result = { planVersion: 2, taskId: "ui", attemptId: "worker", resultSha: "b".repeat(40) };
+const worker = {
+  ...result,
+  delegationId: "delegate",
+  child: { environmentId: "local", threadId: "worker" },
+  childRunId: "work",
+  resultIdentity: { runId: "work", branch: "topic", driver: "codex" },
+  providerInstanceId: "codex",
+  model: "worker",
+  status: "completed",
+  workState: "result_available",
+  hasPendingChildRuns: false,
+  pendingApproval: null,
+  questions: [],
+} as const;
+const report =
+  "Browser tests could not bind a port. check:changed could not acquire the store lock.";
+const summary = "Approved. The optional setting still needs a clearer label.";
+const task = Schema.decodeSync(TeamleadTask)({
+  taskId: result.taskId,
+  currentAttempt: worker,
+  review: { result, revision: 8, verdict: "approved", summary, reviewerDelegationId: "reviewer" },
+  reviewGate: {
+    policy: { providerInstanceId: "claude", model: "review", autoAccept: true },
+    status: "settled",
+    target: { ...result, ...worker.resultIdentity },
+    independence: "cross-provider",
+    reviewer: {
+      ...worker,
+      attemptId: "review",
+      delegationId: "reviewer",
+      providerInstanceId: "claude",
+      model: "review",
+      child: { environmentId: "local", threadId: "review" },
+      childRunId: "review",
+      resultIdentity: { runId: "review", branch: "review", driver: "claudeAgent" },
+      actualBaseSha: result.resultSha,
+      verdict: { resultSha: result.resultSha, verdict: "approved", summary, checksNotRun: report },
+    },
+  },
+  acceptedResult: null,
+  landingCheck: null,
+  landingAuthorization: null,
+});
+const gate = task.reviewGate!;
+const reviewer = gate.reviewer!;
+const review = task.review!;
+const target = verificationTarget(task, context)!;
+const pass: Run = {
+  target,
+  source: serverCheckSource,
+  sequence: 1,
+  mode: "execute",
+  status: "passed",
+  requested: required.map((check) => check.id),
+  covered: required.map(({ id }) => ({ id })),
+};
+const single = (sequence: number, id: string): Run => ({
+  ...pass,
+  sequence,
+  requested: [id],
+  covered: [{ id }],
+});
+const checks = (...runs: Run[]) => effectiveChecks(task, context, runs);
+
+it("resolves the port and store-lock hold with verified coverage or separate passes without rewriting findings", () => {
+  assert.equal(checks().status, "incomplete");
+  assert.equal(checks(pass).status, "verified");
+  assert.equal(checks(single(1, browser.id), single(2, changed.id)).status, "verified");
+  assert.isFalse(accepted(task));
+  assert.deepEqual(uncheckedApproval(task), { reason: report });
+  assert.equal(task.review?.summary, summary);
+});
+
+it("requires actual aggregate coverage, including on a later partial rerun", () => {
+  const partial = { ...pass, sequence: 2, covered: [{ id: changed.id }] };
+  const missing = { status: "incomplete" as const, outstanding: [browser.id] };
+  assert.deepEqual(checks(partial), missing);
+  assert.deepEqual(checks(pass, partial), missing);
+  assert.equal(checks(partial, single(3, browser.id)).status, "verified");
+  assert.equal(checks({ ...pass, requested: [changed.id] }).status, "incomplete");
+});
+
+it("supersedes individual results by dispatch order and keeps outstanding runs on hold", () => {
+  const failed = { ...single(2, browser.id), status: "failed" } as const;
+  assert.deepEqual(checks(failed, pass), { status: "incomplete", outstanding: [browser.id] });
+  assert.equal(checks(single(3, browser.id), failed, pass).status, "verified");
+  assert.equal(checks(pass, { ...failed, sequence: 1 }).status, "unresolved");
+  for (const status of ["pending", "running", "partial", "cancelled"] as const)
+    assert.equal(checks(pass, { ...failed, status }).status, "incomplete");
+  assert.equal(
+    checks({ ...failed, status: "running" }, { ...pass, sequence: 3 }).status,
+    "incomplete",
+  );
+  assert.equal(checks({ ...pass, mode: "dry-run" }).status, "incomplete");
+});
+
+it("does not count a grader test, dry run or empty model eval as a real evaluation", () => {
+  const evaluation = { id: "eval:mcp-tool-use", kind: "model-eval" } as const;
+  const withEval = { ...context, required: [...required, evaluation] };
+  const evalTarget = verificationTarget(task, withEval)!;
+  const run = single(2, evaluation.id);
+  const verify = (extra: Run) =>
+    effectiveChecks(task, withEval, [
+      { ...pass, target: evalTarget },
+      { ...extra, target: evalTarget },
+    ]).status;
+  const real = { ...run, covered: [{ id: evaluation.id, modelSamples: 1 }] };
+  assert.equal(verify(single(2, "test:mcp-tool-use")), "incomplete");
+  assert.equal(verify(run), "incomplete");
+  assert.equal(verify({ ...run, covered: [{ id: evaluation.id, modelSamples: 0 }] }), "incomplete");
+  assert.equal(verify({ ...real, mode: "dry-run" }), "incomplete");
+  assert.equal(verify(real), "verified");
+});
+
+it("rejects evidence for another scope, result, reviewer or input set", () => {
+  for (const stale of [
+    { repositoryId: "github.com/acme/fork" },
+    { scope: { ...context.scope, leadThreadId: ThreadId.make("other") } },
+    { result: { ...target.result, taskId: TeamleadTaskId.make("other") } },
+    { result: { ...target.result, attemptId: TeamleadAttemptId.make("retry") } },
+    { result: { ...target.result, planVersion: 1 } },
+    { result: { ...target.result, resultSha: result.resultSha.slice(0, 8) } },
+    { result: { ...target.result, resultSha: "c".repeat(40) } },
+    { reviewerDelegationId: NodeId.make("replacement") },
+    { workerRunId: RunId.make("replacement") },
+    { reviewerRunId: RunId.make("replacement") },
+    { reviewRevision: 7 },
+    { inputsDigest: "b".repeat(64) },
+    { dependencyDigest: "c".repeat(64) },
+  ]) {
+    const other = { ...target, ...stale };
+    assert.equal(checks({ ...pass, target: other }).status, "incomplete");
+  }
+  assert.equal(
+    effectiveChecks({ ...task, inputsChanged: true }, context, [pass]).status,
+    "unresolved",
+  );
+  assert.equal(
+    effectiveChecks(task, { ...context, inputsDigest: "d".repeat(64) }, [pass]).status,
+    "incomplete",
+  );
+  assert.equal(
+    effectiveChecks(task, { ...context, required: [browser] }, [pass]).status,
+    "incomplete",
+  );
+});
+
+it("keeps a replacement, revoked or dissenting reviewer from inheriting verification", () => {
+  const replacement = NodeId.make("new-reviewer");
+  for (const next of [
+    { ...task, reviewGate: { ...gate, status: "revoked" as const } },
+    { ...task, review: { ...review, verdict: "changes-requested" as const } },
+    {
+      ...task,
+      review: { ...review, reviewerDelegationId: replacement, revision: 9 },
+      reviewGate: { ...gate, reviewer: { ...reviewer, delegationId: replacement } },
+    },
+  ])
+    assert.notEqual(effectiveChecks(next, context, [pass]).status, "verified");
+});
+
+it("keeps manual acceptance independent of the evidence, including later failures", () => {
+  const manual = {
+    ...task,
+    reviewGate: { ...gate, policy: { ...gate.policy, autoAccept: false } },
+  };
+  const approved = { ...manual, acceptedResult: review.result };
+  for (const current of [manual, approved]) {
+    const verify = (...runs: Run[]) => effectiveChecks(current, context, runs).status;
+    assert.equal(verify(), "incomplete");
+    assert.equal(verify(pass), "verified");
+    assert.equal(verify(pass, { ...pass, sequence: 2, status: "failed" }), "incomplete");
+  }
+  assert.isTrue(accepted(approved));
+  assert.isFalse(accepted(manual));
+});
+
+it("never interprets legacy prose, assistant assertions or an empty selection as proof", () => {
+  const verdict = {
+    verdict: "approved",
+    summary: "All tests now pass.",
+    resultSha: result.resultSha,
+  } as const;
+  const legacy = { ...task, reviewGate: { ...gate, reviewer: { ...reviewer, verdict } } };
+  assert.equal(effectiveChecks(legacy, context, [pass]).status, "unresolved");
+  assert.equal(effectiveChecks(task, { ...context, required: null }, [pass]).status, "unresolved");
+  assert.equal(effectiveChecks(task, { ...context, required: [] }, [pass]).status, "unresolved");
+  const assertion = { ...pass };
+  Reflect.set(assertion, "source", "server");
+  assert.equal(checks(assertion).status, "incomplete");
+});
+
+it("distinguishes an originally complete report from a verified rerun", () => {
+  const complete = {
+    ...task,
+    reviewGate: {
+      ...gate,
+      reviewer: { ...reviewer, verdict: { ...reviewer.verdict!, checksNotRun: null } },
+    },
+  };
+  assert.equal(effectiveChecks(complete, context, []).status, "reported-complete");
+  const stale = { ...pass, target: { ...target, reviewRevision: 7 }, status: "failed" as const };
+  assert.equal(effectiveChecks(complete, context, [stale]).status, "reported-complete");
+  assert.equal(
+    effectiveChecks(complete, context, [{ ...pass, status: "failed" }]).status,
+    "incomplete",
+  );
+});
