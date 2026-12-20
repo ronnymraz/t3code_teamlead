@@ -350,9 +350,16 @@ const TeamleadResultIdentity = Schema.Struct({
   model: Schema.optionalKey(TeamleadWorker.fields.model),
 });
 
-export const TeamleadChecksNotRun = Schema.NullOr(Text).annotate({
+export const TeamleadChecksNotRun = Schema.NullOr(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.NullOr(TeamleadCheckId),
+      reason: Text,
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(5)),
+).annotate({
   description:
-    "null only if every required check ran to completion. Otherwise name each required check that could not run or finish, and why.",
+    "null if all required checks finished. Otherwise give each missing check ID and reason. Use id null for all unlisted gaps.",
 });
 // A reviewer must report checksNotRun. It is optional here only so verdicts recorded before it
 // existed still read; such a verdict, like a reported check that could not run, is not auto-accepted.
@@ -360,7 +367,7 @@ export const TeamleadVerdict = Schema.Struct({
   resultSha: TeamleadSha,
   verdict: Schema.Literals(["approved", "changes-requested"]),
   summary: Text,
-  checksNotRun: Schema.optionalKey(TeamleadChecksNotRun),
+  checksNotRun: Schema.optionalKey(Schema.Union([TeamleadChecksNotRun, Text])),
 });
 
 const delegate = OrchestratorMcpDelegateTaskResult.fields;

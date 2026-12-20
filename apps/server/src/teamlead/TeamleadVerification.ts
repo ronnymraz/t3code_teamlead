@@ -1,5 +1,10 @@
-import { TeamleadSha, type TeamleadScope, type TeamleadTask } from "@t3tools/contracts";
-import { active, matchesAttempt } from "@t3tools/shared/teamleadProgress";
+import {
+  TeamleadSha,
+  type TeamleadCheckId,
+  type TeamleadScope,
+  type TeamleadTask,
+} from "@t3tools/contracts";
+import { active, matchesAttempt, reviewGapsMapped } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
@@ -7,6 +12,10 @@ import * as Schema from "effect/Schema";
 interface Requirement {
   readonly id: string;
   readonly kind: "check" | "model-eval";
+}
+
+export function verificationRequirements(ids: readonly TeamleadCheckId[]): Requirement[] {
+  return ids.map((id) => ({ id, kind: id === "model-eval" ? "model-eval" : "check" }));
 }
 
 export interface VerificationContext {
@@ -120,7 +129,8 @@ export function effectiveChecks(
   runs: readonly TeamleadCheckRun[],
 ) {
   const target = verificationTarget(task, context);
-  if (!target) return { status: "unresolved" } as const;
+  if (!target || !reviewGapsMapped(task, target.required?.map((check) => check.id) ?? []))
+    return { status: "unresolved" } as const;
 
   // Changed or unrecorded inputs require fresh coverage of the full selection.
   const reportedComplete =

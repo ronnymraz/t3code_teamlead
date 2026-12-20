@@ -1,6 +1,7 @@
 import {
   effectiveChecks,
   serverCheckSource,
+  verificationRequirements,
   verificationTarget,
 } from "../teamlead/TeamleadVerification.ts";
 import {
@@ -1247,6 +1248,15 @@ const make = Effect.gen(function* () {
         message: "Review or inputs changed.",
       });
     const plan = yield* requirePlan(session);
+    const ids = plan.tasks.find((spec) => spec.taskId === taskId)?.requiredChecks ?? [];
+    if (
+      !Equal.equals(task.review?.requiredChecks ?? [], ids) ||
+      !Equal.equals(run.target.required, verificationRequirements(ids.toSorted()))
+    )
+      return yield* new TeamleadError({
+        code: "stale-result",
+        message: "Required checks changed.",
+      });
     const rows = yield* sql<{
       entry_json: string;
     }>`SELECT entry_json FROM teamlead_history WHERE ${owned(scope)}

@@ -1198,6 +1198,7 @@ const make = Effect.gen(function* () {
         taskId: row.taskId,
         title: `Review ${row.taskId}`,
         brief: spec.brief,
+        ...(spec.requiredChecks && { requiredChecks: spec.requiredChecks }),
         dependsOn: [],
         worker: {
           environmentId: scope.environmentId,

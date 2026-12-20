@@ -65,6 +65,19 @@ export function matchesAttempt(
   );
 }
 
+// Older free-text reports have no check identity. Even full coverage of the plan cannot
+// establish that an unlisted requirement was run.
+export function reviewGapsMapped(task: TeamleadTask, ids: readonly string[]) {
+  const report = task.reviewGate?.reviewer?.verdict?.checksNotRun;
+  return (
+    report === null ||
+    (report !== undefined &&
+      typeof report !== "string" &&
+      report.length > 0 &&
+      report.every(({ id }) => id !== null && ids.includes(id)))
+  );
+}
+
 export function verifiedReview(task: TeamleadTask) {
   const evidence = task.verification;
   return (
@@ -77,6 +90,7 @@ export function verifiedReview(task: TeamleadTask) {
     evidence.run.target.reviewerDelegationId === task.reviewGate?.reviewer?.delegationId &&
     evidence.run.target.reviewerDelegationId === task.review?.reviewerDelegationId &&
     !!task.review?.requiredChecks?.length &&
+    reviewGapsMapped(task, task.review.requiredChecks) &&
     evidence.run.target.required?.length === task.review.requiredChecks.length &&
     task.review.requiredChecks.every((id) =>
       evidence.run.target.required?.some((check) => check.id === id),
@@ -176,7 +190,18 @@ export function uncheckedApproval(
     task.review.result.resultSha !== verdict.resultSha
   )
     return undefined;
-  return { reason: task.verification?.outstanding.join(", ") || verdict.checksNotRun || undefined };
+  const report = verdict.checksNotRun;
+  const reason =
+    typeof report === "string"
+      ? report
+      : report?.map(({ id, reason }) => (id ?? "Unlisted check") + ": " + reason).join(", ");
+  return {
+    reason:
+      (reviewGapsMapped(task, task.review.requiredChecks ?? []) &&
+        task.verification?.outstanding.join(", ")) ||
+      reason ||
+      undefined,
+  };
 }
 
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {

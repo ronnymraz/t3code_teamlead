@@ -91,6 +91,7 @@ import {
   type TeamleadScope,
   type TeamleadSnapshot,
   type TeamleadTask,
+  type TeamleadChecksNotRun,
   TeamleadTaskId,
   type TeamleadUpdate,
   type TeamleadCommand,
@@ -9508,7 +9509,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     resultSha: string,
     verdict: "approved" | "changes-requested",
     summary: string,
-    checksNotRun: string | null = null,
+    checksNotRun: typeof TeamleadChecksNotRun.Type = null,
   ) {
     const server = yield* McpServer.McpServer;
     const reviewId = (yield* task(taskId)).reviewGate!.reviewer!.child!.threadId;
@@ -10072,6 +10073,32 @@ it.live.each(["serviceTier", "session", "reasoningEffort"])(
     ),
 );
 
+it.live("holds unlisted review gaps even when the listed check passes", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const team = yield* stackedTeam(
+      [
+        { taskId: "b", reviewed: true, requiredChecks: ["git:diff"] },
+        { taskId: "next", dependsOn: ["b"] },
+      ],
+      1,
+    );
+    yield* team.start(execution);
+    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
+    const reason =
+      "The required live model eval was not run and the integration tests failed to start. git diff --check passed; nothing else ran.";
+    const reviewId = (yield* team.task("b")).reviewGate!.reviewer!.child!.threadId;
+    assert.include(yield* team.prompt(reviewId), "Approved check IDs: git:diff.");
+    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", [
+      { id: null, reason },
+    ]);
+    yield* execution.reconcile(team.owner);
+    yield* execution.drainVerification;
+    assert.isNull((yield* team.task("b")).acceptedResult);
+    assert.isNull((yield* team.task("next")).currentAttempt);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 it.live.each(["pending", "running"] as const)(
   "recovers an independent approval after sandbox checks run on the reviewed SHA and cancels interrupted %s checks",
   (status) =>
@@ -10088,14 +10115,15 @@ it.live.each(["pending", "running"] as const)(
       const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
       const reason =
         "Sandbox denied port binding. The package store was locked. Required checks did not start.";
-      yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", reason);
+      const gaps = [{ id: "git:diff", reason }] as const;
+      yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", gaps);
       const cwd = yield* team.worktree("b");
       const rerun = yield* team.git(cwd, "diff", "--check", team.plan.baseSha, result.resultSha);
       assert.equal(rerun.exitCode, 0);
       yield* execution.reconcile(team.owner);
       yield* execution.drainVerification;
       const task = yield* team.task("b");
-      assert.equal(task.reviewGate?.reviewer?.verdict?.checksNotRun, reason);
+      assert.deepEqual(task.reviewGate?.reviewer?.verdict?.checksNotRun, gaps);
       assert.deepEqual(task.acceptedResult, result);
       assert.isDefined((yield* team.task("next")).currentAttempt?.child);
       const revision = (yield* team.session).revision;
@@ -10134,7 +10162,7 @@ it.live.each(["reported", "missing"])(
         result.resultSha,
         "approved",
         "Reviewed.",
-        mode === "reported" ? null : "Port unavailable.",
+        mode === "reported" ? null : [{ id: "git:diff", reason: "Port unavailable." }],
       );
       yield* execution.reconcile(team.owner);
       const task = yield* team.task("b");
@@ -10238,7 +10266,9 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git"
         result.resultSha,
         "approved",
         "Reviewed.",
-        "Sandbox port in use. Package store locked.",
+        mode === "git"
+          ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
+          : [{ id: "check:changed", reason: "Package store locked." }],
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
@@ -10356,11 +10386,13 @@ it.live("leaves an approval whose reviewer reports an unrun check for the user t
     const team = yield* stackedTeam([{ taskId: "b", reviewed: true }], 1);
     yield* team.start(execution);
     const b = yield* team.finish(execution, "b", team.write("b.txt", "from b\n"));
-    const unrun = "vp run check:changed origin/main exited 1 before it reached b.txt.";
+    const unrun = [
+      { id: null, reason: "vp run check:changed origin/main exited 1 before it reached b.txt." },
+    ];
     yield* team.settleReview(execution, "b", b.resultSha, "approved", "Looks right.", unrun);
     const held = yield* team.task("b");
     assert.deepInclude(held.reviewGate, { status: "settled" });
-    assert.equal(held.reviewGate?.reviewer?.verdict?.checksNotRun, unrun);
+    assert.deepEqual(held.reviewGate?.reviewer?.verdict?.checksNotRun, unrun);
     assert.equal(held.review?.verdict, "approved");
     assert.isNull(held.acceptedResult);
     yield* team.command(execution, { _tag: "accept", result: b }, { kind: "user", id: "human" });

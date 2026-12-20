@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import {
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadPlanInput,
+  TeamleadChecksNotRun,
+  TeamleadVerdict,
   TeamleadLeadAction,
   TeamleadCommand,
   TeamleadHistoryPage,
@@ -437,4 +439,27 @@ describe("Teamlead supervision", () => {
       ),
     ).toEqual(snapshot);
   });
+});
+
+const validGaps = Schema.is(TeamleadChecksNotRun);
+const validVerdict = Schema.is(TeamleadVerdict);
+
+it("reads historical review gaps but requires check identities or an explicit unlisted gap for new reports", () => {
+  const reason = "Sandbox denied port binding";
+  expect(
+    validGaps([
+      { id: "node:test", reason },
+      { id: null, reason },
+    ]),
+  ).toBe(true);
+  expect(validGaps([])).toBe(false);
+  expect(validGaps(reason)).toBe(false);
+  expect(
+    validVerdict({
+      resultSha: "a".repeat(40),
+      summary: "Reviewed",
+      verdict: "approved",
+      checksNotRun: reason,
+    }),
+  ).toBe(true);
 });

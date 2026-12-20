@@ -66,7 +66,12 @@ const task = Schema.decodeSync(TeamleadTask)({
       childRunId: "review",
       resultIdentity: { runId: "review", branch: "review", driver: "claudeAgent" },
       actualBaseSha: result.resultSha,
-      verdict: { resultSha: result.resultSha, verdict: "approved", summary, checksNotRun: report },
+      verdict: {
+        resultSha: result.resultSha,
+        verdict: "approved",
+        summary,
+        checksNotRun: [{ id: changed.id, reason: report }],
+      },
     },
   },
   acceptedResult: null,
@@ -99,7 +104,7 @@ it("resolves the port and store-lock hold with verified coverage or separate pas
   assert.equal(checks(pass).status, "verified");
   assert.equal(checks(single(1, browser), single(2, changed)).status, "verified");
   assert.isFalse(accepted(task));
-  assert.deepEqual(uncheckedApproval(task), { reason: report });
+  assert.deepEqual(uncheckedApproval(task), { reason: changed.id + ": " + report });
   assert.equal(task.review?.summary, summary);
 });
 
@@ -196,7 +201,7 @@ it("rejects evidence for another scope, result, reviewer or input set", () => {
   );
   assert.equal(
     effectiveChecks(task, { ...context, required: [browser] }, [pass]).status,
-    "incomplete",
+    "unresolved",
   );
 });
 
@@ -259,6 +264,17 @@ it("never interprets legacy prose, assistant assertions or an empty selection as
   assert.equal(effectiveChecks(legacy, context, [pass]).status, "unresolved");
   assert.equal(effectiveChecks(task, { ...context, required: null }, [pass]).status, "unresolved");
   assert.equal(effectiveChecks(task, { ...context, required: [] }, [pass]).status, "unresolved");
+  for (const checksNotRun of [
+    report,
+    [{ id: null, reason: report }],
+    [{ id: "model-eval" as const, reason: report }],
+  ]) {
+    const unmapped = {
+      ...task,
+      reviewGate: { ...gate, reviewer: { ...reviewer, verdict: { ...verdict, checksNotRun } } },
+    };
+    assert.equal(effectiveChecks(unmapped, context, [pass]).status, "unresolved");
+  }
   const assertion = { ...pass };
   Reflect.set(assertion, "source", "server");
   assert.equal(checks(assertion).status, "incomplete");

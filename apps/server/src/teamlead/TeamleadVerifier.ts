@@ -14,6 +14,7 @@ import {
   userControlled,
   verifiedReview,
   reviewChecksSatisfied,
+  reviewGapsMapped,
 } from "@t3tools/shared/teamleadProgress";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
@@ -33,7 +34,7 @@ import { TeamleadProjectionStore } from "../orchestration-v2/TeamleadProjectionS
 import { readEpochs } from "../orchestration-v2/TeamleadDeliveryFence.ts";
 import { WorkerRuntime } from "../orchestration-v2/TeamleadExecution.ts";
 import { canPublish } from "../orchestration-v2/TeamleadPermissions.ts";
-import { verificationTarget } from "./TeamleadVerification.ts";
+import { verificationRequirements, verificationTarget } from "./TeamleadVerification.ts";
 
 const hold = (message: string) => new TeamleadError({ code: "landing-blocked", message });
 
@@ -280,6 +281,7 @@ export const make = Effect.gen(function* () {
         !session?.startApproval ||
         session.halted ||
         !task ||
+        !reviewGapsMapped(task, ids) ||
         userControlled(task) ||
         (!ids.length && (request || !reviewChecksSatisfied(task))) ||
         !worker?.child ||
@@ -312,10 +314,7 @@ export const make = Effect.gen(function* () {
      WHERE t.thread_id=${worker.child.threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL`;
       if (!row?.cwd) return;
       const base = worker.actualBaseSha ?? plan.baseSha;
-      const required = ids.map((id) => ({
-        id,
-        kind: id === "model-eval" ? ("model-eval" as const) : ("check" as const),
-      }));
+      const required = verificationRequirements(ids);
       const inputsDigest = Hex.encode(
         yield* digest.digest(
           Digest.sha256,
