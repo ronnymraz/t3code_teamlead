@@ -43,6 +43,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   userControlled,
   isTeamleadMilestone,
+  parallelismOpportunity,
   type TeamleadLeadMessage,
   type TeamleadLeadThread,
   type TeamleadProgress,
@@ -52,6 +53,8 @@ import {
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -256,12 +259,16 @@ const owedFor = Effect.fnUntraced(function* (
   scope: TeamleadScope,
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
+  ceiling?: number | null,
 ) {
   const lead = (progress: TeamleadProgress): TeamleadLeadMessage[] => [
     ...progress.decisions.filter((d) => d.kind !== "question"),
     ...progress.milestones,
   ];
-  const current = lead(teamleadProgress(session, plan));
+  const progress = teamleadProgress(session, plan);
+  const current = lead(progress);
+  const opportunity = parallelismOpportunity(session, plan, progress, ceiling);
+  if (opportunity) current.push(opportunity);
   const keys = new Set(current.map((d) => d.key));
   const held = lead(teamleadProgress(session, plan, { ignoreHolds: true })).filter(
     (d) => !keys.has(d.key),
@@ -296,10 +303,20 @@ const owedFor = Effect.fnUntraced(function* (
   } satisfies LeadOwed;
 });
 
-const owedOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: TeamleadScope) {
+const owedOf = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  scope: TeamleadScope,
+  ceiling?: number | null,
+) {
   const stored = yield* readTeam(sql, scope);
   if (!stored?.plan) return none;
-  return yield* owedFor(sql, scope, settleInputs(stored.session, stored.plan), stored.plan);
+  return yield* owedFor(
+    sql,
+    scope,
+    settleInputs(stored.session, stored.plan),
+    stored.plan,
+    ceiling,
+  );
 });
 
 /** No wake waits: nothing is owed or held back. A person's pause or release is then spent. */
@@ -666,6 +683,13 @@ export class TeamleadProjectionStore extends Context.Service<
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
 const make = Effect.gen(function* () {
+  const settings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const ceiling = settings
+    ? settings.getSettings.pipe(
+        Effect.map((s) => s.teamlead.maxWorkers),
+        Effect.orElseSucceed(() => 0),
+      )
+    : Effect.succeed(null);
   const sql = yield* SqlClient.SqlClient;
   const owned = (scope: TeamleadScope) => ownedIn(sql, scope);
 
@@ -780,7 +804,7 @@ const make = Effect.gen(function* () {
       if (!session || !plan) continue;
       const progress = teamleadProgress(session, plan);
       if (reconcilable(progress)) scopes.push({ scope, reconcile: true });
-      else if (launchable(progress, yield* owedFor(sql, scope, session, plan)))
+      else if (launchable(progress, yield* owedFor(sql, scope, session, plan, yield* ceiling)))
         scopes.push({ scope, reconcile: false });
       // Older servers indexed settled gates as launchable. Repair each stale entry
       // once without refreshing its checkouts or racing a new revision.
@@ -908,7 +932,7 @@ const make = Effect.gen(function* () {
   });
 
   const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (scope: TeamleadScope) {
-    return yield* owedOf(sql, scope);
+    return yield* owedOf(sql, scope, yield* ceiling);
   });
   // Records the tasks owed to the lead and advances the sequence that orders its snapshots, in the
   // caller's transaction. A subscriber's read waits on the writer for that transaction. Once nothing
@@ -988,7 +1012,7 @@ const make = Effect.gen(function* () {
           yield* sql`INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
             VALUES (${scope.environmentId},${scope.leadThreadId},${d.key},'')`;
     }
-    const owing = yield* owedFor(sql, scope, session, plan);
+    const owing = yield* owedFor(sql, scope, session, plan, yield* ceiling);
     yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json,launchable)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(progress, owing))})
       ON CONFLICT(environment_id,lead_id) DO UPDATE SET

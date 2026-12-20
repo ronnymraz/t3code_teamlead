@@ -457,6 +457,11 @@ export type TeamleadLeadDecision = {
  */
 export type TeamleadMilestone = { readonly key: string } & (
   | {
+      readonly kind: "parallelism";
+      readonly slots: number;
+      readonly blocked: readonly TeamleadTaskId[];
+    }
+  | {
       readonly kind: "accepted";
       readonly deliveryOutcome?: NonNullable<TeamleadTask["deliveryOutcome"]>;
       readonly taskId: TeamleadTaskId;
@@ -478,7 +483,7 @@ export type TeamleadMilestone = { readonly key: string } & (
 export type TeamleadLeadMessage = TeamleadLeadDecision | TeamleadMilestone;
 
 export const isTeamleadMilestone = (message: TeamleadLeadMessage): message is TeamleadMilestone =>
-  message.kind === "accepted" || message.kind === "complete";
+  message.kind === "accepted" || message.kind === "complete" || message.kind === "parallelism";
 
 /**
  * Who moves a task next. `starting` and `queued` are the server's own steps: a reservation,
@@ -526,6 +531,41 @@ export function workerLimit(
     session.permissions?.workerCeiling ?? Infinity,
     ceiling ?? Infinity,
   );
+}
+
+// A lead can determine file ownership and genuine integration boundaries. The scheduler can
+// only prove that ready work has drained and some unstarted deliverables still wait on inputs.
+export function parallelismOpportunity(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  progress: TeamleadProgress,
+  ceiling?: number | null,
+): TeamleadMilestone | undefined {
+  if (
+    progress.status !== "working" ||
+    progress.serverStep ||
+    progress.decisions.length ||
+    session.halted ||
+    session.proposedPlanVersion ||
+    !session.permissions ||
+    !coversPlan(session.permissions, plan) ||
+    session.tasks.some(userControlled)
+  )
+    return;
+  const used = session.tasks.filter(occupied).length;
+  const slots = workerLimit(session, plan, ceiling) - used;
+  if (!used || slots <= 0) return;
+  const candidates = plan.tasks.filter(
+    (t) => !t.serial && progress.tasks.get(t.taskId)?.kind === "blocked",
+  );
+  if (!candidates.length) return;
+  const blocked = candidates.map((t) => t.taskId);
+  return {
+    kind: "parallelism",
+    slots,
+    blocked,
+    key: JSON.stringify(["parallelism", slots, candidates.map((t) => [t.taskId, t.dependsOn])]),
+  };
 }
 
 export function teamleadProgress(

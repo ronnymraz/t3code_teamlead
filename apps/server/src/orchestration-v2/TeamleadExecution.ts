@@ -555,6 +555,8 @@ function wakeLine(decision: TeamleadLeadDecision) {
 }
 
 function milestoneLine(milestone: TeamleadMilestone) {
+  if (milestone.kind === "parallelism")
+    return `${milestone.slots} free worker or reviewer slots. Inspect blocked tasks ${milestone.blocked.join(", ")} and their actual files, ownership, contracts and prerequisites. Extract all useful independent work in one revise. Keep integration IDs dependent on extracted tasks. Respect serial choices, limits and active work. If nothing is safely separable, do nothing. Never repeat an unchanged proposal.`;
   if (milestone.kind === "complete" && milestone.publication)
     return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. For reviewed results without review.delivery, request checkLanding for outstanding worker branches on ${milestone.publication.repositoryId} and open requested PRs against ${milestone.publication.mergeRef} only within the grant. Respect local-only and branch-only requests. Report server delivery or holds for explicit modes. Never race or repeat delivery. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")

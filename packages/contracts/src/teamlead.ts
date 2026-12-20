@@ -144,6 +144,7 @@ const RequiredChecks = Schema.Array(TeamleadCheckId).check(
   Schema.makeFilter((ids) => new Set(ids).size === ids.length),
 );
 export const TeamleadTaskSpec = Schema.Struct({
+  serial: Schema.optionalKey(Schema.Literal(true)),
   requiredChecks: Schema.optionalKey(RequiredChecks),
   delivery: Schema.optionalKey(Schema.Literals(["local", "branch", "pull-request"])),
   taskId: TeamleadTaskId,
