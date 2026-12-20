@@ -3645,6 +3645,9 @@ const teamleadLayer = (
 };
 
 const plainWithdrawals = [
+  "I've revoked it.",
+  "My approval is withdrawn.",
+  "My approval is off the table.",
   "Stop, I found a bug.",
   "Remove my approval.",
   "I didn't mean that.",
@@ -14179,7 +14182,11 @@ it.live.each(chatDecisionCases)(
         const original = yield* send("original");
         yield* send("competing", "Wait");
         yield* refuse(original);
-        for (const withdrawal of plainWithdrawals) {
+        for (const withdrawal of [
+          ...plainWithdrawals,
+          "Cancelling that push.",
+          "The push is canceled.",
+        ]) {
           const id = yield* send("push-" + withdrawal);
           yield* send("stop-push-" + withdrawal, withdrawal);
           yield* refuse(id);
@@ -14375,6 +14382,17 @@ it.live.each(chatDecisionCases)(
           yield* refuse(id);
         }
         for (const correction of [
+          "Approval for #19 revoked.",
+          "Unapprove #19.",
+          "Holding off on #19.",
+          "Pausing #19.",
+          "Skipping #19.",
+          "Remove #19 from the batch.",
+          "Back out #19.",
+          "Park #19.",
+          "Shelve #19.",
+          "#19 needs another pass.",
+          "Take PR #19 off the table.",
           "Exclude #19.",
           "Everything but #19.",
           "All except PR #19.",
@@ -14398,6 +14416,10 @@ it.live.each(chatDecisionCases)(
           });
         }
         for (const withdrawal of [
+          "The merge is cancelled.",
+          "Stopping the merge.",
+          "No merges today.",
+          "Main is frozen.",
           "Don't ship.",
           "Fix the typo and stand down.",
           "Check on CI and hold off.",
@@ -14432,6 +14454,14 @@ it.live.each(chatDecisionCases)(
           );
           assert.isTrue((yield* decide(otherRequest, two)).isError, withdrawal);
         }
+        const untouched = yield* send("untouched-pr", "Merge PR #19.");
+        const revoked = yield* send("revoked-pr", "Merge PR #21.");
+        assert.deepInclude((yield* decide(otherRequest)).structuredContent, { messageId: revoked });
+        yield* send("revoked-last", "I've revoked it.");
+        assert.isTrue((yield* decide(otherRequest, revoked)).isError);
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, {
+          messageId: untouched,
+        });
         const earlier = yield* send("earlier-pr", "Merge PR #19.");
         const later = yield* send("later-pr", "Merge PR #21.");
         yield* send("prior-hold", "Let me think about it first.");
@@ -14481,6 +14511,13 @@ it.live.each(chatDecisionCases)(
           "What about #21?",
           "What about PR #19?",
           "PR #19 looks good.",
+          "Is PR #19 cancelled?",
+          "Thanks for the update on PR #19.",
+          "Status: PR #19?",
+          "PR #19 status?",
+          "Could you give me an update on #21?",
+          "The landing page looks great.",
+          "I’ve cancelled the team meeting.",
           "Any news on PR #19?",
           "Can you check on PR #21?",
           "Do you know if PR #19 passed?",
@@ -14674,6 +14711,7 @@ it.live.each(chatDecisionCases)(
         }
 
         for (const correction of [
+          "Remove #2 from the batch.",
           "Everything but #2.",
           "Exclude task b.",
           "Actually, only task a.",
@@ -14733,6 +14771,7 @@ it.live.each(chatDecisionCases)(
         yield* send("question-about-push", "What about task 2?");
         yield* send("another-branch", "Push the other branch when it is ready.");
         yield* send("only-merges", "Cancel both merges.");
+        yield* send("no-merges", "No merges today.");
         assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId });
         assert.deepInclude(
           (yield* decide({ ...(yield* input), action: { ...action, target: other } }))

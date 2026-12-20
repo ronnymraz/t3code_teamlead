@@ -189,6 +189,12 @@ function progressReportOrInquiry(directive: string) {
     )
   )
     return false;
+  if (
+    /^(?:(?:give me |get )?(?:an? )?(?:status|update|progress)(?: (?:on|of|for))? (?:(?:task|step|pr|pull request) )?#?\d+|(?:(?:task|step|pr|pull request) )?#?\d+ (?:status|update|progress))$/u.test(
+      directive,
+    )
+  )
+    return true;
   if (directive.startsWith("what about "))
     return /^what about (?:the (?:checks|status|progress) (?:on|of|for) )?(?:(?:task|step|pr|pull request) #?\S+|#?\d+|ci|tests|checks)$/u.test(
       directive,
@@ -201,7 +207,7 @@ function progressReportOrInquiry(directive: string) {
       directive,
     ) ||
     /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
-    /^(?:is|are) [^,]+ (?:merged|pushed|ready|done|running|going|blocked|finished|passing|failing|green|pending)(?: yet| now)?$/u.test(
+    /^(?:is|are) [^,]+ (?:merged|pushed|ready|done|running|going|blocked|finished|passing|failing|green|pending|cancell?ed|revoked|withdrawn|paused|on hold)(?: yet| now)?$/u.test(
       directive,
     ) ||
     /^(?:task|step|pr|pull request) #?\S+ (?:is not|isn['’]t|hasn['’]t been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
@@ -215,11 +221,12 @@ function progressReportOrInquiry(directive: string) {
 }
 
 const withdrawalVerb =
-  /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|exclude|abort|ignore|retract|rescind|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
+  /\b(?:scratch|belay|undo|scrap|stop(?:s|ped|ping)?|cancel(?:s|l?(?:ed|ing))?|paus(?:e[ds]?|ing)|revok(?:e[ds]?|ing)|unapprov(?:e[ds]?|ing)|withdraw(?:s|n|ing)?|withdrew|hold(?:s|ing)?|held|skip(?:s|ped|ping)?|park(?:s|ed|ing)?|shelv(?:e[ds]?|ing)|exclude|abort|ignore|retract(?:s|ed|ing)?|rescind(?:s|ed|ing)?|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
 
 // A bare command still stands when followed by a reason. A separate object
 // ("stop the dev server", "ignore a lint warning") needs a decision reference.
-function standaloneWithdrawal(reply: string) {
+function standaloneWithdrawal(directive: string) {
+  const reply = directive.replace(/^(?:i|we)(?:'ve| have| am| are|'m|'re)? (?:just )?/u, "");
   const verb = withdrawalVerb.exec(reply);
   if (verb?.index !== 0) return false;
   const rest = reply.slice(verb[0].length).trimStart();
@@ -351,6 +358,9 @@ function neutralFollowup(directive: string) {
     /^(?:(?:is|are) there (?:any |a |an )?|(?:(?:(?:i|we) found|there (?:are|is)) )?no )(?:issues?|problems?|errors?|bugs?|regressions?|failures?)(?: (?:with|in|on|for) (?:pr|task|step|pull request) #?\S+)?$/u.test(
       report,
     ) ||
+    /^(?:remove|fix|update|add|write) (?:the |an? )?(?:unused )?(?:imports?|typos?|tests?|docs|comments?) (?:from|in|on|for) (?:task|step|pr|pull request) #?\d+$/u.test(
+      report,
+    ) ||
     /^(?:nice|great|good) work on (?:task|step|pr|pull request) #?\S+$/u.test(report) ||
     /^(?:is|are) [^,]+ not yet (?:merged|pushed|accepted|started)$/u.test(report) ||
     /^don['’]?t forget to (?:update|write|add|fix) .+ for (?:task|step|pr|pull request) #?\S+$/u.test(
@@ -373,7 +383,11 @@ function pendingConflict(
       /^(?:(?:sorry|hmm|whoa|actually|on (?:second thoughts?|(?:further )?reflection)|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]?t (?:we|you)|not))[, ]+)+/u,
       "",
     );
-  if (progressReportOrInquiry(directive)) return;
+  if (
+    progressReportOrInquiry(directive) ||
+    /^status\s*:\s*(?:(?:pr|task|step|pull request) )?#?\d+$/u.test(text)
+  )
+    return;
   const planEdit =
     /^(?:the )?(?:reviewer|worker) should /u.test(directive) ||
     (/^(?:also )?(?:change|replace|use|switch|drop|remove|add|include|revise|make|set|have|give|let)\b/u.test(
@@ -440,37 +454,39 @@ function pendingConflict(
 
   if (/^(?:halt|stop|stand down|freeze|do nothing|don['’]?t ship|do not ship)$/u.test(action))
     return { operations: [], tasks: [] };
-  const reference = decisionReference(action);
-
   if (!replacement && !planEdit && neutralFollowup(directive)) return;
+
+  // A named target or approval is enough to put consent in doubt. Only a
+  // recognized inquiry, acknowledgment or separate task can leave it pending.
+  if (tasks.length) return { operations, tasks, ...(replacement && { reference: "context" }) };
+
+  const reference = decisionReference(action);
+  const namesDecision =
+    /\b(?:approvals?|authorizations?|consent|(?:the|this|that|my|no) (?:merges?|push(?:es)?|publication|landing(?! page\b)|plan|decision|permissions?))\b/u.test(
+      action,
+    );
   const scoped =
-    tasks.length > 0 ||
     !!reference ||
     operations.length > 0 ||
-    /\b(?:approve[ds]?|approvals?|authoriz(?:e[ds]?|ation)|permission|consent|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
+    /\b(?:approve[ds]?|authorize[ds]?|permissions?|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
       action,
     );
   const condition =
     action !== directive &&
-    (tasks.length > 0 ||
-      !!reference ||
-      /^(?:go ahead|proceed|merge|land|push|publish|accept|start)$/u.test(action));
+    (!!reference || /^(?:go ahead|proceed|merge|land|push|publish|accept|start)$/u.test(action));
   const instruction =
     /^(?:authorize|merge|land|push|publish|accept|retry|assign|reserve|release|answer|take|recheck)\b/u.test(
       action,
-    ) &&
-    (tasks.length > 0 || !!reference);
+    ) && !!reference;
   if (
     !replacement &&
     !planEdit &&
+    !namesDecision &&
     !condition &&
     !instruction &&
     !changesDecision(directive, scoped)
   )
     return;
-  if (tasks.length) {
-    return { operations, tasks, ...(replacement && { reference: "context" }) };
-  }
   if (reference === "group" || (operations.length && !reference && !replacement))
     return { operations, tasks: [] };
   return { operations, tasks: [], reference: reference ?? "context" };
