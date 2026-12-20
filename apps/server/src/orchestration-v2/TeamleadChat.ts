@@ -128,8 +128,39 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
     .map((t) => t.taskId);
 }
 
+const withdrawal =
+  /\b(?:abort|skip|cancel|hold|stop|pause|wait|revoke|withdraw|retract|postpone|defer|delay|instead|changed my mind|scratch|leave|never ?mind|never|not|no|unmerged|don['’]t)\b/u;
+
 // Resolve informational sentences before collecting targets. A status question about one PR
 // and a changed instruction about another can arrive in the same client message.
+function concernsDecision(sentence: string) {
+  if (
+    /^(?:(?:can|could|would) you (?:please )?(?:explain|tell me|check|show me|confirm) |(?:please )?(?:explain|tell me|show me) )(?:why|whether|if|what|when|how|the status)\b/u.test(
+      sentence,
+    ) &&
+    !/[,;] /u.test(sentence)
+  )
+    return false;
+  if (
+    /^(?:why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were)\b/u.test(
+      sentence,
+    ) &&
+    (sentence.endsWith("?") || !withdrawal.test(sentence))
+  )
+    return false;
+  if (withdrawal.test(sentence)) return true;
+  if (
+    sentence.endsWith("?") ||
+    /^(?:thanks for|checking on|any (?:updates?|news)|status of|tell me about|i (?:saw|noticed|mentioned)|just mentioning)\b/u.test(
+      sentence,
+    )
+  )
+    return false;
+  return !/^(?:the )?(?:merge|push|plan|(?:pr|task|step) #?[\w.:-]+) (?:is|was|has been) (?:ready|open|pending|blocked|complete|running|slow|green|red)\b/u.test(
+    sentence,
+  );
+}
+
 function pendingConflict(
   body: string,
   plan: TeamleadStoredPlan,
@@ -140,43 +171,13 @@ function pendingConflict(
     .toLowerCase()
     .replace(/\s+/gu, " ")
     .split(/(?<=[.!?;]) /u)
-    .filter((sentence) => {
-      if (
-        /\b(?:abort|skip|cancel|hold off|stop|pause|revoke|withdraw|retract|postpone|defer|delay|don['’]t|do not|unmerged)\b/u.test(
-          sentence,
-        ) &&
-        !sentence.endsWith("?")
-      )
-        return true;
-      if (
-        /^(?:why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were)\b/u.test(
-          sentence,
-        )
-      )
-        return false;
-      if (
-        /^(?:thanks for|checking on|any (?:updates?|news)|status of|tell me about|i (?:saw|noticed|mentioned)|just mentioning)\b/u.test(
-          sentence,
-        )
-      )
-        return false;
-      if (
-        /^(?:the )?(?:merge|push|plan|(?:pr|task|step) #?[\w.:-]+) (?:is|was|has been) (?:ready|open|pending|blocked|complete|running|slow|green|red)\b/u.test(
-          sentence,
-        )
-      )
-        return false;
-      return (
-        !sentence.endsWith("?") ||
-        /\b(?:stop|wait|hold|skip|abort|cancel|not|\w+n['’]t)\b/u.test(sentence)
-      );
-    })
+    .filter(concernsDecision)
     .join(" ")
     .replace(/[.!]+$/u, "")
     .trim();
   if (!text) return;
   if (
-    /^(?:please[ ,]+)?(?:wait|hold(?: off)?|stop|pause|halt|cancel|abort|never ?mind|forget it|scratch that|no|i changed my mind)(?: (?:that|it|everything|all|the team|for now|please|a moment))?$/u.test(
+    /^(?:(?:actually|on second thought|please|sorry)[ ,]+)*(?:wait|hold(?: off)?|stop|pause|halt|cancel|abort|never ?mind|forget it|scratch that|no|i changed my mind|(?:do not|don['’]t)(?: do (?:that|it))?)(?: (?:that|it|everything|all|the team|for now|please|a moment))?$/u.test(
       text,
     )
   )
@@ -196,13 +197,9 @@ function pendingConflict(
   if (!mentioned.length && named) return;
   if (!operations.length) {
     if (!mentioned.length || /^(?:(?:pr|pull request|task|step) )?#?[\w.:-]+$/u.test(text)) return;
-    if (
-      !named &&
-      !/\b(?:abort|skip|cancel|hold|stop|pause|wait|revoke|withdraw|retract|postpone|defer|delay|instead|changed my mind|scratch|leave|never|not|no|\w+n['’]t)\b/u.test(
-        text,
-      )
-    )
-      return;
+    const reminder = /^(?:please )?(?:don['’]t|do not) forget to (.+)$/u.exec(text);
+    if (reminder && !withdrawal.test(reminder[1]!)) return;
+    if (!named && !withdrawal.test(text)) return;
   }
   const tasks =
     !mentioned.length && /\b(?:it|that|this|them|those|these)\b/u.test(text) ? focus : mentioned;

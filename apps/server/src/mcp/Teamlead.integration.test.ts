@@ -13396,6 +13396,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           "Abort the merge of a.",
           "Skip that merge for now.",
           "Leave a unmerged.",
+          "Actually, hold off for now.",
         ]) {
           const id = yield* send("retracted-" + correction, "Please merge a.");
           assert.equal((yield* execution.chat(yield* input)).messageId, id);
@@ -13422,6 +13423,8 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         yield* send("question", "Why isn't PR #19 merged yet?");
         yield* send("status", "PR #21 is pending.");
+        yield* send("indirect-question", "Can you explain why PR #19 isn't merged yet?");
+        yield* send("related-docs", "Don't forget to update the docs for PR #21.");
         yield* send("mention", "Thanks for the update on the merge of PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
