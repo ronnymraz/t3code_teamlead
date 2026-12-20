@@ -2069,7 +2069,7 @@ function Permissions({
         {level === "project" && (
           <p className="text-muted-foreground">{gt`Applies to this team and new teams in the project. Team settings take priority.`}</p>
         )}
-        {session.projectPermissions && session.projectPermissions !== active && (
+        {session.projectPermissions && !Equal.equals(session.projectPermissions, active) && (
           <PermissionSummary settings={session.projectPermissions} />
         )}
         {!session.projectPermissions && (

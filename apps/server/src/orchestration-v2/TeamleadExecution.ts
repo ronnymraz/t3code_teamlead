@@ -1776,6 +1776,7 @@ const make = Effect.gen(function* () {
           task.currentAttempt?.attemptId,
           retry.action._tag,
           retry.count,
+          task.retrySince,
           task.review?.revision,
           session.planVersion,
         ]
@@ -1785,10 +1786,12 @@ const make = Effect.gen(function* () {
         const decision = yield* retryDecision(session, task, retry.count);
         if ("hold" in decision) {
           const latest = yield* store.getSession(scope);
+          const row = latest?.tasks.find((t) => t.taskId === task.taskId);
           if (
-            latest?.permissions?.commandId === actor.grant.commandId &&
-            latest.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt?.attemptId ===
-              task.currentAttempt?.attemptId
+            latest?.planVersion === plan.version &&
+            row &&
+            row.retrySince === task.retrySince &&
+            allowsStanding(latest, plan, actor, retry.action)
           )
             yield* store.holdRetry(scope, latest.revision, task.taskId, decision.hold);
           continue;
@@ -1805,6 +1808,7 @@ const make = Effect.gen(function* () {
             !latest ||
             latest.planVersion !== plan.version ||
             !row ||
+            row.retrySince !== task.retrySince ||
             !NodeUtil.isDeepStrictEqual(retry, automaticRetry(latest, plan, row)) ||
             row.review?.revision !== task.review?.revision ||
             !allowsStanding(latest, plan, actor, retry.action)
@@ -2218,6 +2222,7 @@ const make = Effect.gen(function* () {
           : action._tag === "takeControl" || action._tag === "revokeReviewer"
             ? workerThreads
             : [];
+      const inherited: ThreadId[] = [];
       let commit = sql.withTransaction(
         Effect.gen(function* () {
           const raced = yield* store.getReceipt(input, actor);
@@ -2247,25 +2252,24 @@ const make = Effect.gen(function* () {
             (yield* workers.strictMerge)
           )
             return yield* TeamleadChat.invalidCitation();
+          if (changesPermissions && action.level === "project") {
+            const locked = new Set(affected.map((a) => a.lead_id));
+            for (const row of yield* projectTeams(sql, scope, action.projectId)) {
+              if (!locked.has(row.lead_id))
+                return yield* invalid("Project teams changed. Refresh and try again.");
+              if (row.inherited) inherited.push(row.lead_id);
+            }
+          }
           const accepted = yield* store.commitCommand(
             input,
             actor,
             action._tag === "propose" || action._tag === "revise" ? plan : undefined,
             chatRevision,
           );
-          if (changesPermissions && action.level === "project") {
-            const locked = new Set(affected.map((a) => a.lead_id));
-            for (const { lead_id } of yield* projectTeams(sql, scope, action.projectId)) {
-              if (!locked.has(lead_id))
-                return yield* invalid("Project teams changed. Refresh and try again.");
+          if (changesPermissions && action.mode === "supervised" && !action.change) {
+            for (const lead_id of inherited) {
               const other = yield* store.getSession({ ...scope, leadThreadId: lead_id });
-              if (
-                !other?.halted ||
-                action.mode !== "supervised" ||
-                action.change ||
-                other.permissions
-              )
-                continue;
+              if (!other?.halted || other.permissions) continue;
               heldThreads.push(lead_id);
               for (const task of other.tasks)
                 for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer])
@@ -2364,6 +2368,9 @@ const make = Effect.gen(function* () {
         }
       }
       if (settles) yield* reconcile(scope).pipe(Effect.ignore);
+      // Inherited grants get a new identity. Re-arm eligible retries under that identity.
+      for (const leadThreadId of inherited)
+        yield* reconcile({ ...scope, leadThreadId }).pipe(Effect.ignore);
       if (releases) yield* promote(scope, action);
       return receipt;
     },

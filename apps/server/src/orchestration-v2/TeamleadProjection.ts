@@ -419,8 +419,11 @@ export function projectCommand(
         return invalid("Choose a valid supervision change.");
       if (action.backupRepositoryId && (action.mode === "supervised" || action.level !== "team"))
         return invalid("Worker backups require a separate team grant.");
-      if (change === "inherit")
+      if (change === "inherit") {
+        if (session.projectPermissions && session.projectPermissions.projectId !== action.projectId)
+          return invalid("TeamLead project changed.");
         return changePermissions(session, "team", session.projectPermissions, true, false);
+      }
       const prior = action.level === "project" ? session.projectPermissions : session.permissions;
       return changePermissions(
         session,

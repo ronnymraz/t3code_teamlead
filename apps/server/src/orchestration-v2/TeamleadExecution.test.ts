@@ -3283,6 +3283,91 @@ const growingTeam = Effect.gen(function* () {
   } as const;
   return { execution, read, store, send, proposal, grant };
 });
+it.effect(
+  "narrows inherited permissions without transferring wider rights or stopping overrides",
+  () =>
+    withExecution(
+      growingWorkers(() => null),
+      Effect.gen(function* () {
+        const { execution, store, read, send, proposal, grant } = yield* growingTeam;
+        const sql = yield* SqlClient.SqlClient;
+        const other = { ...scope, leadThreadId: ThreadId.make("second-team") };
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('second-team','project','Second','codex','full-access','default','2026-01-01','2026-01-01','{"teamleadRole":"lead"}')`;
+        const project = { ...grant, level: "project", retries: 2, workerCeiling: 3 } as const;
+        const first = { _tag: "propose", plan: proposal(1, 8) } as const;
+        yield* send(first);
+        yield* send(project, human);
+        const second = store.getSession(other).pipe(Effect.map((s) => s!));
+        const update = (action: TeamleadCommand["action"]) =>
+          Effect.flatMap(second, (session) =>
+            execution.command(
+              {
+                scope: other,
+                commandId: CommandId.make("second-" + (session?.revision ?? 0)),
+                expectedRevision: session?.revision ?? 0,
+                action,
+              },
+              action._tag === "propose" ? { kind: "agent", id: other.leadThreadId } : human,
+            ),
+          );
+        yield* update(first);
+        assert.equal((yield* second).permissions?.level, "project");
+        assert.lengthOf(
+          (yield* second).tasks.filter((t) => t.currentAttempt),
+          3,
+        );
+        yield* send({ ...project, retries: 4, workerCeiling: 5 }, human);
+        assert.equal((yield* second).permissions?.retries, 2);
+        assert.equal((yield* second).permissions?.workerCeiling, 3);
+        yield* send({ ...project, retries: 1, workerCeiling: 1 }, human);
+        assert.equal((yield* second).permissions?.workerCeiling, 1);
+        assert.equal((yield* second).permissions?.retries, 1);
+        assert.isFalse(!!(yield* second).halted);
+        assert.lengthOf(
+          (yield* second).tasks.filter((t) => t.currentAttempt),
+          3,
+        );
+        yield* update({ ...grant, mode: "autonomous", workerCeiling: 2 });
+        yield* send({ ...project, mode: "supervised", retries: 0 }, human);
+        assert.isTrue((yield* read).halted);
+        assert.isFalse(!!(yield* second).halted);
+        assert.equal((yield* second).permissions?.mode, "autonomous");
+        yield* send(project, human);
+        yield* update({ ...grant, mode: "supervised", change: "inherit" });
+        assert.equal((yield* second).permissions?.level, "project");
+        yield* send({ ...project, mode: "supervised", change: "supervise" }, human);
+        assert.isFalse(!!(yield* second).halted);
+        assert.equal((yield* second).permissions?.mode, "supervised");
+        yield* send({ ...project, mode: "supervised" }, human);
+        assert.isTrue((yield* second).halted);
+        assert.isUndefined((yield* second).permissions);
+      }),
+    ),
+);
+
+it.effect("does not reuse the pre-pause retry timer after a human resumes", () =>
+  withExecution(
+    settle(() => "failed"),
+    Effect.gen(function* () {
+      const { execution, read, send, proposal, grant } = yield* growingTeam;
+      yield* send({ _tag: "propose", plan: proposal(1, 1) });
+      yield* send(grant, human);
+      yield* TestClock.adjust(900);
+      yield* send({ _tag: "halt", planVersion: 1 }, human);
+      yield* send({ _tag: "resume", planVersion: 1 }, human);
+      yield* execution.recover;
+      yield* TestClock.adjust(999);
+      assert.equal((yield* read).tasks[0]?.failureCount, 1);
+      yield* TestClock.adjust(1);
+      assert.equal((yield* read).tasks[0]?.failureCount, 2);
+      yield* TestClock.adjust("1 day");
+      assert.equal((yield* read).tasks[0]?.failureCount, 2);
+    }),
+  ),
+);
+
 it.effect("keeps eight active slots across Full trust growth and permission edits", () => {
   let ceiling: number | null = 3;
   return withExecution(

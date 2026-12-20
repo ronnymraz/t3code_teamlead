@@ -127,7 +127,8 @@ export const projectTeams = (
   scope: TeamleadScope,
   projectId: ProjectId,
 ) =>
-  sql<{ lead_id: ThreadId }>`SELECT s.lead_id FROM teamlead_sessions s
+  sql<{ lead_id: ThreadId; inherited: number }>`SELECT s.lead_id,
+    json_extract(s.state_json,'$.permissions.level')='project' AS inherited FROM teamlead_sessions s
     JOIN orchestration_v2_projection_threads t ON t.thread_id=s.lead_id
     WHERE s.environment_id=${scope.environmentId} AND s.lead_id!=${scope.leadThreadId}
     AND (t.project_id=${projectId} OR json_extract(s.state_json,'$.projectPermissions.projectId')=${projectId})
