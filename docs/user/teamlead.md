@@ -8,7 +8,9 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 
 1. Open a Git project with at least one commit in the desktop or web app. Choose **New TeamLead** beside **New thread** in the sidebar, or search for **New TeamLead** in the command palette.
 2. Choose a model that can use orchestration tools. Describe your goal, any constraints and how you want the team to check the result. To switch back to an ordinary thread before sending, choose **Remove the TeamLead role**.
-3. Choose **TeamLead** in the thread header. Review the objective, starting commit, tasks, dependencies and parallelism. Check the allowed workers and reviewers, how independent reviews must be, and the limits on tasks and corrections. Ask for changes, approve the plan in chat or choose **Approve and start** in the panel.
+3. Choose **TeamLead** in the thread header. Review the objective, starting commit, tasks, dependencies and parallelism. Check the allowed workers and reviewers, how independent reviews must be, and the limits on tasks and corrections. Ask for changes in chat or choose **Approve and start** in the panel.
+
+You can also [approve the plan in chat](#decide-in-the-lead-conversation).
 
 The lead can propose adding, splitting, reordering, reassigning, cancelling or restoring tasks. Cancelled tasks still count toward the task limit. In Supervised mode, review changes before approving the revised plan. Work continues under the current plan while you review the proposal. Choose **Decline** to keep the current plan.
 
