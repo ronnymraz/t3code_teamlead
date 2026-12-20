@@ -13799,6 +13799,25 @@ it.live.each(chatDecisionCases)(
         yield* refuse(yield* send("wrong-op", "Yes", "Should I push branch main?"));
       }
       if (operation === "natural") {
+        const pendingId = yield* send("pending-status", "Please merge a.");
+        for (const question of [
+          "Did the merge go through?",
+          "Is it merged yet?",
+          "What's blocking task #1?",
+          "When will you merge it?",
+          "Which branch are we merging into?",
+          "What happens after the merge?",
+          "Wait, what did the reviewer say?",
+          "Is task #1 not yet merged?",
+          "Did you wait for CI before merging?",
+        ]) {
+          yield* send("status-" + question, question);
+          assert.deepInclude(
+            (yield* decide(yield* input)).structuredContent,
+            { messageId: pendingId },
+            question,
+          );
+        }
         for (const correction of [
           ...pendingWithdrawals,
           "I'd like to hold off on merging a.",
@@ -13824,6 +13843,10 @@ it.live.each(chatDecisionCases)(
           "Skip that merge for now.",
           "Leave a unmerged.",
           "Actually, hold off for now.",
+          "Merge a only if the checks pass.",
+          "Wait, can you hold off on the merge?",
+          "Please do not merge task #1.",
+          "Merge a into dev instead.",
         ]) {
           const id = yield* send("retracted-" + correction, "Please merge a.");
           assert.equal((yield* execution.chat(yield* input)).messageId, id);

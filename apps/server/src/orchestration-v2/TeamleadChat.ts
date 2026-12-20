@@ -145,50 +145,6 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
     .map((t) => t.taskId);
 }
 
-// Only a complete informational clause is safe to set aside. In particular, a question
-// mark alone doesn't distinguish a status request from "Can you hold off on that?".
-function informational(text: string) {
-  const question = text
-    .replace(
-      /^(?:(?:can|could|would|will) you (?:please )?)?(?:explain|tell me|check|show me|confirm) (?:(?:whether|if) )?/u,
-      "",
-    )
-    .replace(/[.?!]$/u, "");
-  if (
-    /^(?:(?:what(?:['’]s| is) |how is )?(?:the )?(?:status|progress|latest)|any (?:updates?|news))(?: (?:on|of|for|with) (?:the )?(?:(?:pr|pull request|task|step|branch) )?#?[\w.:-]+)?$/u.test(
-      question,
-    )
-  )
-    return true;
-  const statement = question.replace(
-    /^(?:(?:why|when|how|where) )?(?:(?:is|are|has|have|did|does|will|was|were)(?:n['’]t)? |what happened to |what about |how['’]s |why )/u,
-    "",
-  );
-  const subject =
-    /^(?:the )?(?:ci|checks|tests|build|merge|push|plan|(?:pr|pull request|task|step|branch) #?[\w.:-]+)(?: (.+))?$/u.exec(
-      statement,
-    );
-  if (subject) {
-    const predicate = subject[1];
-    if (!predicate && text.endsWith("?")) return true;
-    if (
-      predicate &&
-      /^(?:(?:is|are|was|has)(?:n['’]t)? )?(?:not )?(?:been )?(?:ready|open|pending|blocked|complete|running|slow|green|red|passing|failing|merged|pushed|passed|failed|started|finished|going|pass|fail|start|finish|run)(?: yet)?$/u.test(
-        predicate,
-      )
-    )
-      return true;
-  }
-  return (
-    /^(?:thanks(?: for the update(?: on (?:the merge of )?(?:pr|task|step) #?[\w.:-]+)?)?|(?:please )?(?:(?:don['’]t|do not) forget to )?update the docs(?: for (?:pr|task|step) #?[\w.:-]+)?|no changes needed in the docs)[.!]?$/u.test(
-      text,
-    ) ||
-    /^(?:(?:status of|tell me about|just mentioning) )?(?:pr|pull request|task|step) #?[\w.:-]+[.?!]?$/u.test(
-      text,
-    )
-  );
-}
-
 type Conflict = {
   operations: readonly string[];
   tasks: readonly string[];
@@ -200,7 +156,6 @@ function pendingConflict(
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
 ): Conflict | undefined {
-  if (informational(body)) return;
   const text = body.replace(/[.!?]+$/u, "");
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
@@ -213,10 +168,12 @@ function pendingConflict(
       ? ["exact"]
       : []),
   ];
-  const directive = text.replace(
-    /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
-    "",
-  );
+  const directive = text
+    .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
+    .replace(
+      /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
+      "",
+    );
   const replacement =
     /\b(?:i meant|not that one|wrong (?:one|chat|target)|i changed my mind|i take that back)\b/u.test(
       text,
@@ -233,30 +190,37 @@ function pendingConflict(
   const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
   // A task named in a condition is not necessarily the operation's target.
   const conditional =
-    /^(?:if|before|until|after|unless|provided|once)\b/u.test(directive) ||
-    /\b(?:only (?:if|when|with|after|once)|before (?:you|we)|wait for|unless|provided that)\b/u.test(
-      text,
-    ) ||
+    /^(?:if|before|until|after|unless|provided|once|wait for)\b/u.test(directive) ||
+    /\b(?:only (?:if|when|with|after|once)|before (?:you|we)|unless|provided that)\b/u.test(text) ||
     /\b(?:do (?:it|this|that)|go ahead|proceed) (?:if|when|after|once|until)\b/u.test(text) ||
     (text.endsWith(" first") && !/^(?:what|who|where|when|why|how|which)\b/u.test(directive));
   if (named && !tasks.length && !replacement && !conditional) return;
-  if (named || operations.length || replacement || conditional)
-    return { operations, tasks, includeFocus: replacement || conditional || !named };
-
-  // Focus resolves a conflict. Ordinary conversation alone is never a conflict,
-  // even when the previous turn asked about one specific decision.
+  // Names and operations scope a correction. Mentioning either in a status
+  // question or an update does not change the user's decision.
   const withdrawal =
     /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never ?mind|wait|hang on|not (?:yet|now|so fast)|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|hold|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b/u.test(
       directive,
     ) ||
     /\b(?:hold off|think (?:about|it over)|rather you didn['’]t|can wait)\b/u.test(text) ||
-    /\b(?:\w+n['’]t|no longer|never|not) (?:(?:want|do|allow|approve) (?:it|this|that|them|these|those)|go ahead|proceed|yet)\b/u.test(
+    /\b(?:\w+n['’]t|no longer|never|not) (?:(?:want|do|allow|approve) (?:it|this|that|them|these|those)|go ahead|proceed)\b/u.test(
       text,
     ) ||
+    /\b(?:(?:do|should|ca|must|wo|would)n['’]t|cannot|not|never) (?:ever |yet |want (?:you )?to )?(?:merge|land|push|publish|start|accept|retry|assign|cherry[- ]pick)\b/u.test(
+      text,
+    ) ||
+    /\b(?:no longer want|leave .+ unmerged)\b/u.test(text) ||
     /^(?:not|don['’]t|do not)$/u.test(directive);
-  if (withdrawal) return { operations, tasks, includeFocus: true };
+  const correction =
+    /^(?:accept|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control) /u.test(
+      directive,
+    ) ||
+    /^(?:authorize )?(?:merge|land|push|publish|start|cherry[- ]pick) .+ (?:into|to|if|when|after|once|until|unless) /u.test(
+      directive,
+    );
+  if (withdrawal || replacement || conditional || correction)
+    return { operations, tasks, includeFocus: replacement || conditional || !named };
   if (
-    /\b(?:change|replace|use|switch|drop|remove|add|revise)\b/u.test(text) &&
+    /^(?:change|replace|use|switch|drop|remove|add|revise)\b/u.test(directive) &&
     /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism)\b/u.test(text)
   )
     return { operations: ["plan"], tasks: [] };
