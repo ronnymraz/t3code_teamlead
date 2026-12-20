@@ -32,6 +32,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { runMigrations } from "../persistence/Migrations.ts";
+import permissionsMigration from "../persistence/Migrations/157_TeamleadPermissions.ts";
+import decisionsMigration from "../persistence/Migrations/158_TeamleadDecisions.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
@@ -343,6 +345,9 @@ it.effect(
           active.find((row) => row.scope.leadThreadId === scope.leadThreadId),
           { scope, attempt: queued, cancelRequested: true },
         );
+        // Current snapshots also read the chat decisions added after the control migration.
+        yield* permissionsMigration;
+        yield* decisionsMigration;
         const handlers = TeamleadSync.handlers(scope.environmentId, store);
         const restored = yield* handlers[methods.subscribeTeamlead](blocked).pipe(
           Stream.runHead,
