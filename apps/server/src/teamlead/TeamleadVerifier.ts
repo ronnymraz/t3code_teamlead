@@ -47,16 +47,16 @@ const encodeVerification = Schema.encodeEffect(
 
 // Persist the retry link on dispatch so even a restart during recovery spends the one retry.
 // A fresh explicit check request starts a new selection.
-export function canScheduleChecks(task: TeamleadTask) {
+export function needsCheckReconciliation(task: TeamleadTask) {
   const last = task.verification?.run;
   return (
     !!task.review?.requiredChecks?.length &&
     (!last ||
       last.target.reviewRevision !== task.review.revision ||
       (last.status === "cancelled" && last.automaticRetryOf === undefined) ||
-      (last.status !== "running" &&
-        last.status !== "pending" &&
-        !!task.verification?.undispatched?.length))
+      last.status === "running" ||
+      last.status === "pending" ||
+      !!task.verification?.undispatched?.length)
   );
 }
 
@@ -348,7 +348,10 @@ export const make = Effect.gen(function* () {
   const jobs = yield* FiberSet.make();
   type Request = { result: TeamleadResultRef; expectedRevision: number; commandId: CommandId };
   type Receipt = Deferred.Deferred<number | undefined, TeamleadError>;
-  const active = new Map<string, { request: Request | undefined; receipt: Receipt }>();
+  const active = new Map<
+    string,
+    { request: Request | undefined; receipt: Receipt; rerun: boolean }
+  >();
   const key = (scope: TeamleadScope, taskId: TeamleadTaskId) =>
     JSON.stringify([scope.leadThreadId, taskId]);
   const cancel = Effect.fn("TeamleadVerifier.cancel")(
@@ -425,7 +428,7 @@ export const make = Effect.gen(function* () {
       const same = last?.target.reviewRevision === review.revision && !!last;
       if (same && (last.status === "running" || last.status === "pending")) return;
       const resume = (!request || retryCheck) && reviewChecksSatisfied(task);
-      if (!request && !resume && !canScheduleChecks(task)) return;
+      if (!request && !resume && !needsCheckReconciliation(task)) return;
       if (
         request &&
         (session.revision !== request.expectedRevision ||
@@ -633,18 +636,30 @@ export const make = Effect.gen(function* () {
     if (existing) {
       if (request && Equal.equals(request, existing.request))
         return yield* Deferred.await(existing.receipt);
+      if (!request) existing.rerun = true;
       return;
     }
-    active.set(id, { request, receipt });
+    const job = { request, receipt, rerun: false };
+    active.set(id, job);
     yield* FiberSet.run(
       jobs,
-      slots.withPermit(run(scope, taskId, receipt, request)).pipe(
-        Effect.onExit((exit) => Deferred.done(receipt, exit)),
-        Effect.flatMap((revision) => (revision ? settled : Effect.void)),
-        Effect.tapError(Effect.logWarning),
-        Effect.ignore,
-        Effect.ensuring(Effect.sync(() => active.delete(id))),
-      ),
+      Effect.gen(function* () {
+        let selection = request;
+        while (true) {
+          yield* slots.withPermit(run(scope, taskId, receipt, selection)).pipe(
+            Effect.onExit((exit) => Deferred.done(receipt, exit)),
+            Effect.flatMap((revision) => (revision ? settled : Effect.void)),
+            Effect.tapError(Effect.logWarning),
+            Effect.ignore,
+          );
+          // A grant or control change can cancel the run before settlement. Re-read
+          // the task once for all intervening reconciliations, never replay a command.
+          if (!job.rerun) break;
+          job.rerun = false;
+          selection = undefined;
+        }
+        active.delete(id);
+      }).pipe(Effect.onError(() => Effect.sync(() => active.delete(id)))),
       { startImmediately: false },
     );
     if (request) return yield* Deferred.await(receipt);

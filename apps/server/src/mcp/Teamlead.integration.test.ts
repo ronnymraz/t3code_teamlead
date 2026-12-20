@@ -10454,6 +10454,144 @@ it.live.each(["before", "after"])(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live.each(["git:diff", "check:changed"])(
+  "rechecks the current publication grant when it changes during %s",
+  (check) =>
+    Effect.gen(function* () {
+      const team = yield* stackedTeam(
+        [
+          {
+            taskId: "b",
+            reviewed: true,
+            delivery: "branch",
+            ...(check === "git:diff" && { requiredChecks: ["git:diff"] }),
+          },
+        ],
+        1,
+      );
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const runner = yield* ProcessRunner.ProcessRunner;
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let checks = 0;
+      const execution = Context.get(
+        yield* Layer.build(
+          Layer.fresh(executionLayer).pipe(
+            Layer.provide(
+              Layer.succeed(WorkerRuntime, {
+                ...service.workers,
+                environmentId: team.owner.environmentId,
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(ProcessRunner.ProcessRunner, {
+                run: (input) => {
+                  if (
+                    !input.args.includes(check === "git:diff" ? "--check" : check) ||
+                    ++checks > 1
+                  )
+                    return runner.run(input);
+                  return Deferred.succeed(started, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.andThen(runner.run(input)),
+                  );
+                },
+              }),
+            ),
+          ),
+        ),
+        TeamleadExecution,
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const origin = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-grant-" }));
+      yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+      yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+      yield* team.start(execution);
+      const grant = team.command(
+        execution,
+        {
+          _tag: "setPermissions",
+          level: "team",
+          projectId: ProjectId.make("project:teamlead"),
+          mode: "autonomous",
+          retries: 0,
+          publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
+        },
+        { kind: "user", id: "person" },
+      );
+      if (check === "check:changed") yield* grant;
+      const cwd = yield* team.worktree("b");
+      yield* team.put(cwd, ".gitignore", "node_modules/\n");
+      const result = yield* team.finish(
+        execution,
+        "b",
+        check === "git:diff"
+          ? team.write("b.txt", "reviewed")
+          : team.write(
+              "package.json",
+              JSON.stringify({ scripts: { "check:changed": "git rev-parse HEAD" } }),
+            ),
+      );
+      yield* team.settleReview(
+        execution,
+        "b",
+        result.resultSha,
+        "approved",
+        "Reviewed.",
+        check === "git:diff" ? [{ id: check, reason: "Sandbox blocked Git." }] : null,
+      );
+      yield* Deferred.await(started);
+      yield* grant;
+      if (check === "check:changed") {
+        // Replacing an active grant halts the team. Resume before the old check
+        // returns so that this trigger also arrives while delivery is in flight.
+        assert.isTrue((yield* team.session).halted);
+        yield* team.command(
+          execution,
+          { _tag: "resume", planVersion: 1 },
+          { kind: "user", id: "person" },
+        );
+      }
+      yield* Deferred.succeed(release, undefined);
+      yield* execution.drainVerification;
+      const task = yield* team.task("b");
+      assert.deepEqual(task.acceptedResult, result);
+      assert.equal(task.deliveryOutcome?.status, "pushed");
+      assert.equal(
+        task.deliveryOutcome?.grantCommandId,
+        (yield* team.session).permissions?.commandId,
+      );
+      assert.equal(checks, 2);
+      const { entries } = yield* (yield* Store.TeamleadProjectionStore).history({
+        scope: team.owner,
+        limit: 50,
+      });
+      assert.lengthOf(
+        entries.filter(
+          (e) => e.change._tag === "landingCheck" && e.change.check.landing?.state === "landed",
+        ),
+        1,
+      );
+      if (check === "git:diff") {
+        assert.deepEqual(task.verification?.outstanding, []);
+        assert.equal(task.verification?.run.status, "passed");
+        assert.isTrue(
+          entries.some(
+            ({ change }) =>
+              change._tag === "verification" &&
+              change.run.status === "cancelled" &&
+              !change.run.covered.length,
+          ),
+        );
+      }
+      const ref = "refs/heads/" + task.currentAttempt!.resultIdentity!.branch;
+      assert.equal(
+        (yield* team.git(cwd, "--git-dir=" + origin, "rev-parse", ref)).stdout.trim(),
+        result.resultSha,
+      );
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 const deliveryCases = [
   "manual",
   "automatic",

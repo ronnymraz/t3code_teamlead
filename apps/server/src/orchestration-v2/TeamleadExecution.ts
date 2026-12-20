@@ -1736,7 +1736,7 @@ const make = Effect.gen(function* () {
           TeamleadVerifier.deliverySettled(task, current)
         )
           continue;
-      } else if (!TeamleadVerifier.canScheduleChecks(task)) continue;
+      } else if (!TeamleadVerifier.needsCheckReconciliation(task)) continue;
       yield* verifier.schedule(scope, task.taskId, afterVerification(scope));
     }
   }, boundary);
