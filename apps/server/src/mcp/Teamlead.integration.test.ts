@@ -47,6 +47,7 @@ import * as Scope from "effect/Scope";
 import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as QuestionReactor from "../orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import { localProof } from "../orchestration-v2/TeamleadMergeDecision.ts";
 import * as TeamleadChat from "../orchestration-v2/TeamleadChat.ts";
 import * as TeamleadRpc from "../orchestration-v2/TeamleadRpc.ts";
 import * as TeamleadExecutionWorker from "../orchestration-v2/TeamleadExecutionWorker.ts";
@@ -9317,6 +9318,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
   }>,
   maxParallelism: number,
   correctionCycles?: number,
+  autoAccept = true,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const git = yield* GitVcsDriver.GitVcsDriver;
@@ -9393,7 +9395,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
   const review = {
     providerInstanceId: reviewer.instanceId,
     model: reviewer.model,
-    autoAccept: true,
+    autoAccept,
   } as const;
   const plan = decodePlan({
     version: 1,
@@ -9405,6 +9407,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
       reviewers: tasks.some((t) => t.reviewerEffort)
         ? tasks.map((t) => ({ ...review, ...(t.reviewerEffort && { effort: t.reviewerEffort }) }))
         : [review],
+      autoAccept,
       maxTasks: 5,
       requireReview: false,
       ...(correctionCycles === undefined ? {} : { correctionCycles }),
@@ -9596,11 +9599,11 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
       events: [
         {
           type: "provider-turn.updated",
-          id: EventId.make(`${taskId}-review-turn`),
+          id: EventId.make(`${reviewId}-review-turn`),
           threadId: reviewId,
           occurredAt: reviewRun.requestedAt,
           payload: {
-            id: ProviderTurnId.make(`${taskId}-review-turn`),
+            id: ProviderTurnId.make(`${reviewId}-review-turn`),
             providerThreadId: submitted.providerThreadId!,
             nodeId: submitted.rootNodeId!,
             runAttemptId: submitted.activeAttemptId,
@@ -9614,7 +9617,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
         },
         {
           type: "run.updated",
-          id: EventId.make(`${taskId}-review-done`),
+          id: EventId.make(`${reviewId}-review-done`),
           threadId: reviewId,
           runId: submitted.id,
           occurredAt: reviewRun.requestedAt,
@@ -10198,6 +10201,47 @@ it.live.each(["pending", "running"] as const)(
       assert.isAbove(recovered.verification!.run.sequence, revision + 1);
       assert.deepEqual(recovered.verification?.outstanding, []);
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("allows a fresh complete review without inheriting the previous review's local pass", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const human = { kind: "user", id: "human" } as const;
+    const team = yield* stackedTeam(
+      [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
+      1,
+      undefined,
+      false,
+    );
+    yield* team.start(execution);
+    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
+    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", [
+      { id: "git:diff", reason: "Sandbox blocked." },
+    ]);
+    yield* execution.drainVerification;
+    const original = yield* team.task("b");
+    assert.equal(original.verification?.status, "verified");
+    assert.isNull(original.acceptedResult);
+    const { planVersion, taskId, attemptId } = result;
+    yield* team.command(
+      execution,
+      { _tag: "revokeReviewer", attempt: { planVersion, taskId, attemptId } },
+      human,
+    );
+    yield* team.command(execution, { _tag: "attachReviewer", result, policy: team.review }, human);
+    yield* team.settleReview(execution, "b", result.resultSha, "approved", "All checks complete.");
+    yield* execution.drainVerification;
+    yield* team.command(execution, { _tag: "accept", result }, human);
+    const current = yield* team.task("b");
+    assert.notEqual(current.review?.revision, original.review?.revision);
+    assert.deepEqual(current.verification, original.verification);
+    assert.isUndefined(localProof(current).localChecks);
+    const target = { ...landingTarget(team, result), operation: "merge" } as const;
+    yield* team.command(execution, { _tag: "checkLanding", target }, human);
+    yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+    yield* team.git(team.workspaceRoot, "checkout", "--detach");
+    yield* execution.landing.land(team.owner, target);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 it.live("resumes undispatched checks after recovery between successful members", () =>

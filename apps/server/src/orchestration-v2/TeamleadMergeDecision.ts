@@ -9,6 +9,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   currentReviewEvidence,
+  reviewChecksSatisfied,
   accepted,
   teamleadWakePrefix,
   userControlled,
@@ -373,6 +374,15 @@ export function localProof(task: TeamleadTask): Pick<MergeObservation, "localChe
   const sha = run.target.result.resultSha;
   if (run.status === "running" || run.status === "pending")
     return { localChecks: { sha, state: "pending" } };
+  if (
+    run.status === "passed" &&
+    evidence.status === "verified" &&
+    run.target.reviewRevision !== task.review?.revision &&
+    Equal.equals(run.target.result, task.review?.result) &&
+    reviewChecksSatisfied(task)
+  )
+    // A complete replacement review removes the hold but cannot supply local proof from the old one.
+    return {};
   if (run.status === "passed" && currentReviewEvidence(task)) {
     if (evidence.status === "verified") return { localChecks: { sha, state: "passing" } };
     if (evidence.status === "incomplete" && evidence.unrunOnly && accepted(task))
