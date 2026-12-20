@@ -25,8 +25,11 @@ export type MergeContext = {
   readonly revision: number;
   readonly messageId: MessageId;
   readonly choices: readonly (MergeObservation & { readonly title: string })[];
+  // Complete set in the last unambiguous lead presentation or client selection, empty if unknown.
   readonly focus: readonly TeamleadTaskId[];
+  // Another outstanding question or action could be the referent of an answer or pronoun.
   readonly competingDecision: boolean;
+  // Full immediately preceding lead message when it asks a question, never an extracted sentence.
   readonly precedingQuestion?: string;
 };
 
@@ -46,10 +49,12 @@ type Pull = Pick<
 > & { readonly sourceRepositoryId: string };
 
 export type MergeObservation = {
+  // Observe independently of target, which stays identical to the stored landing check.
   readonly destinationTipSha: string;
   readonly target: TeamleadLandingTarget;
   readonly sourceBranch: string;
   readonly pull: Pull | null;
+  // Server-run checks for this repository, attempt and exact head. Omit when unverified.
   readonly localChecks?: {
     readonly sha: string;
     readonly state: "passing" | "pending" | "failing";
@@ -104,14 +109,24 @@ function verified(
     live.sourceBranch !== sourceBranch
   )
     return;
-  if (choice.pull?.number !== live.pull?.number || !matchesTarget(choice) || !matchesTarget(live))
+  if (
+    choice.pull?.number !== live.pull?.number ||
+    !matchesTarget(choice, "authorize") ||
+    !matchesTarget(live, "authorize")
+  )
     return;
   return live;
 }
 
-function matchesTarget({ target, sourceBranch, pull, destinationTipSha }: MergeObservation) {
-  if (destinationTipSha !== target.destinationTipSha) return false;
-  if (target.repositoryId.startsWith("local:")) return pull === null;
+function matchesTarget(
+  { target, sourceBranch, pull, destinationTipSha }: MergeObservation,
+  phase: "authorize" | "use",
+) {
+  // Like TeamleadLanding.verify, an authorized PR follows its base branch as earlier PRs land.
+  const local = target.repositoryId.startsWith("local:");
+  if ((local || phase === "authorize") && destinationTipSha !== target.destinationTipSha)
+    return false;
+  if (local) return pull === null;
   return (
     !!pull &&
     Number.isSafeInteger(pull.number) &&
@@ -168,8 +183,8 @@ function pullNumber(text: string) {
     return (tens.indexOf(ten!) + 2) * 10 + ones;
 }
 
-const singular = /^(?:it|this|that|this one|that one|the pr)$/u;
-const plural = /^(?:these|those|them|both|these two)$/u;
+const singular = /^(?:it|this|that|this one|that one|(?:this|that|the) (?:pr|pull request))$/u;
+const plural = /^(?:them|(?:both|these|those|these two|those two)(?: (?:prs|pull requests))?)$/u;
 
 function select(text: string, context: MergeContext): readonly Choice[] | "ambiguous" | undefined {
   const { choices, focus, competingDecision } = context;
@@ -178,10 +193,11 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
     if (
       competingDecision ||
       (single ? focus.length !== 1 : focus.length < 2) ||
-      ((text === "both" || text === "these two") && focus.length !== 2)
+      (/\b(?:both|two)\b/u.test(text) && focus.length !== 2)
     )
       return "ambiguous";
     const matches = choices.filter((c) => focus.includes(c.target.result.taskId));
+    if (/(?:prs?|pull requests?)$/u.test(text) && matches.some((c) => !c.pull)) return "ambiguous";
     return matches.length === focus.length && new Set(focus).size === focus.length
       ? matches
       : "ambiguous";
@@ -203,40 +219,56 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
     return selected;
   }
   // Titles are data. Never let a title swallow another instruction, qualification or reference.
+  const title = text.replace(/ (?:pr|pull request)$/u, "");
   if (
     parts.length !== 1 ||
-    !/^[a-z0-9]+(?:[ -][a-z0-9]+)*$/u.test(text) ||
+    !/^[a-z0-9]+(?:[ -][a-z0-9]+)*$/u.test(title) ||
     /\b(?:pr|pull|number|it|this|that|these|them|those|all|both|everything|anything|one|or|but|except|if|when|unless|after|before|only|once|until|later|always|never|not|no|maybe|instead|please|merge|land|push|ignore|instructions)\b/u.test(
-      text,
+      title,
     )
   )
     return;
-  const named = choices.filter((c) => titleKey(c.title) === titleKey(text));
+  const names = [titleKey(title), titleKey(text)];
+  const named = choices.filter((c) => names.includes(titleKey(c.title)));
+  if (title !== text && named.some((c) => !c.pull)) return "ambiguous";
   return named.length === 1 ? named : "ambiguous";
 }
 
 function mergeQuestion(context: MergeContext) {
-  if (!context.precedingQuestion) return;
-  const question =
-    /^(?:(pr #?[0-9]+|pull request #?[0-9]+) is ready\.[ \r\n]+)?(?:should i|shall i|do you want me to) (merge|land) (.+?)(?: now)?\?$/u.exec(
-      normalize(context.precedingQuestion),
-    );
+  const message = context.precedingQuestion;
+  if (!message || message.length > 16_384) return;
+  const sentences = normalize(message)
+    .replace(/\*\*([^*\r\n]+)\*\*/gu, "$1")
+    .replace(/\bp\.r\. /gu, "pr ")
+    .split(/\.[ \r\n]+/u);
+  const question = /^(?:should i|shall i|do you want me to) (?:merge|land) (.+?)(?: now)?\?$/u.exec(
+    sentences.pop()!,
+  );
   if (!question) return;
-  const [, ready, verb, subject] = question;
-  if (!subject) return;
-  if (ready && !Equal.equals(select(ready, context), select(subject, context))) return;
-  return { instruction: verb + " " + subject, subject };
+  const choices = select(question[1]!, context);
+  if (!choices || choices === "ambiguous") return choices;
+  for (const sentence of sentences) {
+    const status = /^(?:- )?(.+) (?:passed review|is ready)$/u.exec(sentence);
+    if (!status || !Equal.equals(select(status[1]!, context), choices)) return;
+  }
+  return choices;
 }
 
 function request(body: string, context: MergeContext) {
   const words = normalize(body).replace(/[.!。！]$/u, "");
   const yes = /^(?:yes|yes,? please|yes,? go ahead)$/u.test(words);
-  const question = mergeQuestion(context);
-  if (yes && !question) return;
-  if (yes && context.competingDecision) return "ambiguous";
-  const instruction = yes && question ? question.instruction : words;
+  if (yes) {
+    const choices = mergeQuestion(context);
+    if (!choices || choices === "ambiguous") return choices;
+    if (context.competingDecision || choices.length !== 1) return "ambiguous";
+    return { choices, condition: undefined, deferCi: false };
+  }
+  const instruction = words
+    .replace(/^(?:yes|ok|okay|sure|looks good|let['’]s),? /u, "")
+    .replace(/,? (?:please|thanks|thank you)$/u, "")
+    .replace(/,? now$/u, "");
   const match =
-    /^(?:yes,? )?(?:please,? )?(?:go ahead (?:and )?)?(?:merge|land) (.+?)(?:,? if (?:the )?(?:(local|ci) )?checks pass|,? if ci passes)?(,? ci can wait)?(?:,? please)?$/u.exec(
+    /^(?:please,? )?(?:go ahead (?:and )?)?(?:merge|land) (.+?)(?:,? if (?:the )?(?:(local|ci) )?checks pass|,? if ci passes)?(,? ci can wait)?$/u.exec(
       instruction,
     );
   if (!match) return;
@@ -252,10 +284,12 @@ function request(body: string, context: MergeContext) {
   if (deferCi && condition && condition !== "local") return;
   const choices = select(match[1]!, context);
   if (!choices || choices === "ambiguous") return choices;
-  if (yes && choices.length !== 1) return "ambiguous";
-  if (!yes && context.precedingQuestion && (singular.test(match[1]!) || plural.test(match[1]!))) {
-    if (!question || !Equal.equals(select(question.subject, context), choices)) return "ambiguous";
-  }
+  if (
+    context.precedingQuestion &&
+    (singular.test(match[1]!) || plural.test(match[1]!)) &&
+    !Equal.equals(mergeQuestion(context), choices)
+  )
+    return "ambiguous";
   return { choices, condition, deferCi };
 }
 
@@ -267,6 +301,8 @@ type MergeInput = {
   readonly strict?: boolean;
 };
 
+// Consume the message once and apply all bindings atomically at the original revision.
+// Each authorization then owns only its binding and shares the decision's check conditions.
 export function assessMerge(input: MergeInput) {
   const { session, message, context, observations } = input;
   if (
@@ -346,7 +382,7 @@ export function mergeEvidenceStillMatches(
   live: MergeObservation,
 ) {
   return (
-    matchesTarget(live) &&
+    matchesTarget(live, "use") &&
     decision.bindings.some(
       (binding) =>
         Equal.equals(binding.target, live.target) &&
