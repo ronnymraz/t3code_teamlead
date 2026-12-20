@@ -3,7 +3,6 @@ import {
   isProviderAvailable,
   isProviderWorkspaceSnapshotCurrent,
   teamleadIndependence,
-  teamleadModelAllowed,
   type ModelSelection,
   type ProjectId,
   type ProviderDriverKind,
@@ -139,7 +138,7 @@ function resolveModel(provider: ServerProvider, model: string, cwd: string, now:
       !isProviderWorkspaceSnapshotCurrent(workspace, now) ||
       Date.parse(workspace.checkedAt) > now)
   )
-    return undefined;
+    return "unavailable";
   const models = workspace?.models ?? provider.models;
   const matches = models.filter((entry) => entry.slug === model || entry.aliases?.includes(model));
   return matches.length === 1 ? matches[0] : undefined;
@@ -147,12 +146,12 @@ function resolveModel(provider: ServerProvider, model: string, cwd: string, now:
 
 function candidate(
   batch: WorkerBatch,
-  provider: ServerProvider,
+  provider: ServerProvider | null,
   request: Request,
   model: string,
-  slug: string,
   nowMs: number,
 ) {
+  if (!provider || provider.driver !== request.driver) return "incompatible";
   const age = nowMs - Date.parse(provider.checkedAt);
   if (
     !provider.enabled ||
@@ -166,7 +165,8 @@ function candidate(
     return "unavailable";
 
   const entry = resolveModel(provider, model, batch.cwd, nowMs);
-  if (entry?.slug !== slug) return "incompatible";
+  if (entry === "unavailable") return entry;
+  if (!entry || entry.slug === "Default") return "incompatible";
   for (const { id, value } of request.options ?? []) {
     const descriptor = entry.capabilities?.optionDescriptors?.find((d) => d.id === id);
     if (
@@ -195,6 +195,7 @@ function candidate(
     accountKey,
     providerInstanceId: provider.instanceId,
     driver: provider.driver,
+    slug: entry.slug,
     models: [model],
     usage: workerAccountUsage(provider, entry, decision.usage, nowMs),
   };
@@ -203,7 +204,7 @@ function candidate(
 function decide(
   batch: WorkerBatch,
   request: Request,
-  providers: ReadonlyMap<ProviderInstanceId, ServerProvider>,
+  providers: ReadonlyMap<ProviderInstanceId, ServerProvider | null>,
   reservations: readonly Reservation[],
   revalidate: boolean,
   nowMs: number,
@@ -219,30 +220,12 @@ function decide(
   const { worker, reviewer } = task;
   const { model } = worker;
   const original = providers.get(worker.providerInstanceId);
-  if (!original || original.driver !== driver || model === "Default") return hold("incompatible");
-  const target = resolveModel(original, model, cwd, nowMs);
   if (
-    !target ||
-    target.slug === "Default" ||
+    (original && original.driver !== driver) ||
+    model === "Default" ||
     new Set(options.map((option) => option.id)).size !== options.length
   )
     return hold("incompatible");
-  if (reviewer) {
-    const review = providers.get(reviewer.providerInstanceId);
-    const reviewModel = review && resolveModel(review, reviewer.model, cwd, nowMs);
-    if (
-      !review ||
-      !reviewModel ||
-      !independenceAllows(
-        plan.limits.reviewIndependence,
-        teamleadIndependence(
-          { driver, model, executedModel: target.slug },
-          { driver: review.driver, model: reviewer.model, executedModel: reviewModel.slug },
-        ),
-      )
-    )
-      return hold("review");
-  }
 
   const owned = batch.assignments.filter(
     (row) =>
@@ -270,7 +253,6 @@ function decide(
       !binding ||
       binding.driver !== driver ||
       binding.projectId !== projectId ||
-      binding.slug !== target.slug ||
       !modelSelectionsEqual(
         binding.selection,
         createModelSelection(attempt.providerInstanceId, model, options),
@@ -280,26 +262,58 @@ function decide(
       return hold("stale-attempt");
   }
   const pin = current?.attempt.providerInstanceId ?? pinnedInstanceId;
-  const accounts: Array<WorkerAccount & { accountKey: string }> = [];
-  const load = new Map<string, { activeReservations: number; lastAssignedAtMs: number | null }>();
+  const candidates = [];
   const rejected = new Set<HoldReason>();
-  for (const provider of providers.values()) {
-    const { instanceId } = provider;
-    if (
-      provider.driver !== driver ||
-      !projectInstances.has(instanceId) ||
-      !teamleadModelAllowed(plan.limits.workers, { providerInstanceId: instanceId, model })
-    )
-      continue;
-    const account = candidate(batch, provider, request, model, target.slug, nowMs);
+  const instances = new Set(
+    plan.limits.workers
+      .filter((choice) => choice.model === model && projectInstances.has(choice.providerInstanceId))
+      .map((choice) => choice.providerInstanceId),
+  );
+  if (!instances.size || (pin !== null && !instances.has(pin))) return hold("scope");
+  for (const instanceId of instances) {
+    const provider = providers.get(instanceId);
+    if (provider === undefined) continue;
+    const account = candidate(batch, provider, request, model, nowMs);
     if (typeof account === "string") {
       if (pin === null || instanceId === pin) rejected.add(account);
       continue;
     }
-    const { accountKey, lastAssignedAtMs } = account;
-    if (current && instanceId === pin && accountKey !== current.binding?.accountKey)
-      return hold("identity");
-    accounts.push(account);
+    candidates.push(account);
+  }
+  const target = candidates.find(
+    (account) => account.providerInstanceId === (pin ?? worker.providerInstanceId),
+  );
+  if ((pin !== null && !target) || !candidates.length) {
+    if (!rejected.size) return hold("unavailable");
+    return hold(rejected.size === 1 ? [...rejected][0]! : "no-eligible-account");
+  }
+  // A model alias can resolve differently per login. Without a trusted catalog
+  // to disambiguate it, never let discovery order choose the executed model.
+  const slug = target?.slug ?? candidates[0]!.slug;
+  if (!target && candidates.some((account) => account.slug !== slug)) return hold("incompatible");
+  if (current && current.binding?.slug !== slug) return hold("stale-attempt");
+  if (current && target?.accountKey !== current.binding?.accountKey) return hold("identity");
+  if (reviewer) {
+    const review = providers.get(reviewer.providerInstanceId);
+    const reviewModel = review && resolveModel(review, reviewer.model, cwd, nowMs);
+    if (
+      !review ||
+      !reviewModel ||
+      reviewModel === "unavailable" ||
+      !independenceAllows(
+        plan.limits.reviewIndependence,
+        teamleadIndependence(
+          { driver, model, executedModel: slug },
+          { driver: review.driver, model: reviewer.model, executedModel: reviewModel.slug },
+        ),
+      )
+    )
+      return hold("review");
+  }
+
+  const load = new Map<string, { activeReservations: number; lastAssignedAtMs: number | null }>();
+  const accounts = candidates.filter((account) => account.slug === slug);
+  for (const { accountKey, lastAssignedAtMs } of accounts) {
     const previous = load.get(accountKey)?.lastAssignedAtMs;
     load.set(accountKey, {
       activeReservations: 0,
@@ -308,10 +322,6 @@ function decide(
           ? Math.max(previous, lastAssignedAtMs)
           : (previous ?? lastAssignedAtMs),
     });
-  }
-  if ((pin !== null && !accounts.some((a) => a.providerInstanceId === pin)) || !accounts.length) {
-    if (!rejected.size) return hold("scope");
-    return hold(rejected.size === 1 ? [...rejected][0]! : "no-eligible-account");
   }
 
   const count = (binding: Binding, justReserved: boolean) => {
@@ -351,7 +361,7 @@ function decide(
       projectId,
       driver,
       accountKey: selected.accountKey,
-      slug: target.slug,
+      slug,
       selection: createModelSelection(ranked.providerInstanceId, model, options),
     },
   };
@@ -381,9 +391,9 @@ const make = Effect.gen(function* () {
   ) {
     const batch = yield* read;
     const now = yield* Clock.currentTimeMillis;
-    const providers = new Map<ProviderInstanceId, ServerProvider>();
+    const providers = new Map<ProviderInstanceId, ServerProvider | null>();
     for (const [id, rows] of Map.groupBy(batch.providers, (provider) => provider.instanceId)) {
-      if (rows.length === 1) providers.set(id, rows[0]!);
+      providers.set(id, rows.length === 1 ? rows[0]! : null);
     }
     const reservations: Reservation[] = [];
     const outcomes = batch.requests.map((request): Outcome => {

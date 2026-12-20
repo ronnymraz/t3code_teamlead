@@ -486,6 +486,91 @@ it.effect(
     }).pipe(Effect.provide(memory)),
 );
 
+it.effect("selects a ready alternate even when the configured catalog is unavailable", () =>
+  Effect.gen(function* () {
+    const batch = fixture();
+    const first = batch.providers[0]!;
+    const second = batch.providers[1]!;
+    const request = batch.requests[0]!;
+    const stale = {
+      cwd: batch.cwd,
+      checkedAt: iso(now - 301_000),
+      skills: [],
+      slashCommands: [],
+    };
+    const cases: Batch["providers"][] = [
+      [{ ...first, auth: { status: "unauthenticated" }, models: [] }, second],
+      [second],
+      [{ ...first, workspaceSnapshots: [stale] }, second],
+    ];
+    for (const providers of cases) {
+      const [pinned] = yield* reserve({
+        ...batch,
+        providers,
+        requests: [{ ...request, pinnedInstanceId: a }],
+      });
+      assert.equal(pinned?.reason, "unavailable");
+      for (const pinnedInstanceId of [null, b]) {
+        const [result] = yield* reserve({
+          ...batch,
+          providers,
+          requests: [{ ...request, pinnedInstanceId }],
+        });
+        assert.deepInclude(result, {
+          _tag: "selected",
+          selection: createModelSelection(b, "gpt-test", options),
+        });
+      }
+    }
+  }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "resolves an ambiguous alias only with an eligible catalog and checks reviewer independence",
+  () =>
+    Effect.gen(function* () {
+      const batch = fixture();
+      const request = batch.requests[0]!;
+      const model = batch.plan.tasks[0]!.worker.model;
+      const providers = batch.providers.map((provider) => ({
+        ...provider,
+        models: [
+          { ...provider.models[0]!, aliases: [model], slug: provider.instanceId + "-model" },
+        ],
+      }));
+      const third = ProviderInstanceId.make("missing");
+      const plan = decodePlan({
+        ...batch.plan,
+        limits: {
+          ...batch.plan.limits,
+          workers: [...batch.plan.limits.workers, { providerInstanceId: third, model }],
+        },
+        tasks: batch.plan.tasks.map((task) => ({
+          ...task,
+          worker: { ...task.worker, providerInstanceId: third },
+        })),
+      });
+      const ambiguous = { ...batch, providers, plan, requests: [request] };
+      assert.equal((yield* reserve(ambiguous))[0]?.reason, "incompatible");
+      const pinned = { ...ambiguous, requests: [{ ...request, pinnedInstanceId: b }] };
+      assert.deepInclude((yield* reserve(pinned))[0], {
+        selection: createModelSelection(b, model, options),
+      });
+      const reviewer = { providerInstanceId: a, model: "second-model", autoAccept: true };
+      const reviewed = decodePlan({
+        ...plan,
+        limits: { ...plan.limits, reviewers: [reviewer], reviewIndependence: "same-provider" },
+        tasks: plan.tasks.map((task) => ({ ...task, reviewer })),
+      });
+      const review = { ...providers[0]!, models: providers[1]!.models };
+      assert.equal(
+        (yield* reserve({ ...pinned, plan: reviewed, providers: [review, providers[1]!] }))[0]
+          ?.reason,
+        "review",
+      );
+    }).pipe(Effect.provide(memory)),
+);
+
 it.effect("shares the tighter limits and concurrency of login aliases, including on a pin", () =>
   Effect.gen(function* () {
     const batch = { ...fixture(), capability: () => capability("one") };
@@ -616,8 +701,54 @@ const scheduler = Effect.fn("test.scheduler")(function* (batch: Batch) {
   return { store, start, validate };
 });
 
+it.effect("persists a two-account batch when each selection matches its configured worker", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const original = fixture();
+    const { requests } = original;
+    // The projection currently requires each reservation to match the task's instance.
+    const plan = decodePlan({
+      ...original.plan,
+      tasks: original.plan.tasks.map((task, index) =>
+        index === 1 ? { ...task, worker: { ...task.worker, providerInstanceId: b } } : task,
+      ),
+    });
+    const batch = { ...original, plan };
+    const { store, start, validate } = yield* scheduler(batch);
+    yield* store.commitCommand(command(0, { _tag: "propose", plan }), actor);
+    yield* store.commitCommand(
+      command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha }),
+      actor,
+    );
+    const pair = requests.slice(0, 2);
+    const failure = yield* Effect.flip(start(pair, true));
+    assert.equal(failure.message, "Rollback fixture");
+    assert.deepEqual(yield* store.listActive(scope.environmentId), []);
+    assert.equal((yield* store.getSession(scope))?.revision, 2);
+    yield* start(pair);
+    const active = yield* store.listActive(scope.environmentId);
+    assert.deepEqual(
+      pair.map(
+        (r) =>
+          active.find(({ attempt }) => attempt.attemptId === r.attemptId)?.attempt
+            .providerInstanceId,
+      ),
+      [a, b],
+    );
+    assert.deepEqual(
+      (yield* validate(pair)).map((r) => r._tag),
+      ["selected", "selected"],
+    );
+    assert.equal((yield* start([requests[2]!]))[0]?.reason, "busy");
+  }).pipe(
+    Effect.provide(
+      Layer.merge(Store.layer, Selection.layer).pipe(Layer.provide(Sqlite.layerMemory)),
+    ),
+  ),
+);
+
 it.effect(
-  "rolls back failed batches, serializes competing starts and refills after cancellation across restart",
+  "serializes competing starts, revalidates after restart and refills only after cancellation settles",
   () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now);
@@ -638,17 +769,6 @@ it.effect(
           command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha }),
           actor,
         );
-        const multiple = yield* scheduler({
-          ...batch,
-          capability: (provider) => ({
-            ...capability("private-" + provider.instanceId),
-            maxConcurrency: 2,
-          }),
-        });
-        const failure = yield* Effect.flip(multiple.start(contenders, true));
-        assert.equal(failure.message, "Rollback fixture");
-        assert.deepEqual(yield* store.listActive(scope.environmentId), []);
-        assert.equal((yield* store.getSession(scope))?.revision, 2);
         const outcomes = yield* Effect.forEach(contenders, (request) => start([request]), {
           concurrency: "unbounded",
         });
