@@ -14208,6 +14208,12 @@ it.live.each(chatDecisionCases)(
           );
         }
         for (const correction of [
+          "don't merge #1",
+          "Please don't merge #1.",
+          "Actually, hold #1.",
+          "never mind about #1",
+          "hold off on #1",
+          "status: do not merge",
           ...pendingWithdrawals,
           "Reject a, it has a security hole.",
           "Oh no, that is the wrong branch.",
@@ -14287,6 +14293,24 @@ it.live.each(chatDecisionCases)(
       }
       const prTarget = operation === "PR" ? yield* ready("b") : undefined;
       if (prTarget) {
+        // PR #1 belongs to step 2. Only an unqualified withdrawal can refer to both.
+        const collision = { ...prTarget, pullNumber: 1 };
+        heads.set(1, heads.get(21)!);
+        yield* team.command(execution, { _tag: "checkLanding", target: collision }, human);
+        const step = yield* send("step-one", "Merge step #1.");
+        const pull = yield* send("pull-one", "Merge PR #1.");
+        const collidingRequest = { ...(yield* input), action: { ...action, target: collision } };
+        yield* send("withdraw-pr", "Don't merge PR #1.");
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: step });
+        assert.isTrue((yield* decide(collidingRequest, pull)).isError);
+        const renewedPull = yield* send("pull-again", "Merge PR #1.");
+        assert.deepInclude((yield* decide(collidingRequest)).structuredContent, {
+          messageId: renewedPull,
+        });
+        yield* send("withdraw-number", "Hold #1.");
+        yield* refuse(step);
+        assert.isTrue((yield* decide(collidingRequest, renewedPull)).isError);
+        yield* team.command(execution, { _tag: "checkLanding", target: prTarget }, human);
         const otherRequest = { ...(yield* input), action: { ...action, target: prTarget } };
         for (const correction of [
           "Merge #21 instead",
@@ -14365,6 +14389,13 @@ it.live.each(chatDecisionCases)(
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         for (const followup of [
+          "I like the new header.",
+          "The sidebar feels a bit cramped.",
+          "good morning",
+          "I'm not sure about the new header.",
+          "Please fix the freeze in the sidebar.",
+          "A few notes on the new layout. It feels cramped. The fonts look great.",
+          "cool, can you also write a test for the parser?",
           "Also the dark mode toggle is broken, can you look at it?",
           "Fix the typo in the README, it says teh.",
           "Can you also add a dark mode? It would be nice to have.",
@@ -14597,6 +14628,21 @@ it.live.each(chatDecisionCases)(
             { messageId: group, targets: [target] },
             correction,
           );
+        }
+      }
+      if (operation === "push") {
+        const request = { ...(yield* input), action: { ...action, target: other } };
+        const first = yield* send("first-push");
+        for (const withdrawal of ["don't push #2", "stop #2"]) {
+          const id = yield* send(
+            "second-" + withdrawal,
+            TeamleadChat.decisionWords(request.action),
+          );
+          assert.deepInclude((yield* decide(request)).structuredContent, { messageId: id });
+          yield* send("withdraw-" + withdrawal, withdrawal);
+          assert.notProperty((yield* decide(request)).structuredContent, "messageId", withdrawal);
+          assert.isTrue((yield* decide(request, id)).isError, withdrawal);
+          assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: first });
         }
       }
       const messageId =
