@@ -112,42 +112,6 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
-  it.effect(
-    "persists TeamLead preferences, replacing role effort and clearing limits independently",
-    () =>
-      Effect.gen(function* () {
-        const service = yield* ServerSettingsModule.ServerSettingsService;
-        const config = yield* ServerConfig.ServerConfig;
-        const fs = yield* FileSystem.FileSystem;
-        const worker = {
-          instanceId: ProviderInstanceId.make("custom"),
-          model: "a",
-          effort: "high",
-        };
-        const prefs = {
-          maxWorkers: 3,
-          worker,
-          retries: 0,
-          reviewIndependence: "cross-provider",
-        } as const;
-        yield* service.updateSettings(yield* decodeServerSettingsPatch({ teamlead: prefs }));
-        const saved = yield* decodeServerSettingsJson(
-          yield* fs.readFileString(config.settingsPath),
-        );
-        assert.deepEqual(saved.teamlead, { ...DEFAULT_SERVER_SETTINGS.teamlead, ...prefs });
-        const replacement = { instanceId: worker.instanceId, model: "b" };
-        yield* service.updateSettings({ teamlead: { maxWorkers: null, worker: replacement } });
-        const cleared = yield* decodeServerSettingsJson(
-          yield* fs.readFileString(config.settingsPath),
-        );
-        assert.deepEqual(cleared.teamlead, {
-          ...saved.teamlead,
-          maxWorkers: null,
-          worker: replacement,
-        });
-      }).pipe(Effect.provide(layerServerSettings())),
-  );
-
   it.effect("persists and revokes one Codex tool approval without losing another", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -229,6 +193,42 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
     ).pipe(Effect.provide(layerServerSettings())),
   );
+  it.effect(
+    "persists TeamLead preferences, replacing role effort and clearing limits independently",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const worker = {
+          instanceId: ProviderInstanceId.make("custom"),
+          model: "a",
+          effort: "high",
+        };
+        const prefs = {
+          maxWorkers: 3,
+          worker,
+          retries: 0,
+          reviewIndependence: "cross-provider",
+        } as const;
+        yield* service.updateSettings(yield* decodeServerSettingsPatch({ teamlead: prefs }));
+        const saved = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.deepEqual(saved.teamlead, { ...DEFAULT_SERVER_SETTINGS.teamlead, ...prefs });
+        const replacement = { instanceId: worker.instanceId, model: "b" };
+        yield* service.updateSettings({ teamlead: { maxWorkers: null, worker: replacement } });
+        const cleared = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.deepEqual(cleared.teamlead, {
+          ...saved.teamlead,
+          maxWorkers: null,
+          worker: replacement,
+        });
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
