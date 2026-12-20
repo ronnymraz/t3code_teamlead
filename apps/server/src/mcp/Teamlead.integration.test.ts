@@ -3641,6 +3641,10 @@ const teamleadLayer = (
 };
 
 const pendingWithdrawals = [
+  "Actually, hold that thought.",
+  "That was premature.",
+  "Revert that.",
+  "nvm",
   "No, stop.",
   "Nope, cancel.",
   "No no no.",
@@ -14076,6 +14080,9 @@ it.live.each(chatDecisionCases)(
         const original = yield* send("original");
         yield* send("competing", "Wait");
         yield* refuse(original);
+        const deferred = yield* send("deferred-push");
+        yield* send("hold-push", "Push it tomorrow.");
+        yield* refuse(deferred);
         const withdrawn = yield* send("pending-push");
         yield* send("stop-push", "Nope, dont push it.");
         yield* refuse(withdrawn);
@@ -14147,6 +14154,17 @@ it.live.each(chatDecisionCases)(
         }
         for (const correction of [
           ...pendingWithdrawals,
+          "Reject a, it has a security hole.",
+          "Oh no, that is the wrong branch.",
+          "Actually I'll merge it myself.",
+          "Let me merge it manually.",
+          "a has a security hole.",
+          "a is broken.",
+          "Reject a.",
+          "Request changes on a.",
+          "Send a back to the worker.",
+          "Merge it tomorrow.",
+          "Merge a next week.",
           "Dont merge it.",
           "Drop the merge.",
           "Nevermind the merge.",
@@ -14225,7 +14243,15 @@ it.live.each(chatDecisionCases)(
           yield* send("redirect-" + correction, correction);
           yield* refuse(id);
         }
-        for (const correction of ["Nevermind #19.", "Drop #19."]) {
+        for (const correction of [
+          "Nevermind #19.",
+          "Drop #19.",
+          "Close #19.",
+          "#19 is broken, I found a security hole.",
+          "What about PR #19, reject it.",
+          "Request changes on " + (yield* team.task("a")).currentAttempt!.resultIdentity!.branch,
+          "Reject a, it has a security hole.",
+        ]) {
           const original = yield* send("original-" + correction, "Merge PR #19.");
           const independent = yield* send("other-" + correction, "Merge PR #21.");
           yield* send("withdraw-" + correction, correction);

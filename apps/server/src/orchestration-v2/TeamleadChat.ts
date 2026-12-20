@@ -113,32 +113,32 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
       .replace(/[.:]+(?= |$)/gu, "")
       .trim();
   const tokens = " " + normalize(remaining) + " ";
-  // Bare ids and titles can be articles or ordinary words. Require a target position in the clause.
+  // An id like "a" is also an article. Require a target position in the clause for articles.
   const objects = Array.from(
     tokens.matchAll(
-      /\b(?:(tasks?|steps?|branch|result|review(?: for)?|control of|retry|question|inputs for)|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|cancel|drop|kill|call off|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort|ship|keep|not) /gu,
+      /\b(?:(tasks?|steps?|branch|result|review(?: for)?|control of|retry|question|inputs for)|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|cancel|drop|kill|call off|ignore|reject|close|revert|send|request changes on|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort|ship|keep|not) /gu,
     ),
     (match) => ({ start: match.index + match[0].length, explicit: !!match[1] }),
   );
   const predicates = Array.from(
     tokens.matchAll(
-      /\b(?:is|isn['’]t|was|wasn['’]t|needs|must|should|shouldn['’]t|can|can['’]t|still|out of|merged|pushed|landed|accepted) /gu,
+      /\b(?:has|had|looks|seems|is|isn['’]t|was|wasn['’]t|needs|must|should|shouldn['’]t|can|can['’]t|still|out of|merged|pushed|landed|accepted) /gu,
     ),
     (match) => match.index,
   );
   const names = (name: string) => {
     const value = normalize(name) + " ";
-    const article = /^(?:a|an|the) $/u.test(value);
+    if (!/^(?:a|an|the) $/u.test(value)) return tokens.includes(" " + value);
     return (
-      tokens.endsWith(" " + value) ||
-      (!article && tokens.startsWith(" " + value)) ||
+      remaining
+        .split(/[,;:]/u)
+        .some((clause) => (" " + normalize(clause) + " ").endsWith(" " + value)) ||
       predicates.some((end) => tokens.endsWith(" " + value, end)) ||
       objects.some(
         ({ start, explicit }) =>
           tokens.startsWith(value, start) &&
           (explicit ||
-            !article ||
-            /^(?:not|yet|now|into|to|from|please|until|unmerged|[a-f0-9]{40,64})\b/u.test(
+            /^(?:back|tomorrow|next|later|not|yet|now|into|to|from|please|until|unmerged|[a-f0-9]{40,64})\b/u.test(
               tokens.slice(start + value.length),
             )),
       )
@@ -171,12 +171,7 @@ type Conflict = {
 // Strip request wrappers before recognizing inquiries. A question mark alone
 // cannot distinguish "Did you wait?" from "Could you wait?".
 function progressReportOrInquiry(directive: string) {
-  if (
-    /\b(?:but|instead|hold off|changed my mind)\b|, (?:no|wait|do not|cancel|pause|don['’]?t|not|stop|never ?mind|drop|call off|hold up)\b/u.test(
-      directive,
-    )
-  )
-    return false;
+  if (/\b(?:but|instead|hold off|changed my mind)\b|, /u.test(directive)) return false;
   return (
     /^(?:what(?! if)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?|progress)|status)\b/u.test(
       directive,
@@ -218,13 +213,19 @@ function withdrawsConsent(action: string, scoped: boolean) {
       reply,
     ) ||
     /^stop(?:,| (?:right|there|whatever|everything|doing|for|it|this|that)\b)/u.test(reply) ||
-    /^(?:never ?mind|wait|hang on|hold up|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
+    /^(?:nvm|never ?mind|wait|hang on|hold up|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
       reply,
     ) ||
     /\b(?:rather (?:not|you didn'?t)|don't think so|can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
       reply,
     ) ||
-    /^(?:it|this|that) (?:was|is) a mistake\b/u.test(reply) ||
+    /^(?:wrong (?:branch|target)|(?:maybe )?later|tomorrow|next (?:week|month|time))\b/u.test(
+      reply,
+    ) ||
+    (/\b(?:i(?:'ll| will)|let me|i(?:'m| am) going to) (?:handle|do|merge|push|publish|start|accept|land|cherry[- ]pick)\b/u.test(
+      reply,
+    ) &&
+      scoped) ||
     /^(?:hold(?: on)?|stop|cancel|pause|abort|revoke|withdraw|forget|delay|postpone|drop|call off)(?:,? please| (?:right )?now| immediately| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
       reply,
     ) ||
@@ -241,6 +242,26 @@ function withdrawsConsent(action: string, scoped: boolean) {
       !/^don't forget to /u.test(reply)) ||
     /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|call (?:it |this |that |them )?off|unmerge|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
       reply,
+    )
+  );
+}
+
+function neutralFollowup(directive: string) {
+  const report = directive.replace(/^(?:thanks|great|nice work), /u, "");
+  if (/,|\b(?:but|instead|unless|except|first|before|after|only|until)\b/u.test(report)) {
+    // A task can be the scope of a separate implementation instruction.
+    return /^for (?:task|step) #?\S+, (?:use|cache|add|update|write|fix|implement) [^,]+$/u.test(
+      report,
+    );
+  }
+  return (
+    /^(?:(?:the )?(?:checks|tests) for )?(?:(?:task|step|pr|pull request) )?#?\S+ (?:looks (?:good|great)|is (?:ready|pending|merged|pushed|running|passing|green)|passed(?: with no issues)?|ready yet)$/u.test(
+      report,
+    ) ||
+    /^(?:nice|great|good) work on (?:task|step|pr|pull request) #?\S+$/u.test(report) ||
+    /^(?:is|are) [^,]+ not yet (?:merged|pushed|accepted|started)$/u.test(report) ||
+    /^don['’]?t forget to (?:update|write|add|fix) .+ for (?:task|step|pr|pull request) #?\S+$/u.test(
+      report,
     )
   );
 }
@@ -269,6 +290,7 @@ function pendingConflict(
   const action = directive
     .replace(/^(?:only )?(?:if|when|once|after|unless|provided that) [^,]+, /u, "")
     .replace(/ (?:only with|(?:only )?(?:if|when|after|once|until|unless|provided that)) .+$/u, "");
+  if (action !== directive && /^(?:summarize|explain|show me|tell me) /u.test(action)) return;
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?(?! page\b))\b/u.test(action) ? ["merge"] : []),
     ...(/\b(?:push(?:es|ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(action) ? ["push"] : []),
@@ -314,10 +336,10 @@ function pendingConflict(
     return;
 
   const refersBack =
-    /^(?:it|that|this) (?:is|isn['’]t|was|wasn['’]t|should|shouldn['’]t|can|can['’]t|must)\b/u.test(
+    /^(?:this|that)\b|\bit\b|\b(?:that|this) (?:has|had|looks|seems|is|was|branch|pr|merge|push|one|thought)\b/u.test(
       action,
     ) ||
-    /\b(?:it|that|this|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|off|again|myself|first|please|for now|until|yet|anymore|can wait|over|open|on hold)\b)/u.test(
+    /\b(?:that|this|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|off|again|myself|first|please|for now|until|yet|anymore|can wait|over|open|on hold)\b)/u.test(
       action,
     );
   const group =
@@ -328,8 +350,8 @@ function pendingConflict(
       action,
     );
 
-  // A reference scopes a change of intent. On its own it says nothing about
-  // whether the user wants to withdraw an earlier decision.
+  // A follow-up about the decision can change intent without a withdrawal verb.
+  // Keep neutral updates and separate work, hold other references by default.
   const targeted = tasks.length > 0 || refersBack || group;
   const scoped =
     targeted ||
@@ -338,10 +360,9 @@ function pendingConflict(
       action,
     );
   const withdrawal = withdrawsConsent(action, scoped);
-  const redirect =
-    targeted &&
-    !body.endsWith("?") &&
-    /^(?:merge|land|push|publish|cherry[- ]pick) .+ (?:into|to|onto) /u.test(action);
+  const deferred =
+    operations.length > 0 &&
+    /\b(?:later|tomorrow|next (?:week|month|time)|another day)\b/u.test(directive);
   const condition =
     /\bfirst$/u.test(directive) ||
     (operations.length > 0 && /\b(?:before|until|unless)\b/u.test(directive)) ||
@@ -350,7 +371,8 @@ function pendingConflict(
         action,
       ) ||
         (operations.length > 0 && targeted)));
-  if (!replacement && !planEdit && !withdrawal && !condition && !redirect) return;
+  const objection = targeted && !neutralFollowup(directive);
+  if (!replacement && !planEdit && !withdrawal && !condition && !deferred && !objection) return;
   if (tasks.length) {
     return { operations, tasks, ...(replacement && { reference: "context" }) };
   }
