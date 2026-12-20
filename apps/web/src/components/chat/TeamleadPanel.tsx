@@ -2425,6 +2425,11 @@ function TeamProgress({ team, progress }: { team: Team; progress: string | undef
         active.map((row) => {
           const delivery = row.task.deliveryOutcome;
           const verified = row.verification?.status === "verified";
+          const checks = row.rechecking
+            ? row.verification?.run.requested.map((check) => check.id)
+            : verified
+              ? row.verification?.run.target.required?.map((check) => check.id)
+              : row.verification?.outstanding;
           const pending = row.state?.kind === "retrying";
           if (
             !row.task.backup &&
@@ -2454,9 +2459,7 @@ function TeamProgress({ team, progress }: { team: Team; progress: string | undef
                       : row.verification
                         ? gt`Checks not confirmed`
                         : null))}
-              {row.rechecking
-                ? row.verification?.run.requested.map((c) => c.id).join(", ")
-                : row.verification?.outstanding.join(", ")}
+              {!!checks?.length && <> · {checks.join(", ")}</>}
               {delivery &&
                 row.result &&
                 delivery.result.attemptId === row.result.attemptId &&

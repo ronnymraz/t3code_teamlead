@@ -988,10 +988,65 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   expect(container.innerText).toContain("Manually accepted");
   expect(region()).toBe(initial);
   expect(region()?.textContent).toBe("");
-  publish(snapshot(3, { ...reviewed, reviewGate: { ...gate, status: "running" }, review: null }));
+  const check = { id: "git:diff", kind: "check" };
+  const rerun = (passed: boolean, delivery?: string) => ({
+    ...reviewed,
+    acceptedResult: result,
+    acceptance: { result, source: "manual" },
+    review: { ...reviewed.review, revision: 1, requiredChecks: [check.id], delivery: "branch" },
+    reviewGate: {
+      ...gate,
+      reviewer: {
+        ...gate.reviewer,
+        verdict: {
+          ...gate.reviewer.verdict,
+          checksNotRun: [{ id: check.id, reason: "Worker disconnected" }],
+        },
+      },
+    },
+    verification: {
+      status: passed ? "verified" : "incomplete",
+      outstanding: passed ? [] : [check.id],
+      run: {
+        sequence: 1,
+        status: passed ? "passed" : "running",
+        requested: [check],
+        covered: passed ? [{ id: check.id }] : [],
+        target: {
+          scope,
+          repositoryId: "host/org/repo",
+          inputsDigest: "same",
+          dependencyDigest: null,
+          required: [check],
+          result,
+          workerRunId: "run",
+          reviewerDelegationId: "reviewer",
+          reviewerRunId: "run",
+          reviewRevision: 1,
+        },
+      },
+    },
+    ...(delivery && { deliveryOutcome: { result, grantCommandId: "grant", status: delivery } }),
+  });
+  publish(snapshot(3, rerun(false)));
+  await expect.element(screen.getByText(/Rechecking · git:diff/)).toBeVisible();
+  expect(accept.all()).toHaveLength(0);
+  publish(snapshot(4, rerun(true, "confirmation-required")));
+  await expect
+    .element(screen.getByText(/Checks passed on rerun. Confirm publication to push/).first())
+    .toBeVisible();
+  publish(snapshot(5, rerun(true, "pushed")));
+  await expect
+    .element(screen.getByText(/Checks verified · git:diff · Branch pushed/))
+    .toBeVisible();
+  expect(container.innerText).toContain("Manually accepted");
+  expect(container.innerText).not.toContain("Needs you");
+  expect(container.innerText).not.toContain("Confirm publication");
+  expect(accept.all()).toHaveLength(0);
+  publish(snapshot(6, { ...reviewed, reviewGate: { ...gate, status: "running" }, review: null }));
   await expect.element(screen.getByText(/Reviewing/).first()).toBeVisible();
   publish(
-    snapshot(4, {
+    snapshot(7, {
       ...reviewed,
       acceptedResult: result,
       acceptance: { result, source: "automatic" },
@@ -1010,7 +1065,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   });
   publish(snapshot(1, hold));
   publish(
-    snapshot(5, {
+    snapshot(8, {
       ...reviewed,
       currentAttempt: { ...attempt, attemptId: "replacement" },
       review: { ...reviewed.review, result: { ...result, attemptId: "replacement" } },
@@ -1020,7 +1075,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
     .element(screen.getByRole("button", { name: "Build UI · Review out of date" }))
     .toBeVisible();
   unsubscribe();
-  expect(revisions).toContain(5);
+  expect(revisions).toContain(8);
   expect(revisions).not.toContain(1);
   expect(accept.all()).toHaveLength(0);
   expect(container.innerText).not.toContain(summary);
@@ -1028,7 +1083,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   expect(region()).toBe(initial);
   const replacement = { ...result, attemptId: "replacement" };
   publish(
-    snapshot(6, {
+    snapshot(9, {
       ...reviewed,
       currentAttempt: { ...attempt, ...replacement },
       review: { ...reviewed.review, result: replacement },
@@ -1044,7 +1099,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   expect(accept.all()).toHaveLength(1);
   await accept.click();
   expect(calls[1]).toMatchObject({
-    expectedRevision: 6,
+    expectedRevision: 9,
     action: { _tag: "accept", result: replacement },
   });
 });
