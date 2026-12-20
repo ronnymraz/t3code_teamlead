@@ -929,18 +929,22 @@ function Acceptance({ row }: { row: Task }) {
         <span className="text-muted-foreground">{gt`Changes and risks`}</span>
         {summary ? <ExpandableText text={summary} /> : <p>{gt`No review summary provided.`}</p>}
       </div>
-      <div className={checksNotRun === null ? "text-muted-foreground" : "text-warning-foreground"}>
-        {checksNotRun === null ? (
-          gt`All required checks ran.`
-        ) : checksNotRun === undefined ? (
-          gt`Required checks were not reported.`
-        ) : (
-          <>
-            <span>{gt`Checks not run`}</span>
-            <ExpandableText text={checksNotRun} />
-          </>
-        )}
-      </div>
+      {row.task.reviewGate && (
+        <div
+          className={checksNotRun === null ? "text-muted-foreground" : "text-warning-foreground"}
+        >
+          {checksNotRun === null ? (
+            gt`All required checks ran.`
+          ) : checksNotRun === undefined ? (
+            gt`Required checks were not reported.`
+          ) : (
+            <>
+              <span>{gt`Checks not run`}</span>
+              <ExpandableText text={checksNotRun} />
+            </>
+          )}
+        </div>
+      )}
       <p>{gt`Accepting lets dependent tasks use this commit. Landing is separate.`}</p>
       {unsaved && (
         <p className="text-warning-foreground">{gt`Save or clear your review notes first.`}</p>

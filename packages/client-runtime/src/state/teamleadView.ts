@@ -71,8 +71,8 @@ function selectTeamleadVerification(task: TeamleadTask) {
   const target = gate?.target;
   const identity = attempt?.resultIdentity;
   const matches = (ref: TeamleadResultRef) => !!result && sameResult(result, ref);
-  function staleEvidence() {
-    if (task.inputsChanged || attempt?.supersededBy) return true;
+  function mismatchedEvidence() {
+    if (attempt?.supersededBy) return true;
     if (task.acceptedResult && !matches(task.acceptedResult)) return true;
     if (task.review && !matches(task.review.result)) return true;
     if (gate?.status !== "settled") return false;
@@ -106,8 +106,16 @@ function selectTeamleadVerification(task: TeamleadTask) {
       (verdict.resultSha !== result?.resultSha || verdict.verdict !== task.review?.verdict)
     );
   }
-  const stale = staleEvidence();
-  const review = !stale && settled && (!gate || gate.status === "settled") ? task.review : null;
+  const mismatch = mismatchedEvidence();
+  const stale = task.inputsChanged || mismatch;
+  // Changed prerequisites invalidate approval, but retry still uses this result's findings.
+  const review =
+    !mismatch &&
+    settled &&
+    (!gate || gate.status === "settled") &&
+    (!task.inputsChanged || task.review?.verdict === "changes-requested")
+      ? task.review
+      : null;
   const report =
     gate?.status === "settled" && reviewer && review?.reviewerDelegationId === reviewer.delegationId
       ? verdict

@@ -859,10 +859,28 @@ describe("Teamlead attention", () => {
         inputsChanged: true,
         review: { result, verdict: "approved" },
         ...changes,
-      }).needsYou.map(({ kind }) => kind);
-    expect(changed({})).toEqual(["inputs-changed"]);
+      });
+    const approved = changed({ acceptedResult: result });
+    expect(approved.needsYou.map(({ kind }) => kind)).toEqual(["inputs-changed"]);
+    expect(approved.tasks[0]).toMatchObject({ accepted: false, acceptance: "stale", review: null });
+    const review = { result, verdict: "changes-requested", summary: "Missing coverage." };
+    const gate = {
+      status: "settled",
+      policy: { providerInstanceId: "other", model: "reviewer", autoAccept: false },
+    };
+    for (const rejected of [{ review }, { review, reviewGate: gate }]) {
+      expect(changed(rejected).tasks[0]).toMatchObject({
+        acceptance: "stale",
+        accepted: false,
+        review,
+        summary: review.summary,
+      });
+    }
+    const replacement = changed({ review, currentAttempt: { ...attempt, attemptId: "next" } });
+    expect(replacement.tasks[0]).toMatchObject({ review: null, summary: undefined });
     // A running attempt keeps working; the item appears once it ends.
-    expect(changed({ currentAttempt: { ...attempt, status: "running" } })).toEqual(["setup"]);
+    const running = changed({ currentAttempt: { ...attempt, status: "running" } });
+    expect(running.needsYou.map(({ kind }) => kind)).toEqual(["setup"]);
   });
   it("keeps earlier attempts and their verdicts, but only requests attention for a newer proposal", () => {
     const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
