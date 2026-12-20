@@ -7,7 +7,12 @@ import type {
   TeamleadSession,
   TeamleadTaskId,
 } from "@t3tools/contracts";
-import { accepted, teamleadWakePrefix, userControlled } from "@t3tools/shared/teamleadProgress";
+import {
+  verifiedReview,
+  accepted,
+  teamleadWakePrefix,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
 import type { ProviderChangeRequestDetail } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { rollupCheckStatuses } from "@t3tools/source-control-core/server/pullRequestChecks";
 
@@ -328,8 +333,18 @@ export function submissionContext(
     : context;
 }
 
-export function localProof(_task: TeamleadTask): Pick<MergeObservation, "localChecks"> {
-  return {};
+export function localProof(task: TeamleadTask): Pick<MergeObservation, "localChecks"> {
+  if (!task.verification) return {};
+  return {
+    localChecks: {
+      sha: task.verification.run.target.result.resultSha,
+      state: verifiedReview(task)
+        ? "passing"
+        : task.verification.run.status === "running"
+          ? "pending"
+          : "failing",
+    },
+  };
 }
 
 function mergeQuestion(context: MergeContext) {

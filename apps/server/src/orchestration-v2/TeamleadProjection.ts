@@ -1,3 +1,4 @@
+import { reviewChecksSatisfied } from "@t3tools/shared/teamleadProgress";
 import { allowsStanding, changePermissions, canPublish } from "./TeamleadPermissions.ts";
 import {
   TeamleadError,
@@ -788,6 +789,7 @@ export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLan
       message: "Review and accept the current completed attempt first.",
     });
   if (
+    (task.review?.requiredChecks && !reviewChecksSatisfied(task)) ||
     task.landingCheck?.status !== "ready" ||
     !Equal.equals(task.landingCheck.target, target) ||
     !Equal.equals(task.landingAuthorization, target) ||
@@ -1227,19 +1229,24 @@ export function projectGate(
     return invalid("Only a settled, verified reviewer may sign off.");
   const { planVersion, attemptId, resultSha } = target;
   const result = { taskId, planVersion, attemptId, resultSha };
+  const requiredChecks = plan.tasks.find((t) => t.taskId === taskId)?.requiredChecks;
   return replace(next, {
     ...(verdict.verdict === "changes-requested" ? count(task, attemptId, "rejectionCount") : task),
     reviewGate: gate,
     review: {
       result,
+      ...(requiredChecks && { requiredChecks }),
       reviewerDelegationId: reviewer.delegationId,
       verdict: verdict.verdict,
       summary: verdict.summary,
       revision: next.revision,
     },
-    // An approval that reports a required check did not run, or does not say, waits for a person.
+
     acceptedResult:
-      verdict.verdict === "approved" && gate.policy.autoAccept && verdict.checksNotRun === null
+      verdict.verdict === "approved" &&
+      gate.policy.autoAccept &&
+      verdict.checksNotRun === null &&
+      !requiredChecks
         ? result
         : null,
   });

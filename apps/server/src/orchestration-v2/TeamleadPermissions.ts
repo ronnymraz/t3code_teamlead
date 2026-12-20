@@ -8,7 +8,13 @@ import {
   independenceAllows,
   teamleadModelAllowed,
 } from "@t3tools/contracts";
-import { accepted, coversPlan, userControlled, canRetry } from "@t3tools/shared/teamleadProgress";
+import {
+  accepted,
+  reviewChecksSatisfied,
+  coversPlan,
+  userControlled,
+  canRetry,
+} from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
 
@@ -42,7 +48,8 @@ export function canPublish(session: TeamleadSession, target: TeamleadLandingTarg
     !gate.independence ||
     !independenceAllows(p.limits.reviewIndependence, gate.independence) ||
     !teamleadModelAllowed(p.limits.reviewers, gate.policy) ||
-    gate.reviewer?.verdict?.checksNotRun !== null ||
+    !gate.reviewer?.verdict ||
+    !reviewChecksSatisfied(task) ||
     gate.reviewer.verdict.verdict !== "approved" ||
     gate.reviewer.verdict.resultSha !== target.result.resultSha ||
     gate.reviewer.delegationId !== task.review?.reviewerDelegationId

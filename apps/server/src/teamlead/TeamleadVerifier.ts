@@ -1,0 +1,363 @@
+import {
+  CommandId,
+  TeamleadError,
+  type TeamleadTaskId,
+  type TeamleadScope,
+  type TeamleadVerificationRun,
+  TeamleadResultRef,
+  type TeamleadLandingTarget,
+  type TeamleadSession,
+  type ProjectId,
+} from "@t3tools/contracts";
+import { userControlled, verifiedReview } from "@t3tools/shared/teamleadProgress";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
+import { ProcessRunner } from "../processRunner.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { GitManager } from "../git/GitManager.ts";
+import { TeamleadLanding } from "../orchestration-v2/TeamleadLanding.ts";
+import { beforePush } from "../orchestration-v2/TeamleadLandingHooks.ts";
+import { TeamleadProjectionStore } from "../orchestration-v2/TeamleadProjectionStore.ts";
+import { readEpochs } from "../orchestration-v2/TeamleadDeliveryFence.ts";
+import { WorkerRuntime } from "../orchestration-v2/TeamleadExecution.ts";
+import { canPublish } from "../orchestration-v2/TeamleadPermissions.ts";
+import { verificationTarget } from "./TeamleadVerification.ts";
+
+const hold = (message: string) => new TeamleadError({ code: "landing-blocked", message });
+
+const encodeVerification = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ result: TeamleadResultRef, expectedRevision: Schema.Number }),
+  ),
+);
+export const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const store = yield* TeamleadProjectionStore;
+  const landing = yield* TeamleadLanding;
+  const workers = yield* WorkerRuntime;
+  const runner = yield* ProcessRunner;
+  const git = yield* GitVcsDriver;
+  const manager = Option.getOrUndefined(yield* Effect.serviceOption(GitManager));
+  const digest = yield* Digest.Digest;
+  const permitted = Effect.fn("TeamleadVerifier.permitted")(function* (
+    scope: TeamleadScope,
+    automatic: boolean,
+  ) {
+    return (
+      !!workers.canVerify &&
+      !(yield* workers.leadStopped(scope)) &&
+      (yield* workers.canVerify(scope, automatic))
+    );
+  });
+  const execute = Effect.fn("TeamleadVerifier.execute")(function* (
+    id: string,
+    cwd: string,
+    base: string,
+    sha: string,
+  ) {
+    if (id === "model-eval") return false;
+    const command =
+      id === "git:diff"
+        ? {
+            command: "git",
+            args: [
+              "--no-replace-objects",
+              "diff",
+              "--no-ext-diff",
+              "--no-textconv",
+              "--check",
+              base,
+              sha,
+            ],
+          }
+        : id === "node:test"
+          ? { command: "node", args: ["--test", "--test-reporter=tap"] }
+          : id === "check:changed"
+            ? { command: "vp", args: ["run", "check:changed", base] }
+            : undefined;
+    if (!command) return false;
+    const output = yield* runner
+      .run({ ...command, cwd, timeout: "15 minutes" })
+      .pipe(Effect.option);
+    if (
+      Option.isNone(output) ||
+      output.value.code !== 0 ||
+      output.value.timedOut ||
+      output.value.stdoutTruncated ||
+      output.value.stderrTruncated
+    )
+      return false;
+    if (id === "node:test")
+      return (
+        /^# pass [1-9][0-9]*$/mu.test(output.value.stdout) &&
+        /^# skipped 0$/mu.test(output.value.stdout) &&
+        /^# todo 0$/mu.test(output.value.stdout)
+      );
+    return true;
+  });
+  const deliver = Effect.fn("TeamleadVerifier.deliver")(function* (
+    session: TeamleadSession,
+    taskId: TeamleadTaskId,
+    cwd: string,
+    projectId: ProjectId,
+  ) {
+    const { scope, permissions } = session;
+    const task = session.tasks.find((t) => t.taskId === taskId);
+    const grant = permissions?.publication;
+    const result = task?.acceptedResult;
+    const branch = task?.currentAttempt?.resultIdentity?.branch;
+    if (
+      !grant ||
+      !result ||
+      !branch ||
+      !verifiedReview(task) ||
+      task.landingCheck ||
+      task.landingAuthorization
+    )
+      return;
+    const spec = (yield* store.getPlan(session))?.tasks.find((t) => t.taskId === taskId);
+    if (
+      !spec?.delivery ||
+      spec.delivery === "local" ||
+      !spec.requiredChecks?.includes("check:changed")
+    )
+      return;
+    const ref = "refs/heads/" + branch;
+    const target: TeamleadLandingTarget = {
+      result,
+      operation: "push",
+      repositoryId: grant.repositoryId,
+      destinationRef: ref,
+      destinationTipSha: null,
+    };
+    if (!canPublish(session, target) || !(yield* permitted(scope, true))) return;
+    const published =
+      yield* sql`SELECT 1 FROM teamlead_publications WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND attempt_id=${result.attemptId} AND result_sha=${result.resultSha} AND repository_id=${grant.repositoryId}`;
+    if (published.length) return;
+    yield* landing.request(
+      {
+        scope,
+        expectedRevision: session.revision,
+        commandId: CommandId.make("verify-push-" + session.revision),
+        action: { _tag: "checkLanding", target },
+      },
+      { kind: "agent", id: scope.leadThreadId },
+      target,
+    );
+    const guard = landing.push(scope.leadThreadId);
+    const guarded: typeof guard = Effect.fn("TeamleadVerifier.guard")(
+      function* (dir, remote, destination, opening) {
+        const current = yield* store
+          .getSession(scope)
+          .pipe(Effect.mapError(() => hold("Cannot read the current grant.")));
+        if (
+          !current ||
+          current.permissions?.commandId !== permissions.commandId ||
+          !canPublish(current, target) ||
+          !(yield* permitted(scope, true)) ||
+          dir !== cwd ||
+          destination !== ref ||
+          remote !== "origin"
+        )
+          return yield* hold("Publication no longer authorized.");
+        const pin = yield* guard(dir, remote, destination, opening);
+        if (!opening && (!pin?.land || pin.sha !== result.resultSha))
+          return yield* hold("No authorized branch write.");
+        return pin;
+      },
+    );
+    yield* git
+      .pushCurrentBranch(cwd, branch, { remoteName: "origin", expectedBranch: branch })
+      .pipe(Effect.provideService(beforePush, guarded));
+    if (spec.delivery === "pull-request" && manager)
+      yield* manager
+        .createPullRequest({
+          cwd,
+          projectId,
+          headBranch: branch,
+          baseBranch: grant.mergeRef.slice(11),
+          title: spec.title,
+          body: "Reviewed result " + result.resultSha,
+        })
+        .pipe(Effect.provideService(beforePush, guarded));
+  });
+  const run = Effect.fn("TeamleadVerifier.run")(
+    function* (
+      scope: TeamleadScope,
+      taskId: TeamleadTaskId,
+      request?: { result: TeamleadResultRef; expectedRevision: number; commandId: CommandId },
+    ) {
+      const encoded = request ? yield* encodeVerification(request) : null;
+      if (request) {
+        const [receipt] = yield* sql<{
+          revision: number;
+          request_json: string;
+        }>`SELECT revision,request_json FROM teamlead_receipts WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND command_id=${request.commandId}
+          UNION ALL SELECT revision,request_json FROM teamlead_history WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND command_id=${request.commandId}`;
+        if (receipt) {
+          if (receipt.request_json !== encoded)
+            return yield* new TeamleadError({
+              code: "command-conflict",
+              message: "Command id already belongs to another request.",
+            });
+          return receipt.revision;
+        }
+      }
+      const session = yield* store.getSession(scope);
+      const task = session?.tasks.find((t) => t.taskId === taskId);
+      const review = task?.review;
+      const ids = review?.requiredChecks;
+      const worker = task?.currentAttempt;
+      const reviewer = task?.reviewGate?.reviewer;
+      if (
+        !session?.startApproval ||
+        session.halted ||
+        !task ||
+        userControlled(task) ||
+        !ids ||
+        !worker?.child ||
+        !reviewer?.child ||
+        !reviewer.resultIdentity ||
+        !worker.resultIdentity ||
+        !review ||
+        review.verdict !== "approved"
+      )
+        return;
+      const last = task.verification?.run;
+      const same = last?.target.reviewRevision === review.revision && !!last;
+      if (same && (last.status === "running" || last.status === "pending" || !request)) return;
+      if (
+        request &&
+        (session.revision !== request.expectedRevision ||
+          !Equal.equals(request.result, review.result))
+      )
+        return;
+      if (!(yield* permitted(scope, !request))) return;
+      const plan = yield* store.getPlan(session);
+      const spec = plan?.tasks.find((t) => t.taskId === taskId);
+      if (!plan || !spec || spec.cancelled || !Equal.equals(ids, spec.requiredChecks)) return;
+      const [row] = yield* sql<{ cwd: string; projectId: ProjectId; root: string }>`
+     SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,t.project_id AS projectId,p.workspace_root AS root
+     FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+     JOIN orchestration_v2_projection_threads l ON l.thread_id=${scope.leadThreadId} AND l.project_id=t.project_id
+     WHERE t.thread_id=${worker.child.threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL`;
+      if (!row?.cwd) return;
+      const base = worker.actualBaseSha ?? plan.baseSha;
+      const required = ids.map((id) => ({
+        id,
+        kind: id === "model-eval" ? ("model-eval" as const) : ("check" as const),
+      }));
+      const inputsDigest = Hex.encode(
+        yield* digest.digest(
+          Digest.sha256,
+          new TextEncoder().encode(["v1", base, ...ids.toSorted()].join(":")),
+        ),
+      );
+      const target = verificationTarget(task, {
+        scope,
+        repositoryId: row.projectId + ":" + row.root,
+        required,
+        inputsDigest,
+        reviewInputsDigest: null,
+      });
+      if (!target) return;
+      const observe = landing.observe(scope, plan, taskId, review.result, {
+        branch: worker.resultIdentity.branch,
+        reviewer: {
+          threadId: reviewer.child.threadId,
+          branch: reviewer.resultIdentity.branch,
+          runId: reviewer.resultIdentity.runId,
+          providerInstanceId: reviewer.providerInstanceId,
+        },
+      });
+      if ((yield* observe)._tag !== "shown") return;
+      const outstanding = task.verification?.outstanding;
+      const requested =
+        same && outstanding?.length ? required.filter((c) => outstanding.includes(c.id)) : required;
+      if (!requested.length) return;
+      const [epoch] = yield* readEpochs(sql, [scope.leadThreadId]);
+      let before = session;
+      // Each concrete member is a separate execution. A partial aggregate never supplies evidence.
+      for (const check of requested) {
+        if (
+          !(yield* permitted(scope, !request)) ||
+          before.halted ||
+          !Equal.equals(before.permissions, session.permissions)
+        )
+          return;
+        const dispatch: TeamleadVerificationRun = {
+          sequence: before.revision + 1,
+          target,
+          requested: [check],
+          covered: [],
+          status: "running",
+        };
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* store.recordVerification(dispatch, before.revision);
+            if (request && before === session)
+              yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
+            VALUES(${scope.environmentId},${scope.leadThreadId},${request.commandId},${encoded},${dispatch.sequence})`;
+          }),
+        );
+        const passed = yield* execute(check.id, row.cwd, base, review.result.resultSha);
+        const live = yield* store.getSession(scope);
+        const member = live?.tasks.find((t) => t.taskId === taskId);
+        if (!live || !member || member.verification?.run.sequence !== dispatch.sequence) return;
+        const valid =
+          !live.halted &&
+          !userControlled(member) &&
+          Equal.equals(live.permissions, session.permissions) &&
+          Equal.equals(epoch, (yield* readEpochs(sql, [scope.leadThreadId]))[0]) &&
+          (yield* permitted(scope, !request)) &&
+          (yield* observe.pipe(
+            Effect.map((o) => o._tag === "shown"),
+            Effect.orElseSucceed(() => false),
+          ));
+        const final: TeamleadVerificationRun = {
+          ...dispatch,
+          covered: valid && passed ? [{ id: check.id }] : [],
+          status: !valid ? "cancelled" : passed ? "passed" : "failed",
+        };
+        yield* store.recordVerification(final, live.revision);
+        if (!valid) return;
+        const latest = yield* store.getSession(scope);
+        if (!latest) return;
+        before = latest;
+      }
+      const after = yield* store.getSession(scope);
+      if (after && after.permissions?.commandId === session.permissions?.commandId)
+        yield* deliver(after, taskId, row.cwd, row.projectId).pipe(
+          Effect.tapError(Effect.logWarning),
+          Effect.ignore,
+        );
+      return session.revision + 1;
+    },
+    Effect.mapError((e) =>
+      e._tag === "TeamleadError" ? e : hold("Cannot verify the approved checks."),
+    ),
+  );
+  const recover = Effect.fn("TeamleadVerifier.recover")(function* () {
+    const rows = yield* sql<{
+      leadThreadId: TeamleadScope["leadThreadId"];
+    }>`SELECT DISTINCT lead_id AS leadThreadId FROM teamlead_sessions,json_each(state_json,'$.tasks') task WHERE environment_id=${workers.environmentId} AND json_extract(task.value,'$.verification.run.status') IN ('running','pending')`;
+    for (const { leadThreadId } of rows) {
+      const scope = { environmentId: workers.environmentId, leadThreadId };
+      const current = yield* store.getSession(scope);
+      for (const task of current?.tasks ?? []) {
+        const run = task.verification?.run;
+        if (run && (run.status === "running" || run.status === "pending"))
+          yield* store.recordVerification(
+            { ...run, status: "cancelled", covered: [] },
+            (yield* store.getSession(scope))!.revision,
+          );
+      }
+    }
+  });
+  return { run, recover };
+});

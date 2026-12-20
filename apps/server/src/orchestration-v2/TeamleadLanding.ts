@@ -1,3 +1,4 @@
+import { reviewChecksSatisfied } from "@t3tools/shared/teamleadProgress";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import {
   mergeEvidenceStillMatches,
@@ -259,6 +260,7 @@ const make = Effect.gen(function* () {
       !session ||
       !task ||
       !isAccepted(task) ||
+      (task.review?.requiredChecks && !reviewChecksSatisfied(task)) ||
       !Equal.equals(task.acceptedResult, target.result) ||
       !task.currentAttempt?.child
     )

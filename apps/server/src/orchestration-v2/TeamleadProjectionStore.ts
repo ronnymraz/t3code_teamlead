@@ -1,4 +1,9 @@
 import {
+  effectiveChecks,
+  serverCheckSource,
+  verificationTarget,
+} from "../teamlead/TeamleadVerification.ts";
+import {
   type EnvironmentId,
   MessageId,
   type OrchestrationV2Run,
@@ -27,12 +32,14 @@ import {
   type ProjectId,
   type TeamleadSnapshot,
   type TeamleadReviewGate,
+  type TeamleadVerificationRun,
   TeamleadTaskId,
   type TeamleadUpdate,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
+  userControlled,
   isTeamleadMilestone,
   type TeamleadLeadMessage,
   type TeamleadLeadThread,
@@ -493,6 +500,10 @@ export class TeamleadProjectionStore extends Context.Service<
       proposed?: TeamleadStoredPlan,
       inspectedLandingRevision?: number,
     ) => Write<TeamleadReceipt>;
+    readonly recordVerification: (
+      run: TeamleadVerificationRun,
+      expectedRevision: number,
+    ) => Write<void>;
     readonly recordGate: (
       scope: TeamleadScope,
       expectedRevision: number,
@@ -1190,6 +1201,70 @@ const make = Effect.gen(function* () {
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
+  const recordVerification = Effect.fn("TeamleadProjectionStore.recordVerification")(function* (
+    run: TeamleadVerificationRun,
+    expectedRevision: number,
+  ) {
+    const { scope, result } = run.target;
+    const { taskId } = result;
+    const session = yield* current(scope, expectedRevision);
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    const context = { ...run.target, reviewInputsDigest: null };
+    if (!session || !task || !Equal.equals(verificationTarget(task, context), run.target))
+      return yield* new TeamleadError({
+        code: "stale-result",
+        message: "Review or inputs changed.",
+      });
+    const plan = yield* requirePlan(session);
+    const rows = yield* sql<{
+      entry_json: string;
+    }>`SELECT entry_json FROM teamlead_history WHERE ${owned(scope)}
+      AND json_extract(entry_json,'$.change._tag')='verification'
+      AND json_extract(entry_json,'$.change.taskId')=${taskId}
+      AND json_extract(entry_json,'$.change.run.target.result.attemptId')=${result.attemptId} ORDER BY revision`;
+    const runs = new Map<number, TeamleadVerificationRun>();
+    for (const row of rows) {
+      const { change } = yield* decodeEntry(row.entry_json);
+      if (change._tag === "verification") runs.set(change.run.sequence, change.run);
+    }
+    const prior = runs.get(run.sequence);
+    if (
+      prior &&
+      (!Equal.equals(prior.target, run.target) ||
+        !Equal.equals(prior.requested, run.requested) ||
+        (prior.status !== "running" && prior.status !== "pending"))
+    )
+      return;
+    if (!prior && (run.status !== "running" || run.sequence !== session.revision + 1)) return;
+    runs.set(run.sequence, run);
+    const effective = effectiveChecks(
+      task,
+      context,
+      Array.from(runs.values(), (r) => ({ ...r, mode: "execute", source: serverCheckSource })),
+    );
+    const verification = {
+      status: effective.status,
+      outstanding: effective.outstanding ?? [],
+      run,
+    };
+    const accept =
+      effective.status === "verified" &&
+      !task.acceptedResult &&
+      task.reviewGate?.policy.autoAccept === true &&
+      !session.halted &&
+      !userControlled(task);
+    const next = { ...task, verification, ...(accept && { acceptedResult: result }) };
+    yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === task ? next : t)),
+      },
+      plan,
+      { _tag: "verification", taskId, run, accepted: accept },
+    );
+  }, sql.withTransaction);
+
   const recordGate = Effect.fn("TeamleadProjectionStore.recordGate")(function* (
     scope: TeamleadScope,
     expectedRevision: number,
@@ -1513,6 +1588,7 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordVerification,
     recordGate,
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),

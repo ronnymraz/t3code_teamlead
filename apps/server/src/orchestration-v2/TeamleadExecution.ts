@@ -1,3 +1,4 @@
+import * as TeamleadVerifier from "../teamlead/TeamleadVerifier.ts";
 import * as TeamleadChat from "./TeamleadChat.ts";
 import { standingActor, allowsStanding } from "./TeamleadPermissions.ts";
 import * as Landing from "./TeamleadLanding.ts";
@@ -111,6 +112,7 @@ export type Prepared =
   | { readonly _tag: "conflict"; readonly conflict: TeamleadInputConflict };
 
 export interface Workers {
+  readonly canVerify?: (scope: TeamleadScope, automatic: boolean) => Operation<boolean>;
   readonly strictMerge?: Operation<boolean>;
   readonly environmentId: EnvironmentId;
   readonly assignReviewers?: (
@@ -204,6 +206,12 @@ export class TeamleadExecution extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
     ) => Operation<TeamleadReceipt>;
+    readonly verifyChecks: (
+      scope: TeamleadScope,
+      result: TeamleadResultRef,
+      expectedRevision: number,
+      commandId: CommandId,
+    ) => Operation<number>;
     readonly chat: (
       command: TeamleadCommand,
       messageId?: MessageId,
@@ -674,6 +682,7 @@ export function teamleadWakeAtStart(input: {
 }
 
 const make = Effect.gen(function* () {
+  const verifier = yield* TeamleadVerifier.make;
   const landing = yield* Landing.TeamleadLanding;
   const store = yield* TeamleadProjectionStore;
   const sql = yield* SqlClient.SqlClient;
@@ -1683,10 +1692,25 @@ const make = Effect.gen(function* () {
     (effect) => boundary(effect),
   );
 
+  const verifyOutstanding = Effect.fn("TeamleadExecution.verifyOutstanding")(function* (
+    scope: TeamleadScope,
+  ) {
+    const current = yield* store.getSession(scope);
+    for (const task of current?.tasks ?? []) {
+      if (
+        !task.review?.requiredChecks ||
+        task.review.verdict !== "approved" ||
+        task.verification?.run.target.reviewRevision === task.review.revision
+      )
+        continue;
+      const revision = yield* verifier.run(scope, task.taskId);
+      if (revision) yield* lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)));
+    }
+  }, boundary);
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
     lock
       .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)))
-      .pipe(Effect.andThen(scheduleRetries(scope)));
+      .pipe(Effect.andThen(verifyOutstanding(scope)), Effect.andThen(scheduleRetries(scope)));
 
   // A deferred dependency may be the last event for this lead. Re-read durable state on
   // each retry, never replay the command or hold the lead lock across the delay.
@@ -2270,6 +2294,7 @@ const make = Effect.gen(function* () {
 
   const recover = Effect.gen(function* () {
     yield* store.settle(workers.environmentId);
+    yield* verifier.recover();
     const claimed = new Map(
       (yield* store.listPendingLandings(workers.environmentId)).map(({ scope }) => [
         scope.leadThreadId,
@@ -2312,6 +2337,21 @@ const make = Effect.gen(function* () {
     return yield* boundary(store.getSession(scope));
   });
   return TeamleadExecution.of({
+    verifyChecks: Effect.fn("TeamleadExecution.verifyChecks")(
+      function* (scope, result, expectedRevision, commandId) {
+        if (scope.environmentId !== workers.environmentId)
+          return yield* denied("Wrong environment.");
+        const revision = yield* verifier.run(scope, result.taskId, {
+          result,
+          expectedRevision,
+          commandId,
+        });
+        if (!revision)
+          return yield* denied("No matching approved check selection or execution authority.");
+        yield* reconcile(scope);
+        return revision;
+      },
+    ),
     landing: {
       ...landing,
       verify: (scope, target, authorizeAtRevision) =>

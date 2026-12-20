@@ -65,6 +65,23 @@ export function matchesAttempt(
   );
 }
 
+export function verifiedReview(task: TeamleadTask) {
+  const evidence = task.verification;
+  return (
+    evidence?.run.target.reviewRevision === task.review?.revision &&
+    !!evidence &&
+    evidence.status === "verified" &&
+    Equal.equals(evidence.run.target.result, task.review?.result)
+  );
+}
+export function reviewChecksSatisfied(task: TeamleadTask) {
+  if (
+    task.review?.requiredChecks ||
+    (task.verification?.run.target.reviewRevision === task.review?.revision && task.verification)
+  )
+    return verifiedReview(task);
+  return task.reviewGate?.reviewer?.verdict?.checksNotRun === null;
+}
 export function accepted(task: TeamleadTask | undefined) {
   const result = task?.acceptedResult;
   const attempt = task?.currentAttempt;
@@ -142,13 +159,13 @@ export function uncheckedApproval(
   if (
     gate?.status !== "settled" ||
     verdict?.verdict !== "approved" ||
-    verdict.checksNotRun === null ||
+    reviewChecksSatisfied(task) ||
     task.review?.verdict !== "approved" ||
     task.review.reviewerDelegationId !== reviewer?.delegationId ||
     task.review.result.resultSha !== verdict.resultSha
   )
     return undefined;
-  return { reason: verdict.checksNotRun };
+  return { reason: task.verification?.outstanding.join(", ") || verdict.checksNotRun || undefined };
 }
 
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
@@ -453,6 +470,11 @@ export function teamleadProgress(
           });
         return { kind: "working" };
       }
+      if (
+        task.verification?.run.status === "running" ||
+        task.verification?.run.status === "pending"
+      )
+        return { kind: "working" };
       if (task.retryHeld) return { kind: "user" };
       if (!halted && approved && automaticRetry(session, plan, task))
         return step({ kind: "retrying" });
@@ -536,9 +558,14 @@ export function teamleadProgress(
     results.push(result);
     const unchecked = uncheckedApproval(task);
     milestones.push({
-      key: [spec.taskId, "accepted", result.planVersion, result.attemptId, result.resultSha].join(
-        ":",
-      ),
+      key: [
+        spec.taskId,
+        "accepted",
+        result.planVersion,
+        result.attemptId,
+        result.resultSha,
+        ...(verifiedReview(task) ? ["verified"] : []),
+      ].join(":"),
       kind: "accepted",
       taskId: spec.taskId,
       result,

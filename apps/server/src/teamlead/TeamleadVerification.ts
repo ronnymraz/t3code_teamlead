@@ -9,7 +9,7 @@ interface Requirement {
   readonly kind: "check" | "model-eval";
 }
 
-interface VerificationContext {
+export interface VerificationContext {
   readonly scope: TeamleadScope;
   readonly repositoryId: string;
   /** Digest of check definitions and execution inputs, stable as the required set is resolved. */
@@ -136,7 +136,26 @@ export function effectiveChecks(
   for (const run of runs) {
     if (run.mode !== "execute" || run.source !== serverCheckSource) continue;
     const { required: selection, ...dispatched } = run.target;
-    if (!Equal.equals(dispatched, identity)) continue;
+    const { reviewerDelegationId, reviewerRunId, reviewRevision, ...inputs } = dispatched;
+    const sameReview =
+      reviewerDelegationId === identity.reviewerDelegationId &&
+      reviewerRunId === identity.reviewerRunId &&
+      reviewRevision === identity.reviewRevision;
+    if (
+      !Equal.equals(
+        {
+          ...inputs,
+          reviewerDelegationId: identity.reviewerDelegationId,
+          reviewerRunId: identity.reviewerRunId,
+          reviewRevision: identity.reviewRevision,
+        },
+        identity,
+      )
+    )
+      continue;
+    // A replacement starts with no coverage. Outstanding failures belong to the worker inputs.
+    if (!sameReview && (run.status === "passed" || reviewRevision >= identity.reviewRevision))
+      continue;
     if (
       !Number.isSafeInteger(run.sequence) ||
       run.sequence < 1 ||

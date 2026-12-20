@@ -9193,6 +9193,8 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     readonly taskId: string;
     readonly dependsOn?: readonly string[];
     readonly reviewed?: boolean;
+    readonly requiredChecks?: readonly string[];
+    readonly delivery?: "branch" | "local";
   }>,
   maxParallelism: number,
   correctionCycles?: number,
@@ -9275,7 +9277,9 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     },
     baseSha,
     maxParallelism,
-    tasks: tasks.map(({ taskId, dependsOn = [], reviewed }) => ({
+    tasks: tasks.map(({ taskId, dependsOn = [], reviewed, requiredChecks, delivery }) => ({
+      ...(delivery && { delivery }),
+      ...(requiredChecks && { requiredChecks }),
       taskId,
       title: taskId,
       brief: `Write ${taskId}.`,
@@ -9819,6 +9823,203 @@ it.live(
         "Its prerequisites changed, so your worktree starts from the plan base",
       );
       assert.include(prompt, "Work without a.");
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("recovers an independent approval after sandbox checks run on the reviewed SHA", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const team = yield* stackedTeam(
+      [
+        { taskId: "b", reviewed: true, requiredChecks: ["git:diff"] },
+        { taskId: "next", dependsOn: ["b"] },
+      ],
+      1,
+    );
+    yield* team.start(execution);
+    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
+    const reason =
+      "Sandbox denied port binding. The package store was locked. Required checks did not start.";
+    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", reason);
+    const cwd = yield* team.worktree("b");
+    const rerun = yield* team.git(cwd, "diff", "--check", team.plan.baseSha, result.resultSha);
+    assert.equal(rerun.exitCode, 0);
+    yield* execution.reconcile(team.owner);
+    const task = yield* team.task("b");
+    assert.equal(task.reviewGate?.reviewer?.verdict?.checksNotRun, reason);
+    assert.deepEqual(task.acceptedResult, result);
+    assert.isDefined((yield* team.task("next")).currentAttempt?.child);
+    const revision = (yield* team.session).revision;
+    yield* (yield* Store.TeamleadProjectionStore).recordVerification(
+      {
+        ...task.verification!.run,
+        sequence: revision + 1,
+        status: "running",
+        covered: [],
+      },
+      revision,
+    );
+    yield* execution.recover;
+    const interrupted = yield* team.task("b");
+    assert.equal(interrupted.verification?.run.status, "cancelled");
+    assert.deepEqual(interrupted.verification?.outstanding, ["git:diff"]);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("keeps a hold with automatic verification disabled", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const team = yield* stackedTeam(
+      [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
+      1,
+    );
+    yield* team.start(execution);
+    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed"));
+    yield* team.settleReview(
+      execution,
+      "b",
+      result.resultSha,
+      "approved",
+      "Reviewed.",
+      "Port unavailable.",
+    );
+    yield* execution.reconcile(team.owner);
+    const task = yield* team.task("b");
+    assert.isNull(task.acceptedResult);
+    assert.isUndefined(task.verification);
+  }).pipe(
+    Effect.provide(
+      teamleadLayer(true, false, {
+        workers: (workers) => ({ ...workers, canVerify: () => Effect.succeed(false) }),
+      }).layer,
+    ),
+    Effect.scoped,
+  ),
+);
+
+it.live.each(["manual", "automatic", "revoked"])(
+  "publishes a verified result once after a %s hold",
+  (mode) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const server = yield* McpServer.McpServer;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam(
+        [
+          {
+            taskId: "b",
+            reviewed: true,
+            requiredChecks: ["git:diff", "check:changed"],
+            delivery: "branch",
+          },
+        ],
+        1,
+      );
+      const human = { kind: "user", id: "person" } as const;
+      const origin = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-reviewed-" }),
+      );
+      yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+      yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+      yield* team.start(execution);
+      const grant = {
+        _tag: "setPermissions",
+        level: "team",
+        projectId: ProjectId.make("project:teamlead"),
+        mode: "autonomous",
+        retries: 0,
+        publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
+      } as const;
+      yield* team.command(execution, grant, human);
+      const cwd = yield* team.worktree("b");
+      yield* team.put(cwd, ".gitignore", "node_modules/\n");
+      const result = yield* team.finish(
+        execution,
+        "b",
+        team.write(
+          "package.json",
+          '{"scripts":{"check:changed":"git config --get fixture.available"}}',
+        ),
+      );
+      yield* team.settleReview(
+        execution,
+        "b",
+        result.resultSha,
+        "approved",
+        "Reviewed.",
+        "Sandbox port in use. Package store locked.",
+      );
+      const held = yield* team.task("b");
+      assert.isNull(held.acceptedResult);
+      assert.equal(held.verification?.status, "incomplete");
+      assert.deepEqual(held.verification?.outstanding, ["check:changed"]);
+      const branch = held.currentAttempt!.resultIdentity!.branch;
+      const remote = team.git(
+        cwd,
+        "--git-dir=" + origin,
+        "rev-parse",
+        "--verify",
+        "refs/heads/" + branch,
+      );
+      assert.notEqual((yield* remote).exitCode, 0);
+      if (mode === "manual") yield* team.command(execution, { _tag: "accept", result }, human);
+      if (mode === "revoked")
+        yield* team.command(execution, { ...grant, mode: "supervised" }, human);
+      yield* team.git(cwd, "config", "fixture.available", team.plan.baseSha);
+      const expectedRevision = (yield* team.session).revision;
+      const retry = server
+        .callTool({
+          name: "teamlead_action",
+          arguments: {
+            commandId: "retry-verified",
+            expectedRevision,
+            action: { _tag: "verifyChecks", result },
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            environmentId: team.owner.environmentId,
+            requestNamespace: "session:lead",
+            thread: {
+              threadId: team.threadId,
+              providerSessionId: "lead",
+              providerInstanceId: instanceId,
+              teamlead: true,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"] as const),
+            issuedAt: 1,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, stackedClient),
+        );
+      const receipt = yield* retry;
+      if (mode === "revoked") {
+        assert.notEqual((yield* remote).exitCode, 0);
+        return;
+      }
+      assert.isNotTrue(receipt.isError, JSON.stringify(receipt));
+      assert.deepEqual((yield* retry).structuredContent, receipt.structuredContent);
+      const verified = yield* team.task("b");
+      assert.equal(verified.verification?.status, "verified");
+      assert.deepEqual(verified.acceptedResult, result);
+      assert.deepEqual(verified.review, held.review);
+      assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
+      yield* execution.recover;
+      yield* execution.reconcile(team.owner);
+      const entries = (yield* (yield* Store.TeamleadProjectionStore).history({
+        scope: team.owner,
+        limit: 50,
+      })).entries;
+      assert.lengthOf(
+        entries.filter(
+          (e) => e.change._tag === "landingCheck" && e.change.check.landing?.state === "landed",
+        ),
+        1,
+      );
+      assert.lengthOf(
+        entries.filter((e) => e.change._tag === "verification" && e.change.accepted),
+        mode === "manual" ? 0 : 1,
+      );
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 

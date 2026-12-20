@@ -212,6 +212,21 @@ it("keeps a replacement, revoked or dissenting reviewer from inheriting verifica
     },
   ])
     assert.notEqual(effectiveChecks(next, context, [pass]).status, "verified");
+  const next = {
+    ...complete,
+    review: { ...review, reviewerDelegationId: replacement, revision: 9 },
+    reviewGate: {
+      ...complete.reviewGate!,
+      reviewer: { ...complete.reviewGate!.reviewer!, delegationId: replacement },
+    },
+  };
+  const failure = { ...single(1, browser), status: "failed", covered: [] } as const;
+  assert.deepEqual(effectiveChecks(next, context, [failure]), {
+    status: "incomplete",
+    outstanding: [browser.id],
+  });
+  const rerun = { ...single(2, browser), target: verificationTarget(next, context)! };
+  assert.equal(effectiveChecks(next, context, [rerun, failure]).status, "reported-complete");
 });
 
 it("keeps manual acceptance independent of the evidence, including later failures", () => {
@@ -301,7 +316,7 @@ it("retains reported coverage for untouched checks until every check is verified
   const stale = { ...pass, target: { ...target, reviewRevision: 7 }, status: "failed" as const };
   const rerun = single(1, browser);
   assert.equal(verify().status, "reported-complete");
-  assert.equal(verify(stale).status, "reported-complete");
+  assert.equal(verify(stale).status, "incomplete");
   assert.equal(verify(rerun).status, "reported-complete");
   assert.equal(verify(rerun, single(2, changed)).status, "verified");
   assert.equal(verify({ ...pass, mode: "dry-run" }).status, "reported-complete");

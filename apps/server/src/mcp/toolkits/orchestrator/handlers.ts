@@ -113,7 +113,17 @@ const handlers = {
       return { authorized: true } as const;
     }),
   ),
-  teamlead_action: McpToolAccess.actsAsCaller(leadCommand),
+  teamlead_action: McpToolAccess.actsAsCaller(({ action, commandId, expectedRevision }) =>
+    Effect.gen(function* () {
+      if (action._tag !== "verifyChecks")
+        return yield* leadCommand({ action, commandId, expectedRevision });
+      const { execution, scope } = yield* leadContext;
+      const revision = yield* execution
+        .verifyChecks(scope, action.result, expectedRevision, commandId)
+        .pipe(Effect.mapError(leadFailure));
+      return { scope, commandId, revision };
+    }),
+  ),
   teamlead_status: McpToolAccess.readsAsCaller(({ taskId }) =>
     Effect.gen(function* () {
       const { execution, scope } = yield* leadContext;
