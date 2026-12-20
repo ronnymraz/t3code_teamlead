@@ -364,9 +364,82 @@ export const TeamleadChecksNotRun = Schema.NullOr(
   description:
     "null if all required checks finished. Otherwise give each missing check ID and reason. Use id null for all unlisted gaps.",
 });
+// Run output schemas reject JSON Schema patterns. Validate slugs on submission.
+const findingId = Schema.String.check(
+  Schema.makeFilter((value: string) => /^[a-z0-9][a-z0-9._:/-]{0,127}$/u.test(value), {
+    expected: "a lowercase slug up to 128 characters",
+  }),
+);
+const finding = { area: findingId, invariant: findingId };
+const detail = TrimmedNonEmptyString.check(Schema.isMaxLength(320));
+export const TeamleadObservations = Schema.Array(
+  Schema.Struct({
+    ...finding,
+    reproduction: findingId,
+    outcome: Schema.Literals(["failed", "passed"]),
+  }),
+).check(Schema.isMaxLength(16));
+
+const strategy = Schema.Struct({
+  id: findingId,
+  change: detail,
+  why: detail,
+  expected: detail,
+});
+export const TeamleadAnalysis = Schema.Struct({
+  cause: detail,
+  reproduce: detail,
+  evidence: detail,
+  previous: detail,
+  strategy: Schema.NullOr(strategy),
+});
+const assessment = Schema.Struct({
+  reviewRevision: PositiveInt,
+  architecture: detail,
+  taskSplit: detail,
+  dependencies: detail,
+  modelOrEffort: detail,
+  strategy: Schema.NullOr(strategy),
+});
+
+// Full verdicts and actions live in paged history. Keep only open invariants and
+// a short working set on the task so reconnects do not replay every correction.
+const diagnosis = Schema.Struct({
+  reviewRevision: PositiveInt,
+  attemptId: TeamleadAttemptId,
+  occurrences: NonNegativeInt,
+  open: Schema.Array(
+    Schema.Struct({
+      ...finding,
+      count: PositiveInt,
+      lastFailure: PositiveInt,
+      original: detail,
+      reproductions: Schema.Array(findingId).check(Schema.isMaxLength(16)),
+      tried: Schema.Array(findingId).check(Schema.isMaxLength(32)),
+    }),
+  ).check(Schema.isMaxLength(32)),
+  recent: Schema.Array(
+    Schema.Struct({
+      reviewRevision: PositiveInt,
+      sha: TeamleadSha,
+      finding: detail,
+      checks: detail,
+      cause: Schema.optionalKey(detail),
+      reproduce: Schema.optionalKey(detail),
+      previous: Schema.optionalKey(detail),
+      strategy: Schema.optionalKey(strategy),
+    }),
+  ).check(Schema.isMaxLength(3)),
+  reassessment: Schema.optionalKey(assessment),
+  blocker: Schema.optionalKey(Text),
+  requested: Schema.optionalKey(Schema.Literal(true)),
+});
+
 // A reviewer must report checksNotRun. It is optional here only so verdicts recorded before it
 // existed still read; such a verdict, like a reported check that could not run, is not auto-accepted.
 export const TeamleadVerdict = Schema.Struct({
+  observations: Schema.optionalKey(TeamleadObservations),
+  analysis: Schema.optionalKey(Schema.NullOr(TeamleadAnalysis)),
   resultSha: TeamleadSha,
   verdict: Schema.Literals(["approved", "changes-requested"]),
   summary: Text,
@@ -437,6 +510,7 @@ export const TeamleadReviewGate = Schema.Struct({
 export type TeamleadReviewGate = typeof TeamleadReviewGate.Type;
 
 export const TeamleadReview = Schema.Struct({
+  analysis: Schema.optionalKey(TeamleadAnalysis),
   result: TeamleadResultRef,
   verdict: Schema.Literals(["pending", "approved", "changes-requested"]),
   summary: Schema.optionalKey(Text),
@@ -567,6 +641,7 @@ const DeliveryOutcome = Schema.Struct({
   ]),
 });
 export const TeamleadTask = Schema.Struct({
+  diagnosis: Schema.optionalKey(diagnosis),
   deliveryOutcome: Schema.optionalKey(DeliveryOutcome),
   verification: Schema.optionalKey(
     Schema.Struct({
@@ -598,6 +673,7 @@ export const TeamleadTask = Schema.Struct({
 export type TeamleadTask = typeof TeamleadTask.Type;
 
 export const TeamleadDecision = Schema.Struct({
+  reassessment: Schema.optionalKey(assessment),
   taskId: Schema.optionalKey(TeamleadTaskId),
   summary: Text,
   rationale: Text,

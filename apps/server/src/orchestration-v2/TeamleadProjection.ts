@@ -1,3 +1,4 @@
+import { recordRejection, recordCorrection } from "./TeamleadReviewEvidence.ts";
 import { allowsStanding, changePermissions, canPublish } from "./TeamleadPermissions.ts";
 import {
   TeamleadError,
@@ -31,6 +32,9 @@ import {
   active,
   coversPlan,
   correctionLimitReached,
+  correctionStep,
+  automaticRetry,
+  triedStrategy,
   dependencyInputs,
   eligibleTask,
   failed,
@@ -284,6 +288,7 @@ export function launchConfirmed(attempt: TeamleadAttempt) {
 function resetTask(task: TeamleadTask): TeamleadTask {
   return {
     ...emptyTask(task.taskId),
+    ...(task.diagnosis && { diagnosis: task.diagnosis }),
     ...(task.rejectionCount && { rejectionCount: task.rejectionCount }),
     ...(task.failureCount && { failureCount: task.failureCount }),
     ...(task.landingRevoked && { landingRevoked: true }),
@@ -476,21 +481,46 @@ export function projectCommand(
       if (isTeamleadError(task)) return task;
       if (task.inputsChanged) return inputsChanged();
       const spec = plan.tasks.find((t) => t.taskId === task.taskId);
+      const step = correctionStep(task);
+      const diagnosis =
+        task.reviewGate?.status === "settled" &&
+        (step === "diagnose" ||
+          (actor.kind === "user" && (step === "checks" || step === "blocked")));
       if (
         !session.startApproval ||
         spec?.worker.role !== "implementation" ||
-        (actor.kind === "agent" && task.reviewGate) ||
+        (actor.kind === "agent" &&
+          task.reviewGate &&
+          (!diagnosis ||
+            !Equal.equals(action.policy, task.reviewGate.policy) ||
+            correctionLimitReached(task, plan.limits!.correctionCycles) ||
+            !!session.permissions ||
+            task.retryHeld)) ||
         task.acceptedResult ||
         reviewing(task) ||
-        (task.reviewGate && !["revoked", "blocked"].includes(task.reviewGate.status)) ||
+        (task.reviewGate &&
+          !diagnosis &&
+          !["revoked", "blocked"].includes(task.reviewGate.status)) ||
         (plan.limits &&
           (!teamleadModelAllowed(plan.limits.reviewers, action.policy) ||
             action.policy.autoAccept !== plan.limits.autoAccept))
       )
         return invalid("Attach a separate reviewer to an unaccepted implementation result.");
+      const previous =
+        task.diagnosis ??
+        (task.review?.verdict === "changes-requested"
+          ? recordRejection(
+              task,
+              task.review.revision ?? session.revision,
+              task.review.summary ?? "Unreported",
+              task.reviewGate,
+            )
+          : undefined);
       return replace(session, {
         ...Struct.omit(task, ["retryHeld"]),
         review: null,
+        ...((diagnosis || step === "diagnose") &&
+          previous && { diagnosis: { ...previous, requested: true } }),
         ...(actor.grant && { reviewRetries: (task.reviewRetries ?? 0) + 1 }),
         reviewGate: { policy: action.policy, status: "pending" },
       });
@@ -535,11 +565,36 @@ export function projectCommand(
         return invalid("Only a task held on incomplete history can be rechecked.");
       return replace(session, Struct.omit(task, ["inputConflict"]));
     }
-    case "decide":
+    case "decide": {
+      const { reassessment, taskId, rationale } = action.decision;
+      if (reassessment) {
+        const row = session.tasks.find((t) => t.taskId === taskId);
+        const d = row?.diagnosis;
+        if (
+          !row ||
+          !d ||
+          actor.kind !== "agent" ||
+          actor.id !== scope.leadThreadId ||
+          session.halted ||
+          row.retryHeld ||
+          occupied(row) ||
+          !plan.tasks.some((t) => t.taskId === taskId && !t.cancelled) ||
+          correctionStep(row) !== "reassess" ||
+          reassessment.reviewRevision !== d.reviewRevision
+        )
+          return invalid("Reassess the current independently diagnosed rejection.");
+        if (reassessment.strategy && triedStrategy(row, reassessment.strategy))
+          return invalid("Choose a different causal strategy or report why none is available.");
+        return replace(session, {
+          ...row,
+          diagnosis: { ...d, reassessment, ...(!reassessment.strategy && { blocker: rationale }) },
+        });
+      }
       return action.decision.taskId &&
         !session.tasks.some((t) => t.taskId === action.decision.taskId)
         ? invalid("Decision references an unknown task.")
         : session;
+    }
     case "takeControl":
     case "releaseControl": {
       const task = session.tasks.find((t) => t.taskId === action.attempt.taskId);
@@ -580,6 +635,9 @@ export function projectCommand(
         const correction = rejected(task, attempt);
         const by = actor.kind === "user" ? "user" : "lead";
         if (by === "lead") {
+          if (correction && !actor.grant && automaticRetry(session, plan, task))
+            return invalid("A standing retry is already scheduled. Wait for it.");
+          if (task.retryHeld) return invalid("Automatic retry is held. Wait for the user.");
           if (!correction && !failed(attempt) && !task.inputsChanged)
             return invalid("Retry requires a failure, a rejected result or changed prerequisites.");
           if (
@@ -590,6 +648,17 @@ export function projectCommand(
           )
             return invalid("Correction limit reached. Ask the user to retry.");
         }
+        const step = correctionStep(task);
+        if (step && step !== "retry")
+          return invalid(
+            task.diagnosis?.blocker ??
+              (step === "analyze"
+                ? "Update the review with causal analysis and a failing reproduction before retry."
+                : step === "reassess"
+                  ? "Record the lead reassessment and a new strategy first."
+                  : "Obtain independent cause, failing reproduction and changed strategy before retry."),
+          );
+        const diagnosis = correction ? recordCorrection(task) : task.diagnosis;
         const findings = task.review?.summary ?? task.reviewGate?.reviewer?.verdict?.summary;
         const notes = action.notes ? { notes: action.notes } : {};
         const prior = failed(attempt) ? attempt.correction : undefined;
@@ -615,6 +684,7 @@ export function projectCommand(
         return replace(session, {
           ...resetTask(task),
           correction: context,
+          ...(diagnosis && { diagnosis }),
           ...(task.reviewGate?.status === "revoked"
             ? {
                 reviewGate: { policy: task.reviewGate.policy, status: "revoked" },
@@ -672,7 +742,14 @@ export function projectCommand(
       }
       return replace(session, {
         ...(action.review.verdict === "changes-requested"
-          ? count(task, action.review.result.attemptId, "rejectionCount")
+          ? {
+              ...count(task, action.review.result.attemptId, "rejectionCount"),
+              diagnosis: recordRejection(
+                task,
+                session.revision,
+                action.review.summary ?? "Unreported",
+              ),
+            }
           : task),
         review: { ...action.review, revision: session.revision },
       });
@@ -1145,6 +1222,7 @@ export function reviewAssessment(
   attempt: TeamleadAttempt,
   target: TeamleadReviewTarget,
   reviewer: TeamleadAttempt,
+  diagnosis?: TeamleadTask["diagnosis"],
 ) {
   const blocked = (reasonCode: NonNullable<TeamleadReviewGate["reasonCode"]>) =>
     ({ status: "blocked", reasonCode }) as const;
@@ -1178,6 +1256,34 @@ export function reviewAssessment(
     };
   if (reviewer.executedModel !== reviewer.model) return blocked("identity");
   if (reviewer.verdict?.resultSha !== target.resultSha) return blocked("missing-verdict");
+  if (
+    diagnosis?.requested &&
+    diagnosis.attemptId === target.attemptId &&
+    reviewer.verdict.verdict === "approved"
+  ) {
+    const observations = reviewer.verdict.observations ?? [];
+    if (
+      diagnosis.open.some(
+        (item) =>
+          item.lastFailure === diagnosis.reviewRevision &&
+          item.reproductions.some(
+            (repro) =>
+              !observations.some(
+                (o) =>
+                  o.area === item.area &&
+                  o.invariant === item.invariant &&
+                  o.reproduction === repro &&
+                  o.outcome === "passed",
+              ),
+          ),
+      )
+    )
+      return {
+        ...blocked("missing-verdict"),
+        reason:
+          "The diagnostic reviewer did not verify every reported reproduction on this result.",
+      };
+  }
   return { status: "settled", independence } as const;
 }
 
@@ -1213,6 +1319,16 @@ export function projectGate(
     return replace(next, {
       ...task,
       reviewGate: gate,
+      ...(task.diagnosis?.requested &&
+        task.diagnosis.attemptId === attempt.attemptId &&
+        gate.status === "blocked" && {
+          diagnosis: {
+            ...task.diagnosis,
+            blocker:
+              gate.reason ??
+              "Independent diagnosis did not complete. Check the reviewer and reassign the review.",
+          },
+        }),
       review: null,
       acceptedResult: null,
       landingCheck: null,
@@ -1236,7 +1352,7 @@ export function projectGate(
   )
     return invalid("Reviewer does not match the reserved result.");
   if (gate.status === "running") return replace(next, { ...task, reviewGate: gate });
-  const assessment = reviewAssessment(plan, attempt, target, reviewer);
+  const assessment = reviewAssessment(plan, attempt, target, reviewer, task.diagnosis);
   const verdict = reviewer.verdict;
   if (
     gate.status !== "settled" ||
@@ -1254,7 +1370,14 @@ export function projectGate(
   const result = { taskId, planVersion, attemptId, resultSha };
   const { requiredChecks, delivery } = plan.tasks.find((t) => t.taskId === taskId) ?? {};
   const reviewed = {
-    ...(verdict.verdict === "changes-requested" ? count(task, attemptId, "rejectionCount") : task),
+    ...(verdict.verdict === "changes-requested"
+      ? {
+          ...count(task, attemptId, "rejectionCount"),
+          diagnosis: recordRejection(task, next.revision, verdict.summary, gate),
+        }
+      : task.diagnosis?.blocker
+        ? { ...task, diagnosis: Struct.omit(task.diagnosis, ["blocker"]) }
+        : task),
     reviewGate: gate,
     review: {
       result,

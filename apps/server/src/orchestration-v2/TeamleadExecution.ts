@@ -184,6 +184,7 @@ export interface Workers {
     predecessors?: readonly TeamleadAttempt[],
     /** Read again once the checkout and setup are done, just before the agent starts. */
     canRelease?: Operation<boolean>,
+    diagnosis?: TeamleadTask["diagnosis"],
   ) => Operation<TeamleadAttempt>;
 }
 
@@ -518,6 +519,14 @@ function wakeLine(decision: TeamleadLeadDecision) {
   const { attemptId, status, resultSha } = decision.attempt;
   switch (decision.kind) {
     case "correct":
+      if (decision.correction === "reassess")
+        return `${taskId} still fails. Read teamlead_status for this task. Use decide with taskId, summary, rationale and reassessment for this reviewRevision. Reconsider architecture, taskSplit, dependencies and eligible modelOrEffort. Give a changed strategy with evidence or null with the precise blocker. Let scheduled retries run. Otherwise retry within limits. Keep details in the panel. Report a blocker once. Otherwise give a short update only when the approach changes.`;
+      if (decision.correction === "analyze")
+        return `${taskId} needs a causal review. Submit changes-requested for this result with analysis including previous attempts, cause, reproduce steps, failing evidence and strategy. Then retry within limits or let automatic retry proceed.`;
+      if (decision.correction === "diagnose")
+        return `${taskId} needs independent reproduction and causal analysis. Use attachReviewer within limits on this result with the assigned policy or an eligible reviewer. Report only a concrete blocker.`;
+      if (decision.correction === "checks" || decision.correction === "blocked")
+        return `${taskId} held. ${clip(decision.blocker ?? "Independent review did not supply causal analysis and a failing reproduction.")} Report the blocker once. Do not retry.`;
       return `${taskId}: changes were requested on attempt ${attemptId}. Retry with notes, or revise. Tell the user what the reviewer found and what the next attempt fixes.`;
     case "retry":
       return `${taskId}: attempt ${attemptId} ${status}. Retry with notes, or revise. Tell the user what failed and what happens next.`;
@@ -1242,6 +1251,7 @@ const make = Effect.gen(function* () {
           },
           undefined,
           assigned(false),
+          row.diagnosis,
         )
         .pipe(Effect.result);
       if (observed._tag === "Failure") {
@@ -1303,7 +1313,7 @@ const make = Effect.gen(function* () {
             ? ({ status: "blocked", reasonCode: "verification" } as const)
             : stale
               ? ({ status: "blocked", reasonCode: "prerequisites" } as const)
-              : reviewAssessment(plan, attempt, target, next);
+              : reviewAssessment(plan, attempt, target, next, row.diagnosis);
         if (assessment.status === "settled" && next.verdict?.verdict === "approved") {
           if (gate.policy.autoAccept && next.verdict.checksNotRun === null) {
             const valid = yield* workers.validate(scope, plan, "accept").pipe(Effect.result);
@@ -1577,6 +1587,7 @@ const make = Effect.gen(function* () {
           undefined,
           history,
           pinned ? canRelease : undefined,
+          current.tasks.find((t) => t.taskId === task.taskId)?.diagnosis,
         )
         .pipe(Effect.result);
       if (result._tag === "Failure") {
@@ -1841,6 +1852,8 @@ const make = Effect.gen(function* () {
         action._tag === "releaseQuestion";
       const schedules =
         changesPermissions ||
+        (action._tag === "decide" && !!action.decision.reassessment) ||
+        (action._tag === "review" && action.review.verdict === "changes-requested") ||
         action._tag === "propose" ||
         action._tag === "approveAndStart" ||
         action._tag === "revise" ||

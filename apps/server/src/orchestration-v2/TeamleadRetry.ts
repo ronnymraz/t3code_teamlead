@@ -6,7 +6,12 @@ import type {
   TeamleadPermissions,
   TeamleadTask,
 } from "@t3tools/contracts";
-import { occupied, rejected, userControlled } from "@t3tools/shared/teamleadProgress";
+import {
+  correctionStep,
+  occupied,
+  rejected,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import { reviewTarget } from "./TeamleadProjection.ts";
 import { recurringFindings, type TeamleadReviewEvidence } from "./TeamleadReviewEvidence.ts";
@@ -90,13 +95,18 @@ export function decideTeamleadRetry(input: RetryInput) {
       : task.failureCount;
   if (!count || !Number.isSafeInteger(outcomeAtMs))
     return { action: "hold", reason: "missing-evidence" } as const;
-  if (count > safetyLimit || (adaptiveLimit !== "unlimited" && count > adaptiveLimit))
+  if (
+    (count > safetyLimit && !(correction && task.diagnosis?.occurrences)) ||
+    (adaptiveLimit !== "unlimited" && count > adaptiveLimit)
+  )
     return { action: "hold", reason: "limit" } as const;
   if (input.authStatus === "unauthenticated")
     return { action: "hold", reason: "credentials" } as const;
 
   const retryAtMs = outcomeAtMs + Math.min(60_000, 1000 * 2 ** (count - 1));
   if (review) {
+    if (task.diagnosis?.requested && task.diagnosis.attemptId === worker.attemptId)
+      return { action: "hold", reason: "review-blocked" } as const;
     if (
       !gate.target ||
       !Equal.equals(gate.target, reviewTarget(worker)) ||
@@ -127,6 +137,38 @@ export function decideTeamleadRetry(input: RetryInput) {
       return { action: "hold", reason: "missing-findings" } as const;
 
     const priorSha = worker.correction?.resultSha;
+    if (task.diagnosis && (task.diagnosis.occurrences || !input.reviewEvidence)) {
+      switch (correctionStep(task)) {
+        case "analyze":
+          return {
+            action: "analyzeRootCause",
+            reason: "repeated-findings",
+            requires: rootCause,
+            findings: [],
+            retryAtMs,
+          } as const;
+        case "diagnose":
+          if (gate && (adaptiveLimit === "unlimited" || (task.reviewRetries ?? 0) < adaptiveLimit))
+            return {
+              action: "attachReviewer",
+              reason: "independent-diagnosis",
+              retryAtMs,
+            } as const;
+          return { action: "hold", reason: "review-blocked" } as const;
+        case "reassess":
+          return { ...reassess, reason: "repeated-findings", retryAtMs } as const;
+        case "retry":
+          return {
+            action: "retry",
+            reason: "correction",
+            requires: ["focused-feedback"],
+            findings: [],
+            retryAtMs,
+          } as const;
+        default:
+          return { action: "hold", reason: "no-progress" } as const;
+      }
+    }
     const assessment =
       input.reviewEvidence && recurringFindings(input.reviewEvidence, task.review, count, priorSha);
     if (assessment && assessment.occurrences > 1) {

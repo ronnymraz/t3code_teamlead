@@ -17,6 +17,7 @@ import {
   accepted as hasAcceptedResult,
   active,
   correctionLimitReached,
+  correctionStep,
   teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
@@ -360,7 +361,11 @@ export function selectTeamlead(
       if (!outcome && result && state?.kind === "accepted" && acceptance === "stale")
         add({ kind: "review", result }, ...id, result.resultSha);
       // Until its prerequisites are accepted again, their own items stand for this task.
-      if (outcome && state?.kind !== "blocked" && state?.kind !== "retrying") {
+      const reassessing =
+        state?.kind === "lead" &&
+        state.decision === "correct" &&
+        correctionStep(task) === "reassess";
+      if (outcome && !reassessing && state?.kind !== "blocked" && state?.kind !== "retrying") {
         const kind =
           typeof session.permissions?.retries === "number" &&
           correctionLimitReached(task, session.permissions.retries)

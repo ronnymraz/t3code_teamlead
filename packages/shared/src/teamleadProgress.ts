@@ -239,7 +239,63 @@ export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStore
   );
 }
 
-export function canRetry(task: TeamleadTask, p: TeamleadPermissions) {
+// The scheduler, lead wakes, manual commands and panel all use this transition.
+// A replacement review may supply missing evidence once per implementation.
+export function correctionStep(task: TeamleadTask) {
+  const a = task.currentAttempt;
+  if (!a || task.acceptedResult || (task.counted !== a.attemptId && !rejected(task, a))) return;
+  const d = task.diagnosis;
+  const gate = task.reviewGate;
+  const verdict = gate?.reviewer?.verdict;
+  const current = d && d.attemptId === a.attemptId && d.reviewRevision === task.review?.revision;
+  const occurrences = (current && d.occurrences) || task.rejectionCount || 1;
+  const repeated = occurrences >= 2;
+  if (!rejected(task, a)) {
+    if (
+      d?.attemptId === a.attemptId &&
+      (d.blocker || (d.occurrences || task.rejectionCount || 0) >= 2) &&
+      task.review?.verdict !== "approved"
+    )
+      return "blocked";
+    return;
+  }
+  if (!gate && occurrences === 2 && task.review?.analysis?.strategy) return "retry";
+  const independent =
+    gate?.status === "settled" &&
+    gate.independence &&
+    gate.reviewer?.status === "completed" &&
+    verdict?.verdict === "changes-requested" &&
+    gate.reviewer.delegationId === task.review?.reviewerDelegationId &&
+    verdict?.resultSha === a.resultSha;
+  if (gate && (!independent || verdict?.checksNotRun !== null)) return "checks";
+  if (current && d.blocker) return "blocked";
+  if (!repeated) return "retry";
+  if (!gate && occurrences === 2) return "analyze";
+  if (!current || !independent || !verdict?.analysis || !d.occurrences)
+    return current && d.requested ? "blocked" : "diagnose";
+  if (d.reassessment?.reviewRevision === d.reviewRevision && d.reassessment.strategy)
+    return "retry";
+  if (
+    occurrences >= 4 ||
+    !verdict.analysis.strategy ||
+    (occurrences >= 3 && triedStrategy(task, verdict.analysis.strategy))
+  )
+    return "reassess";
+  return "retry";
+}
+
+export function triedStrategy(task: TeamleadTask, strategy: { id: string; change: string }) {
+  const d = task.diagnosis;
+  const normalize = (s: string) => s.toLowerCase().replace(/[^\p{L}]/gu, "");
+  return (
+    d?.open.some(
+      (item) => item.lastFailure === d.reviewRevision && item.tried.includes(strategy.id),
+    ) ||
+    d?.recent.some((r) => r.strategy && normalize(r.strategy.change) === normalize(strategy.change))
+  );
+}
+
+function canRetry(task: TeamleadTask, p: TeamleadPermissions) {
   const a = task.currentAttempt;
   if (
     !a ||
@@ -268,6 +324,7 @@ export function automaticRetry(
     !session.startApproval ||
     session.halted ||
     task.inputsChanged ||
+    task.inputConflict ||
     userControlled(task) ||
     occupied(task) ||
     task.acceptedResult ||
@@ -277,15 +334,22 @@ export function automaticRetry(
     return;
   const { taskId, attemptId, planVersion } = attempt;
   const ref = { taskId, attemptId, planVersion };
-  if (canRetry(task, p))
+  const step = correctionStep(task);
+  if (canRetry(task, p) && (!step || step === "retry"))
     return {
       action: { _tag: "retry", attempt: ref } as const,
       count: attempt.status === "failed" ? (task.failureCount ?? 1) : (task.rejectionCount ?? 1),
     };
   const gate = task.reviewGate;
   if (
-    gate?.status !== "blocked" ||
+    (gate?.status !== "blocked" &&
+      !(gate?.status === "settled" && step === "diagnose" && canRetry(task, p))) ||
     gate.stopFailed ||
+    (gate.status === "blocked" &&
+      task.diagnosis?.requested &&
+      task.diagnosis.attemptId === attemptId) ||
+    (gate.reasonCode === "review-failed" &&
+      (gate.reviewer?.status === "cancelled" || gate.reviewer?.status === "interrupted")) ||
     !attempt.resultSha ||
     attempt.status !== "completed" ||
     (p.retries !== "unlimited" && (task.reviewRetries ?? 0) >= p.retries)
@@ -297,7 +361,7 @@ export function automaticRetry(
       policy: gate.policy,
       result: { ...ref, resultSha: attempt.resultSha },
     } as const,
-    count: (task.reviewRetries ?? 0) + 1,
+    count: step === "diagnose" ? (task.rejectionCount ?? 1) : (task.reviewRetries ?? 0) + 1,
   };
 }
 
@@ -375,6 +439,8 @@ export type TeamleadLeadDecision = {
 } & (
   | {
       // A worker's own question reaches the lead through its delegated-task question wake.
+      readonly correction?: ReturnType<typeof correctionStep>;
+      readonly blocker?: string;
       readonly kind: "correct" | "retry" | "inputs-changed" | "limit" | "review" | "question";
       readonly attempt: TeamleadAttempt;
     }
@@ -532,6 +598,23 @@ export function teamleadProgress(
       )
         return { kind: "working" };
       if (task.retryHeld) return { kind: "user" };
+      if (
+        task.reviewGate?.status === "blocked" &&
+        task.diagnosis?.requested &&
+        task.diagnosis.attemptId === attempt.attemptId &&
+        task.diagnosis.blocker &&
+        !task.reviewGate.stopFailed &&
+        !reviewing(task)
+      ) {
+        return decide({
+          kind: "correct",
+          attempt,
+          taskId,
+          correction: "blocked",
+          blocker: task.diagnosis.blocker,
+          key: attemptKey("diagnosis", attempt),
+        });
+      }
       if (!halted && approved && automaticRetry(session, plan, task))
         return step({ kind: "retrying" });
       if (
@@ -553,8 +636,23 @@ export function teamleadProgress(
                 : attemptKey(kind === "inputs-changed" ? "inputs" : kind, attempt),
           taskId,
           kind,
+          ...(kind === "correct" && {
+            correction: correctionStep(task),
+            ...(task.diagnosis?.blocker && { blocker: task.diagnosis.blocker }),
+          }),
           attempt,
         });
+      if (
+        rejected(task, attempt) &&
+        limits &&
+        (outcome?.kind !== "limit" ||
+          (session.permissions &&
+            coversPlan(session.permissions, plan) &&
+            canRetry(task, session.permissions)))
+      ) {
+        const step = correctionStep(task);
+        if (step && step !== "retry") return lead("correct");
+      }
       switch (outcome?.kind) {
         case "limit":
           // A cancelled attempt was stopped by a person or by the lead itself.
