@@ -23,6 +23,7 @@ import {
   terminalSequenceStateAfter,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { claudeAccount, codexAccount } from "@t3tools/shared/providerAccount";
 import * as FfiRs from "ffi-rs";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
@@ -2355,6 +2356,76 @@ it.layer(
       expect(snapshot).not.toHaveProperty("env");
       expect(snapshot).not.toHaveProperty("providerInstanceId");
     }),
+  );
+
+  it.effect.each([
+    {
+      driver: "claudeAgent",
+      account: claudeAccount,
+      homeVariable: "CLAUDE_CONFIG_DIR",
+      ambient: {
+        ANTHROPIC_API_KEY: "host-key",
+        CLAUDE_CODE_OAUTH_TOKEN: "host-token",
+        CLAUDE_CODE_USE_BEDROCK: "1",
+      },
+      endpoint: "ANTHROPIC_BASE_URL",
+    },
+    {
+      driver: "codex",
+      account: codexAccount,
+      homeVariable: "CODEX_HOME",
+      ambient: {
+        OPENAI_API_KEY: "host-key",
+        CODEX_API_KEY: "host-codex-key",
+        ACCESS_TOKEN: "host-token",
+      },
+      endpoint: "OPENAI_BASE_URL",
+    },
+  ])(
+    "isolates $driver account sign-in from host credentials",
+    ({ driver, account, homeVariable, ambient, endpoint }) => {
+      const id = ProviderInstanceId.make("work");
+      const preset = ProviderInstanceId.make("manual");
+      const instance = {
+        driver: ProviderDriverKind.make(driver),
+        config: account.config(id),
+        environment: [{ name: endpoint, value: "https://configured.test", sensitive: false }],
+      };
+      const host = { ...ambient, [endpoint]: "https://host.test", TEST_TERMINAL_KEEP: "keep-me" };
+      return Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          env: host,
+          resolveProviderInstanceEnvironment: (rawProviderInstanceId, env) =>
+            TerminalManager.resolveProviderInstanceTerminalEnvironment({
+              deriveProviderInstanceConfigMap,
+              serverSettings,
+              path,
+              rawProviderInstanceId,
+              env,
+            }),
+        });
+
+        yield* manager.open(openInput({ providerInstanceId: id }));
+        const env = ptyAdapter.spawnInputs[0]?.env;
+        for (const name of Object.keys(ambient)) expect(env).not.toHaveProperty(name);
+        expect(env).toMatchObject({
+          [homeVariable]: path.join(yield* HostProcess.HomeDirectory, ".t3-provider-accounts", id),
+          [endpoint]: "https://configured.test",
+          TEST_TERMINAL_KEEP: "keep-me",
+        });
+
+        // Same home, different instance. Reopening must restore the manual preset's host environment.
+        yield* manager.open(openInput({ providerInstanceId: preset }));
+        expect(ptyAdapter.spawnInputs[1]?.env).toMatchObject(ambient);
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, host),
+        Effect.provide(
+          ServerSettings.layerTest({ providerInstances: { [id]: instance, [preset]: instance } }),
+        ),
+      );
+    },
   );
 
   it.effect("keeps an inherited value out of a provider secret that did not resolve", () =>

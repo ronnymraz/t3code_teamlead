@@ -5,7 +5,7 @@ import { providerAccountHome } from "@t3tools/shared/providerAccount";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
-const accountVariables = {
+export const accountOverrideNames = {
   claudeAgent: [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -30,7 +30,8 @@ const accountVariables = {
   ],
 };
 
-// Only Add account reserves this directory. Manual presets can intentionally use host auth.
+// Add account reserves only the instance's own directory. A preset pointing at another
+// instance's directory is manually configured and can intentionally use host auth.
 export const isProviderAccountHome = Effect.fnUntraced(function* (
   instanceId: ProviderInstanceId,
   homePath: string,
@@ -45,11 +46,11 @@ export const isProviderAccountHome = Effect.fnUntraced(function* (
 });
 
 export const withoutAccountOverrides = Effect.fnUntraced(function* (
-  driver: keyof typeof accountVariables,
+  driver: keyof typeof accountOverrideNames,
   environment: NodeJS.ProcessEnv,
 ) {
   const env = { ...environment };
-  const names = accountVariables[driver];
+  const names = accountOverrideNames[driver];
   // A probe with extendEnv restores deleted keys from the server. Undefined removes them at spawn.
   for (const name of names) env[name] = undefined;
   if ((yield* HostProcess.Platform) === "win32") {
