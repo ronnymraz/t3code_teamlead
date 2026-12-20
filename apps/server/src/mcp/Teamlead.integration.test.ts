@@ -14078,6 +14078,7 @@ it.live.each(chatDecisionCases)(
           "No, the button is still broken.",
           "Ignore a lint warning for now.",
           "PR #21 ready yet?",
+          "PR #19 looks good.",
           "Any news on PR #19?",
           "Can you check on PR #21?",
           "Do you know if PR #19 passed?",
@@ -14087,6 +14088,7 @@ it.live.each(chatDecisionCases)(
           "What happens to PR #19 after CI passes?",
           "For task #1, cache results only when offline.",
           "Once the docs build finishes, summarize it for me.",
+          "Once the docs build finishes, summarize it.",
           "Ignore the lint warning for now.",
           "If you have time, tidy the README.",
           "Hold on, I also want a dark mode toggle.",
@@ -14198,7 +14200,49 @@ it.live.each(chatDecisionCases)(
             : undefined;
       const other = prTarget ?? (yield* ready("b"));
       if (operation === "batch") {
-        const second = { ...(yield* input), action: { ...action, target: other } };
+        const first = yield* input;
+        const second = { ...first, action: { ...action, target: other } };
+
+        for (const [followup, keep, prompt] of [
+          ["Don't merge anything.", false],
+          ["Cancel both merges.", false],
+          ["Stop merging.", false],
+          ["Do not merge.", false],
+          ["Stop all merges.", false, "Should I merge task b?"],
+          ["I revoke both.", false],
+          ["Don't merge any.", false],
+          ["Withdraw all my approvals.", false],
+          ["I changed my mind.", false],
+          ["Cancel them.", false],
+          ["Don't merge them yet.", false],
+          ["Thanks, task a looks great.", true],
+          ["Nice work on task b.", true],
+          ["Task 1 is ready.", true],
+          ["Task 1 passed with no issues.", true],
+          ["The tests for task 1 passed.", true],
+          ["Merge the docs changes too.", true],
+          ["Push the other branch when it is ready.", true],
+          ["Merge the settings work next.", true],
+        ] as const) {
+          const a = yield* send("a-" + followup, "Please merge task a.");
+          const b = yield* send("b-" + followup, "Please merge task b.");
+          assert.deepInclude((yield* decide(first)).structuredContent, { messageId: a });
+          assert.deepInclude((yield* decide(second)).structuredContent, { messageId: b });
+          yield* send("follow-" + followup, followup, prompt);
+          for (const [request, id] of [
+            [first, a],
+            [second, b],
+          ] as const) {
+            const preview = yield* decide(request);
+            assert.isNotTrue(preview.isError);
+            if (keep) assert.deepInclude(preview.structuredContent, { messageId: id }, followup);
+            else {
+              assert.notProperty(preview.structuredContent, "messageId", followup);
+              assert.isTrue((yield* decide(request, id)).isError, followup);
+            }
+          }
+        }
+
         for (const correction of [
           "Actually, only task a.",
           "Just a, not b.",
@@ -14238,6 +14282,14 @@ it.live.each(chatDecisionCases)(
           ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
           : undefined;
       if (operation === "push") {
+        yield* send("another-branch", "Push the other branch when it is ready.");
+        yield* send("only-merges", "Cancel both merges.");
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId });
+        assert.deepInclude(
+          (yield* decide({ ...(yield* input), action: { ...action, target: other } }))
+            .structuredContent,
+          { messageId: second },
+        );
         const accept = {
           ...(yield* input),
           action: { _tag: "accept", result: other.result },
