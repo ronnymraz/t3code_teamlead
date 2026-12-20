@@ -10607,6 +10607,7 @@ const deliveryCases = [
   "unlisted-script",
   "deferred-script",
   "late-grant",
+  "limited-access",
   "unlisted",
 ];
 it.live.each(deliveryCases)(
@@ -10678,7 +10679,8 @@ it.live.each(deliveryCases)(
         retries: 0,
         publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
       } as const;
-      if (mode !== "late-grant") yield* team.command(execution, grant, human);
+      if (mode !== "late-grant" && mode !== "limited-access")
+        yield* team.command(execution, grant, human);
       const cwd = yield* team.worktree("b");
       yield* team.put(cwd, ".gitignore", "node_modules/\n");
       const result = yield* team.finish(
@@ -10865,10 +10867,35 @@ it.live.each(deliveryCases)(
         assert.notEqual((yield* remote).exitCode, 0);
         return;
       }
-      if (mode === "late-grant") {
+      if (mode === "late-grant" || mode === "limited-access") {
         assert.notEqual((yield* remote).exitCode, 0);
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const setAccess = (runtimeMode: "full-access" | "approval-required") =>
+          orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("lead-" + runtimeMode),
+            threadId: team.threadId,
+            runtimeMode,
+          });
+        if (mode === "limited-access") yield* setAccess("approval-required");
         yield* team.command(execution, grant, human);
         yield* execution.drainVerification;
+        if (mode === "limited-access") {
+          const restricted = yield* team.session;
+          assert.isDefined(restricted.permissions);
+          assert.deepEqual(restricted.tasks[0]?.deliveryOutcome, {
+            status: "access-held",
+            result,
+            grantCommandId: restricted.permissions.commandId,
+          });
+          yield* execution.reconcile(team.owner);
+          yield* execution.drainVerification;
+          assert.equal((yield* team.session).revision, restricted.revision);
+          assert.notEqual((yield* remote).exitCode, 0);
+          yield* setAccess("full-access");
+          yield* execution.reconcile(team.owner);
+          yield* execution.drainVerification;
+        }
         assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
       }
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);

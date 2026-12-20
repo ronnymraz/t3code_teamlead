@@ -549,6 +549,7 @@ const DeliveryOutcome = Schema.Struct({
   result: TeamleadResultRef,
   grantCommandId: CommandId,
   status: Schema.Literals([
+    "access-held",
     "push-deferred",
     "check-held",
     "check-pending",

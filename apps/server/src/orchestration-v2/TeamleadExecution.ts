@@ -531,6 +531,8 @@ function milestoneLine(milestone: TeamleadMilestone) {
   const { taskId, result, review, unchecked } = milestone;
   if (milestone.deliveryOutcome) {
     const detail = {
+      "access-held":
+        "Publication held. The lead lacks permission to run project commands. Report the hold and leave delivery to TeamLead.",
       "push-deferred":
         "Branch check blocked before writing. Report the hold. TeamLead will check again on reconciliation.",
       "check-pending": "TeamLead is retrying the project check before publication.",

@@ -69,7 +69,8 @@ export function deliverySettled(task: TeamleadTask, session: TeamleadSession) {
     (outcome.status === "pushed" ||
       outcome.status === "pr-opened" ||
       outcome.status === "already-present" ||
-      (outcome.status !== "push-deferred" &&
+      (outcome.status !== "access-held" &&
+        outcome.status !== "push-deferred" &&
         outcome.status !== "check-pending" &&
         outcome.grantCommandId === session.permissions?.commandId))
   );
@@ -234,7 +235,8 @@ export const make = Effect.gen(function* () {
       destinationRef: ref,
       destinationTipSha: null,
     };
-    if (!canPublish(session, target) || !(yield* permitted(scope, "delivery"))) return;
+    if (!canPublish(session, target)) return;
+    if (!(yield* permitted(scope, "delivery"))) return yield* record("access-held");
     const published =
       yield* sql`SELECT 1 FROM teamlead_publications WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND attempt_id=${result.attemptId} AND result_sha=${result.resultSha} AND repository_id=${grant.repositoryId} AND published_branch=${branch} AND standing_grant=${permissions.commandId}`;
     let writing = false;
@@ -439,7 +441,9 @@ export const make = Effect.gen(function* () {
         scope,
         resume ? "delivery" : request ? "requested-check" : "automatic-check",
       );
-      if (!(yield* permission)) return;
+      // Automatic delivery reports missing execution authority after checking the
+      // grant in deliver. Explicit retries still require permission before a receipt.
+      if ((!resume || request) && !(yield* permission)) return;
       const plan = yield* store.getPlan(session);
       const spec = plan?.tasks.find((t) => t.taskId === taskId);
       if (!plan || !spec || spec.cancelled || !Equal.equals(ids, spec.requiredChecks ?? [])) return;
