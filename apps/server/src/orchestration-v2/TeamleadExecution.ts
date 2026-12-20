@@ -1,3 +1,4 @@
+import * as TeamleadVerifier from "../teamlead/TeamleadVerifier.ts";
 import * as TeamleadChat from "./TeamleadChat.ts";
 import { standingActor, allowsStanding } from "./TeamleadPermissions.ts";
 import * as Landing from "./TeamleadLanding.ts";
@@ -45,6 +46,7 @@ import {
   type TeamleadLeadMessage,
   type TeamleadMilestone,
   automaticRetry,
+  reviewChecksSatisfied,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
@@ -111,10 +113,14 @@ export type Prepared =
   | { readonly _tag: "conflict"; readonly conflict: TeamleadInputConflict };
 
 export interface Workers {
+  readonly canVerify?: (scope: TeamleadScope, automatic: boolean) => Operation<boolean>;
+  readonly strictMerge?: Operation<boolean>;
   readonly environmentId: EnvironmentId;
-  readonly assignReviewers?: (
+  readonly prepareAssignments?: (
+    scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     started: ReadonlySet<string>,
+    prior: TeamleadStoredPlan | undefined,
   ) => Operation<TeamleadStoredPlan>;
   readonly answer?: (
     answer: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
@@ -187,7 +193,7 @@ export class TeamleadExecution extends Context.Service<
   {
     readonly landing: Omit<
       Landing.TeamleadLanding["Service"],
-      "observe" | "inspect" | "prepareLanding" | "resolveLandings"
+      "observe" | "inspect" | "prepareLanding" | "resolveLandings" | "preparePublication"
     > & {
       /**
        * Lands an authorized local merge or cherry-pick and returns the destination's new tip. Its
@@ -203,11 +209,19 @@ export class TeamleadExecution extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
     ) => Operation<TeamleadReceipt>;
+    readonly drainVerification: Effect.Effect<void>;
+    readonly verifyChecks: (
+      scope: TeamleadScope,
+      result: TeamleadResultRef,
+      expectedRevision: number,
+      commandId: CommandId,
+    ) => Operation<number>;
     readonly chat: (
       command: TeamleadCommand,
       messageId?: MessageId,
     ) => Operation<{
       words: string;
+      targets?: readonly import("@t3tools/contracts").TeamleadLandingTarget[];
       messageId?: MessageId;
       receipt?: TeamleadReceipt;
       quote?: string;
@@ -513,10 +527,30 @@ function wakeLine(decision: TeamleadLeadDecision) {
 
 function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete" && milestone.publication)
-    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. Request checkLanding for each reviewed branch on ${milestone.publication.repositoryId} and open PRs against ${milestone.publication.mergeRef} only within that grant. Obtain authorization for any other landing.`;
+    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. For reviewed results without review.delivery, request checkLanding for outstanding worker branches on ${milestone.publication.repositoryId} and open requested PRs against ${milestone.publication.mergeRef} only within the grant. Respect local-only and branch-only requests. Report server delivery or holds for explicit modes. Never race or repeat delivery. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")
-    return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+    return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.`;
   const { taskId, result, review, unchecked } = milestone;
+  if (milestone.deliveryOutcome) {
+    const detail = {
+      "access-held":
+        "Publication held. The lead lacks permission to run project commands. Report the hold and leave delivery to TeamLead.",
+      "push-deferred":
+        "Branch check blocked before writing. Report the hold. TeamLead will check again on reconciliation.",
+      "check-pending": "TeamLead is retrying the project check before publication.",
+      "check-held":
+        "Project check:changed did not pass. No push attempted. Report the hold. Retry with verifyChecks after resolving it.",
+      "already-present":
+        "Origin already has the reviewed result. No push recorded. Do not repeat the push.",
+      "push-held":
+        "Branch push held or failed. Report the hold and check the destination before retrying.",
+      "pr-held":
+        "Branch pushed. Pull request opening held or failed. Report the hold and check for an existing PR before retrying.",
+      pushed: "Branch pushed. Do not repeat the push.",
+      "pr-opened": "Branch pushed and pull request opened. Do not repeat delivery.",
+    }[milestone.deliveryOutcome.status];
+    return taskId + " at " + result.resultSha + ". " + detail;
+  }
   const verdict = !review
     ? "accepted without independent review"
     : `review ${review.verdict}${review.summary ? `: ${clip(review.summary)}` : ""}`;
@@ -672,6 +706,7 @@ export function teamleadWakeAtStart(input: {
 }
 
 const make = Effect.gen(function* () {
+  const verifier = yield* TeamleadVerifier.make;
   const landing = yield* Landing.TeamleadLanding;
   const store = yield* TeamleadProjectionStore;
   const sql = yield* SqlClient.SqlClient;
@@ -744,6 +779,7 @@ const make = Effect.gen(function* () {
         childRunId: null,
         providerInstanceId: task.worker.providerInstanceId,
         model: task.worker.model,
+        ...(task.worker.effort && { requestedEffort: task.worker.effort }),
         control: "lead",
         status: "queued",
         workState: "working",
@@ -1139,6 +1175,7 @@ const make = Effect.gen(function* () {
         childRunId: null,
         providerInstanceId: gate.policy.providerInstanceId,
         model: gate.policy.model,
+        ...(gate.policy.effort && { requestedEffort: gate.policy.effort }),
         control: "lead",
         status: "queued",
         workState: "working",
@@ -1172,12 +1209,14 @@ const make = Effect.gen(function* () {
         taskId: row.taskId,
         title: `Review ${row.taskId}`,
         brief: spec.brief,
+        ...(spec.requiredChecks && { requiredChecks: spec.requiredChecks }),
         dependsOn: [],
         worker: {
           environmentId: scope.environmentId,
           role: "review",
           providerInstanceId: reviewer.providerInstanceId,
           model: gate.policy.model,
+          ...(gate.policy.effort && { effort: gate.policy.effort }),
         },
       };
       const observed = yield* workers
@@ -1681,10 +1720,34 @@ const make = Effect.gen(function* () {
     (effect) => boundary(effect),
   );
 
+  const afterVerification = (scope: TeamleadScope) =>
+    lock
+      .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)))
+      .pipe(Effect.andThen(scheduleRetries(scope)));
+  const verifyOutstanding = Effect.fn("TeamleadExecution.verifyOutstanding")(function* (
+    scope: TeamleadScope,
+  ) {
+    const current = yield* store.getSession(scope);
+    for (const task of current?.tasks ?? []) {
+      const { review } = task;
+      if (review?.verdict !== "approved" || current?.halted || userControlled(task)) continue;
+      if (reviewChecksSatisfied(task)) {
+        if (
+          !task.acceptedResult ||
+          !current?.permissions?.publication ||
+          !review.delivery ||
+          review.delivery === "local" ||
+          TeamleadVerifier.deliverySettled(task, current)
+        )
+          continue;
+      } else if (!TeamleadVerifier.needsCheckReconciliation(task)) continue;
+      yield* verifier.schedule(scope, task.taskId, afterVerification(scope));
+    }
+  }, boundary);
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
     lock
       .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope, changedChild, exhausted)))
-      .pipe(Effect.andThen(scheduleRetries(scope)));
+      .pipe(Effect.andThen(verifyOutstanding(scope)), Effect.andThen(scheduleRetries(scope)));
 
   // A deferred dependency may be the last event for this lead. Re-read durable state on
   // each retry, never replay the command or hold the lead lock across the delay.
@@ -1755,9 +1818,9 @@ const make = Effect.gen(function* () {
   const command: (
     input: TeamleadCommand,
     actor: TeamleadActor,
-    chatLandingRevision?: number,
+    chatRevision?: number,
   ) => Operation<TeamleadReceipt> = Effect.fn("TeamleadExecution.command")(
-    function* (input: TeamleadCommand, actor: TeamleadActor, chatLandingRevision?: number) {
+    function* (input: TeamleadCommand, actor: TeamleadActor, chatRevision?: number) {
       const { scope, action } = input;
       const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
       if (scope.environmentId !== workers.environmentId || !permits(action, actor, scope))
@@ -1791,8 +1854,8 @@ const make = Effect.gen(function* () {
       }
       const session = yield* store.getSession(scope);
       const expectedRevision =
-        action._tag === "authorizeLanding" && actor.citation
-          ? (chatLandingRevision ?? input.expectedRevision)
+        actor.citation && TeamleadChat.revalidates(action)
+          ? (chatRevision ?? input.expectedRevision)
           : input.expectedRevision;
       if ((session?.revision ?? 0) !== expectedRevision) {
         const raced = yield* store.getReceipt(input, actor);
@@ -1821,7 +1884,13 @@ const make = Effect.gen(function* () {
             message: "Its prerequisite results changed. Refresh the TeamLead plan.",
             currentRevision: (yield* store.getSession(scope))?.revision ?? 0,
           });
-        final = (yield* landing.inspect(scope, action.target, expectedRevision)).confirm;
+        const checks = yield* Effect.forEach(
+          actor.citation?.merge?.bindings ?? [action],
+          ({ target }) => landing.inspect(scope, target, expectedRevision),
+        );
+        final = Effect.forEach(checks, (check) => check.confirm, { discard: true });
+        if (actor.citation?.merge)
+          final = Effect.andThen(landing.confirmMerge(scope, actor.citation.merge), final);
       }
       const target =
         action._tag === "propose"
@@ -1842,11 +1911,18 @@ const make = Effect.gen(function* () {
           ? applyEdits(target, action.edits, (yield* store.latestVersion(scope)) + 1)
           : target;
       if (isTeamleadError(candidate)) return yield* candidate;
+      const prior = session?.startApproval
+        ? action._tag === "propose" || action._tag === "approveAndStart"
+          ? ((yield* store.getPlan(session)) ?? undefined)
+          : target
+        : undefined;
       const plan =
-        workers.assignReviewers && (action._tag === "propose" || action._tag === "revise")
-          ? yield* workers.assignReviewers(
+        workers.prepareAssignments && (action._tag === "propose" || action._tag === "revise")
+          ? yield* workers.prepareAssignments(
+              scope,
               candidate,
               new Set(session?.tasks.filter((t) => t.currentAttempt).map((t) => t.taskId)),
+              prior,
             )
           : candidate;
       if (
@@ -1922,11 +1998,6 @@ const make = Effect.gen(function* () {
         action._tag === "revise" ||
         action._tag === "retry"
       ) {
-        const prior = session?.startApproval
-          ? action._tag === "revise" || action._tag === "retry"
-            ? target
-            : yield* store.getPlan(session)
-          : undefined;
         yield* workers.validate(
           scope,
           plan,
@@ -2010,11 +2081,18 @@ const make = Effect.gen(function* () {
             (yield* workers.leadStopped(scope))
           )
             return yield* denied("The lead was stopped. Message the lead first.");
+          if (
+            actor.citation?.merge &&
+            !actor.citation.merge.exact &&
+            workers.strictMerge &&
+            (yield* workers.strictMerge)
+          )
+            return yield* TeamleadChat.invalidCitation();
           const accepted = yield* store.commitCommand(
             input,
             actor,
             action._tag === "propose" || action._tag === "revise" ? plan : undefined,
-            chatLandingRevision,
+            chatRevision,
           );
           if (changesPermissions && action.level === "project") {
             const locked = new Set(affected.map((a) => a.lead_id));
@@ -2135,48 +2213,68 @@ const make = Effect.gen(function* () {
       if (!words) return yield* denied("This decision cannot be recorded in chat.");
       const evidence = yield* TeamleadChat.latestMessage(sql, input);
       const approval = action._tag === "approveAndStart";
-      let eligible = evidence?.usedBy === null;
-      if (approval && evidence && eligible) {
+      const merge = evidence?.merge;
+      const matches = merge
+        ? merge.bindings.some(
+            (b) =>
+              action._tag === "authorizeLanding" &&
+              NodeUtil.isDeepStrictEqual(action.target, b.target),
+          )
+        : evidence && TeamleadChat.confirmsExact(evidence.body.trim(), words);
+      let eligible = evidence?.usedBy === null && (approval || !!matches);
+      let chatRevision: number | undefined;
+      if (evidence && eligible && TeamleadChat.revalidates(action)) {
         const session = yield* store.getSession(scope);
-        const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
-        eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
-      }
-      let chatLandingRevision: number | undefined;
-      if (action._tag === "authorizeLanding" && evidence && eligible) {
-        const session = yield* store.getSession(scope);
-        eligible =
-          TeamleadChat.confirmsExact(evidence.body.trim(), words) &&
-          (yield* TeamleadChat.unchangedLanding(sql, input, evidence, session));
-        if (eligible) chatLandingRevision = session?.revision;
+        eligible = yield* TeamleadChat.unchangedDecision(sql, input, evidence, session);
+        if (eligible && approval) {
+          const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
+          eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
+        }
+        if (merge && !merge.exact && workers.strictMerge && (yield* workers.strictMerge))
+          eligible = false;
+        if (eligible && merge && !messageId && session)
+          eligible = yield* Effect.isSuccess(
+            Effect.gen(function* () {
+              for (const { target } of merge.bindings) {
+                const read = yield* landing.inspect(scope, target, session.revision);
+                yield* read.confirm;
+              }
+              yield* landing.confirmMerge(scope, merge);
+            }),
+          );
+        if (eligible) chatRevision = session?.revision;
       }
       if (!messageId)
-        return { words, ...(evidence && eligible && { messageId: evidence.messageId }) };
+        return {
+          words,
+          ...(merge && eligible && { targets: merge.bindings.map((b) => b.target) }),
+          ...(evidence && eligible && { messageId: evidence.messageId }),
+        };
       if (!evidence || messageId !== evidence.messageId)
         return yield* TeamleadChat.invalidCitation();
-      const quote = approval ? evidence.body : evidence.body.trim();
-      if (!approval && !TeamleadChat.confirmsExact(quote, words))
-        return yield* TeamleadChat.invalidCitation();
+      const quote = approval || merge ? evidence.body : evidence.body.trim();
+      if (!approval && !matches) return yield* TeamleadChat.invalidCitation();
       const actor: TeamleadActor = {
         kind: "user",
         id: evidence.sessionId,
-        citation: { messageId, quote },
+        citation: { messageId, quote, ...(merge && { merge }) },
       };
       const previous = yield* store.getReceipt(input, actor);
       if (previous) return { words, messageId, receipt: previous, quote };
       if (!eligible) return yield* TeamleadChat.invalidCitation();
-      if (action._tag === "authorizeLanding" && chatLandingRevision !== undefined) {
-        let revision = chatLandingRevision;
+      if (action._tag !== "answerQuestion" && chatRevision !== undefined) {
+        let revision = chatRevision;
         for (;;) {
           const recorded = yield* command(input, actor, revision).pipe(Effect.result);
           if (recorded._tag === "Success")
             return { words, messageId, quote, receipt: recorded.success };
-          // Another decision can commit during Git verification. Return a duplicate's receipt,
-          // or repeat the full check once if only another task's landing advanced.
+          // Another task can advance during verification. Keep the original receipt key and
+          // repeat admission once, only after proving the target is unchanged.
           const raced = yield* store.getReceipt(input, actor);
           if (raced) return { words, messageId, quote, receipt: raced };
           const error = recorded.failure;
           if (
-            revision !== chatLandingRevision ||
+            revision !== chatRevision ||
             (error.code !== "stale-revision" && error.code !== "landing-blocked")
           )
             return yield* error;
@@ -2184,7 +2282,7 @@ const make = Effect.gen(function* () {
           if (
             !live ||
             live.revision <= revision ||
-            !(yield* TeamleadChat.unchangedLanding(sql, input, evidence, live)) ||
+            !(yield* TeamleadChat.unchangedDecision(sql, input, evidence, live)) ||
             !NodeUtil.isDeepStrictEqual(evidence, yield* TeamleadChat.latestMessage(sql, input))
           )
             return yield* error;
@@ -2202,7 +2300,7 @@ const make = Effect.gen(function* () {
       );
       const record = Effect.gen(function* () {
         if (yield* workers.leadStopped(scope)) return yield* denied("The lead was stopped.");
-        yield* store.commitCommand(input, actor);
+        yield* store.commitCommand(input, actor, undefined, chatRevision);
       }).pipe(boundary);
       yield* workers
         .answer({
@@ -2232,6 +2330,7 @@ const make = Effect.gen(function* () {
 
   const recover = Effect.gen(function* () {
     yield* store.settle(workers.environmentId);
+    const checks = yield* verifier.recover();
     const claimed = new Map(
       (yield* store.listPendingLandings(workers.environmentId)).map(({ scope }) => [
         scope.leadThreadId,
@@ -2244,6 +2343,7 @@ const make = Effect.gen(function* () {
         resolveLandings(scope, true).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
       { discard: true },
     );
+    for (const scope of checks) yield* verifyOutstanding(scope);
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
     const controlled = yield* sql<{
@@ -2274,6 +2374,21 @@ const make = Effect.gen(function* () {
     return yield* boundary(store.getSession(scope));
   });
   return TeamleadExecution.of({
+    drainVerification: verifier.drain,
+    verifyChecks: Effect.fn("TeamleadExecution.verifyChecks")(
+      function* (scope, result, expectedRevision, commandId) {
+        if (scope.environmentId !== workers.environmentId)
+          return yield* denied("Wrong environment.");
+        const revision = yield* verifier.schedule(scope, result.taskId, afterVerification(scope), {
+          result,
+          expectedRevision,
+          commandId,
+        });
+        if (!revision)
+          return yield* denied("No matching approved check selection or execution authority.");
+        return revision;
+      },
+    ),
     landing: {
       ...landing,
       verify: (scope, target, authorizeAtRevision) =>
@@ -2305,7 +2420,8 @@ const make = Effect.gen(function* () {
 });
 
 /** Execution over a provided landing service, which reads the prerequisite evidence. */
-export const layerWithoutLanding = Layer.effect(TeamleadExecution, make).pipe(
+export const layerWithExecutor = Layer.effect(TeamleadExecution, make);
+export const layerWithoutLanding = layerWithExecutor.pipe(
   Layer.provide(ThreadCommandExecutor.layer),
 );
 

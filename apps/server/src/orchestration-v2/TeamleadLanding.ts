@@ -1,3 +1,12 @@
+import { PullRequestService } from "../pullRequest/PullRequestService.ts";
+import {
+  mergeEvidenceStillMatches,
+  matchesTarget,
+  ciState,
+  localProof,
+  localCheckHold,
+  type MergeObservation,
+} from "./TeamleadMergeDecision.ts";
 import { resolveSshRemoteUrl } from "../project/RepositoryIdentityResolver.ts";
 import { ProcessRunner } from "../processRunner.ts";
 import * as Path from "effect/Path";
@@ -8,6 +17,8 @@ import {
   CommandId,
   TeamleadError,
   TeamleadSha,
+  type ProjectId,
+  type TeamleadMergeConsent,
   type GitCommandError,
   type TeamleadActor,
   type TeamleadCommand,
@@ -47,6 +58,7 @@ import {
 import { standingActor, allowsStanding, canPublish } from "./TeamleadPermissions.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
+import { targetUnchangedSince } from "./TeamleadChat.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
 import type {
   LandingConfirmation,
@@ -56,6 +68,7 @@ import type {
 } from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
+type PublicationIntent = "user-requested-pr" | { readonly grant: CommandId };
 /** How a claimed landing ended: landed, submitted to a host that finishes it later, or not. */
 type Outcome = {
   readonly state: "landed" | "submitted" | "unchanged";
@@ -87,6 +100,19 @@ type AttemptRow = {
 export class TeamleadLanding extends Context.Service<
   TeamleadLanding,
   {
+    readonly preparePublication: (
+      session: TeamleadSession,
+      target: Target,
+    ) => Effect.Effect<void, TeamleadError>;
+    readonly publicationTip: (
+      cwd: string,
+      repositoryId: string,
+      ref: string,
+    ) => Effect.Effect<TeamleadSha | null, TeamleadError>;
+    readonly confirmMerge: (
+      scope: TeamleadScope,
+      consent: TeamleadMergeConsent,
+    ) => Effect.Effect<void, TeamleadError>;
     readonly request: (
       input: TeamleadCommand,
       actor: TeamleadActor,
@@ -126,7 +152,7 @@ export class TeamleadLanding extends Context.Service<
       scope: TeamleadScope,
       restarted?: boolean,
     ) => Effect.Effect<void, TeamleadError>;
-    readonly push: (caller?: ThreadId) => PushGuard;
+    readonly push: (caller?: ThreadId, intent?: PublicationIntent) => PushGuard;
     readonly merge: (caller?: ThreadId) => MergeGuard;
     /**
      * The final observation behind a decision: each required result shown clean on its branch after
@@ -187,6 +213,7 @@ const failureDetail = (cause: Cause.Cause<unknown>) => {
 };
 
 const make = Effect.gen(function* () {
+  const pulls = Option.getOrUndefined(yield* Effect.serviceOption(PullRequestService));
   const store = yield* Store.TeamleadProjectionStore;
   const dependencyInputs = yield* DependencyInputs.TeamleadDependencyInputs;
   const driver = yield* GitVcsDriver;
@@ -278,6 +305,35 @@ const make = Effect.gen(function* () {
       blocked("TeamLead needs a single verifiable origin URL. Check the worker remote and retry."),
     ),
   );
+  const advertisedTip = Effect.fn("TeamleadLanding.advertisedTip")(function* (
+    cwd: string,
+    url: string,
+    refName: string,
+  ) {
+    const advertised = yield* git.execute({
+      operation: "TeamleadLanding.destination",
+      cwd,
+      args: ["ls-remote", "--exit-code", "--refs", "--", url, refName],
+      allowNonZeroExit: true,
+    });
+    if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
+      return yield* blocked("Cannot read the destination. Check access to origin and retry.");
+    if (advertised.exitCode === 2 && advertised.stdout === "") return null;
+    const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
+    if (advertised.exitCode !== 0 || !isSha(sha) || ref !== refName || extra.length)
+      return yield* blocked("Cannot verify the advertised destination ref. Retry the check.");
+    return sha;
+  }, boundary);
+  const publicationTip = Effect.fn("TeamleadLanding.publicationTip")(function* (
+    cwd: string,
+    repositoryId: string,
+    refName: string,
+  ) {
+    const { id, url } = yield* origin(cwd, true);
+    if (id !== repositoryId)
+      return yield* blocked("Worker origin does not match the publication grant.");
+    return yield* advertisedTip(cwd, url, refName);
+  });
   // A worker shows a result only from a full, clean checkout of it on its branch.
   const workerStatus = Effect.fn("TeamleadLanding.workerStatus")(function* (
     cwd: string,
@@ -478,7 +534,11 @@ const make = Effect.gen(function* () {
         ? null
         : target.destinationTipSha === null
           ? "Destination already exists. Request approval for its current tip."
-          : "Destination tip changed or disappeared.";
+          : target.operation === "merge" && target.repositoryId.startsWith("local:")
+            ? "Destination tip changed. Check " +
+              target.result.taskId +
+              " again and obtain fresh merge consent."
+            : "Destination tip changed or disappeared.";
     const local = target.operation !== "push" && target.repositoryId.startsWith("local:");
     const changedRepository =
       "Destination repository changed. TeamLead requires the worker origin.";
@@ -516,32 +576,9 @@ const make = Effect.gen(function* () {
         destinationTip === "ignored"
           ? readUrl.pipe(Effect.map((now) => (now === url ? null : changedRepository)))
           : Effect.gen(function* () {
-              const advertised = yield* git.execute({
-                operation: "TeamleadLanding.destination",
-                cwd,
-                args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
-                allowNonZeroExit: true,
-              });
-              if (
-                advertised.stdoutTruncated ||
-                (advertised.exitCode !== 0 && advertised.exitCode !== 2)
-              )
-                return yield* blocked(
-                  "Cannot read the destination. Check access to origin and retry.",
-                );
+              const tip = yield* advertisedTip(cwd, url, target.destinationRef);
               if ((yield* readUrl) !== url) return changedRepository;
-              if (advertised.exitCode === 2 && advertised.stdout === "") return tipIssue(null);
-              const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
-              if (
-                advertised.exitCode !== 0 ||
-                !isSha(sha) ||
-                ref !== target.destinationRef ||
-                extra.length
-              )
-                return yield* blocked(
-                  "Cannot verify the advertised destination ref. Retry the check.",
-                );
-              return tipIssue(sha);
+              return tipIssue(tip);
             });
       const tip = target.destinationTipSha;
       if (target.operation === "push" && tip !== null) {
@@ -586,16 +623,74 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const mergeObservation = Effect.fn("TeamleadLanding.mergeObservation")(function* (
+    scope: TeamleadScope,
+    target: Target,
+  ) {
+    if (target.operation !== "merge") return yield* blocked();
+    const { task } = yield* current(scope, target);
+    const sourceBranch = task.currentAttempt?.resultIdentity?.branch;
+    if (!sourceBranch) return yield* blocked();
+    const base = {
+      target,
+      sourceBranch,
+      destinationTipSha: target.destinationTipSha,
+      ...localProof(task),
+    };
+    if (target.repositoryId.startsWith("local:")) return { ...base, pull: null };
+    const [host, ...pathParts] = target.repositoryId.split("/");
+    if (!target.pullNumber || !pulls?.readForLanding || !host || !pathParts.length)
+      return yield* blocked("Check a specific pull request number first.");
+    const [lead] = yield* sql<{
+      projectId: ProjectId;
+    }>`SELECT project_id AS projectId FROM orchestration_v2_projection_threads WHERE thread_id=${scope.leadThreadId}`;
+    if (!lead) return yield* blocked();
+    const repository = pathParts.join("/");
+    const pr = yield* pulls
+      .readForLanding({ projectId: lead.projectId, host, repository, number: target.pullNumber })
+      .pipe(Effect.mapError(() => blocked("Cannot read the current pull request.")));
+    const source = pr.headRepositoryNameWithOwner ?? (pr.sourceIsRepository ? repository : null);
+    if (!source || pr.number !== target.pullNumber) return yield* blocked();
+    const observation: MergeObservation = {
+      ...base,
+      pull: {
+        ...pr,
+        sourceRepositoryId: sourceControlDefinitions.canonicalRepositoryKey(
+          (host + "/" + source).toLowerCase(),
+        ),
+      },
+    };
+    if (!matchesTarget(observation, "authorize"))
+      return yield* blocked("Pull request no longer matches the reviewed result.");
+    return observation;
+  }, boundary);
+  const confirmMerge = Effect.fn("TeamleadLanding.confirmMerge")(function* (
+    scope: TeamleadScope,
+    consent: TeamleadMergeConsent,
+  ) {
+    for (const { target } of consent.bindings) {
+      if (!mergeEvidenceStillMatches(consent, yield* mergeObservation(scope, target)))
+        return yield* blocked("Merge conditions changed. Check the reviewed result again.");
+    }
+  });
   const record = Effect.fn("TeamleadLanding.record")(function* (
     input: TeamleadCommand,
     actor: TeamleadActor,
     target: Target,
     reason: string | null,
+    pull?: MergeObservation["pull"],
   ) {
     const previous = yield* store.getReceipt(input, actor);
     if (previous) return previous;
     const receipt = yield* store.commitCommand(input, actor);
     const check: TeamleadLandingCheck = {
+      ...(pull && {
+        mergeCi:
+          pull.mergeability === "conflicting" ||
+          (pull.reviewDecision && pull.reviewDecision !== "approved")
+            ? "blocked"
+            : ciState(pull),
+      }),
       target,
       status: reason ? "stale" : "ready",
       ...(reason ? { reason } : {}),
@@ -664,10 +759,69 @@ const make = Effect.gen(function* () {
   ) {
     const { session } = yield* current(input.scope, target);
     const final = yield* inspectTarget(input.scope, yield* plan(input.scope, session), target);
+    const pull =
+      target.operation === "merge" && target.pullNumber
+        ? (yield* mergeObservation(input.scope, target)).pull
+        : null;
     const outcome = yield* final;
-    return yield* record(input, actor, target, typeof outcome === "string" ? outcome : null);
+    return yield* record(
+      input,
+      actor,
+      target,
+      typeof outcome === "string" ? outcome : null,
+      typeof outcome === "string" ? null : pull,
+    );
   }, boundary);
 
+  // Observe Git outside the transaction. Rebase only the server's own check over a
+  // complete history of unrelated changes. Client commands keep their supplied revision.
+  const preparePublication = Effect.fn("TeamleadLanding.preparePublication")(function* (
+    session: TeamleadSession,
+    target: Target,
+  ) {
+    const { scope } = session;
+    if (target.operation !== "push" || !canPublish(session, target)) return yield* blocked();
+    const final = yield* inspectTarget(scope, yield* plan(scope, session), target);
+    const outcome = yield* final;
+    if (typeof outcome === "string") return yield* blocked(outcome);
+    const commandId = CommandId.make("verify-push-" + (yield* random.uuidV4().pipe(Effect.orDie)));
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const { session: live, task } = yield* current(scope, target);
+        if (
+          task.landingCheck ||
+          !canPublish(live, target) ||
+          !(yield* targetUnchangedSince(sql, live, task.taskId, session.revision))
+        )
+          return yield* blocked("Publication changed during verification.");
+        yield* record(
+          {
+            scope,
+            commandId,
+            expectedRevision: live.revision,
+            action: { _tag: "checkLanding", target },
+          },
+          { kind: "agent", id: scope.leadThreadId },
+          target,
+          null,
+        );
+      }),
+    );
+  }, boundary);
+  const publicationCurrent = Effect.fn("TeamleadLanding.publicationCurrent")(function* (
+    session: TeamleadSession,
+    live: TeamleadSession,
+    target: Target,
+  ) {
+    if (live.revision === session.revision) return true;
+    const taskId = target.result.taskId;
+    return (
+      target.operation === "push" &&
+      !!session.tasks.find((task) => task.taskId === taskId)?.standingLanding &&
+      canPublish(live, target) &&
+      (yield* targetUnchangedSince(sql, live, taskId, session.revision))
+    );
+  }, boundary);
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
     scope: TeamleadScope,
     target: Target,
@@ -689,7 +843,7 @@ const make = Effect.gen(function* () {
     const confirm = Effect.gen(function* () {
       const outcome = yield* final;
       if (typeof outcome === "string") return yield* invalidate(session, target, outcome);
-      if ((yield* current(scope, target)).session.revision !== session.revision)
+      if (!(yield* publicationCurrent(session, (yield* current(scope, target)).session, target)))
         return yield* blocked("TeamLead changed during verification. Check again.");
       return outcome;
     }).pipe(boundary);
@@ -915,7 +1069,7 @@ const make = Effect.gen(function* () {
       landing: { sha: target.result.resultSha, state: "claimed" },
     };
     const latest = yield* claimable(scope, claim);
-    if (latest.revision !== session.revision)
+    if (!(yield* publicationCurrent(session, latest, target)))
       return yield* blocked("TeamLead changed while checking the landing.");
     const unshown = words.unconfirmed ?? words.failed;
     const settled = (confirmed: LandingConfirmation): Outcome =>
@@ -941,7 +1095,20 @@ const make = Effect.gen(function* () {
             return yield* blocked(
               "The pull request or its checks changed. Check the current head again.",
             );
-          yield* claimAt(scope, latest.revision, claim);
+          if (
+            target.operation === "push" &&
+            session.tasks.some((t) => t.taskId === target.result.taskId && t.standingLanding)
+          ) {
+            yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const live = yield* claimable(scope, claim);
+                  if (!(yield* publicationCurrent(session, live, target))) return yield* blocked();
+                  yield* claimAt(scope, live.revision, claim);
+                }),
+              )
+              .pipe(boundary);
+          } else yield* claimAt(scope, latest.revision, claim);
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
             ? settled(confirmation?.replied(exit.value) ?? { state: "landed" })
@@ -1085,6 +1252,31 @@ const make = Effect.gen(function* () {
       const observed = yield* final;
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
       yield* unheld(repository, target.destinationRef);
+      const member = latest.tasks.find((t) => t.taskId === target.result.taskId)!;
+      const consent = member.landingCheck?.consent;
+      const proof = localProof(member);
+      if (
+        target.operation === "merge" &&
+        !mergeEvidenceStillMatches(
+          consent ?? {
+            exact: true,
+            revision: latest.revision,
+            deferCi: false,
+            bindings: [{ target, sourceBranch: observed.sourceBranch, pullNumber: null }],
+          },
+          {
+            target,
+            pull: null,
+            destinationTipSha: tip,
+            sourceBranch: observed.sourceBranch,
+            ...proof,
+          },
+        )
+      )
+        return yield* blocked(
+          localCheckHold(target, proof.localChecks) ??
+            "Check the remaining local merges again and obtain fresh consent.",
+        );
       // The final observation read the destination at the authorized tip. An empty replay onto it
       // is refused; a tip that already contains the result is already landed. Neither is claimed.
       if (empty)
@@ -1213,7 +1405,7 @@ const make = Effect.gen(function* () {
       return yield* blocked("No human landing authorization for this attempt.");
     return { session, target, standing: task.standingLanding };
   });
-  const push = (caller?: ThreadId): PushGuard =>
+  const push = (caller?: ThreadId, intent?: PublicationIntent): PushGuard =>
     Effect.fn("TeamleadLanding.push")(function* (cwd, remote, ref, opening) {
       const candidates = yield* sql<AttemptRow>`${rows}`;
       if (!candidates.length) return;
@@ -1270,11 +1462,21 @@ const make = Effect.gen(function* () {
         }>`SELECT standing_grant FROM teamlead_publications
           WHERE environment_id=${environmentId} AND lead_id=${row.lead} AND attempt_id=${row.attempt}
           AND result_sha=${target.result.resultSha} AND repository_id=${id} AND published_branch=${ref.slice("refs/heads/".length)}`;
-        if (!published)
+        // A matching head can already exist without a TeamLead push receipt. Only the
+        // server delivering an approved PR can rely on the live grant and exact head alone.
+        const deliveryGrant = typeof intent === "object" ? intent.grant : undefined;
+        const standing =
+          published?.standing_grant ??
+          (task.review?.delivery === "pull-request" ? deliveryGrant : undefined);
+        if (!published && !standing)
           return yield* blocked("Push the accepted branch with TeamLead authorization first.");
         if (
-          published.standing_grant &&
-          (published.standing_grant !== live.permissions?.commandId ||
+          standing &&
+          // Only a direct client action can extend branch-only delivery to a PR.
+          ((task.review?.delivery === "branch" && intent !== "user-requested-pr") ||
+            task.review?.delivery === "local" ||
+            standing !== live.permissions?.commandId ||
+            (deliveryGrant && deliveryGrant !== standing) ||
             (caller && caller !== row.lead) ||
             live.permissions.publication?.mergeRef !== "refs/heads/" + opening.base ||
             !canPublish(live, target))
@@ -1283,16 +1485,27 @@ const make = Effect.gen(function* () {
         const final = yield* inspectTarget(scope, yield* plan(scope, live), target);
         const outcome = yield* final;
         if (typeof outcome === "string") return yield* blocked(outcome);
+        const latest = yield* store.getSession(scope);
+        if (
+          !latest ||
+          (latest.revision !== live.revision &&
+            (!standing ||
+              !canPublish(latest, target) ||
+              !(yield* targetUnchangedSince(sql, latest, task.taskId, live.revision))))
+        )
+          return yield* blocked("TeamLead changed during the pull request check.");
         const [ready] = yield* sql`SELECT 1 FROM teamlead_sessions s
             JOIN orchestration_v2_projection_threads t ON t.thread_id=s.lead_id
             LEFT JOIN teamlead_delivery_fences f ON f.thread_id=s.lead_id
-            WHERE s.environment_id=${environmentId} AND s.lead_id=${row.lead} AND s.revision=${live.revision}
+            WHERE s.environment_id=${environmentId} AND s.lead_id=${row.lead} AND s.revision=${latest.revision}
             AND (f.stop_epoch IS NULL OR f.stop_epoch=f.lifted_epoch) AND t.archived_at IS NULL
-            AND (${published.standing_grant} IS NULL OR t.project_id=${live.permissions?.projectId ?? null})`;
+            AND (${standing ?? null} IS NULL OR t.project_id=${live.permissions?.projectId ?? null})`;
         if (!ready) return yield* blocked("TeamLead changed during the pull request check.");
         return;
       }
       const { session, target, standing } = yield* authorized(row);
+      if (typeof intent === "object" && standing !== intent.grant)
+        return yield* blocked("The publication grant changed.");
       if (standing && caller && caller !== row.lead)
         return yield* blocked("Only the owning lead can publish under this grant.");
       if (target.operation !== "push")
@@ -1444,8 +1657,39 @@ const make = Effect.gen(function* () {
           target,
           "Merge a pull request from branch " + sourceBranch + ".",
         );
+      const member = session.tasks.find((t) => t.taskId === target.result.taskId)!;
+      const consent = member.landingCheck?.consent;
+      const proof = localProof(member);
+      const hold = localCheckHold(target, proof.localChecks);
+      if (hold) return yield* blocked(hold);
+      if (target.pullNumber && target.pullNumber !== input.number)
+        return yield* blocked("Pull request number changed.");
       const sha = target.result.resultSha;
       const pull = `pull request #${input.number}`;
+      // A direct approval also needs a fresh host read. Older approvals pin the source and base
+      // but have no PR number until the host resolves the operation.
+      const confirmExplicit = pr.recheck?.pipe(
+        Effect.map((now) => {
+          const source =
+            now.headRepositoryNameWithOwner ?? (now.sourceIsRepository ? input.repository : null);
+          if (!source || now.number !== input.number) return false;
+          return mergeEvidenceStillMatches(
+            consent ?? {
+              exact: true,
+              revision: session.revision,
+              deferCi: false,
+              bindings: [{ target, sourceBranch, pullNumber: input.number }],
+            },
+            {
+              target,
+              sourceBranch,
+              destinationTipSha: target.destinationTipSha,
+              pull: { ...now, sourceRepositoryId: key(source) },
+              ...proof,
+            },
+          );
+        }),
+      );
       // A landing only when the host shows the pull request merged with the reviewed head.
       const land = yield* remoteLanding(
         session,
@@ -1461,11 +1705,17 @@ const make = Effect.gen(function* () {
           stopped: `TeamLead stopped while it merged ${pull}, so it does not know whether the host merged it. Check the pull request, then check the target again.`,
         },
         Effect.void,
-        standing ? pr.confirmPassing : undefined,
+        standing
+          ? pr.confirmPassing
+          : (confirmExplicit ??
+              (consent ? confirmMerge(session.scope, consent).pipe(Effect.as(true)) : undefined)),
       );
       return { sha, land };
     }, boundary);
   return TeamleadLanding.of({
+    publicationTip,
+    preparePublication,
+    confirmMerge,
     request,
     prepareLanding,
     resolveLandings,

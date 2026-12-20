@@ -1,5 +1,6 @@
 import {
   TeamleadAttempt,
+  TeamleadPermissions,
   TeamleadSession,
   TeamleadStoredPlan,
   type TeamleadTask,
@@ -7,7 +8,7 @@ import {
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { teamleadProgress } from "./teamleadProgress.ts";
+import { coversPlan, teamleadProgress } from "./teamleadProgress.ts";
 
 const decodeAttempt = Schema.decodeUnknownSync(TeamleadAttempt);
 const decodeSession = Schema.decodeUnknownSync(TeamleadSession);
@@ -38,6 +39,45 @@ const plan = Schema.decodeUnknownSync(TeamleadStoredPlan)({
     dependsOn: taskId === "dependent" ? ["first"] : [],
   })),
 });
+const decodeGrant = Schema.decodeUnknownSync(TeamleadPermissions);
+it("distinguishes model-only grants from effort restrictions for each role", () => {
+  const grants = decodeGrant({
+    level: "team",
+    projectId: "project",
+    leadThreadId: "lead",
+    commandId: "grant",
+    grantedBy: "user",
+    mode: "autonomous",
+    retries: 1,
+    limits: plan.limits,
+    maxParallelism: 1,
+  });
+  const elevated = {
+    ...plan.limits!,
+    workers: [{ ...plan.limits!.workers[0]!, effort: { id: "depth", value: "deep" } }],
+  };
+  expect(coversPlan(grants, plan)).toBe(true);
+  const deep = { ...plan, limits: elevated };
+  expect(coversPlan(grants, deep)).toBe(true);
+  const limited = { ...grants, limits: elevated };
+  expect(coversPlan(limited, deep)).toBe(true);
+  const light = { ...elevated.workers[0]!, effort: { id: "depth", value: "light" } };
+  const mixed = {
+    ...grants,
+    limits: { ...plan.limits!, workers: [...plan.limits!.workers, light] },
+  };
+  expect(coversPlan(mixed, deep)).toBe(false);
+  expect(coversPlan(mixed, plan)).toBe(true);
+  expect(coversPlan(grants, { ...plan, limits: { ...elevated, reviewers: [light] } })).toBe(false);
+  expect(
+    coversPlan(grants, {
+      ...plan,
+      limits: { ...elevated, workers: [{ ...light, model: "other" }] },
+    }),
+  ).toBe(false);
+  expect(coversPlan({ ...grants, limits: elevated }, plan)).toBe(false);
+});
+
 const attempt = (taskId: string, fields: Record<string, unknown> = {}) =>
   decodeAttempt(
     Object.fromEntries(

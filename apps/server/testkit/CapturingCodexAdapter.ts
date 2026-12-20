@@ -47,12 +47,6 @@ export interface CapturingHooks {
     | undefined;
 }
 
-const driver = ProviderDriverKind.make("codex");
-const instanceId = ProviderInstanceId.make("codex");
-
-const unimplemented = (detail: string) =>
-  Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
-
 /**
  * A Codex-shaped adapter that records every turn's input text, steer and answer,
  * and completes each turn at once with `response`. For tests of what a provider is sent.
@@ -62,6 +56,7 @@ export const makeCapturingCodexAdapter = (
   options: {
     readonly response: string;
     readonly modelSelection: ModelSelection;
+    readonly driver?: ProviderDriverKind;
     /**
      * Holds each turn open until this completes, so a test can act mid-turn. `"dropped"` ends the
      * turn as a provider that dropped the request before keeping it.
@@ -69,8 +64,14 @@ export const makeCapturingCodexAdapter = (
     readonly holdTurn?: Effect.Effect<void | "dropped">;
     readonly hooks?: CapturingHooks;
   },
-) =>
-  ({
+) => {
+  const driver = options.driver ?? ProviderDriverKind.make("codex");
+  const instanceId = options.driver
+    ? options.modelSelection.instanceId
+    : ProviderInstanceId.make("codex");
+  const unimplemented = (detail: string) =>
+    Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
+  return {
     instanceId,
     driver,
     getCapabilities: () => Effect.succeed(CodexAdapterSupport.CodexProviderCapabilities),
@@ -109,6 +110,7 @@ export const makeCapturingCodexAdapter = (
               nativeId: `native-turn:${turnInput.threadId}:${turnInput.runOrdinal}`,
               strength: "strong",
             },
+            ...(options.driver && { model: options.modelSelection.model }),
             ordinal: turnInput.runOrdinal,
             status,
             startedAt,
@@ -315,4 +317,5 @@ export const makeCapturingCodexAdapter = (
           forkThread: () => unimplemented("forkThread unused in this test"),
         };
       }),
-  }) satisfies ProviderAdapter.ProviderAdapter["Service"];
+  } satisfies ProviderAdapter.ProviderAdapter["Service"];
+};

@@ -144,6 +144,7 @@ it("binds a direct answer only to a single unambiguous merge question and consis
     "PR #19 passed review. Should I merge it?",
     "The retry policy passed review. PR #19 is ready. Should I merge it?",
     "**The retry policy** passed review.\n\n**PR #19** is ready.\n\n**Should I merge it?**",
+    "Checks pass. Should I merge PR #19 into main?",
     "Should I merge PR #19 now?",
     "Should I merge P.R. nineteen?",
     "Pull request 19 is ready.\nShall I land it now?",
@@ -181,11 +182,13 @@ it("binds a direct answer only to a single unambiguous merge question and consis
     "Should I merge #19? Or retry?",
     "Merge #19",
     "Should I push and merge #19?",
+    "Checks pass. Should I merge PR #19 into release?",
     "Should I merge #19 if CI passes?",
   ])
-    assert.isUndefined(
-      decideMerge({ ...input("yes"), context: { ...context, precedingQuestion } }),
-    );
+    for (const reply of ["yes", "go ahead", "do it", "sure", "yes do it"])
+      assert.isUndefined(
+        decideMerge({ ...input(reply), context: { ...context, precedingQuestion } }),
+      );
 });
 
 it("does not convert discussion, hidden instructions, suggestions, or unrelated assent to decisions", () => {
@@ -278,6 +281,32 @@ it("rejects unauthenticated, superseded or consumed messages and cross-thread or
     { scope: { ...scope, leadThreadId: ThreadId.make("different") } },
   ])
     assert.isUndefined(decideMerge({ ...request, session: { ...session, ...change } }));
+});
+
+it("keeps original task numbers distinct from PRs and needs history proof for each binding", () => {
+  const taskOrder = choices.map((c) => c.target.result.taskId);
+  const request = { ...input("merge step #2"), context: { ...context, taskOrder } };
+  const later = { ...request, session: { ...session, revision: 72 } };
+  const preserved = [{ from: 70, to: 72, taskId: taskOrder[1]!, preserved: 2 }];
+  assert.isUndefined(decideMerge(later));
+  const decision = decideMerge({ ...later, preserved });
+  assert.equal(decision?.revision, 70);
+  assert.equal(decision?.bindings[0]?.pullNumber, 17);
+  assert.isUndefined(decideMerge({ ...later, preserved, message: input("merge PR #2").message }));
+  assert.isUndefined(
+    decideMerge({ ...later, preserved, message: input("merge step 2 and task 1").message }),
+  );
+  assert.isUndefined(decideMerge({ ...later, preserved: [{ ...preserved[0]!, preserved: 1 }] }));
+  assert.isUndefined(
+    decideMerge({
+      ...later,
+      preserved,
+      session: {
+        ...later.session,
+        tasks: session.tasks.map((t) => ({ ...t, inputsChanged: true })),
+      },
+    }),
+  );
 });
 
 it("requires all members exactly once and never narrows ambiguous choices to the ready subset", () => {
@@ -399,7 +428,7 @@ it("requires SHA-bound checks both at submission and at use, and distinguishes a
   const observations = choices.map((c) => ({
     ...c,
     localChecks: { sha: c.target.result.resultSha, state: "passing" as const },
-    pull: { ...c.pull, checksState: "pending" as const },
+    pull: c.pull,
   }));
   const pair = {
     ...context,
@@ -417,15 +446,38 @@ it("requires SHA-bound checks both at submission and at use, and distinguishes a
   assert.isUndefined(decideMerge({ ...request, observations: choices }));
   const first = observations[0]!;
   assert.isTrue(mergeEvidenceStillMatches(decision, first));
+  const unrun = { ...first, localChecks: { ...first.localChecks, state: "unrun" as const } };
+  const unconditional = decideMerge({
+    ...input("merge #19"),
+    context: { ...context, choices: [unrun] },
+    observations: [unrun],
+  })!;
+  assert.isTrue(mergeEvidenceStillMatches(unconditional, unrun));
+  assert.isFalse(mergeEvidenceStillMatches(decision, unrun));
+  for (const state of ["pending", "failing"] as const) {
+    assert.isFalse(
+      mergeEvidenceStillMatches(unconditional, {
+        ...first,
+        localChecks: { ...first.localChecks, state },
+      }),
+    );
+    assert.isFalse(
+      mergeEvidenceStillMatches(unconditional, {
+        ...unrun,
+        pull: { ...first.pull, checksState: state },
+      }),
+    );
+  }
   assert.isFalse(mergeEvidenceStillMatches(decision, retry));
   for (const changed of [
     { ...first, localChecks: { ...first.localChecks, sha: "a".repeat(40) } },
+    { ...first, pull: { ...first.pull, checksState: "pending" } },
     { ...first, pull: { ...first.pull, checksState: "failing" } },
   ] satisfies MergeObservation[]) {
     assert.isFalse(mergeEvidenceStillMatches(decision, changed));
     assert.isUndefined(decideMerge({ ...request, observations: [changed, observations[1]!] }));
   }
-  assert.isUndefined(decideMerge({ ...input("merge #19"), observations }));
+  assert.isDefined(decideMerge({ ...input("merge #19"), observations }));
   assert.isUndefined(decideMerge(input("merge #19 if CI passes")));
   const passing = {
     ...retry,
@@ -481,7 +533,7 @@ it("uses host rollup for skipped and neutral jobs without inventing a passing ch
   }
 });
 
-it("honors accepted waivers and user replacement of standing authority while preserving the exact fallback", () => {
+it("requires review for natural requests and keeps exact confirmation after a separate user waiver", () => {
   const task = session.tasks[0]!;
   const waived = decodeSession({
     ...session,
@@ -507,16 +559,18 @@ it("honors accepted waivers and user replacement of standing authority while pre
     ...retry,
     pull: { ...retry.pull, checksState: "pending", reviewDecision: "review-required" },
   } as const;
+  assert.isUndefined(decideMerge({ ...input("merge #19"), session: waived }));
+  assert.isDefined(decideMerge({ ...input("merge #19"), session: standing }));
   for (const current of [waived, standing]) {
-    assert.isDefined(decideMerge({ ...input("merge #19"), session: current }));
-    assert.isDefined(
+    assert.isDefined(decideMerge({ ...input(exact), strict: true, session: current }));
+    assert.isUndefined(
       decideMerge({ ...input(exact), strict: true, session: current, observations: [pending] }),
     );
     assert.isUndefined(
       decideMerge({ ...input("merge #19"), session: current, observations: [pending] }),
     );
   }
-  assert.isDefined(
+  assert.isUndefined(
     decideMerge({
       ...input("merge #19, CI can wait"),
       session: standing,
@@ -556,7 +610,15 @@ it("allows CI deferral on local merges while enforcing explicit check conditions
     context: { ...context, choices: locals },
     observations: locals,
   };
-  assert.equal(assessMerge(request).status, "authorized");
+  assert.equal(assessMerge(request).status, "unmet");
+  assert.equal(
+    assessMerge({
+      ...request,
+      context: { ...request.context, choices: passing },
+      observations: passing,
+    }).status,
+    "authorized",
+  );
   assert.equal(
     assessMerge({ ...request, message: { ...request.message, body: "merge it if CI passes" } })
       .status,

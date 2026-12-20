@@ -19,7 +19,7 @@ const isVerdict = Schema.is(TeamleadVerdict);
 export const reviewerVerdictProblem = (value: unknown) =>
   isVerdict(value)
     ? undefined
-    : "summary and checksNotRun must not be blank and must be at most 16384 characters.";
+    : "Provide a nonblank summary and a reason for each missing check. Limit each to 16384 characters.";
 
 export function verdictSchema(resultSha: string) {
   return decodeSchema({

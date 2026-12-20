@@ -1,4 +1,10 @@
 import {
+  effectiveChecks,
+  serverCheckSource,
+  verificationRequirements,
+  verificationTarget,
+} from "../teamlead/TeamleadVerification.ts";
+import {
   type EnvironmentId,
   MessageId,
   type OrchestrationV2Run,
@@ -27,12 +33,15 @@ import {
   type ProjectId,
   type TeamleadSnapshot,
   type TeamleadReviewGate,
+  type TeamleadVerificationRun,
+  type TeamleadTask,
   TeamleadTaskId,
   type TeamleadUpdate,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
+  userControlled,
   isTeamleadMilestone,
   type TeamleadLeadMessage,
   type TeamleadLeadThread,
@@ -120,8 +129,53 @@ export const projectTeams = (
     AND (t.project_id=${projectId} OR json_extract(s.state_json,'$.projectPermissions.projectId')=${projectId})
     ORDER BY s.lead_id`;
 
+const verificationRuns = Effect.fn("TeamleadProjectionStore.verificationRuns")(function* (
+  sql: SqlClient.SqlClient,
+  { scope, result }: TeamleadVerificationRun["target"],
+) {
+  const { taskId } = result;
+  const rows = yield* sql<{
+    entry_json: string;
+  }>`SELECT entry_json FROM teamlead_history WHERE ${ownedIn(sql, scope)}
+      AND json_extract(entry_json,'$.change._tag')='verification'
+      AND json_extract(entry_json,'$.change.taskId')=${taskId}
+      AND json_extract(entry_json,'$.change.run.target.result.attemptId')=${result.attemptId} ORDER BY revision`;
+  const runs = new Map<number, TeamleadVerificationRun>();
+  for (const row of rows) {
+    const { change } = yield* decodeEntry(row.entry_json);
+    if (change._tag === "verification") runs.set(change.run.sequence, change.run);
+  }
+  return runs;
+});
+
+function verificationOutcome(
+  task: TeamleadTask,
+  target: TeamleadVerificationRun["target"],
+  runs: Map<number, TeamleadVerificationRun>,
+) {
+  const context = { ...target, reviewInputsDigest: null };
+  const outcome = effectiveChecks(
+    task,
+    context,
+    Array.from(runs.values(), (r) => ({ ...r, mode: "execute", source: serverCheckSource })),
+  );
+  if (outcome.status !== "incomplete") return outcome;
+  const dispatched = new Set<string>();
+  for (const run of runs.values()) {
+    if (Equal.equals(run.target, target))
+      for (const check of run.requested) dispatched.add(check.id);
+  }
+  const undispatched = (task.review?.requiredChecks ?? []).filter(
+    (id) =>
+      outcome.outstanding.includes(id) &&
+      !dispatched.has(id) &&
+      target.required?.some((c) => c.id === id && c.kind === "check"),
+  );
+  return { ...outcome, undispatched };
+}
+
 const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
-const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
+export const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
   sql: SqlClient.SqlClient,
   scope: TeamleadScope,
   plans?: Map<string, { json: string; plan: TeamleadStoredPlan }>,
@@ -142,13 +196,35 @@ const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
     const attempt = yield* decodeAttempt(row.attempt_json);
     attempts.set(attempt.taskId, attempt);
   }
-  const session = {
-    ...state,
-    tasks: state.tasks.map((task) => ({
-      ...task,
-      currentAttempt: attempts.get(task.taskId) ?? null,
-    })),
-  };
+  const tasks: TeamleadTask[] = [];
+  for (const stored of state.tasks) {
+    const task = { ...stored, currentAttempt: attempts.get(stored.taskId) ?? null };
+    const evidence = task.verification;
+    // Older projections only stored the last run. Recover missing dispatches and the
+    // distinction between a failed check and an unrun evaluation from the audit history.
+    if (
+      evidence?.status === "incomplete" &&
+      (evidence.unrunOnly === undefined || evidence.undispatched === undefined) &&
+      Equal.equals(scope, evidence.run.target.scope)
+    ) {
+      const { run } = evidence;
+      const runs = yield* verificationRuns(sql, run.target);
+      const outcome = verificationOutcome(task, run.target, runs);
+      const matches =
+        outcome.status === "incomplete" &&
+        Equal.equals(runs.get(run.sequence), run) &&
+        Equal.equals(outcome.outstanding, evidence.outstanding);
+      tasks.push({
+        ...task,
+        verification: {
+          ...evidence,
+          unrunOnly: matches && outcome.unrunOnly === true,
+          undispatched: matches ? outcome.undispatched : [],
+        },
+      });
+    } else tasks.push(task);
+  }
+  const session = { ...state, tasks };
   if (row.plan_json === null) return { session, plan: null };
   const id = key(scope);
   let cached = plans?.get(id);
@@ -491,8 +567,16 @@ export class TeamleadProjectionStore extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
       proposed?: TeamleadStoredPlan,
-      inspectedLandingRevision?: number,
+      inspectedChatRevision?: number,
     ) => Write<TeamleadReceipt>;
+    readonly recordDelivery: (
+      scope: TeamleadScope,
+      outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
+    ) => Write<void>;
+    readonly recordVerification: (
+      run: TeamleadVerificationRun,
+      expectedRevision: number,
+    ) => Write<void>;
     readonly recordGate: (
       scope: TeamleadScope,
       expectedRevision: number,
@@ -1016,18 +1100,18 @@ const make = Effect.gen(function* () {
     command: TeamleadCommand,
     actor: TeamleadActor,
     proposed?: TeamleadStoredPlan,
-    inspectedLandingRevision?: number,
+    inspectedChatRevision?: number,
   ) {
     const request = yield* encodeRequest({ command, actor });
     const receipt = yield* getReceipt(command, actor);
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     // Bind the receipt to the original request. Compare and write at the exact revision
-    // inspected by the landing service, with the citation checked again below.
+    // inspected by the decision service, with the citation checked again below.
     const previous = yield* current(
       scope,
-      action._tag === "authorizeLanding" && actor.citation
-        ? (inspectedLandingRevision ?? expectedRevision)
+      actor.citation && TeamleadChat.revalidates(action)
+        ? (inspectedChatRevision ?? expectedRevision)
         : expectedRevision,
     );
     const boundProject =
@@ -1189,6 +1273,102 @@ const make = Effect.gen(function* () {
       } else yield* updateAttempt(scope, attempt);
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
+
+  const recordDelivery = Effect.fn("TeamleadProjectionStore.recordDelivery")(function* (
+    scope: TeamleadScope,
+    outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
+  ) {
+    const session = yield* getSession(scope);
+    const taskId = outcome.result.taskId;
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    if (
+      !session ||
+      !task ||
+      !Equal.equals(task.acceptedResult, outcome.result) ||
+      session.permissions?.commandId !== outcome.grantCommandId ||
+      Equal.equals(task.deliveryOutcome, outcome)
+    )
+      return;
+    yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === task ? { ...task, deliveryOutcome: outcome } : t)),
+      },
+      yield* requirePlan(session),
+      { _tag: "delivery", taskId, outcome },
+    );
+  }, sql.withTransaction);
+
+  const recordVerification = Effect.fn("TeamleadProjectionStore.recordVerification")(function* (
+    run: TeamleadVerificationRun,
+    expectedRevision: number,
+  ) {
+    const { scope, result } = run.target;
+    const { taskId } = result;
+    const session = yield* current(scope, expectedRevision);
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    const context = { ...run.target, reviewInputsDigest: null };
+    if (!session || !task || !Equal.equals(verificationTarget(task, context), run.target))
+      return yield* new TeamleadError({
+        code: "stale-result",
+        message: "Review or inputs changed.",
+      });
+    const plan = yield* requirePlan(session);
+    const ids = plan.tasks.find((spec) => spec.taskId === taskId)?.requiredChecks ?? [];
+    if (
+      !Equal.equals(task.review?.requiredChecks ?? [], ids) ||
+      !Equal.equals(run.target.required, verificationRequirements(ids.toSorted()))
+    )
+      return yield* new TeamleadError({
+        code: "stale-result",
+        message: "Required checks changed.",
+      });
+    const runs = yield* verificationRuns(sql, run.target);
+    const prior = runs.get(run.sequence);
+    if (
+      prior &&
+      (!Equal.equals(prior.target, run.target) ||
+        !Equal.equals(prior.requested, run.requested) ||
+        (prior.status !== "running" && prior.status !== "pending"))
+    )
+      return;
+    if (
+      !prior &&
+      (!["pending", "running"].includes(run.status) || run.sequence !== session.revision + 1)
+    )
+      return;
+    runs.set(run.sequence, run);
+    const effective = verificationOutcome(task, run.target, runs);
+    const verification = {
+      status: effective.status,
+      unrunOnly: effective.status === "incomplete" && effective.unrunOnly === true,
+      outstanding: effective.status === "incomplete" ? effective.outstanding : [],
+      undispatched: effective.status === "incomplete" ? effective.undispatched : [],
+      run:
+        task.verification &&
+        task.verification.run.sequence > run.sequence &&
+        Equal.equals(task.verification.run.target, run.target)
+          ? task.verification.run
+          : run,
+    };
+    const accept =
+      effective.status === "verified" &&
+      !task.acceptedResult &&
+      task.reviewGate?.policy.autoAccept === true &&
+      !session.halted &&
+      !userControlled(task);
+    const next = { ...task, verification, ...(accept && { acceptedResult: result }) };
+    yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === task ? next : t)),
+      },
+      plan,
+      { _tag: "verification", taskId, run, accepted: accept },
+    );
+  }, sql.withTransaction);
 
   const recordGate = Effect.fn("TeamleadProjectionStore.recordGate")(function* (
     scope: TeamleadScope,
@@ -1513,6 +1693,8 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordDelivery,
+    recordVerification,
     recordGate,
     reserveLaunch: writeAttempt(true),
     recordAttempt: writeAttempt(false),

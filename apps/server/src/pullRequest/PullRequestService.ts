@@ -272,6 +272,9 @@ export class PullRequestService extends Context.Service<
     readonly withSharedProjectReads: <A, E, R>(
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    readonly readForLanding?: (
+      input: PullRequestRef,
+    ) => Effect.Effect<ProviderChangeRequestDetail, PullRequestError>;
     readonly detail: (input: PullRequestRef) => Effect.Effect<PullRequestDetail, PullRequestError>;
     readonly preview: (
       input: PullRequestRef,
@@ -2820,11 +2823,21 @@ const make = Effect.gen(function* () {
       read: Effect.gen(function* () {
         const pr = yield* observed;
         const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
+        const fresh = Effect.gen(function* () {
+          yield* (
+            project.api.forgetChangeRequestReads?.({
+              repository: project.repository,
+              number: input.number,
+            }) ?? Effect.void
+          );
+          return yield* read(input.number);
+        }).pipe(verifiedRead);
         return {
           headSha: pr.headSha,
           headBranch: pr.headBranch,
           passing: passing(pr),
-          confirmPassing: Effect.suspend(() => read(input.number)).pipe(
+          recheck: fresh,
+          confirmPassing: fresh.pipe(
             Effect.map(
               (now) =>
                 passing(now) &&
@@ -2833,7 +2846,6 @@ const make = Effect.gen(function* () {
                 now.baseBranch === pr.baseBranch &&
                 source(now) === source(pr),
             ),
-            verifiedRead,
           ),
           headRepositoryNameWithOwner: source(pr),
           baseBranch: pr.baseBranch,
@@ -5253,6 +5265,15 @@ const make = Effect.gen(function* () {
     );
 
   return PullRequestService.of({
+    readForLanding: Effect.fn("PullRequestService.readForLanding")(function* (input) {
+      const project = yield* requireProject(input);
+      const { number } = input;
+      const { repository, host } = project;
+      yield* project.api.forgetChangeRequestReads?.({ repository, number }) ?? Effect.void;
+      return yield* project.api
+        .getChangeRequest({ cwd: project.project.workspaceRoot, repository, host, number })
+        .pipe(Effect.mapError(toPullRequestError("detail")));
+    }),
     withSharedProjectReads,
     routing,
     routingIdentity,

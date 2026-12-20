@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ClientServerSettingsPatch,
+  requiredScopesForServerSettingsPatch,
   DEFAULT_SERVER_SETTINGS,
   type ManagedPolicyDocument,
   ModelSelection,
@@ -112,6 +114,33 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+  it.effect("persists independent TeamLead decision controls from authorized client patches", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const decode = Schema.decodeUnknownEffect(ClientServerSettingsPatch);
+      const defaults = yield* service.getSettings;
+      assert.isFalse(defaults.teamleadStrictMerge);
+      assert.isTrue(defaults.teamleadAutomaticVerification);
+      for (const choice of [
+        { teamleadStrictMerge: true },
+        { teamleadAutomaticVerification: false },
+      ]) {
+        const patch = yield* decode(choice);
+        assert.deepEqual(patch, choice);
+        assert.sameMembers(
+          [...requiredScopesForServerSettingsPatch(patch)],
+          ["settings:write", "orchestration:operate"],
+        );
+        yield* service.updateSettings(patch);
+      }
+      const saved = yield* decodeServerSettingsJson(yield* fs.readFileString(config.settingsPath));
+      assert.isTrue(saved.teamleadStrictMerge);
+      assert.isFalse(saved.teamleadAutomaticVerification);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("persists and revokes one Codex tool approval without losing another", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -2574,8 +2603,9 @@ it.effect("publishes edits made before the restored settings watch is registered
                       Stream.concat(Stream.never),
                     );
                   }
-                  if (directory !== active) return fs.watch(directory, options);
-                  if (yield* Deferred.isDone(replaced)) {
+                  // A native watch can deliver the symlink's creation after startup, racing
+                  // the simulated replacement with an unrelated reload of the old value.
+                  if (directory === active && (yield* Deferred.isDone(replaced))) {
                     yield* Deferred.succeed(registering, undefined);
                     yield* Deferred.await(allowRegistration);
                   }

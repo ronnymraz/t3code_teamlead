@@ -8,6 +8,7 @@ import {
   type TeamleadAttemptRef,
   type TeamleadInputConflict,
   type TeamleadLimits,
+  type TeamleadModelChoice,
   type TeamleadPermissions,
   independenceAllows,
   teamleadModelAllowed,
@@ -65,6 +66,50 @@ export function matchesAttempt(
   );
 }
 
+// Older free-text reports have no check identity. Even full coverage of the plan cannot
+// establish that an unlisted requirement was run.
+export function reviewGapsMapped(task: TeamleadTask, ids: readonly string[]) {
+  const report = task.reviewGate?.reviewer?.verdict?.checksNotRun;
+  return (
+    report === null ||
+    (report !== undefined &&
+      typeof report !== "string" &&
+      report.length > 0 &&
+      report.every(({ id }) => id !== null && ids.includes(id)))
+  );
+}
+
+export function currentReviewEvidence(task: TeamleadTask) {
+  const evidence = task.verification;
+  return (
+    evidence?.run.target.reviewRevision === task.review?.revision &&
+    !!evidence &&
+    evidence.run.target.workerRunId === task.currentAttempt?.resultIdentity?.runId &&
+    evidence.run.target.dependencyDigest === (task.currentAttempt?.inputs?.digest ?? null) &&
+    evidence.run.target.reviewerRunId === task.reviewGate?.reviewer?.childRunId &&
+    evidence.run.target.reviewerDelegationId === task.reviewGate?.reviewer?.delegationId &&
+    evidence.run.target.reviewerDelegationId === task.review?.reviewerDelegationId &&
+    !!task.review?.requiredChecks?.length &&
+    reviewGapsMapped(task, task.review.requiredChecks) &&
+    evidence.run.target.required?.length === task.review.requiredChecks.length &&
+    task.review.requiredChecks.every((id) =>
+      evidence.run.target.required?.some((check) => check.id === id),
+    ) &&
+    Equal.equals(evidence.run.target.result, task.review?.result)
+  );
+}
+function verifiedReview(task: TeamleadTask) {
+  return task.verification?.status === "verified" && currentReviewEvidence(task);
+}
+export function reviewChecksSatisfied(task: TeamleadTask) {
+  const evidence = task.verification;
+  if (evidence && Equal.equals(evidence.run.target.result, task.review?.result)) {
+    // A replacement reviewer cannot dismiss outstanding server failures or inherit passes.
+    if (evidence.run.target.reviewRevision === task.review?.revision) return verifiedReview(task);
+    if (evidence.status !== "verified") return false;
+  }
+  return task.reviewGate?.reviewer?.verdict?.checksNotRun === null;
+}
 export function accepted(task: TeamleadTask | undefined) {
   const result = task?.acceptedResult;
   const attempt = task?.currentAttempt;
@@ -142,13 +187,39 @@ export function uncheckedApproval(
   if (
     gate?.status !== "settled" ||
     verdict?.verdict !== "approved" ||
-    verdict.checksNotRun === null ||
+    reviewChecksSatisfied(task) ||
     task.review?.verdict !== "approved" ||
     task.review.reviewerDelegationId !== reviewer?.delegationId ||
     task.review.result.resultSha !== verdict.resultSha
   )
     return undefined;
-  return { reason: verdict.checksNotRun };
+  const report = verdict.checksNotRun;
+  const reason =
+    typeof report === "string"
+      ? report
+      : report?.map(({ id, reason }) => (id ?? "Unlisted check") + ": " + reason).join(", ");
+  return {
+    reason:
+      (reviewGapsMapped(task, task.review.requiredChecks ?? []) &&
+        task.verification?.outstanding.join(", ")) ||
+      reason ||
+      undefined,
+  };
+}
+
+// A standing grant can name just the model. Once it lists any effort for that
+// model, an omitted entry covers only the default, as it does in a concrete plan.
+export function grantCoversModel(
+  granted: readonly TeamleadModelChoice[],
+  choice: TeamleadModelChoice,
+) {
+  const matches = granted.filter(
+    (entry) =>
+      entry.providerInstanceId === choice.providerInstanceId && entry.model === choice.model,
+  );
+  return matches.some((entry) => entry.effort)
+    ? teamleadModelAllowed(matches, choice)
+    : matches.length > 0;
 }
 
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
@@ -163,8 +234,8 @@ export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStore
     (!granted.requireReview || limits.requireReview) &&
     (granted.autoAccept || !limits.autoAccept) &&
     independenceAllows(granted.reviewIndependence, limits.reviewIndependence) &&
-    limits.workers.every((choice) => teamleadModelAllowed(granted.workers, choice)) &&
-    limits.reviewers.every((choice) => teamleadModelAllowed(granted.reviewers, choice))
+    limits.workers.every((choice) => grantCoversModel(granted.workers, choice)) &&
+    limits.reviewers.every((choice) => grantCoversModel(granted.reviewers, choice))
   );
 }
 
@@ -317,6 +388,7 @@ export type TeamleadLeadDecision = {
 export type TeamleadMilestone = { readonly key: string } & (
   | {
       readonly kind: "accepted";
+      readonly deliveryOutcome?: NonNullable<TeamleadTask["deliveryOutcome"]>;
       readonly taskId: TeamleadTaskId;
       readonly result: TeamleadResultRef;
       /** The approval this result was accepted on, unless its review gate was waived. */
@@ -453,6 +525,12 @@ export function teamleadProgress(
           });
         return { kind: "working" };
       }
+      if (
+        task.verification &&
+        task.verification.run.target.reviewRevision === task.review?.revision &&
+        (task.verification.run.status === "running" || task.verification.run.status === "pending")
+      )
+        return { kind: "working" };
       if (task.retryHeld) return { kind: "user" };
       if (!halted && approved && automaticRetry(session, plan, task))
         return step({ kind: "retrying" });
@@ -536,10 +614,19 @@ export function teamleadProgress(
     results.push(result);
     const unchecked = uncheckedApproval(task);
     milestones.push({
-      key: [spec.taskId, "accepted", result.planVersion, result.attemptId, result.resultSha].join(
-        ":",
-      ),
+      key: [
+        spec.taskId,
+        "accepted",
+        result.planVersion,
+        result.attemptId,
+        result.resultSha,
+        ...(verifiedReview(task) ? ["verified"] : []),
+        ...(task.deliveryOutcome
+          ? [task.deliveryOutcome.status, task.deliveryOutcome.grantCommandId]
+          : []),
+      ].join(":"),
       kind: "accepted",
+      ...(task.deliveryOutcome && { deliveryOutcome: task.deliveryOutcome }),
       taskId: spec.taskId,
       result,
       review: task.reviewGate?.status === "waived" ? null : task.review,

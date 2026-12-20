@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import {
   TEAMLEAD_HISTORY_MAX_BYTES,
   TeamleadPlanInput,
+  TeamleadChecksNotRun,
+  TeamleadVerdict,
   TeamleadLeadAction,
   TeamleadCommand,
   TeamleadHistoryPage,
@@ -66,6 +68,44 @@ const target = {
 const command = { scope, commandId: "command", expectedRevision: 3 };
 
 describe("Teamlead supervision", () => {
+  it("supports publication without repository-specific tooling and accepts only known check ids", () => {
+    const delivery = { ...task, delivery: "branch" };
+    for (const requiredChecks of [
+      [],
+      ["check:changed", "check:changed"],
+      ["check:changed", "run shell"],
+    ]) {
+      expect(() =>
+        decodePlan({ ...plan, limits, tasks: [{ ...delivery, requiredChecks }] }),
+      ).toThrow();
+    }
+    expect(decodePlan({ ...plan, limits, tasks: [delivery] }).tasks[0]).toEqual(delivery);
+    const selected = { ...delivery, requiredChecks: ["git:diff"] };
+    expect(decodePlan({ ...plan, limits, tasks: [selected] }).tasks[0]).toEqual(selected);
+  });
+  it("binds effort to each approved model and rejects unsupported option shapes", () => {
+    const effort = { id: "depth", value: "deep" };
+    const worker = { ...task.worker, effort };
+    const withEffort = {
+      ...plan,
+      limits: { ...limits, workers: [worker] },
+      tasks: [{ ...task, worker }],
+    };
+    expect(decodePlan(withEffort).tasks[0]?.worker.effort).toEqual(effort);
+    expect(decodeStoredPlan(plan).tasks[0]?.worker.effort).toBeUndefined();
+    expect(() => decodePlan({ ...withEffort, limits })).toThrow();
+    expect(() => decodePlan({ ...withEffort, tasks: [task] })).toThrow();
+    for (const invalid of [
+      { id: "different", value: "deep" },
+      { id: "depth", value: "low" },
+      { id: "depth", value: true },
+      [effort],
+    ]) {
+      expect(() =>
+        decodePlan({ ...withEffort, tasks: [{ ...task, worker: { ...worker, effort: invalid } }] }),
+      ).toThrow();
+    }
+  });
   it("keeps start approval separate from exact landing authority and discards caller authority", () => {
     const start = {
       ...command,
@@ -399,4 +439,27 @@ describe("Teamlead supervision", () => {
       ),
     ).toEqual(snapshot);
   });
+});
+
+const validGaps = Schema.is(TeamleadChecksNotRun);
+const validVerdict = Schema.is(TeamleadVerdict);
+
+it("reads historical review gaps but requires check identities or an explicit unlisted gap for new reports", () => {
+  const reason = "Sandbox denied port binding";
+  expect(
+    validGaps([
+      { id: "node:test", reason },
+      { id: null, reason },
+    ]),
+  ).toBe(true);
+  expect(validGaps([])).toBe(false);
+  expect(validGaps(reason)).toBe(false);
+  expect(
+    validVerdict({
+      resultSha: "a".repeat(40),
+      summary: "Reviewed",
+      verdict: "approved",
+      checksNotRun: reason,
+    }),
+  ).toBe(true);
 });
