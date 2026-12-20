@@ -12,7 +12,6 @@ import {
 } from "@t3tools/contracts";
 import {
   userControlled,
-  verifiedReview,
   reviewChecksSatisfied,
   reviewGapsMapped,
 } from "@t3tools/shared/teamleadProgress";
@@ -85,27 +84,32 @@ export const make = Effect.gen(function* () {
         : id === "node:test"
           ? { command: "node", args: ["--test", "--test-reporter=tap"] }
           : id === "check:changed"
-            ? { command: "vp", args: ["run", "check:changed", base] }
+            ? {
+                command: "vp",
+                args: ["run", "check:changed", base],
+                env: { CHECK_CHANGED_NO_CACHE: "1" },
+              }
             : undefined;
-    if (!command) return false;
+    if (!command) return "cancelled" as const;
     const output = yield* runner
       .run({ ...command, cwd, timeout: "15 minutes" })
       .pipe(Effect.option);
+    if (Option.isNone(output) || output.value.timedOut || output.value.code === null)
+      return "cancelled" as const;
+    const { code, stdout, stdoutTruncated, stderrTruncated } = output.value;
+    if (code !== 0 || stdoutTruncated || stderrTruncated) return "failed" as const;
+    // Older project scripts can ignore CHECK_CHANGED_NO_CACHE.
+    if (id === "check:changed" && /^\s*cache: hit\s*$/mu.test(stdout)) return "cancelled" as const;
     if (
-      Option.isNone(output) ||
-      output.value.code !== 0 ||
-      output.value.timedOut ||
-      output.value.stdoutTruncated ||
-      output.value.stderrTruncated
+      id === "node:test" &&
+      !(
+        /^# pass [1-9][0-9]*$/mu.test(stdout) &&
+        /^# skipped 0$/mu.test(stdout) &&
+        /^# todo 0$/mu.test(stdout)
+      )
     )
-      return false;
-    if (id === "node:test")
-      return (
-        /^# pass [1-9][0-9]*$/mu.test(output.value.stdout) &&
-        /^# skipped 0$/mu.test(output.value.stdout) &&
-        /^# todo 0$/mu.test(output.value.stdout)
-      );
-    return true;
+      return "failed" as const;
+    return "passed" as const;
   });
   const deliver = Effect.fn("TeamleadVerifier.deliver")(function* (
     session: TeamleadSession,
@@ -123,7 +127,6 @@ export const make = Effect.gen(function* () {
       !result ||
       !branch ||
       !reviewChecksSatisfied(task) ||
-      (verifiedReview(task) && task.verification?.run.grantCommandId !== permissions.commandId) ||
       task.deliveryOutcome?.status === "pr-opened" ||
       task.deliveryOutcome?.status === "pushed"
     )
@@ -405,7 +408,7 @@ export const make = Effect.gen(function* () {
             }),
           );
           yield* Deferred.succeed(receiptReady, dispatch.sequence);
-          const passed = yield* execute(check.id, row.cwd, base, review.result.resultSha);
+          const outcome = yield* execute(check.id, row.cwd, base, review.result.resultSha);
           const observed = yield* observe.pipe(
             Effect.map((o) => o._tag === "shown"),
             Effect.orElseSucceed(() => false),
@@ -433,12 +436,12 @@ export const make = Effect.gen(function* () {
               yield* store.recordVerification(
                 {
                   ...dispatch,
-                  covered: valid && passed ? [{ id: check.id }] : [],
-                  status: !valid ? "cancelled" : passed ? "passed" : "failed",
+                  covered: valid && outcome === "passed" ? [{ id: check.id }] : [],
+                  status: valid ? outcome : "cancelled",
                 },
                 live.revision,
               );
-              if (valid) return yield* store.getSession(scope);
+              if (valid && outcome !== "cancelled") return yield* store.getSession(scope);
             }),
           );
         }).pipe(Effect.onError(() => (recorded ? cancel(dispatch) : Effect.void)));

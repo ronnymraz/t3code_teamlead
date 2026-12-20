@@ -10186,8 +10186,76 @@ it.live.each(["reported", "missing"])(
     ),
 );
 
-it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git", "wrong-origin"])(
-  "publishes a verified result once after a %s hold",
+it.live.each(["spawn", "timeout"])(
+  "retries a %s interruption without recording a test failure",
+  (mode) =>
+    Effect.gen(function* () {
+      const team = yield* stackedTeam(
+        [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
+        1,
+      );
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const runner = yield* ProcessRunner.ProcessRunner;
+      let unavailable = true;
+      const execution = Context.get(
+        yield* Layer.build(
+          Layer.fresh(executionLayer).pipe(
+            Layer.provide(
+              Layer.succeed(WorkerRuntime, {
+                ...service.workers,
+                environmentId: team.owner.environmentId,
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(ProcessRunner.ProcessRunner, {
+                run: (input) =>
+                  unavailable && input.args.includes("--check")
+                    ? mode === "spawn"
+                      ? runner.run({ ...input, command: "missing-fixture-executable" })
+                      : Effect.fail(
+                          new ProcessRunner.ProcessTimeoutError({
+                            command: input.command,
+                            argumentCount: input.args.length,
+                            timeoutMs: 900_000,
+                          }),
+                        )
+                    : runner.run(input),
+              }),
+            ),
+          ),
+        ),
+        TeamleadExecution,
+      );
+      yield* team.start(execution);
+      const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed"));
+      yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", [
+        { id: "git:diff", reason: "Unavailable" },
+      ]);
+      yield* execution.drainVerification;
+      const held = yield* team.task("b");
+      assert.isNull(held.acceptedResult);
+      assert.equal(held.verification?.run.status, "cancelled");
+      unavailable = false;
+      yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
+      assert.deepEqual((yield* team.task("b")).acceptedResult, result);
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+const deliveryCases = [
+  "manual",
+  "automatic",
+  "existing",
+  "local",
+  "revoked",
+  "pr",
+  "git",
+  "wrong-origin",
+  "late-grant",
+  "unlisted",
+];
+it.live.each(deliveryCases)(
+  "only publishes a verified result once under the current grant after a %s hold",
   (mode) => {
     let openings = 0;
     const host = gitManagerTestLayer({
@@ -10226,7 +10294,8 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git"
           {
             taskId: "b",
             reviewed: true,
-            requiredChecks: mode === "git" ? ["git:diff"] : ["git:diff", "check:changed"],
+            requiredChecks:
+              mode === "git" || mode === "unlisted" ? ["git:diff"] : ["git:diff", "check:changed"],
             delivery: mode === "local" ? "local" : mode === "pr" ? "pull-request" : "branch",
           },
         ],
@@ -10247,17 +10316,22 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git"
         retries: 0,
         publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
       } as const;
-      yield* team.command(execution, grant, human);
+      if (mode !== "late-grant") yield* team.command(execution, grant, human);
       const cwd = yield* team.worktree("b");
       yield* team.put(cwd, ".gitignore", "node_modules/\n");
       const result = yield* team.finish(
         execution,
         "b",
-        mode === "git"
+        mode === "git" || mode === "unlisted"
           ? team.write("file.txt", "reviewed")
           : team.write(
               "package.json",
-              '{"scripts":{"check:changed":"git config --get fixture.available"}}',
+              JSON.stringify({
+                scripts: {
+                  "check:changed":
+                    'node -e "if (!process.env.CHECK_CHANGED_NO_CACHE) process.exit(1)" && git config --get fixture.available',
+                },
+              }),
             ),
       );
       yield* team.settleReview(
@@ -10266,9 +10340,11 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git"
         result.resultSha,
         "approved",
         "Reviewed.",
-        mode === "git"
-          ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
-          : [{ id: "check:changed", reason: "Package store locked." }],
+        mode === "unlisted"
+          ? [{ id: "model-eval", reason: "Live eval missing" }]
+          : mode === "git"
+            ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
+            : [{ id: "check:changed", reason: "Package store locked." }],
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
@@ -10277,6 +10353,24 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git"
         return;
       }
       assert.isNull(held.acceptedResult);
+      if (mode === "unlisted") {
+        yield* team.command(execution, { _tag: "accept", result }, human);
+        yield* execution.drainVerification;
+        const manual = yield* team.task("b");
+        assert.deepEqual(manual.acceptedResult, result);
+        assert.isNull(manual.landingCheck);
+        assert.notEqual(
+          (yield* team.git(
+            cwd,
+            "--git-dir=" + origin,
+            "rev-parse",
+            "--verify",
+            "refs/heads/" + manual.currentAttempt!.resultIdentity!.branch,
+          )).exitCode,
+          0,
+        );
+        return;
+      }
       assert.equal(held.verification?.status, "incomplete");
       assert.deepEqual(held.verification?.outstanding, ["check:changed"]);
       const branch = held.currentAttempt!.resultIdentity!.branch;
@@ -10347,6 +10441,12 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git"
         if (mode === "wrong-origin") assert.equal(verified.deliveryOutcome?.status, "push-held");
         assert.notEqual((yield* remote).exitCode, 0);
         return;
+      }
+      if (mode === "late-grant") {
+        assert.notEqual((yield* remote).exitCode, 0);
+        yield* team.command(execution, grant, human);
+        yield* execution.drainVerification;
+        assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
       }
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
       if (mode === "pr") {

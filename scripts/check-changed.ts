@@ -436,9 +436,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   let snapshot = yield* inputSnapshot;
   const cachePath = inRoot("node_modules/.cache/check-changed.json");
   // A missing or unreadable cache is a miss, never a failure.
-  const cached = yield* fs
-    .readFileString(cachePath)
-    .pipe(Effect.flatMap(decodeCacheEntry), Effect.option);
+  const noCache = yield* Config.Boolean("CHECK_CHANGED_NO_CACHE").pipe(Config.withDefault(false));
+  const cached = noCache
+    ? Option.none()
+    : yield* fs.readFileString(cachePath).pipe(Effect.flatMap(decodeCacheEntry), Effect.option);
   if (Option.isSome(cached) && cached.value.key === snapshot.key) {
     yield* Console.log("Nothing changed since the last passing run.\n");
     for (const line of cached.value.summary) yield* Console.log(line);
@@ -737,6 +738,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   yield* Console.log(`\n${summary.join("\n")}`);
 
   if (results.some((result) => result.outcome !== "pass")) return false;
+  if (noCache) return true;
   // Recompute after a passing run so edits made during it are never cached as passing.
   const after = yield* inputSnapshot;
   if (after.key !== snapshot.key) {

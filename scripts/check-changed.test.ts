@@ -379,6 +379,10 @@ it("--compact omits passing step output, shows failing diagnostics, preserves ex
   expect(cached.status, cached.stdout + cached.stderr).toBe(0);
   expect(cached.stdout).toContain("Nothing changed since the last passing run.");
   expect(cached.stdout).toContain("  cache: hit");
+
+  const verified = project.run("exec", ["--compact"], { CHECK_CHANGED_NO_CACHE: "1" });
+  expect(verified.status, verified.stdout + verified.stderr).toBe(1);
+  expect(verified.stdout).toContain("FAIL  check");
 });
 
 it("--format formats changed files before running checks and caches the post-format state", () => {
