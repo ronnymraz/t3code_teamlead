@@ -54,24 +54,32 @@ export const TEAMLEAD_HISTORY_MAX_BYTES = 256 * 1024;
 const encoder = new TextEncoder();
 const jsonBytes = (value: unknown) => encoder.encode(JSON.stringify(value)).byteLength;
 
+export const TeamleadEffort = Schema.Struct({
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  value: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+}).annotate({ identifier: "TeamleadEffort" });
+export type TeamleadEffort = typeof TeamleadEffort.Type;
+
 export const TeamleadWorker = Schema.Struct({
+  effort: Schema.optionalKey(TeamleadEffort),
   environmentId: EnvironmentId,
   providerInstanceId: ProviderInstanceId,
   model: TeamleadModelId,
   role: OrchestratorMcpTaskRole,
-});
+}).annotate({ identifier: "TeamleadWorker" });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
 
 export const TeamleadModelChoice = Schema.Struct({
+  effort: TeamleadWorker.fields.effort,
   providerInstanceId: ProviderInstanceId,
   model: TeamleadWorker.fields.model,
-});
+}).annotate({ identifier: "TeamleadModelChoice" });
 export type TeamleadModelChoice = typeof TeamleadModelChoice.Type;
 
 export const TeamleadReviewerPolicy = Schema.Struct({
   ...TeamleadModelChoice.fields,
   autoAccept: Schema.Boolean,
-});
+}).annotate({ identifier: "TeamleadReviewerPolicy" });
 export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
 
 const levels = TeamleadIndependence.literals;
@@ -115,12 +123,29 @@ export function teamleadModelAllowed(
   choice: TeamleadModelChoice,
 ) {
   return choices.some(
-    ({ providerInstanceId, model }) =>
-      providerInstanceId === choice.providerInstanceId && model === choice.model,
+    ({ providerInstanceId, model, effort }) =>
+      providerInstanceId === choice.providerInstanceId &&
+      model === choice.model &&
+      effort?.id === choice.effort?.id &&
+      effort?.value === choice.effort?.value,
   );
 }
 
+export const TeamleadCheckId = Schema.Literals([
+  "git:diff",
+  "node:test",
+  "check:changed",
+  "model-eval",
+]);
+export type TeamleadCheckId = typeof TeamleadCheckId.Type;
+const RequiredChecks = Schema.Array(TeamleadCheckId).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(4),
+  Schema.makeFilter((ids) => new Set(ids).size === ids.length),
+);
 export const TeamleadTaskSpec = Schema.Struct({
+  requiredChecks: Schema.optionalKey(RequiredChecks),
+  delivery: Schema.optionalKey(Schema.Literals(["local", "branch", "pull-request"])),
   taskId: TeamleadTaskId,
   cancelled: Schema.optionalKey(Schema.Literal(true)),
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
@@ -253,13 +278,13 @@ export const TeamleadAttemptRef = Schema.Struct({
   planVersion: PositiveInt,
   taskId: TeamleadTaskId,
   attemptId: TeamleadAttemptId,
-});
+}).annotate({ identifier: "TeamleadAttemptRef" });
 export type TeamleadAttemptRef = typeof TeamleadAttemptRef.Type;
 
 export const TeamleadResultRef = Schema.Struct({
   ...TeamleadAttemptRef.fields,
   resultSha: TeamleadSha,
-});
+}).annotate({ identifier: "TeamleadResultRef" });
 export type TeamleadResultRef = typeof TeamleadResultRef.Type;
 
 const inputResults = Schema.Array(TeamleadResultRef).check(
@@ -310,7 +335,7 @@ export const TeamleadQuestionRef = Schema.Struct({
   child: Child,
   requestId: RuntimeRequestId,
   runId: RunId,
-});
+}).annotate({ identifier: "TeamleadQuestionRef" });
 export type TeamleadQuestionRef = typeof TeamleadQuestionRef.Type;
 
 export const TeamleadQuestion = Schema.Struct({
@@ -328,9 +353,16 @@ const TeamleadResultIdentity = Schema.Struct({
   model: Schema.optionalKey(TeamleadWorker.fields.model),
 });
 
-export const TeamleadChecksNotRun = Schema.NullOr(Text).annotate({
+export const TeamleadChecksNotRun = Schema.NullOr(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.NullOr(TeamleadCheckId),
+      reason: Text,
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(5)),
+).annotate({
   description:
-    "null only if every required check ran to completion. Otherwise name each required check that could not run or finish, and why.",
+    "null if all required checks finished. Otherwise give each missing check ID and reason. Use id null for all unlisted gaps.",
 });
 // A reviewer must report checksNotRun. It is optional here only so verdicts recorded before it
 // existed still read; such a verdict, like a reported check that could not run, is not auto-accepted.
@@ -338,7 +370,7 @@ export const TeamleadVerdict = Schema.Struct({
   resultSha: TeamleadSha,
   verdict: Schema.Literals(["approved", "changes-requested"]),
   summary: Text,
-  checksNotRun: Schema.optionalKey(TeamleadChecksNotRun),
+  checksNotRun: Schema.optionalKey(Schema.Union([TeamleadChecksNotRun, Text])),
 });
 
 const delegate = OrchestratorMcpDelegateTaskResult.fields;
@@ -352,6 +384,8 @@ export const TeamleadAttempt = Schema.Struct({
   childRunId: Schema.NullOr(RunId),
   providerInstanceId: ProviderInstanceId,
   model: delegate.model,
+  requestedEffort: Schema.optionalKey(TeamleadEffort),
+  dispatchedEffort: Schema.optionalKey(TeamleadEffort),
   executedModel: delegate.executedModel,
   branchProvenance: delegate.branchProvenance,
   setup: delegate.setup,
@@ -411,6 +445,8 @@ export const TeamleadReview = Schema.Struct({
 export type TeamleadReview = typeof TeamleadReview.Type;
 /** A verdict as recorded, with the session revision that recorded it. */
 export const TeamleadRecordedReview = Schema.Struct({
+  delivery: TeamleadTaskSpec.fields.delivery,
+  requiredChecks: Schema.optionalKey(RequiredChecks),
   ...TeamleadReview.fields,
   revision: Schema.optionalKey(PositiveInt),
 });
@@ -435,6 +471,7 @@ export const TeamleadLandingTarget = Schema.Union([
   Schema.Struct({
     result: TeamleadResultRef,
     operation: Schema.Literals(["merge", "cherry-pick"]),
+    pullNumber: Schema.optionalKey(PositiveInt),
     ...landingFields,
     destinationTipSha: TeamleadSha,
   }),
@@ -447,7 +484,24 @@ export const TeamleadLandingTarget = Schema.Union([
 ]);
 export type TeamleadLandingTarget = typeof TeamleadLandingTarget.Type;
 
+export const TeamleadMergeConsent = Schema.Struct({
+  exact: Schema.Boolean,
+  revision: PositiveInt,
+  bindings: Schema.Array(
+    Schema.Struct({
+      target: TeamleadLandingTarget,
+      sourceBranch: Text,
+      pullNumber: Schema.NullOr(PositiveInt),
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(maxTasks)),
+  condition: Schema.optional(Schema.Literals(["ci", "local", "checks"])),
+  deferCi: Schema.Boolean,
+});
+export type TeamleadMergeConsent = typeof TeamleadMergeConsent.Type;
+
 export const TeamleadLandingCheck = Schema.Struct({
+  mergeCi: Schema.optionalKey(Schema.Literals(["absent", "passing", "blocked", "pending"])),
+  consent: Schema.optionalKey(TeamleadMergeConsent),
   target: TeamleadLandingTarget,
   status: Schema.Literals(["ready", "blocked", "stale"]),
   reason: Schema.optionalKey(Text),
@@ -466,7 +520,60 @@ export const TeamleadLandingCheck = Schema.Struct({
 });
 export type TeamleadLandingCheck = typeof TeamleadLandingCheck.Type;
 
+const CheckRequirement = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["check", "model-eval"]),
+});
+export const TeamleadVerificationRun = Schema.Struct({
+  automaticRetryOf: Schema.optionalKey(PositiveInt),
+  grantCommandId: Schema.optionalKey(CommandId),
+  sequence: PositiveInt,
+  status: Schema.Literals(["pending", "running", "failed", "cancelled", "passed", "partial"]),
+  requested: Schema.Array(CheckRequirement),
+  covered: Schema.Array(
+    Schema.Struct({ id: Schema.String, modelSamples: Schema.optionalKey(PositiveInt) }),
+  ),
+  target: Schema.Struct({
+    scope: TeamleadScope,
+    repositoryId: Text,
+    inputsDigest: Text,
+    dependencyDigest: Schema.NullOr(Schema.String),
+    required: Schema.NullOr(Schema.Array(CheckRequirement)),
+    result: TeamleadResultRef,
+    workerRunId: RunId,
+    reviewerDelegationId: NodeId,
+    reviewerRunId: RunId,
+    reviewRevision: PositiveInt,
+  }),
+});
+export type TeamleadVerificationRun = typeof TeamleadVerificationRun.Type;
+const DeliveryOutcome = Schema.Struct({
+  passedChangedCheck: Schema.optionalKey(TeamleadVerificationRun.fields.target),
+  result: TeamleadResultRef,
+  grantCommandId: CommandId,
+  status: Schema.Literals([
+    "access-held",
+    "push-deferred",
+    "check-held",
+    "check-pending",
+    "already-present",
+    "push-held",
+    "pushed",
+    "pr-held",
+    "pr-opened",
+  ]),
+});
 export const TeamleadTask = Schema.Struct({
+  deliveryOutcome: Schema.optionalKey(DeliveryOutcome),
+  verification: Schema.optionalKey(
+    Schema.Struct({
+      status: Schema.Literals(["verified", "incomplete", "unresolved", "reported-complete"]),
+      outstanding: Schema.Array(Schema.String),
+      undispatched: Schema.optionalKey(Schema.Array(TeamleadCheckId)),
+      unrunOnly: Schema.optionalKey(Schema.Boolean),
+      run: TeamleadVerificationRun,
+    }),
+  ),
   taskId: TeamleadTaskId,
   currentAttempt: Schema.NullOr(TeamleadAttempt),
   review: Schema.NullOr(TeamleadRecordedReview),
@@ -614,6 +721,7 @@ export const TeamleadActor = Schema.Struct({
   citation: Schema.optionalKey(
     Schema.Struct({
       messageId: MessageId,
+      merge: Schema.optionalKey(TeamleadMergeConsent),
       quote: NonBlankString.check(Schema.isMaxLength(16_384)),
     }),
   ),
@@ -652,6 +760,12 @@ export const TeamleadHistoryEntry = Schema.Struct({
       attempt: TeamleadAttemptRef,
       actor: TeamleadActor,
       reason: Text,
+    }),
+    Schema.TaggedStruct("delivery", { taskId: TeamleadTaskId, outcome: DeliveryOutcome }),
+    Schema.TaggedStruct("verification", {
+      taskId: TeamleadTaskId,
+      run: TeamleadVerificationRun,
+      accepted: Schema.Boolean,
     }),
     Schema.TaggedStruct("reviewGate", { taskId: TeamleadTaskId, gate: TeamleadReviewGate }),
     Schema.TaggedStruct("inputConflict", {

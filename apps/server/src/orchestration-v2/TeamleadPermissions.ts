@@ -6,9 +6,15 @@ import {
   type TeamleadStoredPlan,
   type TeamleadLandingTarget,
   independenceAllows,
-  teamleadModelAllowed,
 } from "@t3tools/contracts";
-import { accepted, coversPlan, userControlled, canRetry } from "@t3tools/shared/teamleadProgress";
+import {
+  accepted,
+  reviewChecksSatisfied,
+  coversPlan,
+  grantCoversModel,
+  userControlled,
+  canRetry,
+} from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
 
@@ -30,6 +36,8 @@ export function canPublish(session: TeamleadSession, target: TeamleadLandingTarg
     session.halted ||
     userControlled(task) ||
     task.landingRevoked ||
+    task.review?.delivery === "local" ||
+    (target.operation === "merge" && task.review?.delivery === "branch") ||
     !p?.publication ||
     p.mode === "supervised" ||
     p.publication.repositoryId !== target.repositoryId ||
@@ -41,8 +49,9 @@ export function canPublish(session: TeamleadSession, target: TeamleadLandingTarg
     !Equal.equals(gate.target, { ...target.result, ...task.currentAttempt.resultIdentity }) ||
     !gate.independence ||
     !independenceAllows(p.limits.reviewIndependence, gate.independence) ||
-    !teamleadModelAllowed(p.limits.reviewers, gate.policy) ||
-    gate.reviewer?.verdict?.checksNotRun !== null ||
+    !grantCoversModel(p.limits.reviewers, gate.policy) ||
+    !gate.reviewer?.verdict ||
+    !reviewChecksSatisfied(task) ||
     gate.reviewer.verdict.verdict !== "approved" ||
     gate.reviewer.verdict.resultSha !== target.result.resultSha ||
     gate.reviewer.delegationId !== task.review?.reviewerDelegationId

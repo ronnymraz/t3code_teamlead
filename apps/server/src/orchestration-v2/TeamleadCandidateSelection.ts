@@ -3,7 +3,8 @@ import {
   teamleadIndependence,
   teamleadModelAllowed,
   type OrchestratorMcpProviderCapability,
-  type ProviderOptionSelection,
+  type TeamleadEffort as Effort,
+  type ProviderOptionDescriptor,
   type ServerProvider,
   type ServerProviderModel,
   type TeamleadIndependence,
@@ -12,8 +13,7 @@ import {
 } from "@t3tools/contracts";
 import * as Hash from "effect/Hash";
 
-type Effort = ProviderOptionSelection & { readonly value: string };
-type Choice = TeamleadModelChoice & { readonly effort?: Effort };
+type Choice = TeamleadModelChoice;
 
 type Candidate = Pick<ServerProvider, "instanceId" | "driver" | "enabled"> &
   Pick<OrchestratorMcpProviderCapability, "constraints"> & {
@@ -48,7 +48,7 @@ const sameEffort = (a?: Effort, b?: Effort) => a?.id === b?.id && a?.value === b
 
 // Native controls predate the reasoning role. Keep these exact option IDs aligned with
 // REASONING_EFFORT_OPTION_IDS in client-runtime, which the server cannot import.
-const effortIds = new Set([
+const nativeEffortIds = new Set([
   "reasoningEffort",
   "effort",
   "reasoning",
@@ -59,15 +59,22 @@ const effortIds = new Set([
   "thinking",
 ]);
 
+export function teamleadEffortValues(option: ProviderOptionDescriptor) {
+  if (
+    option.type !== "select" ||
+    !(option.role === "reasoning" || (option.role === undefined && nativeEffortIds.has(option.id)))
+  )
+    return undefined;
+  return option.options
+    .map(({ id }) => id)
+    .filter((id) => !option.promptInjectedValues?.includes(id));
+}
+
 function supportsEffort(model: ServerProviderModel, effort: Effort) {
-  return model.capabilities?.optionDescriptors?.some(
-    (option) =>
-      option.id === effort.id &&
-      option.type === "select" &&
-      (option.role === "reasoning" || (option.role === undefined && effortIds.has(option.id))) &&
-      !option.promptInjectedValues?.includes(effort.value) &&
-      option.options.some(({ id }) => id === effort.value),
+  const matches = model.capabilities?.optionDescriptors?.filter(
+    (option) => option.id === effort.id,
   );
+  return matches?.length === 1 && teamleadEffortValues(matches[0]!)?.includes(effort.value);
 }
 
 function eligible(catalog: readonly Candidate[], role: Role) {
@@ -86,12 +93,7 @@ function eligible(catalog: readonly Candidate[], role: Role) {
       requiredCapabilities.every((capability) => fit.capabilities?.includes(capability)),
   );
   if (!qualified.length) return { reason: "insufficient-evidence" } as const;
-  const approved = qualified.filter((fit) =>
-    teamleadModelAllowed(
-      role.approved.filter((a) => sameEffort(a.effort, fit.effort)),
-      fit,
-    ),
-  );
+  const approved = qualified.filter((fit) => teamleadModelAllowed(role.approved, fit));
   if (!approved.length) return { reason: "not-approved" } as const;
   const available = approved.flatMap((fit) => {
     const candidate = catalog.find(

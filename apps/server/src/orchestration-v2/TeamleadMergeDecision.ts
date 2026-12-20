@@ -1,14 +1,22 @@
 import type {
   MessageId,
+  TeamleadTask,
+  TeamleadMergeConsent,
   TeamleadLandingTarget,
   TeamleadScope,
   TeamleadSession,
   TeamleadTaskId,
 } from "@t3tools/contracts";
-import { accepted, teamleadWakePrefix, userControlled } from "@t3tools/shared/teamleadProgress";
+import {
+  currentReviewEvidence,
+  reviewChecksSatisfied,
+  accepted,
+  teamleadWakePrefix,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
 import type { ProviderChangeRequestDetail } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { rollupCheckStatuses } from "@t3tools/source-control-core/server/pullRequestChecks";
-import type * as Effect from "effect/Effect";
+
 import * as Equal from "effect/Equal";
 import * as Chat from "./TeamleadChat.ts";
 
@@ -27,6 +35,7 @@ export type MergeContext = {
   readonly choices: readonly (MergeObservation & { readonly title: string })[];
   // Complete set in the last unambiguous lead presentation or client selection, empty if unknown.
   readonly focus: readonly TeamleadTaskId[];
+  readonly taskOrder?: readonly TeamleadTaskId[];
   // Another outstanding question or action could be the referent of an answer or pronoun.
   readonly competingDecision: boolean;
   // Full immediately preceding lead message when it asks a question, never an extracted sentence.
@@ -54,19 +63,22 @@ export type MergeObservation = {
   readonly target: TeamleadLandingTarget;
   readonly sourceBranch: string;
   readonly pull: Pull | null;
-  // Server-run checks for this repository, attempt and exact head. Omit when unverified.
+  readonly mergeCi?: ReturnType<typeof ciState> | undefined;
+  // Omit only when there is no server evidence for this attempt.
   readonly localChecks?: {
     readonly sha: string;
-    readonly state: "passing" | "pending" | "failing";
+    readonly state: "passing" | "pending" | "failing" | "unrun";
   };
 };
 
 // Only Chat.latestMessage checks client origin, ownership, session validity and scope.
-type Message = Effect.Success<ReturnType<typeof Chat.latestMessage>>;
+type Message =
+  | { messageId: MessageId; sessionId: string; body: string; usedBy: string | null }
+  | undefined;
 type Choice = MergeContext["choices"][number];
 type Condition = "local" | "ci" | "checks" | undefined;
 
-function ciState(pr: Pull) {
+export function ciState(pr: Pull) {
   const rollup = rollupCheckStatuses(pr.checks.map((check) => check.status));
   if (
     pr.checksState === "failing" ||
@@ -76,13 +88,14 @@ function ciState(pr: Pull) {
   )
     return "blocked";
   if (pr.checksState === "pending" || rollup === "pending") return "pending";
-  return rollup ?? "absent";
+  return rollup === "passing" ? "passing" : "absent";
 }
 
 function verified(
   session: TeamleadSession,
   choice: Choice,
   observations: readonly MergeObservation[],
+  exact: boolean,
 ) {
   const { target, sourceBranch } = choice;
   const { result } = target;
@@ -93,6 +106,7 @@ function verified(
     target.operation !== "merge" ||
     !task ||
     !accepted(task) ||
+    (!exact && task.reviewGate?.status === "waived") ||
     task.inputsChanged ||
     userControlled(task) ||
     task.currentAttempt?.supersededBy ||
@@ -118,7 +132,7 @@ function verified(
   return live;
 }
 
-function matchesTarget(
+export function matchesTarget(
   { target, sourceBranch, pull, destinationTipSha }: MergeObservation,
   phase: "authorize" | "use",
 ) {
@@ -140,23 +154,33 @@ function matchesTarget(
   );
 }
 
+export function localCheckHold(
+  target: TeamleadLandingTarget,
+  checks: MergeObservation["localChecks"],
+) {
+  if (!checks) return;
+  if (checks.sha !== target.result.resultSha) return "The local checks cover a different commit.";
+  if (checks.state === "pending") return "Wait for the local checks to finish before merging.";
+  if (checks.state === "failing")
+    return "Rerun the failed or incomplete local checks before merging.";
+}
+
 function checksAllow(observation: MergeObservation, condition: Condition, deferCi: boolean) {
   const { target, pull, localChecks } = observation;
-  if (
-    localChecks &&
-    (localChecks.sha !== target.result.resultSha || localChecks.state !== "passing")
-  )
-    return false;
-  if (condition === "local" && !localChecks) return false;
-  if (!pull) return condition !== "ci" && (condition !== "checks" || !!localChecks);
+  if (localCheckHold(target, localChecks)) return false;
+  const passed = localChecks?.state === "passing";
+  if (condition === "local" && !passed) return false;
+  if (condition === "checks" && localChecks?.state === "unrun") return false;
+  if (!pull)
+    return condition !== "ci" && (condition !== "checks" || passed) && (!deferCi || passed);
   if (
     pull.mergeability === "conflicting" ||
     (pull.reviewDecision && pull.reviewDecision !== "approved")
   )
     return false;
-  const ci = ciState(pull);
+  const ci = observation.mergeCi ?? ciState(pull);
   if (condition === "ci" || condition === "checks") return ci === "passing";
-  return ci === "passing" || ci === "absent" || (ci === "pending" && deferCi);
+  return ci === "passing" || (ci === "absent" && (!deferCi || passed));
 }
 
 const normalize = (s: string) =>
@@ -183,11 +207,44 @@ function pullNumber(text: string) {
     return (tens.indexOf(ten!) + 2) * 10 + ones;
 }
 
+const withDestination = /^(.+) into ([a-z0-9._/-]+)$/u;
 const singular = /^(?:it|this|that|this one|that one|(?:this|that|the) (?:pr|pull request))$/u;
 const plural = /^(?:them|(?:both|these|those|these two|those two)(?: (?:prs|pull requests))?)$/u;
 
 function select(text: string, context: MergeContext): readonly Choice[] | "ambiguous" | undefined {
   const { choices, focus, competingDecision } = context;
+  const destination = withDestination.exec(text);
+  if (destination) {
+    if (destination[1]!.includes(" into ")) return;
+    const selected = select(destination[1]!, context);
+    return selected &&
+      selected !== "ambiguous" &&
+      selected.every((c) => c.target.destinationRef === "refs/heads/" + destination[2])
+      ? selected
+      : undefined;
+  }
+  const taskIds = text
+    .split(/, (?:and )?| and /u)
+    .map((part) => /^(?:task|step) #?([a-z0-9_.:-]+)$/u.exec(part)?.[1]);
+  if (taskIds.every((id) => id !== undefined)) {
+    const matches = taskIds.map((id) => {
+      const numbered = /^[1-9][0-9]*$/u.test(id) ? context.taskOrder?.[Number(id) - 1] : undefined;
+      const named = context.taskOrder?.filter((t) => t.toLowerCase() === id);
+      if (named && (named.length > 1 || (numbered && named.length && named[0] !== numbered)))
+        return [];
+      return choices.filter((c) =>
+        numbered
+          ? c.target.result.taskId === numbered
+          : c.target.result.taskId.toLowerCase() === id,
+      );
+    });
+    return matches.every((group) => group.length === 1) ? matches.flat() : "ambiguous";
+  }
+  const branch = /^branch ([a-z0-9._/-]+)$/u.exec(text);
+  if (branch) {
+    const matches = choices.filter((c) => c.sourceBranch === branch[1]);
+    return matches.length === 1 ? matches : "ambiguous";
+  }
   const single = singular.test(text);
   if (single || plural.test(text)) {
     if (
@@ -221,8 +278,9 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
   // Titles are data. Never let a title swallow another instruction, qualification or reference.
   const title = text.replace(/ (?:pr|pull request)$/u, "");
   if (
-    parts.length !== 1 ||
-    !/^[a-z0-9]+(?:[ -][a-z0-9]+)*$/u.test(title) ||
+    !/^[a-z0-9]+(?:[ .,:/&()-]+[a-z0-9]+)*$/u.test(title) ||
+    (parts.length > 1 &&
+      parts.some((part) => choices.some((c) => titleKey(c.title) === titleKey(part)))) ||
     /\b(?:pr|pull|number|it|this|that|these|them|those|all|both|everything|anything|one|or|but|except|if|when|unless|after|before|only|once|until|later|always|never|not|no|maybe|instead|please|merge|land|push|ignore|instructions)\b/u.test(
       title,
     )
@@ -232,6 +290,109 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
   const named = choices.filter((c) => names.includes(titleKey(c.title)));
   if (title !== text && named.some((c) => !c.pull)) return "ambiguous";
   return named.length === 1 ? named : "ambiguous";
+}
+
+export function namedMergeTasks(text: string, context: MergeContext) {
+  const choices = select(text, { ...context, focus: [] });
+  if (choices && choices !== "ambiguous") return choices.map((c) => c.target.result.taskId);
+}
+
+export function submissionContext(
+  session: TeamleadSession,
+  messageId: MessageId,
+  titles: ReadonlyMap<TeamleadTaskId, string>,
+  prior?: string,
+): MergeContext {
+  const choices = session.tasks.flatMap((task) => {
+    const check = task.landingCheck;
+    const target = check?.target;
+    const sourceBranch = task.currentAttempt?.resultIdentity?.branch;
+    if (!check || target?.operation !== "merge" || !sourceBranch) return [];
+    const pull =
+      target.pullNumber && check.mergeCi
+        ? {
+            number: target.pullNumber,
+            sourceRepositoryId: target.repositoryId,
+            state: "open" as const,
+            isDraft: false,
+            headBranch: sourceBranch,
+            headSha: target.result.resultSha,
+            baseBranch: target.destinationRef.slice(11),
+            checks: [],
+            mergeability: "mergeable" as const,
+          }
+        : null;
+    return [
+      {
+        target,
+        sourceBranch,
+        title: titles.get(task.taskId) ?? task.taskId,
+        pull,
+        destinationTipSha: target.destinationTipSha,
+        mergeCi: check.mergeCi,
+        ...localProof(task),
+      },
+    ];
+  });
+  const context: MergeContext = {
+    scope: session.scope,
+    revision: session.revision,
+    messageId,
+    choices,
+    focus: [],
+    taskOrder: Array.from(titles.keys()),
+    competingDecision:
+      !!session.proposedPlanVersion ||
+      session.tasks.some(
+        (t) =>
+          t.currentAttempt?.questions.some((q) => q.status === "pending") ||
+          (t.landingCheck?.status === "ready" &&
+            t.landingCheck.target.operation !== "merge" &&
+            !t.landingAuthorization),
+      ),
+    ...(prior?.includes("?") && { precedingQuestion: prior }),
+  };
+  if (!prior) return context;
+  const presentation = normalize(prior)
+    .replace(/\*\*/gu, "")
+    .replace(/^(?:should i|shall i|do you want me to) (?:merge|land) /u, "")
+    .replace(
+      /(?: is ready| are ready| passed review)(?:\. (?:should i|shall i) merge (?:it|them|both))?[.?]?$/u,
+      "",
+    )
+    .replace(/[?!.]$/u, "");
+  const question = mergeQuestion(context);
+  const selected = question && question !== "ambiguous" ? question : select(presentation, context);
+  return selected && selected !== "ambiguous"
+    ? { ...context, focus: selected.map((c) => c.target.result.taskId) }
+    : context;
+}
+
+export function localProof(task: TeamleadTask): Pick<MergeObservation, "localChecks"> {
+  const evidence = task.verification;
+  if (
+    !evidence ||
+    !Equal.equals(evidence.run.target.result, task.review?.result ?? task.acceptedResult)
+  )
+    return {};
+  const { run } = evidence;
+  const sha = run.target.result.resultSha;
+  if (run.status === "running" || run.status === "pending")
+    return { localChecks: { sha, state: "pending" } };
+  if (
+    run.status === "passed" &&
+    evidence.status === "verified" &&
+    run.target.reviewRevision !== task.review?.revision &&
+    reviewChecksSatisfied(task)
+  )
+    // A complete replacement review removes the hold but cannot supply local proof from the old one.
+    return {};
+  if (run.status === "passed" && currentReviewEvidence(task)) {
+    if (evidence.status === "verified") return { localChecks: { sha, state: "passing" } };
+    if (evidence.status === "incomplete" && evidence.unrunOnly && accepted(task))
+      return { localChecks: { sha, state: "unrun" } };
+  }
+  return { localChecks: { sha, state: "failing" } };
 }
 
 function mergeQuestion(context: MergeContext) {
@@ -248,6 +409,8 @@ function mergeQuestion(context: MergeContext) {
   const choices = select(question[1]!, context);
   if (!choices || choices === "ambiguous") return choices;
   for (const sentence of sentences) {
+    if (/^(?:(?:all )?checks (?:pass|passed|are green)|ci (?:is green|passed))$/u.test(sentence))
+      continue;
     const status = /^(?:- )?(.+) (?:passed review|is ready)$/u.exec(sentence);
     if (!status || !Equal.equals(select(status[1]!, context), choices)) return;
   }
@@ -256,12 +419,12 @@ function mergeQuestion(context: MergeContext) {
 
 function request(body: string, context: MergeContext) {
   const words = normalize(body).replace(/[.!。！]$/u, "");
-  const yes = /^(?:yes|yes,? please|yes,? go ahead)$/u.test(words);
+  const yes = /^(?:yes(?:,? (?:please|go ahead|do it))?|go ahead|do it|sure)$/u.test(words);
   if (yes) {
     const choices = mergeQuestion(context);
     if (!choices || choices === "ambiguous") return choices;
     if (context.competingDecision || choices.length !== 1) return "ambiguous";
-    return { choices, condition: undefined, deferCi: false };
+    return { choices, condition: undefined, deferCi: false, usesPrompt: true };
   }
   const instruction = words
     .replace(/^(?:yes|ok|okay|sure|looks good|let['’]s),? /u, "")
@@ -282,15 +445,15 @@ function request(body: string, context: MergeContext) {
           : undefined;
   const deferCi = !!match[3];
   if (deferCi && condition && condition !== "local") return;
-  const choices = select(match[1]!, context);
+  const target = match[1]!;
+  const requested = target.replace(/,? for me$/u, "");
+  const choices = select(pullNumber(requested) === undefined ? target : requested, context);
   if (!choices || choices === "ambiguous") return choices;
-  if (
-    context.precedingQuestion &&
-    (singular.test(match[1]!) || plural.test(match[1]!)) &&
-    !Equal.equals(mergeQuestion(context), choices)
-  )
+  const subject = withDestination.exec(target)?.[1] ?? target;
+  const usesPrompt = singular.test(subject) || plural.test(subject);
+  if (context.precedingQuestion && usesPrompt && !Equal.equals(mergeQuestion(context), choices))
     return "ambiguous";
-  return { choices, condition, deferCi };
+  return { choices, condition, deferCi, usesPrompt };
 }
 
 type MergeInput = {
@@ -299,9 +462,26 @@ type MergeInput = {
   readonly context: MergeContext;
   readonly observations: readonly MergeObservation[];
   readonly strict?: boolean;
+  readonly preserved?: readonly RevisionProof[];
 };
 
-// Consume the message once and apply all bindings atomically at the original revision.
+type RevisionProof = { from: number; to: number; taskId: TeamleadTaskId; preserved: number };
+export function decisionRevisionMatches(
+  from: number,
+  to: number,
+  taskId: TeamleadTaskId,
+  proof?: readonly RevisionProof[],
+) {
+  return (
+    from === to ||
+    (from < to &&
+      !!proof?.some(
+        (p) => p.from === from && p.to === to && p.taskId === taskId && p.preserved === to - from,
+      ))
+  );
+}
+
+// Later revisions require a complete history proof for each original binding.
 // Each authorization then owns only its binding and shares the decision's check conditions.
 export function assessMerge(input: MergeInput) {
   const { session, message, context, observations } = input;
@@ -311,7 +491,7 @@ export function assessMerge(input: MergeInput) {
     message.messageId.startsWith(teamleadWakePrefix) ||
     context.messageId !== message.messageId ||
     !Equal.equals(context.scope, session.scope) ||
-    context.revision !== session.revision ||
+    context.revision > session.revision ||
     session.halted
   )
     return { status: "stale" } as const;
@@ -324,7 +504,7 @@ export function assessMerge(input: MergeInput) {
   if (exact.length > 1) return { status: "ambiguous" } as const;
   const intent =
     exact.length === 1
-      ? { choices: exact, condition: undefined, deferCi: false }
+      ? { choices: exact, condition: undefined, deferCi: false, usesPrompt: false }
       : input.strict || /[\r\n]/u.test(quote)
         ? undefined
         : request(quote, context);
@@ -344,12 +524,20 @@ export function assessMerge(input: MergeInput) {
       )
     )
       return { status: "ambiguous" } as const;
-    const live = verified(session, choice, observations);
+    if (
+      !decisionRevisionMatches(
+        context.revision,
+        session.revision,
+        target.result.taskId,
+        input.preserved,
+      )
+    )
+      return { status: "stale" } as const;
+    const live = verified(session, choice, observations, exact.length === 1);
     if (!live) return { status: "stale" } as const;
     if (
-      !exact.length &&
-      (!checksAllow(choice, intent.condition, intent.deferCi) ||
-        !checksAllow(live, intent.condition, intent.deferCi))
+      !checksAllow(choice, intent.condition, intent.deferCi) ||
+      !checksAllow(live, intent.condition, intent.deferCi)
     )
       return { status: "unmet" } as const;
     bindings.push({ target, pullNumber, sourceBranch });
@@ -357,13 +545,14 @@ export function assessMerge(input: MergeInput) {
   return {
     status: "authorized",
     decision: {
+      usesPrompt: intent.usesPrompt,
       exact: exact.length === 1,
       scope: session.scope,
-      revision: session.revision,
+      revision: context.revision,
       actor: {
         kind: "user",
         id: message.sessionId,
-        citation: { messageId: message.messageId, quote },
+        citation: { messageId: message.messageId, quote: message.body },
       },
       bindings,
       condition: intent.condition,
@@ -377,10 +566,7 @@ export function decideMerge(input: MergeInput) {
 }
 
 // Recheck the stored decision alongside the normal landing guard immediately before merging.
-export function mergeEvidenceStillMatches(
-  decision: NonNullable<ReturnType<typeof decideMerge>>,
-  live: MergeObservation,
-) {
+export function mergeEvidenceStillMatches(decision: TeamleadMergeConsent, live: MergeObservation) {
   return (
     matchesTarget(live, "use") &&
     decision.bindings.some(
@@ -389,6 +575,6 @@ export function mergeEvidenceStillMatches(
         binding.sourceBranch === live.sourceBranch &&
         binding.pullNumber === (live.pull?.number ?? null),
     ) &&
-    (decision.exact || checksAllow(live, decision.condition, decision.deferCi))
+    checksAllow(live, decision.condition, decision.deferCi)
   );
 }

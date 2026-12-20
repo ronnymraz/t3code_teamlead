@@ -1,5 +1,10 @@
-import { TeamleadSha, type TeamleadScope, type TeamleadTask } from "@t3tools/contracts";
-import { active, matchesAttempt } from "@t3tools/shared/teamleadProgress";
+import {
+  TeamleadSha,
+  type TeamleadCheckId,
+  type TeamleadScope,
+  type TeamleadTask,
+} from "@t3tools/contracts";
+import { active, matchesAttempt, reviewGapsMapped } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
@@ -9,7 +14,11 @@ interface Requirement {
   readonly kind: "check" | "model-eval";
 }
 
-interface VerificationContext {
+export function verificationRequirements(ids: readonly TeamleadCheckId[]) {
+  return ids.map((id) => ({ id, kind: id === "model-eval" ? "model-eval" : "check" }) as const);
+}
+
+export interface VerificationContext {
   readonly scope: TeamleadScope;
   readonly repositoryId: string;
   /** Digest of check definitions and execution inputs, stable as the required set is resolved. */
@@ -120,7 +129,8 @@ export function effectiveChecks(
   runs: readonly TeamleadCheckRun[],
 ) {
   const target = verificationTarget(task, context);
-  if (!target) return { status: "unresolved" } as const;
+  if (!target || !reviewGapsMapped(task, target.required?.map((check) => check.id) ?? []))
+    return { status: "unresolved" } as const;
 
   // Changed or unrecorded inputs require fresh coverage of the full selection.
   const reportedComplete =
@@ -136,7 +146,26 @@ export function effectiveChecks(
   for (const run of runs) {
     if (run.mode !== "execute" || run.source !== serverCheckSource) continue;
     const { required: selection, ...dispatched } = run.target;
-    if (!Equal.equals(dispatched, identity)) continue;
+    const { reviewerDelegationId, reviewerRunId, reviewRevision, ...inputs } = dispatched;
+    const sameReview =
+      reviewerDelegationId === identity.reviewerDelegationId &&
+      reviewerRunId === identity.reviewerRunId &&
+      reviewRevision === identity.reviewRevision;
+    if (
+      !Equal.equals(
+        {
+          ...inputs,
+          reviewerDelegationId: identity.reviewerDelegationId,
+          reviewerRunId: identity.reviewerRunId,
+          reviewRevision: identity.reviewRevision,
+        },
+        identity,
+      )
+    )
+      continue;
+    // A replacement starts with no coverage. Outstanding failures belong to the worker inputs.
+    if (!sameReview && (run.status === "passed" || reviewRevision >= identity.reviewRevision))
+      continue;
     if (
       !Number.isSafeInteger(run.sequence) ||
       run.sequence < 1 ||
@@ -153,7 +182,9 @@ export function effectiveChecks(
       if (!id.trim() || id.startsWith("aggregate:") || state.kind !== kind)
         return { status: "unresolved" } as const;
       checks.set(id, state);
-      if (run.status === "pending" || run.status === "running") state.pending = true;
+      // An unfinished dispatch for a revoked reviewer can no longer settle on this review.
+      if (sameReview && (run.status === "pending" || run.status === "running"))
+        state.pending = true;
       else if (run.status === "passed" && hasCoverage(kind, covered.get(id))) {
         state.lastPass = Math.max(state.lastPass, run.sequence);
         if (sameSelection)
@@ -171,7 +202,21 @@ export function effectiveChecks(
       else outstanding.push(id);
     }
   }
-  if (outstanding.length) return { status: "incomplete", outstanding } as const;
+  if (outstanding.length) {
+    // A later passing member can hide an earlier failure in the latest run. Only the full
+    // dispatch history distinguishes a never-run evaluation from a failed or partial run.
+    const unrunOnly = outstanding.every((id) => {
+      const state = checks.get(id)!;
+      return (
+        state.required &&
+        state.kind === "model-eval" &&
+        !state.pending &&
+        state.lastFailure === 0 &&
+        state.lastPass === 0
+      );
+    });
+    return { status: "incomplete", outstanding, ...(unrunOnly && { unrunOnly: true }) } as const;
+  }
   if (reliesOnReport) return { status: "reported-complete" } as const;
   return { status: "verified" } as const;
 }

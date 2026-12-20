@@ -38,6 +38,7 @@ import {
   occupied,
   rejected,
   reviewing,
+  reviewChecksSatisfied,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
@@ -709,6 +710,7 @@ export function projectCommand(
           ...Struct.omit(task, ["standingLanding"]),
           landingAuthorization: null,
           landingRevoked: true,
+          landingCheck: task.landingCheck && Struct.omit(task.landingCheck, ["consent"]),
         });
       }
       if (
@@ -720,6 +722,27 @@ export function projectCommand(
           code: "landing-blocked",
           message: "Authorization requires the accepted result and matching ready check.",
         });
+      }
+      const consent = actor.citation?.merge;
+      if (consent) {
+        let next = session;
+        for (const binding of consent.bindings) {
+          const member = resultTask(next, binding.target.result);
+          if (isTeamleadError(member)) return member;
+          if (
+            !member.landingCheck ||
+            !Equal.equals(member.landingCheck.target, binding.target) ||
+            member.landingCheck.status !== "ready" ||
+            pendingLanding(member)
+          )
+            return invalid("Merge target changed.");
+          next = replace(next, {
+            ...Struct.omit(member, ["standingLanding", "landingRevoked"]),
+            landingAuthorization: binding.target,
+            landingCheck: { ...member.landingCheck, consent: { ...consent, bindings: [binding] } },
+          });
+        }
+        return next;
       }
       return replace(session, {
         ...Struct.omit(task, ["standingLanding", "landingRevoked"]),
@@ -973,7 +996,8 @@ export function projectAttempt(
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
         !reservedInputs(session, plan, spec, task, attempt) ||
         attempt.providerInstanceId !== spec.worker.providerInstanceId ||
-        attempt.model !== spec.worker.model))
+        attempt.model !== spec.worker.model ||
+        !Equal.equals(attempt.requestedEffort, spec.worker.effort)))
   ) {
     return invalid("Attempt does not match the approved task.");
   }
@@ -1007,6 +1031,8 @@ export function projectAttempt(
     old.delegationId !== attempt.delegationId ||
     old.providerInstanceId !== attempt.providerInstanceId ||
     old.model !== attempt.model ||
+    !Equal.equals(old.requestedEffort, attempt.requestedEffort) ||
+    (attempt.child && !Equal.equals(attempt.requestedEffort, attempt.dispatchedEffort)) ||
     old.baseSha !== attempt.baseSha ||
     !Equal.equals(old.inputs, attempt.inputs) ||
     !Equal.equals(old.correction, attempt.correction) ||
@@ -1182,6 +1208,8 @@ export function projectGate(
     !Equal.equals(target, reviewTarget(attempt)) ||
     reviewer.providerInstanceId !== gate.policy.providerInstanceId ||
     reviewer.model !== gate.policy.model ||
+    !Equal.equals(reviewer.requestedEffort, gate.policy.effort) ||
+    (reviewer.child && !Equal.equals(reviewer.requestedEffort, reviewer.dispatchedEffort)) ||
     reviewer.taskId !== taskId ||
     reviewer.planVersion !== (prior.reviewer?.planVersion ?? session.planVersion) ||
     reviewer.delegationId === attempt.delegationId ||
@@ -1206,19 +1234,24 @@ export function projectGate(
     return invalid("Only a settled, verified reviewer may sign off.");
   const { planVersion, attemptId, resultSha } = target;
   const result = { taskId, planVersion, attemptId, resultSha };
-  return replace(next, {
+  const { requiredChecks, delivery } = plan.tasks.find((t) => t.taskId === taskId) ?? {};
+  const reviewed = {
     ...(verdict.verdict === "changes-requested" ? count(task, attemptId, "rejectionCount") : task),
     reviewGate: gate,
     review: {
       result,
+      ...(requiredChecks && { requiredChecks }),
+      ...(delivery && { delivery }),
       reviewerDelegationId: reviewer.delegationId,
       verdict: verdict.verdict,
       summary: verdict.summary,
       revision: next.revision,
     },
-    // An approval that reports a required check did not run, or does not say, waits for a person.
+  };
+  return replace(next, {
+    ...reviewed,
     acceptedResult:
-      verdict.verdict === "approved" && gate.policy.autoAccept && verdict.checksNotRun === null
+      verdict.verdict === "approved" && gate.policy.autoAccept && reviewChecksSatisfied(reviewed)
         ? result
         : null,
   });

@@ -1,3 +1,4 @@
+import type { ProviderChangeRequestDetail } from "@t3tools/source-control-core/server/PullRequestProvider";
 import type { PullRequestStack, ProjectId, TeamleadError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -60,6 +61,7 @@ export type MergeGuard = (input: {
       headSha?: string | null | undefined;
       headBranch: string;
       passing?: boolean;
+      recheck?: Effect.Effect<ProviderChangeRequestDetail, TeamleadError>;
       confirmPassing?: Effect.Effect<boolean, TeamleadError>;
       headRepositoryNameWithOwner?: string | null | undefined;
       layerSource?: (number: number) => Effect.Effect<string | null | undefined, TeamleadError>;

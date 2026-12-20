@@ -21,6 +21,7 @@ import {
   type TeamleadSession,
   type TeamleadIndependence,
   type TeamleadModelChoice,
+  teamleadModelAllowed,
   type TeamleadReviewGate,
   teamleadIndependence,
   independenceAllows,
@@ -278,11 +279,17 @@ function InputConflict({ conflict }: { conflict: TeamleadInputConflict }) {
   );
 }
 
+function modelLabel({ providerInstanceId, model, effort }: TeamleadModelChoice) {
+  return [providerInstanceId, model, ...(effort ? [effort.id + "=" + effort.value] : [])].join(
+    " · ",
+  );
+}
+
 function ReviewerPolicy({ policy }: { policy: TeamleadReviewerPolicy }) {
   const gt = useGT();
   return (
     <Field label={gt`Reviewer`}>
-      {policy.providerInstanceId} · {policy.model} · {gt`Sandboxed checks`} ·{" "}
+      {modelLabel(policy)} · {gt`Sandboxed checks`} ·{" "}
       {policy.autoAccept
         ? gt`Accept automatically after approval if every required check ran`
         : gt`Accept manually`}
@@ -365,7 +372,7 @@ function ScopeDetails({
         ]
       : [];
   const pairs = (choices: readonly TeamleadModelChoice[]) =>
-    choices.map((pair) => pair.providerInstanceId + " · " + pair.model).join(", ") || gt`None`;
+    choices.map(modelLabel).join(", ") || gt`None`;
   return (
     <>
       {changed.length > 0 && (
@@ -486,8 +493,7 @@ function Proposal({
               </p>
             )}
             <p className="text-muted-foreground">
-              {roles[worker.role]} · {worker.providerInstanceId} · {worker.model} ·{" "}
-              {worker.environmentId}
+              {roles[worker.role]} · {modelLabel(worker)} · {worker.environmentId}
             </p>
             <code>{taskId}</code>
           </div>
@@ -803,47 +809,45 @@ function AssignReviewer({
         provider.auth.status === "unauthenticated"
       )
         return [];
-      const models = plan.limits
-        ? plan.limits.reviewers
-            .filter((p) => p.providerInstanceId === providerInstanceId)
-            .map((p) => p.model)
-        : provider.models.filter((m) => !m.isCustom).map((m) => m.slug);
-      return [...new Set(models)].flatMap((model) => {
+      const choices: readonly TeamleadModelChoice[] = plan.limits
+        ? plan.limits.reviewers.filter((p) => p.providerInstanceId === providerInstanceId)
+        : provider.models
+            .filter((m) => !m.isCustom)
+            .map((m) => ({ providerInstanceId, model: m.slug }));
+      return choices.flatMap((candidate, index) => {
+        const { model, effort } = candidate;
         const level = teamleadIndependence(work, { driver: provider.driver, model });
-        if (!independenceAllows(reviewMinimum(plan), level)) return [];
-        return [
-          { key: JSON.stringify([providerInstanceId, model]), providerInstanceId, model, level },
-        ];
+        if (
+          !independenceAllows(reviewMinimum(plan), level) ||
+          teamleadModelAllowed(choices.slice(0, index), candidate)
+        )
+          return [];
+        return [{ key: JSON.stringify([providerInstanceId, model, effort]), candidate, level }];
       });
     }) ?? [];
   const selected =
     eligible.find((p) => p.key === choice) ??
-    eligible.find(
-      (p) =>
-        p.providerInstanceId === gate?.policy.providerInstanceId && p.model === gate.policy.model,
-    ) ??
+    eligible.find((p) => gate && teamleadModelAllowed([p.candidate], gate.policy)) ??
     eligible[0];
   if (!selected)
     return gate?.reasonCode === "provider" ? null : (
       <p>{gt`The required reviewer provider or model is unavailable.`}</p>
     );
-  const { providerInstanceId, model } = selected;
-  const autoAccept = plan.limits?.autoAccept ?? automatic;
+  const policy = { ...selected.candidate, autoAccept: plan.limits?.autoAccept ?? automatic };
+
   return (
     <details>
       <summary className={summaryClass}>{gt`Assign reviewer`}</summary>
       <div className="space-y-2 pb-1">
         <Select value={selected.key} onValueChange={setChoice}>
           <SelectTrigger size="compact" aria-label={gt`Provider instance`}>
-            <SelectValue>
-              {providerInstanceId} · {model}
-            </SelectValue>
+            <SelectValue>{modelLabel(selected.candidate)}</SelectValue>
           </SelectTrigger>
           <SelectPopup>
             {eligible.map((pair) => (
               <SelectItem key={pair.key} value={pair.key}>
                 <span>
-                  {pair.providerInstanceId} · {pair.model}
+                  {modelLabel(pair.candidate)}
                   <br />
                   <ReviewLevel level={pair.level} />
                 </span>
@@ -853,10 +857,10 @@ function AssignReviewer({
         </Select>
         <ReviewLevel level={selected.level} />
         {plan.limits ? (
-          <ReviewerPolicy policy={{ providerInstanceId, model, autoAccept }} />
+          <ReviewerPolicy policy={policy} />
         ) : (
           <label className={controls}>
-            <Checkbox checked={autoAccept} onCheckedChange={setAutomatic} />
+            <Checkbox checked={policy.autoAccept} onCheckedChange={setAutomatic} />
             {gt`Accept automatically after approval if every required check ran`}
           </label>
         )}
@@ -864,7 +868,7 @@ function AssignReviewer({
           action={{
             _tag: "attachReviewer",
             result,
-            policy: { providerInstanceId, model, autoAccept },
+            policy,
           }}
         >{gt`Approve and assign`}</Command>
       </div>
@@ -1801,6 +1805,45 @@ function Permissions({
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
+  if (change._tag === "delivery")
+    return (
+      <>
+        <strong>
+          {change.taskId} ·{" "}
+          {
+            {
+              "access-held": gt`Delivery blocked by permissions`,
+              "push-deferred": gt`Push deferred`,
+              "check-held": gt`Project check did not pass`,
+              "check-pending": gt`Retrying project check`,
+              "already-present": gt`Already on remote`,
+              "push-held": gt`Push blocked or failed`,
+              pushed: gt`Branch pushed`,
+              "pr-held": gt`Pull request blocked or failed`,
+              "pr-opened": gt`Pull request opened`,
+            }[change.outcome.status]
+          }
+        </strong>
+        <Field label={gt`Result`}>{change.outcome.result.resultSha}</Field>
+      </>
+    );
+  if (change._tag === "verification")
+    return (
+      <strong>
+        {change.taskId} · {change.run.requested.map(({ id }) => id).join(", ")} ·{" "}
+        {
+          {
+            pending: gt`Pending`,
+            running: gt`Running`,
+            failed: gt`Failed`,
+            cancelled: gt`Cancelled`,
+            passed: gt`Passed`,
+            partial: gt`Checks incomplete`,
+          }[change.run.status]
+        }
+        {change.accepted && <> · {gt`Accepted`}</>}
+      </strong>
+    );
   if (change._tag === "reviewGate") {
     const { gate } = change;
     return (

@@ -151,7 +151,7 @@ export const providerOptionDescriptors = (
 const implementationAgreement = `Teamlead worker agreement
 Work only in your assigned worktree and scope. Follow project instructions. Do not delegate, push, merge or remove the worktree.
 For a blocking decision, use your provider's structured question tool. Give options and a recommendation. Leave permission prompts to the user.
-Verify the done criteria and commit locally. Report the branch, commit SHA, clean or dirty status, checks and evidence, and any remaining risks or gaps.`;
+Commit coherent local checkpoints before review, including before long checks when safe. Stage only task files, inspect the staged diff, exclude secrets and unrelated edits, keep repository hooks and add the agent/model coauthor trailer. No empty or timer commits. Verify the done criteria and commit locally. Report the branch, commit SHA, clean or dirty status, checks and evidence, and any remaining risks or gaps.`;
 
 const reviewAgreement = `Teamlead review agreement
 Work read-only in your assigned worktree. Use shared Git refs to inspect the named branch at the requested SHA. Make no edits or commits. Do not delegate, push, merge or remove the worktree.

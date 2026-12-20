@@ -93,7 +93,9 @@ describe("T3 Teamlead", () => {
       for (const rule of [
         ".teamlead/memory/MEMORY.md",
         "Approve and start plan N?",
-        "Only approveAndStart accepts natural approval",
+        "approveAndStart accepts clear approval",
+        "A clear merge request suffices",
+        "On each accepted milestone",
         "Other actions need exact confirmation",
         'role:"implementation"',
         "teamlead_propose",

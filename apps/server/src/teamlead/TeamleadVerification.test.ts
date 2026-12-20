@@ -66,7 +66,12 @@ const task = Schema.decodeSync(TeamleadTask)({
       childRunId: "review",
       resultIdentity: { runId: "review", branch: "review", driver: "claudeAgent" },
       actualBaseSha: result.resultSha,
-      verdict: { resultSha: result.resultSha, verdict: "approved", summary, checksNotRun: report },
+      verdict: {
+        resultSha: result.resultSha,
+        verdict: "approved",
+        summary,
+        checksNotRun: [{ id: changed.id, reason: report }],
+      },
     },
   },
   acceptedResult: null,
@@ -99,7 +104,7 @@ it("resolves the port and store-lock hold with verified coverage or separate pas
   assert.equal(checks(pass).status, "verified");
   assert.equal(checks(single(1, browser), single(2, changed)).status, "verified");
   assert.isFalse(accepted(task));
-  assert.deepEqual(uncheckedApproval(task), { reason: report });
+  assert.deepEqual(uncheckedApproval(task), { reason: changed.id + ": " + report });
   assert.equal(task.review?.summary, summary);
 });
 
@@ -159,6 +164,19 @@ it("does not count a grader test, dry run or empty model eval as a real evaluati
     ]).status;
   const real = { ...run, covered: [{ id: evaluation.id, modelSamples: 1 }] };
   const withoutEval = { ...pass, target: evalTarget };
+  assert.deepEqual(effectiveChecks(task, withEval, [withoutEval]), {
+    status: "incomplete",
+    outstanding: [evaluation.id],
+    unrunOnly: true,
+  });
+  for (const status of ["failed", "pending", "running", "cancelled", "partial"] as const) {
+    const earlier = { ...run, target: evalTarget, status, covered: [] };
+    const later = { ...withoutEval, sequence: 3 };
+    assert.deepEqual(effectiveChecks(task, withEval, [later, earlier]), {
+      status: "incomplete",
+      outstanding: [evaluation.id],
+    });
+  }
   assert.equal(effectiveChecks(complete, withEval, [withoutEval]).status, "reported-complete");
   assert.equal(verify(single(2, { id: "test:mcp-tool-use", kind: "check" })), "incomplete");
   assert.equal(verify(run), "incomplete");
@@ -196,7 +214,7 @@ it("rejects evidence for another scope, result, reviewer or input set", () => {
   );
   assert.equal(
     effectiveChecks(task, { ...context, required: [browser] }, [pass]).status,
-    "incomplete",
+    "unresolved",
   );
 });
 
@@ -212,6 +230,25 @@ it("keeps a replacement, revoked or dissenting reviewer from inheriting verifica
     },
   ])
     assert.notEqual(effectiveChecks(next, context, [pass]).status, "verified");
+  const next = {
+    ...complete,
+    review: { ...review, reviewerDelegationId: replacement, revision: 9 },
+    reviewGate: {
+      ...complete.reviewGate!,
+      reviewer: { ...complete.reviewGate!.reviewer!, delegationId: replacement },
+    },
+  };
+  const failure = { ...single(1, browser), status: "failed", covered: [] } as const;
+  assert.deepEqual(effectiveChecks(next, context, [failure]), {
+    status: "incomplete",
+    outstanding: [browser.id],
+  });
+  const rerun = { ...single(2, browser), target: verificationTarget(next, context)! };
+  for (const status of ["failed", "running", "pending"] as const) {
+    const interrupted = { ...failure, status };
+    assert.equal(effectiveChecks(next, context, [interrupted]).status, "incomplete");
+    assert.equal(effectiveChecks(next, context, [rerun, interrupted]).status, "reported-complete");
+  }
 });
 
 it("keeps manual acceptance independent of the evidence, including later failures", () => {
@@ -240,6 +277,17 @@ it("never interprets legacy prose, assistant assertions or an empty selection as
   assert.equal(effectiveChecks(legacy, context, [pass]).status, "unresolved");
   assert.equal(effectiveChecks(task, { ...context, required: null }, [pass]).status, "unresolved");
   assert.equal(effectiveChecks(task, { ...context, required: [] }, [pass]).status, "unresolved");
+  for (const checksNotRun of [
+    report,
+    [{ id: null, reason: report }],
+    [{ id: "model-eval" as const, reason: report }],
+  ]) {
+    const unmapped = {
+      ...task,
+      reviewGate: { ...gate, reviewer: { ...reviewer, verdict: { ...verdict, checksNotRun } } },
+    };
+    assert.equal(effectiveChecks(unmapped, context, [pass]).status, "unresolved");
+  }
   const assertion = { ...pass };
   Reflect.set(assertion, "source", "server");
   assert.equal(checks(assertion).status, "incomplete");
@@ -301,7 +349,7 @@ it("retains reported coverage for untouched checks until every check is verified
   const stale = { ...pass, target: { ...target, reviewRevision: 7 }, status: "failed" as const };
   const rerun = single(1, browser);
   assert.equal(verify().status, "reported-complete");
-  assert.equal(verify(stale).status, "reported-complete");
+  assert.equal(verify(stale).status, "incomplete");
   assert.equal(verify(rerun).status, "reported-complete");
   assert.equal(verify(rerun, single(2, changed)).status, "verified");
   assert.equal(verify({ ...pass, mode: "dry-run" }).status, "reported-complete");
