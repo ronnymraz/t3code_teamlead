@@ -150,42 +150,57 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     exact: decision.exact,
     deferCi: decision.deferCi,
   };
+  const landing = session.tasks.find(
+    (t) =>
+      t.landingCheck &&
+      (t.landingCheck.target.operation !== "merge" ||
+        (!t.landingCheck.target.pullNumber &&
+          !t.landingCheck.target.repositoryId.startsWith("local:"))) &&
+      body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
+  )?.landingCheck?.target;
+  const planDecision =
+    !!planReply(body, session.proposedPlanVersion ?? session.planVersion) ||
+    /^decline plan /iu.test(body);
+  const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
-    merge?.bindings.map((b) => b.target.result.taskId) ??
-    session.tasks
-      .filter(
-        (t) =>
-          t.landingCheck &&
-          (t.landingCheck.target.operation !== "merge" ||
-            (!t.landingCheck.target.pullNumber &&
-              !t.landingCheck.target.repositoryId.startsWith("local:"))) &&
-          body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
-      )
-      .map((t) => t.taskId);
+    merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
   const correction =
-    /^(?:wait|hold|stop|cancel|revoke|actually|no|don['’]t|do not|never mind|instead)\b/iu.test(
-      body,
-    ) && !body.endsWith("?");
-  const mentioned = plan.tasks.filter(
-    (task, i) =>
-      body.split(/[\s,!?]+/u).includes(task.taskId) ||
-      new RegExp("(?:task|step) #?" + (i + 1) + "\\b", "i").test(body) ||
-      context.choices.some(
-        (c) =>
-          c.target.result.taskId === task.taskId &&
-          c.pull &&
-          new RegExp("pr #?" + c.pull.number + "\\b", "i").test(body),
-      ),
-  );
-  const conflicts = correction ? mentioned.map((t) => t.taskId) : targets;
-  const globalStop =
-    correction &&
-    /^(?:wait|stop|hold|never mind|cancel|halt)(?: (?:all|everything|the team|team))?[.!]?$/iu.test(
+    /^(?:please[ ,]+|actually[ ,]+|no[ ,]+)*(?:actually|wait|hold|stop|cancel|revoke|halt|no|don['’]t|do not|never ?mind|instead|pause|withdraw|scratch|forget|not yet)\b/iu.test(
       body,
     );
-  if (correction || targets.length) {
-    yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL AND
-    (${Number(globalStop)} OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))`;
+  const words = new Set(
+    body
+      .toLowerCase()
+      .split(/[\s,!?]+/u)
+      .map((w) => w.replace(/[.:]+$/u, "")),
+  );
+  const mentioned = plan.tasks
+    .filter(
+      (task, i) =>
+        words.has(task.taskId.toLowerCase()) ||
+        new RegExp("\\b(?:task|step) #?" + (i + 1) + "\\b", "i").test(body) ||
+        context.choices.some(
+          (c) =>
+            c.target.result.taskId === task.taskId &&
+            c.pull &&
+            new RegExp("\\bpr #?" + c.pull.number + "\\b", "i").test(body),
+        ),
+    )
+    .map((t) => t.taskId);
+  if (correction || targets.length || planDecision) {
+    const scopes = [
+      ...(/\b(?:merg(?:e|ing)|land(?:ing)?)\b/iu.test(body) ? ["merge"] : []),
+      ...(/\b(?:push(?:ing)?|publish(?:ing)?)\b/iu.test(body) ? ["push"] : []),
+      ...(/\b(?:start(?:ing)?|plan)\b/iu.test(body) ? ["plan"] : []),
+    ];
+    const conflicts = correction ? mentioned : targets;
+    // Unscoped withdrawals hold every plausible decision, including legacy rows without metadata.
+    const affected = correction ? scopes : [operation];
+    yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
+      AND (json_extract(decision_json,'$.operation') IS NULL OR (
+        (${Number(!affected.length)} OR json_extract(decision_json,'$.operation') IN (SELECT value FROM json_each(${yield* encodeSnapshot(affected)})))
+        AND (${Number(!conflicts.length)} OR (${Number(affected.includes("plan"))} AND json_extract(decision_json,'$.plan')=1)
+          OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))))`;
   }
   if (
     !targets.length &&
@@ -196,11 +211,10 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     return;
   const epoch = (yield* readEpochs(sql, [leadId]))[0]!;
   const snapshot = yield* encodeSnapshot({
-    targets,
+    operation,
+    targets: operation === "exact" ? mentioned : targets,
     merge,
-    plan:
-      !!planReply(body, session.proposedPlanVersion ?? session.planVersion) ||
-      /^decline plan /iu.test(body),
+    plan: planDecision,
     ...(merge &&
       prior &&
       /^(?:yes\b|.*\b(?:it|them|these|those|both|that|this)\b)/iu.test(body) && {
@@ -257,7 +271,7 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
         AND prior.updated_at=json_extract(h.decision_json,'$.prior.updated')))
       AND ${
         action._tag === "authorizeLanding"
-          ? sql`h.revision<=${expectedRevision} AND EXISTS(SELECT 1 FROM json_each(h.decision_json,'$.targets') WHERE value=${action.target.result.taskId})`
+          ? sql`h.revision<=${expectedRevision} AND coalesce(json_extract(h.decision_json,'$.operation'),${action.target.operation})=${action.target.operation} AND EXISTS(SELECT 1 FROM json_each(h.decision_json,'$.targets') WHERE value=${action.target.result.taskId})`
           : action._tag === "approveAndStart"
             ? sql`h.revision=${expectedRevision} AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision AND json_extract(decision_json,'$.plan')=1)`
             : sql`h.revision=${expectedRevision} AND (trim(json_extract(m.payload_json,'$.text'))=${decisionWords(action) ?? ""} OR trim(json_extract(m.payload_json,'$.text'))=${(decisionWords(action) ?? "") + "."})`

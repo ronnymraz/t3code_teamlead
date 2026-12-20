@@ -4373,6 +4373,17 @@ it.live.each([
             assert.isUndefined((yield* execution.chat(approval)).messageId, id);
             assert.isTrue((yield* decision(source)).isError, id);
           }
+          for (const correction of [
+            "Wait, don't start yet",
+            "Actually, don't start it.",
+            "Hold off for now",
+            "Don't start yet",
+          ]) {
+            const id = yield* send("start-" + correction, "go ahead", true, "Start plan 1?");
+            assert.equal((yield* execution.chat(approval)).messageId, id);
+            yield* send("stop-" + correction, correction, true);
+            assert.isTrue((yield* decision(id)).isError, correction);
+          }
           assert.isNull((yield* store.getSession(owner))?.startApproval);
         }
         if (scenario === "chat decision dictated") {
@@ -13121,6 +13132,20 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           yield* send("wrong-base", "Yes", "Checks pass. Should I merge PR #19 into dev?"),
         );
         yield* refuse(yield* send("wrong-op", "Yes", "Should I push branch main?"));
+      }
+      if (operation === "natural") {
+        for (const correction of [
+          "Don't merge it.",
+          "No, do not merge that.",
+          "Please don't merge a.",
+          "Actually, hold off on merging.",
+          "Cancel the merge.",
+        ]) {
+          const id = yield* send("retracted-" + correction, "Please merge a.");
+          assert.equal((yield* execution.chat(yield* input)).messageId, id);
+          yield* send("stop-" + correction, correction);
+          yield* refuse(id);
+        }
       }
       const early =
         operation === "PR"
