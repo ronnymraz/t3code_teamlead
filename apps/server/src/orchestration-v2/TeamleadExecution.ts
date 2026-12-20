@@ -525,7 +525,7 @@ function wakeLine(decision: TeamleadLeadDecision) {
 
 function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete" && milestone.publication)
-    return `Plan ${milestone.planVersion} is complete. Check teamlead_status and report server delivery or holds for ${milestone.publication.repositoryId}. Never race or repeat delivery. Obtain authorization for any other landing.`;
+    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. For reviewed results without review.delivery, request checkLanding for outstanding worker branches on ${milestone.publication.repositoryId} and open requested PRs against ${milestone.publication.mergeRef} only within the grant. Respect local-only and branch-only requests. Report server delivery or holds for explicit modes. Never race or repeat delivery. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")
     return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.`;
   const { taskId, result, review, unchecked } = milestone;

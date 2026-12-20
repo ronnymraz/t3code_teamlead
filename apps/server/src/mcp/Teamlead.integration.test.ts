@@ -14962,6 +14962,29 @@ describe("lead wakes, counted at the lead's provider", () => {
     }),
   );
 
+  wakeRow("keeps delivery with the lead under a grant when the plan omits delivery", (story) =>
+    Effect.gen(function* () {
+      yield* story.command({
+        _tag: "setPermissions",
+        level: "team",
+        projectId: ProjectId.make("project:teamlead"),
+        mode: "autonomous",
+        retries: 0,
+        publication: { repositoryId: "github.com/acme/app", mergeRef: "refs/heads/release" },
+      });
+      const result = yield* story.finish("a");
+      yield* story.endTurn;
+      yield* story.command({ _tag: "review", review: { result, verdict: "approved" } });
+      yield* story.command({ _tag: "accept", result });
+      yield* story.endTurn;
+      const wake = (yield* story.sent).at(-1)!;
+      assert.include(wake, "checkLanding");
+      assert.include(wake, "github.com/acme/app");
+      assert.include(wake, "refs/heads/release");
+      assert.isUndefined((yield* story.team.task("a")).deliveryOutcome);
+    }),
+  );
+
   wakeRow("starts no lead turn for an implementation that finished without a commit", (story) =>
     Effect.gen(function* () {
       yield* story.finish("a", false);
