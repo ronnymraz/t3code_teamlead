@@ -10702,6 +10702,10 @@ it.live.each(["git:diff", "check:changed"])(
         check === "git:diff" ? [{ id: check, reason: "Sandbox blocked Git." }] : null,
       );
       yield* Deferred.await(started);
+      const busy = yield* execution
+        .verifyChecks(team.owner, result, (yield* team.session).revision, CommandId.make("busy"))
+        .pipe(Effect.flip);
+      assert.include(busy.message, "already running");
       yield* grant;
       if (check === "check:changed") {
         // Replacing an active grant halts the team. Resume before the old check
@@ -10955,31 +10959,38 @@ it.live.each(deliveryCases)(
         });
       yield* team.git(cwd, "config", "fixture.available", team.plan.baseSha);
       const expectedRevision = (yield* team.session).revision;
-      const retry = server
-        .callTool({
-          name: "teamlead_action",
-          arguments: {
-            commandId: "retry-verified",
-            expectedRevision,
-            action: { _tag: "verifyChecks", result },
-          },
-        })
-        .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, {
-            environmentId: team.owner.environmentId,
-            requestNamespace: "session:lead",
-            thread: {
-              threadId: team.threadId,
-              providerSessionId: "lead",
-              providerInstanceId: instanceId,
-              teamlead: true,
+      const verify = (revision: number) =>
+        server
+          .callTool({
+            name: "teamlead_action",
+            arguments: {
+              commandId: "retry-verified",
+              expectedRevision: revision,
+              action: { _tag: "verifyChecks", result },
             },
-            client: undefined,
-            capabilities: new Set(["orchestration"] as const),
-            issuedAt: 1,
-          }),
-          Effect.provideService(McpSchema.McpServerClient, stackedClient),
-        );
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: team.owner.environmentId,
+              requestNamespace: "session:lead",
+              thread: {
+                threadId: team.threadId,
+                providerSessionId: "lead",
+                providerInstanceId: instanceId,
+                teamlead: true,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, stackedClient),
+          );
+      if (mode === "manual") {
+        const stale = yield* verify(expectedRevision - 1);
+        assert.isTrue(stale.isError);
+        assert.include(JSON.stringify(stale), "Current revision " + expectedRevision);
+      }
+      const retry = verify(expectedRevision);
       const receipt = yield* retry;
       if (mode === "revoked") {
         yield* execution.drainVerification;

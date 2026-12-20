@@ -39,6 +39,8 @@ import { verificationRequirements, verificationTarget } from "./TeamleadVerifica
 
 const hold = (message: string) => new TeamleadError({ code: "landing-blocked", message });
 
+const busy = () => hold("Verification is already running for this task. Check teamlead_status.");
+
 const encodeVerification = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({ result: TeamleadResultRef, expectedRevision: Schema.Number }),
@@ -399,6 +401,12 @@ export const make = Effect.gen(function* () {
         }
       }
       const session = yield* store.getSession(scope);
+      if (request && session && session.revision !== request.expectedRevision)
+        return yield* new TeamleadError({
+          code: "stale-revision",
+          message: "Refresh the TeamLead plan.",
+          currentRevision: session.revision,
+        });
       const task = session?.tasks.find((t) => t.taskId === taskId);
       const review = task?.review;
       const ids = review?.requiredChecks ?? [];
@@ -428,15 +436,14 @@ export const make = Effect.gen(function* () {
         return;
       const last = task.verification?.run;
       const same = last?.target.reviewRevision === review.revision && !!last;
-      if (same && (last.status === "running" || last.status === "pending")) return;
+      if (request && !Equal.equals(request.result, review.result))
+        return yield* hold("The reviewed result changed. Check teamlead_status.");
+      if (same && (last.status === "running" || last.status === "pending")) {
+        if (request) return yield* busy();
+        return;
+      }
       const resume = (!request || retryCheck) && reviewChecksSatisfied(task);
       if (!request && !resume && !needsCheckReconciliation(task)) return;
-      if (
-        request &&
-        (session.revision !== request.expectedRevision ||
-          !Equal.equals(request.result, review.result))
-      )
-        return;
       const permission = permitted(
         scope,
         resume ? "delivery" : request ? "requested-check" : "automatic-check",
@@ -640,7 +647,8 @@ export const make = Effect.gen(function* () {
     if (existing) {
       if (request && Equal.equals(request, existing.request))
         return yield* Deferred.await(existing.receipt);
-      if (!request) existing.rerun = true;
+      if (request) return yield* busy();
+      existing.rerun = true;
       return;
     }
     const job = { request, receipt, rerun: false };
@@ -650,20 +658,24 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         let selection = request;
         while (true) {
-          yield* slots.withPermit(run(scope, taskId, receipt, selection)).pipe(
-            Effect.onExit((exit) => Deferred.done(receipt, exit)),
-            Effect.flatMap((revision) => (revision ? settled : Effect.void)),
-            Effect.tapError(Effect.logWarning),
-            Effect.ignore,
-          );
-          // A grant or control change can cancel the run before settlement. Re-read
-          // the task once for all intervening reconciliations, never replay a command.
-          if (!job.rerun) break;
+          const exit = yield* slots
+            .withPermit(run(scope, taskId, receipt, selection))
+            .pipe(Effect.tapError(Effect.logWarning), Effect.exit);
+          if (exit._tag === "Success" && exit.value)
+            yield* settled.pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+          // Release a rejected request before waking a caller that can immediately retry.
+          if (!job.rerun) active.delete(id);
+          yield* Deferred.done(receipt, exit);
+          if (active.get(id) !== job) break;
           job.rerun = false;
           selection = undefined;
         }
-        active.delete(id);
-      }).pipe(Effect.onError(() => Effect.sync(() => active.delete(id)))),
+      }).pipe(
+        Effect.onError((cause) => {
+          if (active.get(id) === job) active.delete(id);
+          return Deferred.failCause(receipt, cause);
+        }),
+      ),
       { startImmediately: false },
     );
     if (request) return yield* Deferred.await(receipt);
