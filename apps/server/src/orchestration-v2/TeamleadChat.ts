@@ -6,7 +6,6 @@ import {
   type TeamleadActor,
   type TeamleadCommand,
   TeamleadError,
-  type TeamleadScope,
   type TeamleadSession,
   type TeamleadStoredPlan,
   type ThreadId,
@@ -15,8 +14,15 @@ import { canApproveTeamlead } from "../auth/EnvironmentAuth.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import type * as SqlClient from "effect/sql/SqlClient";
-import { teamleadProgress, teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
+import {
+  accepted,
+  teamleadProgress,
+  teamleadWakePrefix,
+  userControlled,
+} from "@t3tools/shared/teamleadProgress";
+import { readEpochs, stopped } from "./TeamleadDeliveryFence.ts";
 
 type Submission = {
   sessionId: string;
@@ -89,8 +95,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
 
 export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
   sql: SqlClient.SqlClient,
-  scope: TeamleadScope,
-  revision: number,
+  { scope, action, expectedRevision }: TeamleadCommand,
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
   const [row] = yield* sql<{
@@ -99,16 +104,23 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     subject: string;
     body: string;
     usedBy: string | null;
+    revision: number;
   }>`
-    SELECT a.subject,h.message_id AS messageId,h.session_id AS sessionId,h.body,h.used_by AS usedBy
+    SELECT a.subject,h.message_id AS messageId,h.session_id AS sessionId,h.body,h.revision,h.used_by AS usedBy
     FROM teamlead_human_messages h
     JOIN orchestration_v2_projection_messages m ON m.thread_id=h.lead_id AND m.message_id=h.message_id
     JOIN orchestration_v2_projection_threads t ON t.thread_id=h.lead_id AND t.project_id=h.project_id
     JOIN orchestration_v2_projection_runs r ON r.thread_id=m.thread_id AND r.run_id=m.run_id
     AND r.status IN ('preparing','starting','running','waiting','completed')
     JOIN auth_sessions a ON a.session_id=h.session_id
-    WHERE h.lead_id=${scope.leadThreadId} AND h.revision=${revision}
-    AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision)
+    WHERE h.lead_id=${scope.leadThreadId}
+    AND ${
+      action._tag === "authorizeLanding"
+        ? sql`h.revision<=${expectedRevision}
+        AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id)`
+        : sql`h.revision=${expectedRevision}
+        AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision)`
+    }
     AND a.revoked_at IS NULL AND a.expires_at>${now}
     AND EXISTS (SELECT 1 FROM json_each(a.scopes) WHERE value=${AuthOrchestrationOperateScope})
     AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.interaction_mode!='plan'
@@ -122,6 +134,52 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL`;
   if (row && canApproveTeamlead({ subject: row.subject, scopes: [AuthOrchestrationOperateScope] }))
     return row;
+});
+
+// Only landing decisions on other tasks preserve this ready check. Account for every
+// intervening revision so changing a target, permission or control and restoring it cannot
+// revive an old message. The same proof runs again inside the command transaction.
+export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(function* (
+  sql: SqlClient.SqlClient,
+  { scope, action, expectedRevision }: TeamleadCommand,
+  { revision: messageRevision }: { revision: number },
+  session: TeamleadSession | null,
+) {
+  if (action._tag !== "authorizeLanding" || !session || !Equal.equals(session.scope, scope))
+    return false;
+  const { target } = action;
+  const taskId = target.result.taskId;
+  const task = session.tasks.find((t) => t.taskId === taskId);
+  if (
+    session.halted ||
+    messageRevision > expectedRevision ||
+    expectedRevision > session.revision ||
+    !task ||
+    userControlled(task) ||
+    !accepted(task) ||
+    task.inputsChanged ||
+    !Equal.equals(task.acceptedResult, target.result) ||
+    task.landingCheck?.status !== "ready" ||
+    task.landingCheck.landing ||
+    !Equal.equals(task.landingCheck.target, target) ||
+    task.landingAuthorization
+  )
+    return false;
+  const { environmentId, leadThreadId } = scope;
+  if (stopped((yield* readEpochs(sql, [leadThreadId]))[0])) return false;
+  if (messageRevision === session.revision) return true;
+  const [row] = yield* sql<{ preserved: number }>`
+    SELECT count(*) AS preserved FROM teamlead_history
+    WHERE environment_id=${environmentId} AND lead_id=${leadThreadId}
+      AND revision > ${messageRevision} AND revision <= ${session.revision}
+      AND (
+        (json_extract(entry_json,'$.change._tag')='command'
+          AND json_extract(entry_json,'$.change.action._tag') IN ('checkLanding','authorizeLanding')
+          AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId})
+        OR (json_extract(entry_json,'$.change._tag')='landingCheck'
+          AND json_extract(entry_json,'$.change.check.target.result.taskId') != ${taskId})
+      )`;
+  return row?.preserved === session.revision - messageRevision;
 });
 
 // The immutable session revision binds short phrases to the exact live proposal, attempt,
@@ -341,7 +399,7 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
 ) {
   const citation = actor.citation;
   if (!citation) return;
-  const message = yield* latestMessage(sql, command.scope, command.expectedRevision);
+  const message = yield* latestMessage(sql, command);
   const words = decisionWords(command.action);
   if (
     !message ||
@@ -354,6 +412,11 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
       ? citation.quote !== message.body ||
         !(yield* confirmsPlan(sql, command, message, session, currentPlan))
       : citation.quote !== message.body.trim() || !confirmsExact(citation.quote, words))
+  )
+    return yield* invalidCitation();
+  if (
+    command.action._tag === "authorizeLanding" &&
+    (actor.grant || !(yield* unchangedLanding(sql, command, message, session)))
   )
     return yield* invalidCitation();
   yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId} WHERE message_id=${message.messageId}`;

@@ -12373,6 +12373,306 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live.each(["push", "merge"] as const)(
+  "records an explicit %s from chat after another task is authorized",
+  (operation) => {
+    const { tap, layer } = tappedTeamlead();
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b" }], 2);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const origin = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-chat-" }),
+      );
+      yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+      yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+      yield* team.git(
+        team.workspaceRoot,
+        "--git-dir=" + origin,
+        "fetch",
+        team.workspaceRoot,
+        "main:refs/heads/main",
+      );
+      const ready = Effect.fn("Story.ready")(function* (taskId: string) {
+        const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
+        yield* team.accept(execution, result);
+        const target: TeamleadLandingTarget =
+          operation === "merge" && taskId === "a"
+            ? {
+                result,
+                operation,
+                repositoryId: "file:" + origin,
+                destinationRef: "refs/heads/main",
+                destinationTipSha: team.plan.baseSha,
+              }
+            : {
+                result,
+                operation: "push",
+                repositoryId: "file:" + origin,
+                destinationRef: (yield* team.git(
+                  yield* team.worktree(taskId),
+                  "symbolic-ref",
+                  "HEAD",
+                )).stdout.trim(),
+                destinationTipSha: null,
+              };
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        const check = (yield* team.task(taskId)).landingCheck;
+        assert.equal(check?.status, "ready", check?.reason);
+        return target;
+      });
+      const target = yield* ready("a");
+      const action = { _tag: "authorizeLanding", target } as const;
+      const text = `Authorize ${operation} a ${target.result.resultSha} to ${target.repositoryId} ${target.destinationRef} at ${target.destinationTipSha ?? "new branch"}`;
+      yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
+      VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
+      const threadId = team.threadId;
+      const send = Effect.fn("Story.sendLanding")(function* (id: string, body = text) {
+        const messageId = MessageId.make(id);
+        for (const current of (yield* orchestrator.getThreadProjection(threadId)).runs) {
+          if (current.status === "completed") continue;
+          yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+            type: "run.updated",
+            threadId,
+            runId: current.id,
+            id: EventId.make("lead-completed-" + current.id),
+            occurredAt: current.requestedAt,
+            payload: { ...current, status: "completed", completedAt: current.requestedAt },
+          });
+        }
+        const message = {
+          type: "message.dispatch",
+          commandId: CommandId.make("send-" + id),
+          messageId,
+          threadId,
+          text: body,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        } as const;
+        yield* orchestrator
+          .dispatch(message)
+          .pipe(
+            Effect.provideService(
+              TeamleadChat.submission,
+              TeamleadChat.clientSubmission(message, human.id),
+            ),
+          );
+        return messageId;
+      });
+      const input = Effect.map(team.session, ({ revision }) => ({
+        commandId: CommandId.make("chat-" + revision),
+        expectedRevision: revision,
+        action,
+        scope: team.owner,
+      }));
+      const refuse = Effect.fn("Story.refuseLanding")(function* (messageId: MessageId) {
+        const request = yield* input;
+        assert.isUndefined((yield* execution.chat(request)).messageId);
+        yield* execution.chat(request, messageId).pipe(Effect.flip);
+        assert.isNull((yield* team.task("a")).landingAuthorization);
+      });
+      if (operation === "push") {
+        const controlled = yield* send("controlled");
+        const attempt = (yield* team.task("b")).currentAttempt!;
+        yield* team.command(execution, { _tag: "takeControl", attempt }, human);
+        yield* team.command(execution, { _tag: "releaseControl", attempt }, human);
+        yield* refuse(controlled);
+        yield* refuse(yield* send("conditional", text + " if CI passes"));
+        const original = yield* send("original");
+        yield* send("competing", "Wait");
+        yield* refuse(original);
+        const changed = yield* send("changed");
+        yield* team.command(
+          execution,
+          { _tag: "checkLanding", target: { ...target, destinationRef: "refs/heads/other" } },
+          human,
+        );
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        yield* refuse(changed);
+        yield* team.command(
+          execution,
+          { _tag: "checkLanding", target: { ...target, destinationRef: "refs/heads/other" } },
+          human,
+        );
+        const premature = yield* send("premature");
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        yield* refuse(premature);
+        const revoked = yield* send("revoked");
+        yield* team.command(execution, action, human);
+        yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+        yield* refuse(revoked);
+        const halted = yield* send("halted");
+        yield* team.command(execution, { _tag: "halt", planVersion: 1 }, human);
+        yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
+        yield* refuse(halted);
+        const grant = {
+          _tag: "setPermissions",
+          level: "team",
+          projectId: ProjectId.make("project:teamlead"),
+          mode: "autonomous",
+          retries: 2,
+        } as const;
+        yield* team.command(execution, grant, human);
+        const replaced = yield* send("grant");
+        yield* team.command(execution, { ...grant, mode: "supervised" }, human);
+        yield* team.command(execution, grant, human);
+        yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
+        yield* refuse(replaced);
+      }
+      const other = yield* ready("b");
+      const messageId = yield* send("authorize-a");
+      const request = yield* input;
+      const { commandId, expectedRevision } = request;
+      const decision = (id?: MessageId) =>
+        server
+          .callTool({
+            name: "teamlead_chat_decision",
+            arguments: { commandId, expectedRevision, action, ...(id && { messageId: id }) },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: team.owner.environmentId,
+              requestNamespace: "session:lead",
+              thread: {
+                threadId,
+                providerSessionId: "lead",
+                providerInstanceId: instanceId,
+                teamlead: true,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, stackedClient),
+          );
+      const preview = yield* decision();
+      assert.deepEqual(preview.structuredContent, { words: text, messageId });
+      yield* team.command(execution, { _tag: "authorizeLanding", target: other }, human);
+      const live = yield* input;
+      assert.equal((yield* execution.chat(live)).messageId, messageId);
+      yield* execution.command(request, human).pipe(Effect.flip);
+      for (const mismatch of [
+        other,
+        { ...target, repositoryId: "file:/different" },
+        { ...target, destinationRef: "refs/heads/other" },
+        { ...target, destinationTipSha: target.result.resultSha },
+        { ...target, result: { ...target.result, attemptId: other.result.attemptId } },
+        { ...target, result: { ...target.result, resultSha: other.result.resultSha } },
+        { ...target, operation: "cherry-pick" as const, destinationTipSha: team.plan.baseSha },
+      ]) {
+        const wrong = { ...live, action: { ...action, target: mismatch } };
+        assert.isUndefined((yield* execution.chat(wrong)).messageId);
+        yield* execution.chat(wrong, messageId).pipe(Effect.flip);
+      }
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const restarted = yield* TeamleadExecution.pipe(
+        Effect.provide(
+          Layer.fresh(executionLayer).pipe(
+            Layer.provide(
+              Layer.succeed(WorkerRuntime, {
+                ...service.workers,
+                environmentId: team.owner.environmentId,
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* restarted.recover;
+      assert.equal((yield* restarted.chat(request)).messageId, messageId);
+      const [recorded, duplicate] = yield* Effect.all([decision(messageId), decision(messageId)], {
+        concurrency: "unbounded",
+      });
+      assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+      assert.isNotTrue(duplicate.isError, JSON.stringify(duplicate));
+      assert.deepEqual(duplicate.structuredContent, recorded.structuredContent);
+      const retry = yield* restarted.chat(request, messageId);
+      assert.equal(retry.quote, text);
+      assert.equal(retry.receipt?.revision, expectedRevision + 2);
+      yield* restarted.chat(live, messageId).pipe(Effect.flip);
+      assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+      assert.deepEqual((yield* team.task("b")).landingAuthorization, other);
+      const store = yield* Store.TeamleadProjectionStore;
+      const history = (yield* store.history({ scope: team.owner, limit: 1 })).entries[0]!;
+      assert.deepEqual(history.change, {
+        _tag: "command",
+        commandId,
+        action,
+        actor: { ...human, citation: { messageId, quote: text } },
+      });
+      yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+      assert.deepEqual(yield* restarted.chat(request, messageId), retry);
+      assert.isNull((yield* team.task("a")).landingAuthorization);
+
+      if (operation === "merge") {
+        // B commits while A is reading the checkout, before A takes the lead's lock.
+        yield* team.command(execution, { _tag: "revokeLanding", target: other }, human);
+        const pending = yield* send("simultaneous");
+        const before = yield* input;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        tap.execute = (read) => {
+          if (!read.args.includes("--show-toplevel")) return git.execute(read);
+          tap.execute = undefined;
+          return git
+            .execute(read)
+            .pipe(
+              Effect.tap(() =>
+                team
+                  .command(execution, { _tag: "authorizeLanding", target: other }, human)
+                  .pipe(Effect.orDie),
+              ),
+            );
+        };
+        const simultaneous = yield* execution.chat(before, pending);
+        assert.equal(simultaneous.receipt?.revision, before.expectedRevision + 2);
+        yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+      }
+      const fresh = yield* send("fresh");
+      const current = yield* input;
+      assert.equal((yield* execution.chat(current)).messageId, fresh);
+      if (operation === "push") {
+        yield* team.git(
+          team.workspaceRoot,
+          "--git-dir=" + origin,
+          "update-ref",
+          target.destinationRef,
+          team.plan.baseSha,
+        );
+        yield* execution.chat(current, fresh).pipe(Effect.flip);
+        assert.equal((yield* team.task("a")).landingCheck?.status, "stale");
+      } else {
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        tap.execute = (input) =>
+          input.operation === "TeamleadLanding.destination"
+            ? git
+                .execute(input)
+                .pipe(
+                  Effect.tap(() =>
+                    sql`UPDATE auth_sessions SET revoked_at=issued_at WHERE session_id='human'`.pipe(
+                      Effect.orDie,
+                    ),
+                  ),
+                )
+            : git.execute(input);
+        const error = yield* execution.chat(current, fresh).pipe(Effect.flip);
+        assert.equal(error.code, "forbidden");
+        assert.isUndefined((yield* execution.chat(current)).messageId);
+      }
+      assert.isNull((yield* team.task("a")).landingAuthorization);
+      assert.equal(
+        (yield* team.session).revision,
+        current.expectedRevision + (operation === "push" ? 2 : 0),
+      );
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
 // t53.2: a landing authorization reads origin's destination after it takes the lead's lock.
 it.live.each(["push", "merge"] as const)(
   "refuses a remote %s authorization when origin's destination moves while it waits for the lead's lock",
