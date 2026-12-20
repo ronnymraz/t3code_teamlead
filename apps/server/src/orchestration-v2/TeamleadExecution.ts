@@ -191,7 +191,7 @@ export class TeamleadExecution extends Context.Service<
   {
     readonly landing: Omit<
       Landing.TeamleadLanding["Service"],
-      "observe" | "inspect" | "prepareLanding" | "resolveLandings"
+      "observe" | "inspect" | "prepareLanding" | "resolveLandings" | "preparePublication"
     > & {
       /**
        * Lands an authorized local merge or cherry-pick and returns the destination's new tip. Its
