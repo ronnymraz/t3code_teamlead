@@ -13,7 +13,7 @@ interface VerificationContext {
   readonly repositoryId: string;
   /** Recomputed by the server from the check definitions, selection and relevant execution inputs. */
   readonly inputsDigest: string;
-  /** Complete server-defined selection. Use null when legacy prose leaves any gap ambiguous. */
+  /** Complete server-defined selection of concrete checks. Use null for ambiguous legacy gaps. */
   readonly required: readonly Requirement[] | null;
 }
 
@@ -80,13 +80,14 @@ export interface TeamleadCheckRun {
   readonly source: typeof serverCheckSource;
   readonly mode: "execute" | "dry-run";
   readonly status: "pending" | "running" | "passed" | "failed" | "partial" | "cancelled";
+  /** Expand aggregates to concrete member IDs at dispatch. Bare aggregate:* IDs are invalid. */
   readonly requested: readonly string[];
   /** Only checks actually completed successfully, including concrete members of an aggregate. */
   readonly covered: ReadonlyArray<{ readonly id: string; readonly modelSamples?: number }>;
 }
 
 function coveredBy(run: TeamleadCheckRun, check: Requirement) {
-  if (run.mode !== "execute" || run.status !== "passed") return false;
+  if (run.status !== "passed") return false;
   return run.covered.some(
     ({ id, modelSamples }) =>
       id === check.id &&
@@ -111,7 +112,12 @@ export function effectiveChecks(
   const pending = new Set<string>();
   const seen = new Set<number>();
   for (const run of runs) {
-    if (run.source !== serverCheckSource || !Equal.equals(run.target, target)) continue;
+    if (
+      run.mode !== "execute" ||
+      run.source !== serverCheckSource ||
+      !Equal.equals(run.target, target)
+    )
+      continue;
     if (
       !Number.isSafeInteger(run.sequence) ||
       run.sequence < 1 ||
@@ -121,22 +127,25 @@ export function effectiveChecks(
       return { status: "unresolved" } as const;
     seen.add(run.sequence);
     for (const id of run.requested) {
+      if (!id.trim() || id.startsWith("aggregate:")) return { status: "unresolved" } as const;
       if (run.status === "pending" || run.status === "running") pending.add(id);
       const previous = latest.get(id);
       if (!previous || previous.sequence < run.sequence) latest.set(id, run);
     }
   }
 
-  if (!seen.size && task.reviewGate?.reviewer?.verdict?.checksNotRun === null)
-    return { status: "reported-complete" } as const;
-  if (!target.required?.length) return { status: "unresolved" } as const;
+  const reportedComplete = task.reviewGate?.reviewer?.verdict?.checksNotRun === null;
+  const checks = target.required?.length
+    ? target.required
+    : Array.from(latest.keys(), (id) => ({ id, kind: "check" as const }));
+  let reliesOnReport = !target.required?.length;
   const outstanding: string[] = [];
-  for (const check of target.required) {
+  for (const check of checks) {
     const run = latest.get(check.id);
-    if (!check.id.trim() || pending.has(check.id) || !run || !coveredBy(run, check))
-      outstanding.push(check.id);
+    if (!run && reportedComplete) reliesOnReport = true;
+    else if (!run || pending.has(check.id) || !coveredBy(run, check)) outstanding.push(check.id);
   }
-  return outstanding.length
-    ? ({ status: "incomplete", outstanding } as const)
-    : ({ status: "verified" } as const);
+  if (outstanding.length) return { status: "incomplete", outstanding } as const;
+  if (reliesOnReport) return { status: "reported-complete" } as const;
+  return { status: "verified" } as const;
 }
