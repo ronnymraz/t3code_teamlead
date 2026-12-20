@@ -14003,6 +14003,7 @@ it.live.each(chatDecisionCases)(
           "Please do not ship a.",
           "I don't think we should merge a.",
           "Keep a out of main.",
+          "Show me the diff before merging a.",
           "We shouldn't merge a.",
           "We can't merge a yet.",
           "I no longer want a merged.",
@@ -14076,6 +14077,8 @@ it.live.each(chatDecisionCases)(
         for (const followup of [
           "No, the button is still broken.",
           "Ignore a lint warning for now.",
+          "PR #21 ready yet?",
+          "Any news on PR #19?",
           "Can you check on PR #21?",
           "Do you know if PR #19 passed?",
           "Once you're done, summarize the landing page changes.",

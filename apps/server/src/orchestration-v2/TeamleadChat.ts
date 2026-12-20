@@ -184,9 +184,11 @@ function pendingConflict(
   // A question about an approval is not a change to it. Strip request wrappers first,
   // since "Could you cancel that?" is itself an instruction.
   const informational =
-    /^(?:do you|what|who|where|why|how|which|is|are|has|have|did|does|should|can|could|will|would|any updates?|status|explain|summarize|tell me|show me|check on|thanks? for)\b/u.test(
+    /^(?:do you|what|who|where|why|how|which|is|are|has|have|did|does|should|can|could|will|would|any updates?|status|thanks? for)\b/u.test(
       directive,
     ) ||
+    (/^(?:explain|summarize|tell me|show me|check on)\b/u.test(directive) &&
+      !/\b(?:before|first|until)\b/u.test(directive)) ||
     /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
     /^(?:pr|task|step|pull request) #?\d+ is (?:pending|running|in progress)$/u.test(directive);
   if (informational) return;
@@ -243,6 +245,23 @@ function pendingConflict(
     if (keep) return { operations: ["merge"], tasks: exclude, keep };
   }
 
+  const negated = /\b(?:\w+n['’]t|cannot|no longer|never|not|no|against)\b/u.test(action);
+  const hold =
+    /^(?:wait|hang on|hold(?: on| off)?|scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|skip|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b(.*)$/u.exec(
+      action,
+    );
+  if (
+    body.endsWith("?") &&
+    !hold &&
+    !planEdit &&
+    !replacement &&
+    !negated &&
+    !restriction &&
+    action === directive &&
+    !/\b(?:before|first|until|instead)\b/u.test(action)
+  )
+    return;
+
   const tasks = referencedTasks(action, plan, session);
   if (planEdit && !tasks.length) return { operations: ["plan"], tasks: [] };
   if (tasks.length) {
@@ -272,11 +291,6 @@ function pendingConflict(
       action,
     ) ||
     /\b(?:it|that|this|them|these|those|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|again|myself|first|please|for now|until|yet|anymore|can wait|over)\b)/u.test(
-      action,
-    );
-  const negated = /\b(?:\w+n['’]t|cannot|no longer|never|not|no|against)\b/u.test(action);
-  const hold =
-    /^(?:wait|hang on|hold(?: on| off)?|scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|skip|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b(.*)$/u.exec(
       action,
     );
   const standalone =
