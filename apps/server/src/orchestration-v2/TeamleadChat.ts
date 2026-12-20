@@ -93,9 +93,11 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     ON CONFLICT(message_id) DO NOTHING`;
 });
 
+// A landing retry needs its original citation to match the receipt. A consumed message
+// can never authorize a new command, even if the same command id is supplied.
 export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
   sql: SqlClient.SqlClient,
-  { scope, action, expectedRevision }: TeamleadCommand,
+  { scope, action, expectedRevision, commandId }: TeamleadCommand,
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
   const [row] = yield* sql<{
@@ -117,7 +119,10 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     AND ${
       action._tag === "authorizeLanding"
         ? sql`h.revision<=${expectedRevision}
-        AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id)`
+        AND h.rowid=(
+          SELECT rowid FROM teamlead_human_messages WHERE lead_id=${scope.leadThreadId}
+          ORDER BY used_by IS ${commandId} DESC, rowid DESC LIMIT 1
+        )`
         : sql`h.revision=${expectedRevision}
         AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision)`
     }

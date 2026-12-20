@@ -6580,9 +6580,13 @@ it.live.each([
         const checkout = yield* fs.readFileString(gitFile);
         const failReads = fs.writeFileString(gitFile, "gitdir: unavailable");
         const restore = fs.writeFileString(gitFile, checkout);
-        yield* failReads;
-        yield* execution.recover;
-        yield* restore;
+        // A deferred recovery can withdraw the result while the landing test switches branches.
+        // That case exercises unreadable checkouts during verification instead.
+        if (scenario !== "landing") {
+          yield* failReads;
+          yield* execution.recover;
+          yield* restore;
+        }
         yield* execution.recover;
         const session = store.getSession(owner).pipe(Effect.map((s) => s!));
         // What the lead's next wake names: it waits unstarted behind the lead's running turn, and
@@ -12607,7 +12611,13 @@ it.live.each(["push", "merge"] as const)(
         actor: { ...human, citation: { messageId, quote: text } },
       });
       yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+      yield* send("later", "Thanks");
+      const retried = yield* decision(messageId);
+      assert.isNotTrue(retried.isError, JSON.stringify(retried));
+      assert.deepEqual(retried.structuredContent, recorded.structuredContent);
       assert.deepEqual(yield* restarted.chat(request, messageId), retry);
+      const conflict = yield* restarted.chat({ ...live, commandId }, messageId).pipe(Effect.flip);
+      assert.equal(conflict.code, "command-conflict");
       assert.isNull((yield* team.task("a")).landingAuthorization);
 
       if (operation === "merge") {
