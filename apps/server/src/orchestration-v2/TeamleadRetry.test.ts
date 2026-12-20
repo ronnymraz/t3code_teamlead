@@ -1,15 +1,21 @@
 import { expect, it } from "@effect/vitest";
 import {
+  EnvironmentId,
+  NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
   TeamleadAttempt,
   TeamleadAttemptId,
+  TeamleadStoredPlan,
+  TeamleadTaskId,
   type TeamleadTask,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { restartOf } from "./TeamleadProjection.ts";
+import { projectGate, restartOf } from "./TeamleadProjection.ts";
 import { decideTeamleadRetry } from "./TeamleadRetry.ts";
+import type { TeamleadReviewEvidence } from "./TeamleadReviewEvidence.ts";
 
 const assignmentRunId = RunId.make("run");
 const worker = Schema.decodeSync(TeamleadAttempt)({
@@ -183,12 +189,14 @@ it("does not infer retryability from stale errors, missing credentials or human 
     ).toBe("hold");
 });
 
-it("requires new findings on a changed result for further corrections, independently of failure count", () => {
+it("uses legacy feedback once and refers uncertain recurrence to the lead after restart", () => {
   const review = { result, verdict: "changes-requested", summary: "Fix the parser" } as const;
   const first = { ...task, currentAttempt: done, review, rejectionCount: 1, failureCount: 6 };
   expect(decideTeamleadRetry({ ...input, adaptiveLimit: 1, task: first })).toEqual({
     action: "retry",
     reason: "correction",
+    requires: ["focused-feedback"],
+    findings: [],
     retryAtMs: outcomeAtMs + 1000,
   });
   const prior = {
@@ -198,18 +206,22 @@ it("requires new findings on a changed result for further corrections, independe
     resultSha: "a".repeat(40),
   } as const;
   const next = { ...first, currentAttempt: { ...done, correction: prior }, rejectionCount: 2 };
-  expect(decideTeamleadRetry({ ...input, task: next }).reason).toBe("repeated-findings");
   const changed = { ...next, review: { ...review, summary: "Handle empty responses" } };
-  expect(decideTeamleadRetry({ ...input, task: changed }).reason).toBe("correction");
-  expect(decideTeamleadRetry({ ...input, task: changed, adaptiveLimit: 1 }).reason).toBe("limit");
   const restarted = { ...next, currentAttempt: { ...done, correction: restartOf(prior) } };
-  expect(decideTeamleadRetry({ ...input, task: restarted }).reason).toBe("repeated-findings");
-  expect(decideTeamleadRetry({ ...input, task: { ...restarted, review: changed.review } })).toEqual(
-    { action: "retry", reason: "correction", retryAtMs: outcomeAtMs + 2000 },
-  );
-  expect(decideTeamleadRetry({ ...input, task: { ...changed, currentAttempt: done } }).reason).toBe(
-    "missing-evidence",
-  );
+  for (const row of [
+    next,
+    changed,
+    restarted,
+    { ...restarted, review: changed.review },
+    { ...changed, currentAttempt: done },
+  ]) {
+    expect(decideTeamleadRetry({ ...input, task: row })).toMatchObject({
+      action: "reassess",
+      reason: "missing-evidence",
+      retryAtMs: outcomeAtMs + 2000,
+    });
+  }
+  expect(decideTeamleadRetry({ ...input, task: changed, adaptiveLimit: 1 }).reason).toBe("limit");
   const unchanged = { ...done, correction: { ...prior, resultSha: result.resultSha } };
   expect(
     decideTeamleadRetry({ ...input, task: { ...changed, currentAttempt: unchanged } }).reason,
@@ -328,4 +340,256 @@ it("matches errors to the failed result run even when the assignment run differs
       error: { ...current, failure: { ...failure, class: "permission_error" } },
     }).reason,
   ).toBe("human-input");
+});
+
+const plan = Schema.decodeUnknownSync(TeamleadStoredPlan)({
+  version: 1,
+  brief: "Keep the latest decision",
+  baseSha: "a".repeat(40),
+  maxParallelism: 1,
+  tasks: [
+    {
+      taskId: task.taskId,
+      title: "Decisions",
+      brief: "Restore after reconnect",
+      dependsOn: [],
+      worker: {
+        model: worker.model,
+        providerInstanceId: worker.providerInstanceId,
+        environmentId: "local",
+        role: "implementation",
+      },
+      reviewer: policy,
+    },
+  ],
+});
+
+function rejection(n: number, previous?: TeamleadTask) {
+  const attemptId = TeamleadAttemptId.make(`worker-${n}`);
+  const resultSha = n.toString(16).padStart(40, "0");
+  const currentAttempt = {
+    ...done,
+    attemptId,
+    resultSha,
+    resultIdentity,
+    ...(previous?.review && {
+      correction: {
+        by: "lead" as const,
+        from: previous.review.result,
+        resultSha: previous.review.result.resultSha,
+        findings: previous.review.summary!,
+      },
+    }),
+  };
+  const summary =
+    n % 2
+      ? `Approval disappeared after reconnect in case ${n}`
+      : `Withdrawal ignored on replay in scenario ${n}`;
+  const gate = {
+    policy,
+    target: { ...target, attemptId, resultSha },
+    reviewer: {
+      ...reviewer,
+      attemptId: TeamleadAttemptId.make(`review-${n}`),
+      child: { environmentId: EnvironmentId.make("local"), threadId: ThreadId.make(`review-${n}`) },
+      delegationId: NodeId.make(`review-${n}`),
+      model: policy.model,
+      executedModel: policy.model,
+      status: "completed",
+      resultIdentity: {
+        ...resultIdentity,
+        runId: reviewer.childRunId,
+        driver: ProviderDriverKind.make("other"),
+      },
+      actualBaseSha: resultSha,
+      resultSha,
+      verdict: { verdict: "changes-requested", summary, resultSha, checksNotRun: null },
+    },
+  } as const;
+  const projected = projectGate(
+    {
+      scope: { environmentId: EnvironmentId.make("local"), leadThreadId: ThreadId.make("lead") },
+      revision: n * 4,
+      planVersion: 1,
+      startApproval: { planVersion: 1, confirmedBaseSha: plan.baseSha },
+      tasks: [
+        {
+          ...task,
+          rejectionCount: previous?.rejectionCount ?? 0,
+          currentAttempt,
+          reviewGate: { ...gate, status: "running" },
+        },
+      ],
+    },
+    plan,
+    task.taskId,
+    { ...gate, status: "settled", independence: "cross-provider" },
+  );
+  if (!("tasks" in projected)) throw projected;
+  return projected.tasks[0]!;
+}
+
+const approval = {
+  area: "decisions.ts",
+  invariant: "latest-decision-wins",
+  reproduction: "approve-then-reconnect",
+  outcome: "failed",
+} as const;
+const withdrawal = { ...approval, reproduction: "withdraw-then-reconnect" };
+const unrelated = { ...approval, invariant: "preserve-author", reproduction: "import" };
+
+function evidence(
+  row: TeamleadTask,
+  ...observations: TeamleadReviewEvidence["observations"]
+): TeamleadReviewEvidence {
+  const { result, revision } = row.review!;
+  return { result, revision: revision!, observations };
+}
+
+it("escalates opposite symptoms of one replay defect despite different reports and commits", () => {
+  let previous: TeamleadTask | undefined;
+  const reviewEvidence: TeamleadReviewEvidence[] = [];
+  const fresh: TeamleadReviewEvidence[] = [];
+  const actions = Array.from({ length: 24 }, (_, index) => {
+    previous = rejection(index + 1, previous);
+    const failure = index % 2 ? withdrawal : approval;
+    const passing = index % 2 ? approval : withdrawal;
+    reviewEvidence.push(evidence(previous, failure, { ...passing, outcome: "passed" }));
+    fresh.push(evidence(previous, { ...failure, invariant: `unrelated-${index}` }));
+    const request = { ...input, task: previous, reviewEvidence };
+    expect(decideTeamleadRetry({ ...request, reviewEvidence: fresh }).action).toBe("retry");
+    const decision = decideTeamleadRetry(request);
+    expect(decideTeamleadRetry(structuredClone(request))).toEqual(decision);
+    expect(decision.retryAtMs).toBe(outcomeAtMs + Math.min(60_000, 1000 * 2 ** index));
+    return decision.action;
+  });
+  expect(actions).toEqual([
+    "retry",
+    "analyzeRootCause",
+    "diagnoseIndependently",
+    ...Array.from({ length: 21 }, () => "reassess"),
+  ]);
+});
+
+it("counts each defect once per attempt and keeps the strongest prerequisite with fresh findings", () => {
+  const first = rejection(1);
+  const second = rejection(2, first);
+  const third = rejection(3, second);
+  const fourth = rejection(4, third);
+  const reviewEvidence = [
+    evidence(first, approval, withdrawal),
+    evidence(second, unrelated, withdrawal),
+  ];
+  const root = decideTeamleadRetry({ ...input, task: second, reviewEvidence });
+  const attempt = second.currentAttempt!;
+  const restarted = {
+    ...second,
+    currentAttempt: { ...attempt, correction: restartOf(attempt.correction!) },
+  };
+  expect(decideTeamleadRetry({ ...input, task: restarted, reviewEvidence })).toEqual(root);
+  expect(root).toMatchObject({
+    action: "analyzeRootCause",
+    requires: ["compare-prior-attempts", "failing-reproduction", "proposed-causal-fix"],
+    findings: [
+      { invariant: unrelated.invariant, attempts: ["worker-2"] },
+      {
+        invariant: approval.invariant,
+        attempts: ["worker-1", "worker-2"],
+        reproductions: [approval.reproduction, withdrawal.reproduction],
+      },
+    ],
+  });
+  reviewEvidence.push(evidence(third, { ...approval, reproduction: "new-test" }, unrelated));
+  expect(decideTeamleadRetry({ ...input, task: third, reviewEvidence })).toMatchObject({
+    action: "diagnoseIndependently",
+    requires: expect.arrayContaining(["independent-diagnosis", "materially-different-strategy"]),
+  });
+  reviewEvidence.push(evidence(fourth, { ...approval, area: "other.ts" }, approval));
+  expect(decideTeamleadRetry({ ...input, task: fourth, reviewEvidence })).toMatchObject({
+    action: "reassess",
+    requires: ["architecture", "task-split", "dependencies", "eligible-model-or-effort"],
+  });
+});
+
+it("clears only a defect whose known reproductions pass together on a later result", () => {
+  const first = rejection(1);
+  const second = rejection(2, first);
+  const third = rejection(3, second);
+  const decide = (...passes: TeamleadReviewEvidence["observations"]) =>
+    decideTeamleadRetry({
+      ...input,
+      task: third,
+      reviewEvidence: [
+        evidence(first, approval, withdrawal),
+        evidence(second, unrelated, ...passes),
+        evidence(third, approval),
+      ],
+    });
+  const passed = { ...approval, outcome: "passed" } as const;
+  expect(decide().action).toBe("analyzeRootCause");
+  expect(decide(passed, { ...passed, reproduction: "new-test" }).action).toBe("analyzeRootCause");
+  expect(decide(passed, { ...withdrawal, outcome: "passed" }).action).toBe("retry");
+});
+
+it("refuses to dispatch from incomplete, stale, duplicate or oversized evidence", () => {
+  const first = rejection(1);
+  const second = rejection(2, first);
+  const prior = evidence(first, approval);
+  const latest = evidence(second, withdrawal);
+  for (const reviewEvidence of [
+    [latest],
+    [prior, prior],
+    [{ ...prior, result: { ...prior.result, attemptId: latest.result.attemptId } }, latest],
+    [{ ...prior, result: { ...prior.result, resultSha: plan.baseSha } }, latest],
+    [{ ...prior, result: { ...prior.result, taskId: TeamleadTaskId.make("other") } }, latest],
+    [prior, { ...latest, revision: latest.revision - 1 }],
+    [prior, { ...latest, result: { ...latest.result, resultSha: prior.result.resultSha } }],
+    [prior, evidence(second, { ...withdrawal, invariant: "" })],
+    [prior, evidence(second, { ...withdrawal, reproduction: "r".repeat(129) })],
+    [prior, evidence(second, ...Array.from({ length: 17 }, () => withdrawal))],
+  ]) {
+    expect(decideTeamleadRetry({ ...input, task: second, reviewEvidence })).toMatchObject({
+      action: "reassess",
+      reason: "missing-evidence",
+    });
+  }
+});
+
+it("keeps grant limits, stops, unrun checks and blocked reviews ahead of correction analysis", () => {
+  const first = rejection(1);
+  const second = rejection(2, first);
+  const request = {
+    ...input,
+    task: second,
+    reviewEvidence: [evidence(first, approval), evidence(second, withdrawal)],
+  };
+  expect(decideTeamleadRetry({ ...request, adaptiveLimit: 0 }).reason).toBe("disabled");
+  expect(decideTeamleadRetry({ ...request, adaptiveLimit: 1 }).reason).toBe("limit");
+  expect(decideTeamleadRetry({ ...request, adaptiveLimit: 2 }).action).toBe("analyzeRootCause");
+  expect(decideTeamleadRetry({ ...request, stopped: true }).reason).toBe("stopped");
+  const decide = (patch: Partial<TeamleadTask>) =>
+    decideTeamleadRetry({ ...request, task: { ...second, ...patch } });
+  expect(decide({ retryHeld: "Manual hold" }).reason).toBe("stopped");
+  expect(decide({ rejectionCount: 101 }).reason).toBe("limit");
+  expect(decide({ inputsChanged: true }).reason).toBe("human-input");
+  const gate = second.reviewGate!;
+  const assigned = gate.reviewer!;
+  expect(
+    decide({
+      reviewGate: {
+        ...gate,
+        reviewer: {
+          ...assigned,
+          verdict: { ...assigned.verdict!, checksNotRun: "Unavailable runner" },
+        },
+      },
+    }).reason,
+  ).toBe("checks-not-run");
+  expect(
+    decide({ reviewGate: { ...gate, status: "blocked", reasonCode: "provider" } }).reason,
+  ).toBe("review-blocked");
+  expect(decideTeamleadRetry({ ...request, task: blocked }).action).toBe("attachReviewer");
+  expect(
+    decideTeamleadRetry({ ...failedWorker, reviewEvidence: request.reviewEvidence }).reason,
+  ).toBe("transient");
 });
