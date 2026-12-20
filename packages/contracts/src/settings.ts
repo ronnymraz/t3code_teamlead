@@ -2219,6 +2219,8 @@ const ModelSelectionPatch = Schema.Struct({
 });
 
 export const ServerSettingsPatch = Schema.Struct({
+  teamleadAutomaticVerification: Schema.optionalKey(Schema.Boolean),
+  teamleadStrictMerge: Schema.optionalKey(Schema.Boolean),
   rememberCodexMcpToolApproval: Schema.optionalKey(CodexMcpToolApproval),
   revokeCodexMcpToolApprovals: Schema.optionalKey(Schema.Array(CodexMcpToolApproval)),
   setModelFavorites: Schema.optionalKey(
@@ -2511,8 +2513,12 @@ export function requiredScopesForServerSettingsPatch(
     ...(changesSettings || (!changesProviders && !changesAccess) ? [AuthSettingsWriteScope] : []),
     ...(changesProviders ? [AuthProvidersManageScope] : []),
     ...(changesAccess ? [AuthAccessWriteScope] : []),
-    // Saving a script is choosing a command for the host to run, wherever the patch carries it.
-    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
+    // Project scripts and TeamLead policy can affect what the host runs on a user's behalf.
+    ...(carriesProjectScripts(patch) ||
+    patch.teamleadAutomaticVerification !== undefined ||
+    patch.teamleadStrictMerge !== undefined
+      ? [AuthOrchestrationOperateScope]
+      : []),
   ];
 }
 

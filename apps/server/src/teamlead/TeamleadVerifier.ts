@@ -66,12 +66,12 @@ export const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const permitted = Effect.fn("TeamleadVerifier.permitted")(function* (
     scope: TeamleadScope,
-    automatic: boolean,
+    operation: "automatic-check" | "requested-check" | "delivery",
   ) {
     return (
       !!workers.canVerify &&
       !(yield* workers.leadStopped(scope)) &&
-      (yield* workers.canVerify(scope, automatic))
+      (yield* workers.canVerify(scope, operation === "automatic-check"))
     );
   });
   const execute = Effect.fn("TeamleadVerifier.execute")(function* (
@@ -156,7 +156,7 @@ export const make = Effect.gen(function* () {
       destinationRef: ref,
       destinationTipSha: null,
     };
-    if (!canPublish(session, target) || !(yield* permitted(scope, true))) return;
+    if (!canPublish(session, target) || !(yield* permitted(scope, "delivery"))) return;
     const published =
       yield* sql`SELECT 1 FROM teamlead_publications WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND attempt_id=${result.attemptId} AND result_sha=${result.resultSha} AND repository_id=${grant.repositoryId} AND published_branch=${branch} AND standing_grant=${permissions.commandId}`;
     const guard = landing.push(scope.leadThreadId);
@@ -169,7 +169,7 @@ export const make = Effect.gen(function* () {
           !current ||
           current.permissions?.commandId !== permissions.commandId ||
           !canPublish(current, target) ||
-          !(yield* permitted(scope, true)) ||
+          !(yield* permitted(scope, "delivery")) ||
           dir !== cwd ||
           destination !== ref ||
           remote !== "origin"
@@ -319,7 +319,11 @@ export const make = Effect.gen(function* () {
           !Equal.equals(request.result, review.result))
       )
         return;
-      if (!(yield* permitted(scope, !request))) return;
+      const permission = permitted(
+        scope,
+        resume ? "delivery" : request ? "requested-check" : "automatic-check",
+      );
+      if (!(yield* permission)) return;
       const plan = yield* store.getPlan(session);
       const spec = plan?.tasks.find((t) => t.taskId === taskId);
       if (!plan || !spec || spec.cancelled || !Equal.equals(ids, spec.requiredChecks ?? [])) return;
@@ -370,7 +374,7 @@ export const make = Effect.gen(function* () {
       // Each concrete member is a separate execution. A partial aggregate never supplies evidence.
       for (const check of requested) {
         if (
-          !(yield* permitted(scope, !request)) ||
+          !(yield* permission) ||
           before.halted ||
           !Equal.equals(before.permissions, session.permissions)
         )
@@ -431,7 +435,7 @@ export const make = Effect.gen(function* () {
             Effect.map((o) => o._tag === "shown"),
             Effect.orElseSucceed(() => false),
           );
-          const allowed = yield* permitted(scope, !request);
+          const allowed = yield* permission;
           return yield* sql.withTransaction(
             Effect.gen(function* () {
               const live = yield* store.getSession(scope);

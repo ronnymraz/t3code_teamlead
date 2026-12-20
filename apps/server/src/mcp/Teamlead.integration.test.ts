@@ -9,6 +9,7 @@ import {
 import * as Landing from "../orchestration-v2/TeamleadLanding.ts";
 import * as TeamleadDependencyInputs from "../orchestration-v2/TeamleadDependencyInputs.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { ChildProcessSpawner } from "effect/process";
 import {
   beforeMerge,
@@ -10151,6 +10152,9 @@ it.live.each(["reported", "missing"])(
   (mode) =>
     Effect.gen(function* () {
       const execution = yield* TeamleadExecution;
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+        teamleadAutomaticVerification: false,
+      });
       const team = yield* stackedTeam(
         [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
         1,
@@ -10177,14 +10181,7 @@ it.live.each(["reported", "missing"])(
         yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
         assert.deepEqual((yield* team.task("b")).landingAuthorization, target);
       }
-    }).pipe(
-      Effect.provide(
-        teamleadLayer(true, false, {
-          workers: (workers) => ({ ...workers, canVerify: () => Effect.succeed(false) }),
-        }).layer,
-      ),
-      Effect.scoped,
-    ),
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 it.live.each(["spawn", "timeout"])(
@@ -10411,6 +10408,10 @@ it.live.each(deliveryCases)(
         yield* team.command(execution, { ...grant, mode: "supervised" }, human);
       if (mode === "wrong-origin")
         yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin + "-elsewhere");
+      if (mode === "manual" || mode === "late-grant")
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          teamleadAutomaticVerification: false,
+        });
       yield* team.git(cwd, "config", "fixture.available", team.plan.baseSha);
       const expectedRevision = (yield* team.session).revision;
       const retry = server
@@ -11151,7 +11152,6 @@ it.live.each(
 // landing service runs Git, once the team's workers exist.
 const tappedTeamlead = (pulls?: Layer.Layer<PullRequestService.PullRequestService>) => {
   const tap: {
-    strict?: boolean;
     verified?: Effect.Effect<void> | undefined;
     execute?: GitVcsDriver.GitVcsDriver["Service"]["execute"] | undefined;
   } = {};
@@ -11159,7 +11159,6 @@ const tappedTeamlead = (pulls?: Layer.Layer<PullRequestService.PullRequestServic
     ...(pulls && { pulls }),
     workers: (workers) => ({
       ...workers,
-      strictMerge: Effect.sync(() => tap.strict ?? false),
       verifyResult: (scope, attempt) =>
         workers.verifyResult(scope, attempt).pipe(
           Effect.tap(() =>
@@ -13510,10 +13509,11 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         operation === "numbered"
       ) {
         assert.deepInclude(preview.structuredContent, { messageId });
-        tap.strict = true;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({ teamleadStrictMerge: true });
         assert.isUndefined((yield* execution.chat(request)).messageId);
         assert.isTrue((yield* decision(messageId)).isError);
-        tap.strict = false;
+        yield* settings.updateSettings({ teamleadStrictMerge: false });
         assert.isNotTrue((yield* decision(messageId)).isError);
         assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
         if (operation === "PR") {
