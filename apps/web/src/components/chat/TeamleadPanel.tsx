@@ -1159,10 +1159,10 @@ function useTaskVerdict(row: Task | undefined) {
   if (task.reviewGate?.status === "blocked") return gt`Review blocked`;
   if (row.unchecked) return gt`Reviewed, checks not confirmed`;
   if (review?.verdict === "changes-requested") return gt`Changes requested`;
+  if (state?.kind === "queued") return gt`Waiting for a free slot`;
   if (review || (row.settled && task.reviewGate?.status === "pending"))
     return labels[row.acceptance];
   if (state?.kind === "blocked") return gt`Waiting for prerequisites`;
-  if (state?.kind === "queued") return gt`Waiting for a free slot`;
   return status;
 }
 

@@ -54,7 +54,7 @@ export function sameLandingTarget(a: TeamleadLandingTarget, b: TeamleadLandingTa
 }
 
 /** Current snapshot evidence only. A policy or a matching SHA alone cannot prove acceptance. */
-export function selectTeamleadVerification(task: TeamleadTask) {
+function selectTeamleadVerification(task: TeamleadTask) {
   const { currentAttempt: attempt, reviewGate: gate } = task;
   const result =
     attempt?.resultSha && attempt.taskId === task.taskId
@@ -159,10 +159,10 @@ function taskView(task: TeamleadTask) {
   const { result, settled, accepted } = verification;
   function signoffStatus() {
     if (!check) return authorization ? "stale" : null;
-    // TeamLead's own landing: claimed while its write runs, then done or left with the host.
-    if (verification.landing)
+    // A claimed write survives a task reset or changed prerequisites until its outcome arrives.
+    if (check.landing)
       return ({ claimed: "landing", submitted: "submitted", landed: "landed" } as const)[
-        verification.landing.state
+        check.landing.state
       ];
     if (!result || !sameResult(result, check.target.result) || check.status === "stale")
       return "stale";

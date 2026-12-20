@@ -1117,4 +1117,18 @@ describe("Teamlead attention", () => {
     expect(kinds(landing("claimed"))).toEqual([]);
     expect(kinds(landing("submitted"))).toEqual([]);
   });
+  it("keeps a claimed landing in progress when the server clears acceptance", () => {
+    const landingCheck = { ...check, landing: { sha: baseSha, state: "claimed" } };
+    const reset = view({ landingCheck, currentAttempt: null });
+    const changed = view({ landingCheck, inputsChanged: true });
+    for (const snapshot of [reset, changed]) {
+      expect(snapshot.tasks[0]).toMatchObject({
+        signoff: "landing",
+        accepted: false,
+        landed: false,
+      });
+    }
+    expect(reset.needsYou).toEqual([]);
+    expect(changed.needsYou.map(({ kind }) => kind)).toEqual(["inputs-changed"]);
+  });
 });
