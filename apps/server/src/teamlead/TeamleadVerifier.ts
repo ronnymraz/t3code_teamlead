@@ -71,7 +71,8 @@ export function deliverySettled(task: TeamleadTask, session: TeamleadSession) {
     (outcome.status === "pushed" ||
       outcome.status === "pr-opened" ||
       outcome.status === "already-present" ||
-      (outcome.status !== "access-held" &&
+      (outcome.status !== "confirmation-required" &&
+        outcome.status !== "access-held" &&
         outcome.status !== "push-deferred" &&
         outcome.status !== "check-pending" &&
         outcome.grantCommandId === session.permissions?.commandId))
@@ -246,6 +247,8 @@ export const make = Effect.gen(function* () {
     };
     if (!canPublish(session, target)) return;
     if (!(yield* permitted(scope, "delivery"))) return yield* record("access-held");
+    if (yield* landing.needsConfirmation(session, target))
+      return yield* record("confirmation-required");
     const published =
       yield* sql`SELECT 1 FROM teamlead_publications WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND attempt_id=${result.attemptId} AND result_sha=${result.resultSha} AND repository_id=${grant.repositoryId} AND published_branch=${branch} AND standing_grant=${permissions.commandId}`;
     let writing = false;

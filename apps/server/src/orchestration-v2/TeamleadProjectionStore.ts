@@ -1379,7 +1379,14 @@ const make = Effect.gen(function* () {
       task.reviewGate?.policy.autoAccept === true &&
       !session.halted &&
       !userControlled(task);
-    const next = { ...task, verification, ...(accept && { acceptedResult: result }) };
+    const next = {
+      ...task,
+      verification,
+      ...(accept && {
+        acceptedResult: result,
+        acceptance: { result, source: "automatic" as const },
+      }),
+    };
     yield* save(
       {
         ...session,

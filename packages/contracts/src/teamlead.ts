@@ -631,6 +631,7 @@ const DeliveryOutcome = Schema.Struct({
   result: TeamleadResultRef,
   grantCommandId: CommandId,
   status: Schema.Literals([
+    "confirmation-required",
     "access-held",
     "push-deferred",
     "check-held",
@@ -665,6 +666,12 @@ export const TeamleadTask = Schema.Struct({
   inputConflict: Schema.optionalKey(TeamleadInputConflict),
   inputsChanged: Schema.optionalKey(Schema.Literal(true)),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
+  acceptance: Schema.optionalKey(
+    Schema.Struct({
+      result: TeamleadResultRef,
+      source: Schema.Literals(["automatic", "manual", "waived", "lead"]),
+    }),
+  ),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
   standingLanding: Schema.optionalKey(CommandId),

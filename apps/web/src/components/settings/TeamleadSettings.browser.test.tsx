@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { PrimaryConnectionTarget } from "@t3tools/client-runtime/connection";
 import {
   AuthSettingsWriteScope,
+  AuthOrchestrationOperateScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -130,7 +131,7 @@ function setup({
     AsyncResult.success({
       authenticated: true,
       auth: config.auth,
-      scopes: writable ? [AuthSettingsWriteScope] : [],
+      scopes: writable ? [AuthSettingsWriteScope, AuthOrchestrationOperateScope] : [],
     }),
   );
   const applyPatch = (patch: ServerSettingsPatch) => {
@@ -147,6 +148,9 @@ function setup({
   return {
     receive(patch: ServerSettingsPatch) {
       return act(() => applyPatch(patch));
+    },
+    get settings() {
+      return settings;
     },
     get preferences() {
       return settings.teamlead;
@@ -335,6 +339,22 @@ it("keeps role and review choices independent on a narrow settings page", async 
   await review.click();
   await page.getByRole("option", { name: "Auto", exact: true }).click();
   await vi.waitFor(() => expect(server.preferences).toEqual(DEFAULT_SERVER_SETTINGS.teamlead));
+});
+
+it("persists and clears stricter merge and rerun confirmations independently", async () => {
+  using server = setup();
+  await using screen = await render(<Panel />);
+  for (const [key, name] of [
+    ["teamleadStrictMerge", "Require exact merge wording"],
+    ["teamleadConfirmAfterRerun", "Confirm publication after a rerun"],
+  ] as const) {
+    const toggle = screen.getByRole("switch", { name });
+    await expect.element(toggle).not.toBeChecked();
+    await toggle.click();
+    await vi.waitFor(() => expect(server.settings[key]).toBe(true));
+    await screen.getByRole("button", { name: "Reset " + name + " to Auto" }).click();
+    await vi.waitFor(() => expect(server.settings[key]).toBe(false));
+  }
 });
 
 it("explains an older server without offering edits", async () => {

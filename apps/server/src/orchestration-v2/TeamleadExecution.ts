@@ -128,7 +128,9 @@ export interface Workers {
     Pick<Parameters<typeof decideTeamleadRetry>[0], "failedRunId" | "error" | "authStatus">
   >;
   readonly preferences?: Operation<TeamleadPreferences>;
-  readonly preferenceChanges?: Stream.Stream<TeamleadPreferences>;
+  readonly preferenceChanges?: Stream.Stream<
+    TeamleadPreferences & { readonly confirmAfterRerun: boolean }
+  >;
   readonly environmentId: EnvironmentId;
   readonly prepareAssignments?: (
     scope: TeamleadScope,
@@ -560,6 +562,8 @@ function milestoneLine(milestone: TeamleadMilestone) {
   const { taskId, result, review, unchecked } = milestone;
   if (milestone.deliveryOutcome) {
     const detail = {
+      "confirmation-required":
+        "Checks passed on rerun. Ask the user to confirm publication before pushing.",
       "access-held":
         "Publication held. The lead lacks permission to run project commands. Report the hold and leave delivery to TeamLead.",
       "push-deferred":
@@ -2531,7 +2535,12 @@ const make = Effect.gen(function* () {
   });
   if (workers.preferenceChanges) {
     yield* workers.preferenceChanges.pipe(
-      Stream.changesWith((a, b) => a.maxWorkers === b.maxWorkers && a.retries === b.retries),
+      Stream.changesWith(
+        (a, b) =>
+          a.maxWorkers === b.maxWorkers &&
+          a.retries === b.retries &&
+          a.confirmAfterRerun === b.confirmAfterRerun,
+      ),
       Stream.runForEach(() =>
         boundary(
           Effect.gen(function* () {

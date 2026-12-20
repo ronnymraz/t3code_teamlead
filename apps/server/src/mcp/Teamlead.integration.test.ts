@@ -10724,16 +10724,7 @@ it.live.each(["git:diff", "check:changed"])(
         .pipe(Effect.flip);
       assert.include(busy.message, "already running");
       yield* grant;
-      if (check === "check:changed") {
-        // Replacing an active grant halts the team. Resume before the old check
-        // returns so that this trigger also arrives while delivery is in flight.
-        assert.isTrue((yield* team.session).halted);
-        yield* team.command(
-          execution,
-          { _tag: "resume", planVersion: 1 },
-          { kind: "user", id: "person" },
-        );
-      }
+      assert.isFalse(!!(yield* team.session).halted);
       yield* Deferred.succeed(release, undefined);
       yield* execution.drainVerification;
       const task = yield* team.task("b");
@@ -10775,6 +10766,7 @@ it.live.each(["git:diff", "check:changed"])(
 );
 
 const deliveryCases = [
+  "strict-rerun",
   "manual",
   "automatic",
   "existing",
@@ -10971,6 +10963,10 @@ it.live.each(deliveryCases)(
         yield* team.command(execution, { ...grant, mode: "supervised" }, human);
       if (mode === "wrong-origin")
         yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin + "-elsewhere");
+      if (mode === "strict-rerun")
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          teamleadConfirmAfterRerun: true,
+        });
       if (mode === "manual" || mode === "late-grant")
         yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
           teamleadAutomaticVerification: false,
@@ -11029,6 +11025,18 @@ it.live.each(deliveryCases)(
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);
+      if (mode === "strict-rerun") {
+        assert.equal(verified.deliveryOutcome?.status, "confirmation-required");
+        assert.notEqual((yield* remote).exitCode, 0);
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          teamleadConfirmAfterRerun: false,
+        });
+        yield* execution.recover;
+        yield* execution.drainVerification;
+        assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
+        assert.equal((yield* remote).stdout.trim(), result.resultSha);
+        return;
+      }
       if (mode === "pr-present") {
         assert.equal(verified.deliveryOutcome?.status, "pr-opened");
         assert.isNull(verified.landingCheck);

@@ -4000,7 +4000,9 @@ const make = Effect.gen(function* () {
         Effect.map((s) => s.teamlead),
         Effect.mapError(() => TeamleadExecution.denied("Cannot verify TeamLead settings.")),
       ),
-      preferenceChanges: serverSettings.streamChanges.pipe(Stream.map((s) => s.teamlead)),
+      preferenceChanges: serverSettings.streamChanges.pipe(
+        Stream.map((s) => ({ ...s.teamlead, confirmAfterRerun: s.teamleadConfirmAfterRerun })),
+      ),
       strictMerge: serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.teamleadStrictMerge),
         Effect.orElseSucceed(() => true),

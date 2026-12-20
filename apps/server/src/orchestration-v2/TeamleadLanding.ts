@@ -1,3 +1,4 @@
+import { currentReviewEvidence } from "@t3tools/shared/teamleadProgress";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import {
@@ -101,6 +102,10 @@ type AttemptRow = {
 export class TeamleadLanding extends Context.Service<
   TeamleadLanding,
   {
+    readonly needsConfirmation: (
+      session: TeamleadSession,
+      target: Target,
+    ) => Effect.Effect<boolean>;
     readonly preparePublication: (
       session: TeamleadSession,
       target: Target,
@@ -216,6 +221,23 @@ const failureDetail = (cause: Cause.Cause<unknown>) => {
 const make = Effect.gen(function* () {
   const pulls = Option.getOrUndefined(yield* Effect.serviceOption(PullRequestService));
   const settings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const needsConfirmation = Effect.fn("TeamleadLanding.needsConfirmation")(function* (
+    session: TeamleadSession,
+    target: Target,
+  ) {
+    const task = session.tasks.find((t) => t.taskId === target.result.taskId);
+    if (
+      !settings ||
+      !task ||
+      !currentReviewEvidence(task) ||
+      task.reviewGate?.reviewer?.verdict?.checksNotRun === null
+    )
+      return false;
+    return yield* settings.getSettings.pipe(
+      Effect.map((s) => s.teamleadConfirmAfterRerun),
+      Effect.orElseSucceed(() => true),
+    );
+  });
   const checkPolicy = Effect.fn("TeamleadLanding.checkPolicy")(function* (
     consent?: TeamleadMergeConsent,
   ) {
@@ -721,7 +743,10 @@ const make = Effect.gen(function* () {
       ) {
         const action = { _tag: "authorizeLanding", target } as const;
         const by = standingActor(live.permissions);
-        if (allowsStanding(live, yield* plan(input.scope, live), by, action)) {
+        if (
+          !(yield* needsConfirmation(live, target)) &&
+          allowsStanding(live, yield* plan(input.scope, live), by, action)
+        ) {
           yield* store.commitCommand(
             {
               scope: input.scope,
@@ -829,6 +854,7 @@ const make = Effect.gen(function* () {
     live: TeamleadSession,
     target: Target,
   ) {
+    if (yield* needsConfirmation(live, target)) return false;
     if (live.revision === session.revision) return true;
     const taskId = target.result.taskId;
     return (
@@ -1133,7 +1159,14 @@ const make = Effect.gen(function* () {
                 }),
               )
               .pipe(boundary);
-          } else yield* claimAt(scope, latest.revision, claim, consent);
+          } else {
+            if (
+              latest.tasks.some((t) => t.taskId === target.result.taskId && t.standingLanding) &&
+              (yield* needsConfirmation(latest, target))
+            )
+              return yield* blocked("Confirm publication after verification.");
+            yield* claimAt(scope, latest.revision, claim, consent);
+          }
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
             ? settled(confirmation?.replied(exit.value) ?? { state: "landed" })
@@ -1502,6 +1535,7 @@ const make = Effect.gen(function* () {
             task.review?.delivery === "local" ||
             standing !== live.permissions?.commandId ||
             (deliveryGrant && deliveryGrant !== standing) ||
+            (yield* needsConfirmation(live, target)) ||
             (caller && caller !== row.lead) ||
             live.permissions.publication?.mergeRef !== "refs/heads/" + opening.base ||
             !canPublish(live, target))
@@ -1740,6 +1774,7 @@ const make = Effect.gen(function* () {
     }, boundary);
   return TeamleadLanding.of({
     publicationTip,
+    needsConfirmation,
     preparePublication,
     confirmMerge,
     request,

@@ -133,7 +133,10 @@ it("saves and revokes a project grant in chat at the displayed revision with liv
               planVersion: 3,
               tasks: [],
               startApproval: null,
-              ...(permissions && { permissions, projectPermissions: permissions }),
+              ...(permissions && {
+                permissions,
+                ...(permissions.level === "project" && { projectPermissions: permissions }),
+              }),
             },
           }),
           Stream.never,
@@ -189,6 +192,22 @@ it("saves and revokes a project grant in chat at the displayed revision with liv
     expectedRevision: 2,
     action: { _tag: "setPermissions", projectId, level: "project", mode: "supervised", retries: 0 },
   });
+  publish(
+    3,
+    decodePermissions({
+      ...settings,
+      level: "team",
+      limits: { ...bounded.limits!, maxTasks: 1 },
+      totalTaskCap: null,
+      maxParallelism: 2,
+      grantedBy: "owner",
+      commandId: "team",
+      leadThreadId: scope.leadThreadId,
+    }),
+  );
+  await expect
+    .element(screen.getByText(/TeamLead permissions · Autonomous · This team/))
+    .toBeVisible();
 });
 
 it("gates a versioned start and exact landing target on live owner state", async () => {
@@ -905,6 +924,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   expect(region()).toBe(initial);
   expect(region()?.textContent).toContain("Needs you · 1");
   expect(container.innerText).toContain(summary);
+  expect(container.innerText).toContain("Approved · Needs your acceptance");
   expect(container.innerText).toContain("Approved");
   expect(container.innerText).toContain("Landing is separate.");
   expect(container.innerText).not.toContain("Automatically accepted");
@@ -913,14 +933,27 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   await accept.click();
   expect(calls).toMatchObject([{ expectedRevision: 1, action: { _tag: "accept", result } }]);
   await expect.element(accept).toBeDisabled();
-  refreshed.resolve(snapshot(2, { ...hold, currentAttempt: attempt, acceptedResult: result }));
+  refreshed.resolve(
+    snapshot(2, {
+      ...hold,
+      currentAttempt: attempt,
+      acceptedResult: result,
+      acceptance: { result, source: "manual" },
+    }),
+  );
   await expect.element(accept).not.toBeInTheDocument();
   expect(container.innerText).toContain("Manually accepted");
   expect(region()).toBe(initial);
   expect(region()?.textContent).toBe("");
   publish(snapshot(3, { ...reviewed, reviewGate: { ...gate, status: "running" }, review: null }));
   await expect.element(screen.getByText(/Reviewing/).first()).toBeVisible();
-  publish(snapshot(4, { ...reviewed, acceptedResult: result }));
+  publish(
+    snapshot(4, {
+      ...reviewed,
+      acceptedResult: result,
+      acceptance: { result, source: "automatic" },
+    }),
+  );
   await expect.element(screen.getByText(/Team complete/)).toBeVisible();
   expect(container.innerText).toContain("Automatically accepted");
   expect(container.innerText).not.toContain("Needs you");

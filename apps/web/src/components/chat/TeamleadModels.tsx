@@ -57,7 +57,15 @@ function ModelRow({
     control?.type === "select"
       ? control.options.find((o) => o.id === getProviderOptionCurrentValue(control))?.label
       : undefined;
-  const effort = configured ? (
+  const effort = choice?.effort ? (
+    <>
+      {control?.type === "select" && control.id === choice.effort.id
+        ? (control.options.find((item) => item.id === choice.effort?.value)?.label ??
+          choice.effort.value)
+        : choice.effort.value}{" "}
+      · {gt`Requested`}
+    </>
+  ) : configured ? (
     <>
       {configured} · {lead ? gt`Configured` : gt`Inherited`}
     </>

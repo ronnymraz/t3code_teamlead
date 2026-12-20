@@ -1,5 +1,17 @@
 import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
-import { TeamleadIndependence, type TeamleadPreferences } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import { environmentThreadShells } from "~/state/threads";
+import { teamleadEnvironment } from "~/state/teamlead";
+import { useProjects } from "~/state/entities";
+import { useEnvironmentScope } from "~/state/session";
+import { TeamleadPanel } from "../chat/TeamleadPanel";
+import { Switch } from "../ui/switch";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  TeamleadIndependence,
+  type TeamleadPreferences,
+} from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { ArrowUpRightIcon, ChevronDownIcon, InfoIcon } from "lucide-react";
@@ -306,10 +318,104 @@ function RoleModelsSection() {
   );
 }
 
+function SupervisionSettings({ environmentId }: { environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const threads = useAtomValue(environmentThreadShells.environmentThreadsAtom(environmentId));
+  const projects = useProjects();
+  const teams = threads.filter((t) => t.teamleadRole === "lead" && !t.archivedAt && !t.linkOrigin);
+  const [selected, setSelected] = useState<string | null>(null);
+  const team = teams.find((t) => t.id === selected) ?? (teams.length === 1 ? teams[0] : undefined);
+  const name = (t: (typeof teams)[number]) =>
+    (projects.find((p) => p.environmentId === environmentId && p.id === t.projectId)?.title ??
+      t.projectId) +
+    " · " +
+    t.title;
+  return (
+    <SettingsSection title={gt`Supervision`}>
+      <p className="text-sm text-muted-foreground">{gt`Choose a team to review its plan and set permissions for this team or its project. Preferences alone grant no authority.`}</p>
+      {teams.length > 0 && (
+        <Select value={team?.id ?? null} onValueChange={setSelected}>
+          <SelectTrigger aria-label={gt`Team`} size="sm">
+            <SelectValue>{team ? name(team) : gt`Choose a team`}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup>
+            {teams.map((t) => (
+              <SelectItem key={t.id} value={t.id}>
+                {name(t)}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      )}
+      {team && (
+        <TeamleadPanel
+          key={team.id}
+          permissionsOnly
+          leads={teamleadEnvironment}
+          scope={{ environmentId, leadThreadId: team.id }}
+          projectId={team.projectId}
+          openChild={() => {}}
+        />
+      )}
+    </SettingsSection>
+  );
+}
+
+function ConfirmationSettings({ environmentId }: { environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const settings = useScopedSettings();
+  const update = useUpdateScopedSettings();
+  const permitted = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  return (
+    <SettingsSection title={gt`Confirmations`}>
+      {(
+        [
+          [
+            "teamleadStrictMerge",
+            gt`Require exact merge wording`,
+            gt`By default, a clear request can confirm a checked merge target.`,
+          ],
+          [
+            "teamleadConfirmAfterRerun",
+            gt`Confirm publication after a rerun`,
+            gt`By default, verified results continue within your existing publication permissions.`,
+          ],
+        ] as const
+      ).map(([key, title, description]) => (
+        <SettingsRow
+          key={key}
+          title={title}
+          description={description}
+          serverScoped
+          managedPaths={[key]}
+          resetAction={
+            settings[key] &&
+            permitted && (
+              <SettingResetButton
+                ariaLabel={gt`Reset ${{ title }} to Auto`}
+                tooltip={gt`Reset to Auto`}
+                onClick={() => update({ [key]: false })}
+              />
+            )
+          }
+          control={
+            <Switch
+              aria-label={title}
+              disabled={!permitted}
+              checked={settings[key]}
+              onCheckedChange={(value) => update({ [key]: value })}
+            />
+          }
+        />
+      ))}
+    </SettingsSection>
+  );
+}
+
 export function TeamleadSettingsPanel() {
   const gt = useGT();
   const searchable = useSearchableSetting();
-  const { scope, environment, search } = useSettingsScope();
+  const { scope, environment, search, target } = useSettingsScope();
   const prefs = useScopedSettings((settings) => settings.teamlead);
   const update = useUpdateScopedSettings();
   const navigate = useNavigate();
@@ -337,8 +443,11 @@ export function TeamleadSettingsPanel() {
     <SettingsPageContainer>
       <Alert variant="info" role="note">
         <InfoIcon aria-hidden />
-        <AlertDescription>{gt`Preferences are saved for all teams on this environment. Scheduling and assignments don’t use them yet. Saving grants no permissions.`}</AlertDescription>
+        <AlertDescription>{gt`These preferences apply to all teams in this environment. Saving grants no permissions.`}</AlertDescription>
       </Alert>
+      {target && (
+        <SupervisionSettings key={target.environmentId} environmentId={target.environmentId} />
+      )}
       <SettingsSection title={gt`Parallelism`}>
         <PreferenceRow
           {...workers}
@@ -376,6 +485,7 @@ export function TeamleadSettingsPanel() {
           }
         />
       </SettingsSection>
+      {target && <ConfirmationSettings environmentId={target.environmentId} />}
       <SettingsSection {...searchable("teamlead-worktrees")}>
         <SettingsRow
           title={gt`Project actions`}

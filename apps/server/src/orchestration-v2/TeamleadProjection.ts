@@ -592,6 +592,7 @@ export function projectCommand(
         review: null,
         reviewGate: { ...gate, status: "waived" },
         acceptedResult: action.result,
+        acceptance: { result: action.result, source: "waived" },
       });
     }
     case "revokeReviewer": {
@@ -814,7 +815,11 @@ export function projectCommand(
         !Equal.equals(task.review.result, action.result)
       )
         return invalid("Approve a review of this exact result before accepting it once.");
-      return replace(session, { ...task, acceptedResult: action.result });
+      return replace(session, {
+        ...task,
+        acceptedResult: action.result,
+        acceptance: { result: action.result, source: actor.kind === "user" ? "manual" : "lead" },
+      });
     }
     case "checkLanding":
     case "authorizeLanding":
@@ -1439,11 +1444,11 @@ export function projectGate(
       revision: next.revision,
     },
   };
+  const automatic =
+    verdict.verdict === "approved" && gate.policy.autoAccept && reviewChecksSatisfied(reviewed);
   return replace(next, {
-    ...reviewed,
-    acceptedResult:
-      verdict.verdict === "approved" && gate.policy.autoAccept && reviewChecksSatisfied(reviewed)
-        ? result
-        : null,
+    ...Struct.omit(reviewed, ["acceptance"]),
+    acceptedResult: automatic ? result : null,
+    ...(automatic && { acceptance: { result, source: "automatic" as const } }),
   });
 }

@@ -18,6 +18,8 @@ import {
   active,
   correctionLimitReached,
   correctionStep,
+  currentReviewEvidence,
+  reviewChecksSatisfied,
   teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
@@ -125,23 +127,27 @@ function selectTeamleadVerification(task: TeamleadTask) {
   const check = task.landingCheck;
   const landing = accepted && check && matches(check.target.result) ? check.landing : undefined;
   const unchecked = !accepted && report ? uncheckedApproval(task) : undefined;
-  // The server records approval and acceptance together only for this settled gate.
-  const automatic =
+  const verification = currentReviewEvidence(task) ? task.verification : undefined;
+  const rechecking =
+    verification?.run.status === "running" || verification?.run.status === "pending";
+  const awaitingAutomatic =
     gate?.policy.autoAccept &&
     target &&
     report?.verdict === "approved" &&
-    report.checksNotRun === null;
+    reviewChecksSatisfied(task);
   function acceptanceStatus() {
     if (stale) return "stale";
     if (accepted) {
       if (gate?.status === "waived") return "waived";
-      if (automatic) return "automatic";
-      // Without a gate either the lead or a person can accept. The snapshot does not name the actor.
-      if (gate && (!gate.policy.autoAccept || typeof report?.checksNotRun === "string"))
-        return "manual";
+      const record = task.acceptance;
+      if (record && matches(record.result)) {
+        if (record.source === "automatic" && report?.verdict === "approved") return "automatic";
+        if (record.source === "manual") return "manual";
+      }
       return "unknown";
     }
-    if (!task.acceptedResult && review?.verdict === "approved" && !automatic) return "required";
+    if (!task.acceptedResult && review?.verdict === "approved" && !awaitingAutomatic && !rechecking)
+      return "required";
     return "pending";
   }
   return {
@@ -155,6 +161,8 @@ function selectTeamleadVerification(task: TeamleadTask) {
     acceptance: acceptanceStatus(),
     summary: review?.summary ?? report?.summary,
     checksNotRun: report?.checksNotRun,
+    verification,
+    rechecking,
   } as const;
 }
 
@@ -365,7 +373,13 @@ export function selectTeamlead(
         state?.kind === "lead" &&
         state.decision === "correct" &&
         correctionStep(task) === "reassess";
-      if (outcome && !reassessing && state?.kind !== "blocked" && state?.kind !== "retrying") {
+      if (
+        outcome &&
+        !reassessing &&
+        state?.kind !== "working" &&
+        state?.kind !== "blocked" &&
+        state?.kind !== "retrying"
+      ) {
         const kind =
           typeof session.permissions?.retries === "number" &&
           correctionLimitReached(task, session.permissions.retries)

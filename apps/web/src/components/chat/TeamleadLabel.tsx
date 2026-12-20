@@ -54,6 +54,7 @@ export function TeamleadCorrectionStatus({
   const status = useAtomValue(leads.teamAtom(scope), (team) => {
     if (team?.status !== "live" || team.session.halted || !team.plan) return;
     for (const { task, state, attempt, spec } of team.tasks) {
+      if (state?.kind === "retrying") return "retry";
       const d = task.diagnosis;
       if (!d || task.acceptedResult || spec?.cancelled) continue;
       if (d.blocker || task.retryHeld) return "blocked";
@@ -67,7 +68,6 @@ export function TeamleadCorrectionStatus({
       if (state?.kind === "lead" && state.decision === "limit") return "limit";
       const step = correctionStep(task);
       if (step === "reassess" || step === "diagnose") return step;
-      if (state?.kind === "retrying") return "retry";
     }
   });
   if (!status) return null;

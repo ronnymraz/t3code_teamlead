@@ -967,7 +967,11 @@ describe("Teamlead attention", () => {
     expect(view(settled).tasks[0]?.acceptance).toBe("pending");
     expect(view(settled).needsYou).toEqual([]);
     const accepted = { ...settled, acceptedResult: result };
-    expect(view(accepted).tasks[0]?.acceptance).toBe("automatic");
+    expect(view(accepted).tasks[0]?.acceptance).toBe("unknown");
+    for (const source of ["manual", "automatic"] as const)
+      expect(view({ ...accepted, acceptance: { result, source } }).tasks[0]?.acceptance).toBe(
+        source,
+      );
     for (const change of [
       { review: { ...task.review, reviewerDelegationId: "other" } },
       { currentAttempt: { ...attempt, resultIdentity: { ...target, runId: "other" } } },
