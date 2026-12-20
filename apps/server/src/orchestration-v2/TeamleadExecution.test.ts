@@ -14,6 +14,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -1671,11 +1672,26 @@ const ref = ({ planVersion, taskId, attemptId }: TeamleadAttempt) => ({
   attemptId,
 });
 
-it.effect.each([0, 1, "unlimited"] as const)(
+it.effect.each([0, 1, "unlimited", "automatic"] as const)(
   "delays standing retries, respects %s and fences a pending retry on project revocation",
   (retries) =>
     withExecution(
-      settle(() => "failed"),
+      {
+        ...settle(() => "failed"),
+        retryEvidence: (attempt) =>
+          Effect.succeed({
+            failedRunId: attempt.childRunId!,
+            error: {
+              runId: attempt.childRunId!,
+              failure: {
+                class: "transport_error" as const,
+                code: "timeout",
+                message: "Transport interrupted",
+                retryable: null,
+              },
+            },
+          }),
+      },
       Effect.gen(function* () {
         const execution = yield* Execution.TeamleadExecution;
         const sql = yield* SqlClient.SqlClient;
@@ -1730,7 +1746,13 @@ it.effect.each([0, 1, "unlimited"] as const)(
         assert.equal((yield* read).tasks[0]?.failureCount, retries === 0 ? 1 : 2);
         yield* TestClock.adjust("2 seconds");
         const last = yield* read;
-        assert.equal(last.tasks[0]?.failureCount, retries === "unlimited" ? 3 : retries + 1);
+        assert.equal(last.tasks[0]?.failureCount, typeof retries !== "number" ? 3 : retries + 1);
+        if (retries === "automatic") {
+          assert.include(last.tasks[0]?.retryHeld ?? "", "same failure");
+          yield* execution.recover;
+          yield* TestClock.adjust("1 day");
+          assert.equal((yield* read).tasks[0]?.failureCount, 3);
+        }
         yield* execution.command(
           {
             scope: later,
@@ -2636,7 +2658,14 @@ it.effect.each(wakeScenarios)(
               outcomeAtMs: 0,
               stopped: false,
             }).action;
-          if (round === 3) assert.equal(adaptive(), "attachReviewer");
+          if (round === 3) {
+            assert.equal(adaptive(), "attachReviewer");
+            assert.equal(
+              (yield* execution.status(scope))?.tasks[0]?.retryStatus,
+              "Retry scheduled",
+            );
+            assert.isEmpty(teamleadProgress(yield* read, gated).decisions);
+          }
           if (round === 3 && scenario === "unverified diagnosis") {
             verdicts.set("first", "approved");
             yield* advance;
@@ -3192,10 +3221,15 @@ it.effect("sends subscribers each change to what the lead is owed, in order", ()
   );
 });
 
-it.effect("keeps eight active slots across Full trust growth and permission edits", () =>
-  withExecution(
+it.effect("keeps eight active slots across Full trust growth and permission edits", () => {
+  let ceiling: number | null = 3;
+  return withExecution(
     {
       ...settle(() => "completed"),
+      preferences: Effect.sync(() => ({
+        ...DEFAULT_SERVER_SETTINGS.teamlead,
+        maxWorkers: ceiling,
+      })),
       reconcile: (_, __, task, attempt) =>
         Effect.succeed({
           ...attempt,
@@ -3258,11 +3292,17 @@ it.effect("keeps eight active slots across Full trust growth and permission edit
             s.tasks.flatMap((t) => (t.currentAttempt ? [t.currentAttempt.attemptId] : [])),
           ),
         );
+      assert.lengthOf(yield* activeIds(), 3);
+      ceiling = null;
+      yield* Effect.all([execution.reconcile(scope), execution.reconcile(scope)], {
+        concurrency: "unbounded",
+      });
       const ids = yield* activeIds();
       assert.lengthOf(ids, 8);
       yield* send({ _tag: "propose", plan: proposal(2, 22) });
       assert.equal((yield* read).tasks.length, 22);
-      yield* send({ ...grant, retries: 3 }, human);
+      yield* send({ ...grant, retries: 3, workerCeiling: 2 }, human);
+      assert.equal((yield* execution.status(scope))?.capacity?.limit, 2);
       assert.isFalse(!!(yield* read).halted);
       yield* execution.recover;
       assert.deepEqual(yield* activeIds(), ids);
@@ -3282,5 +3322,5 @@ it.effect("keeps eight active slots across Full trust growth and permission edit
       assert.isTrue((yield* read).halted);
       assert.deepEqual(yield* activeIds(), ids);
     }),
-  ),
-);
+  );
+});

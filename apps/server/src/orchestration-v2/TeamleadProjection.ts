@@ -453,7 +453,11 @@ export function projectCommand(
         return invalid("Control requires the current approved plan.");
       const halted = action._tag === "halt";
       if (!!session.halted === halted) return invalid("Team already has this state.");
-      return { ...session, halted };
+      return {
+        ...session,
+        halted,
+        ...(halted && { tasks: session.tasks.map((t) => Struct.omit(t, ["retrySince"])) }),
+      };
     }
     case "revise": {
       const scope = currentPlan.limits
@@ -563,7 +567,7 @@ export function projectCommand(
             )
           : undefined);
       return replace(session, {
-        ...Struct.omit(task, ["retryHeld"]),
+        ...Struct.omit(task, ["retryHeld", "retrySince"]),
         review: null,
         ...((diagnosis || step === "diagnose") &&
           previous && { diagnosis: { ...previous, requested: true } }),
@@ -681,7 +685,7 @@ export function projectCommand(
         const correction = rejected(task, attempt);
         const by = actor.kind === "user" ? "user" : "lead";
         if (by === "lead") {
-          if (correction && !actor.grant && automaticRetry(session, plan, task))
+          if (!actor.grant && automaticRetry(session, plan, task))
             return invalid("A standing retry is already scheduled. Wait for it.");
           if (task.retryHeld) return invalid("Automatic retry is held. Wait for the user.");
           if (!correction && !failed(attempt) && !task.inputsChanged)

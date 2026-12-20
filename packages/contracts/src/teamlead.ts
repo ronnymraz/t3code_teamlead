@@ -209,7 +209,9 @@ const planFields = {
   version: PositiveInt,
   brief: Text,
   baseSha: TeamleadSha,
-  maxParallelism: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)),
+  maxParallelism: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(maxTasks)),
+  ),
   tasks: Schema.Array(TeamleadTaskSpec).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(maxTasks),
@@ -669,6 +671,8 @@ export const TeamleadTask = Schema.Struct({
   landingRevoked: Schema.optionalKey(Schema.Literal(true)),
   reviewRetries: Schema.optionalKey(NonNegativeInt),
   retryHeld: Schema.optionalKey(Text),
+  retrySince: Schema.optionalKey(NonNegativeInt),
+  retryStatus: Schema.optionalKey(Schema.Literal("Retry scheduled")),
 });
 export type TeamleadTask = typeof TeamleadTask.Type;
 
@@ -721,6 +725,14 @@ export const TeamleadSession = Schema.Struct({
   projectPermissions: Schema.optionalKey(TeamleadPermissions),
   proposedPlanVersion: Schema.optionalKey(PositiveInt),
   halted: Schema.optionalKey(Schema.Boolean),
+  capacity: Schema.optionalKey(
+    Schema.Struct({
+      occupied: NonNegativeInt,
+      limit: PositiveInt,
+      ready: NonNegativeInt,
+      limitedBy: TrimmedNonEmptyString,
+    }),
+  ),
   tasks: Schema.Array(TeamleadTask).check(Schema.isMaxLength(maxTasks)),
 });
 export type TeamleadSession = typeof TeamleadSession.Type;

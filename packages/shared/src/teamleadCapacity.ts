@@ -114,7 +114,9 @@ export function teamleadCapacity(
   }
 
   const authorization = plan.maxParallelism - occupied;
-  const ceiling = (options.hardCeiling ?? Infinity) - occupied;
+  const ceiling =
+    Math.min(options.hardCeiling ?? Infinity, session.permissions?.workerCeiling ?? Infinity) -
+    occupied;
   const resources = (options.resourceLimit ?? Infinity) - attempts.size;
   const limit = Math.min(authorization, ceiling, resources);
   const starts = available.slice(0, Math.max(0, limit));

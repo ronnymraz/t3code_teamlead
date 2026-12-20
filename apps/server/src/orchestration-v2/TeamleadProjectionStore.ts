@@ -47,6 +47,7 @@ import {
   type TeamleadLeadThread,
   type TeamleadProgress,
   teamleadProgress,
+  automaticRetry,
   teamleadThreadHold,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
@@ -948,7 +949,16 @@ const make = Effect.gen(function* () {
     change: TeamleadHistoryEntry["change"],
     request: string | null = null,
   ) {
-    const session = settleInputs(projected, plan);
+    const settled = settleInputs(projected, plan);
+    const now = yield* DateTime.now;
+    const session = {
+      ...settled,
+      tasks: settled.tasks.map((task) =>
+        task.retrySince === undefined && automaticRetry(settled, plan, task)
+          ? { ...task, retrySince: DateTime.toEpochMillis(now) }
+          : task,
+      ),
+    };
     const { scope, revision, planVersion } = session;
     const progress = teamleadProgress(session, plan);
     const state = yield* encodeSession({
@@ -957,7 +967,7 @@ const make = Effect.gen(function* () {
     });
     const entry = yield* encodeEntry({
       revision,
-      at: DateTime.formatIso(yield* DateTime.now),
+      at: DateTime.formatIso(now),
       change,
     });
     // The lead reviewed or accepted this task itself, so it already knows what that leaves to do.

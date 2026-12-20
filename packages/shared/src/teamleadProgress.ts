@@ -516,6 +516,18 @@ function attemptKey(kind: string, attempt: TeamleadAttempt) {
   return [attempt.taskId, kind, attempt.planVersion, attempt.attemptId].join(":");
 }
 
+export function workerLimit(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  ceiling?: number | null,
+) {
+  return Math.min(
+    plan.maxParallelism,
+    session.permissions?.workerCeiling ?? Infinity,
+    ceiling ?? Infinity,
+  );
+}
+
 export function teamleadProgress(
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
@@ -533,7 +545,7 @@ export function teamleadProgress(
   const limits = plan.limits;
   const rows = new Map(session.tasks.map((task) => [task.taskId, task]));
   const eligible = eligibleTask(session);
-  let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+  let slots = workerLimit(session, plan) - session.tasks.filter(occupied).length;
   let serverStep = false;
   const step = (state: TeamleadTaskState): TeamleadTaskState => {
     serverStep = true;

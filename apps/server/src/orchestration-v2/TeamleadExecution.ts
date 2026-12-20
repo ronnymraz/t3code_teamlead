@@ -1,3 +1,7 @@
+import { decideTeamleadRetry } from "./TeamleadRetry.ts";
+import * as Clock from "effect/Clock";
+import { teamleadCapacity } from "@t3tools/shared/teamleadCapacity";
+import * as Stream from "effect/Stream";
 import * as TeamleadVerifier from "../teamlead/TeamleadVerifier.ts";
 import { followUps } from "./TeamleadChatFollowUps.ts";
 import * as TeamleadChat from "./TeamleadChat.ts";
@@ -30,6 +34,7 @@ import {
   type TeamleadInputConflict,
   TeamleadError,
   type TeamleadStoredPlan,
+  type TeamleadPreferences,
   type TeamleadReceipt,
   type TeamleadResultRef,
   type TeamleadReviewGate,
@@ -49,6 +54,7 @@ import {
   type TeamleadLeadMessage,
   type TeamleadMilestone,
   automaticRetry,
+  workerLimit,
   reviewChecksSatisfied,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
@@ -71,10 +77,8 @@ import {
   applyEdits,
   authorityError,
   dependencyInputs,
-  eligibleTask,
   inputsCurrent,
   launchConfirmed,
-  occupied,
   permits,
   requiredBy,
   reviewing,
@@ -118,6 +122,13 @@ export type Prepared =
 export interface Workers {
   readonly canVerify?: (scope: TeamleadScope, automatic: boolean) => Operation<boolean>;
   readonly strictMerge?: Operation<boolean>;
+  readonly retryEvidence?: (
+    attempt: TeamleadAttempt,
+  ) => Operation<
+    Pick<Parameters<typeof decideTeamleadRetry>[0], "failedRunId" | "error" | "authStatus">
+  >;
+  readonly preferences?: Operation<TeamleadPreferences>;
+  readonly preferenceChanges?: Stream.Stream<TeamleadPreferences>;
   readonly environmentId: EnvironmentId;
   readonly prepareAssignments?: (
     scope: TeamleadScope,
@@ -738,6 +749,20 @@ const make = Effect.gen(function* () {
   const serverScope = yield* Effect.scope;
   const retrying = new Set<ThreadId>();
 
+  const preferences = workers.preferences ?? Effect.undefined;
+  const capacity = Effect.fn("TeamleadExecution.capacity")(function* (
+    session: TeamleadSession,
+    plan: TeamleadStoredPlan,
+    unavailable?: ReadonlySet<TeamleadTaskId>,
+  ) {
+    const hardCeiling = (yield* preferences)?.maxWorkers ?? null;
+    const limit = workerLimit(session, plan, hardCeiling);
+    const result = teamleadCapacity(session, plan, {
+      hardCeiling,
+      ...(unavailable && { unavailable }),
+    });
+    return { ...result, limit };
+  });
   const reserve = Effect.fn("TeamleadExecution.reserve")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -754,12 +779,18 @@ const make = Effect.gen(function* () {
     )
       return;
     const byId = new Map(session.tasks.map((task) => [task.taskId, task]));
-    const eligible = eligibleTask(session);
-    let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+    const unavailable = new Set<TeamleadTaskId>();
+    for (const [id, value] of prepared ?? []) if (!value) unavailable.add(id);
+    const { ready, limit, occupied } = yield* capacity(session, plan, unavailable);
+    const workersReady = new Set(
+      ready
+        .filter((s) => s.kind === "worker")
+        .slice(0, Math.max(0, limit - occupied))
+        .map((s) => s.taskId),
+    );
     let revision = session.revision;
     for (const task of plan.tasks) {
-      if (slots <= 0) break;
-      if (!eligible(task)) continue;
+      if (!workersReady.has(task.taskId)) continue;
       let inputs: Ready | null | undefined;
       if (task.dependsOn.length) {
         const results = dependencyInputs(session, task);
@@ -803,7 +834,6 @@ const make = Effect.gen(function* () {
         pendingApproval: null,
         questions: [],
       });
-      slots--;
     }
   });
 
@@ -853,12 +883,13 @@ const make = Effect.gen(function* () {
     const prepared = new Map<TeamleadTaskId, Ready | null>();
     const session = yield* store.getSession(scope);
     if (session && !session.halted && session.planVersion === plan.version) {
-      const eligible = eligibleTask(session);
-      let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+      const { ready, limit, occupied } = yield* capacity(session, plan);
+      const eligible = new Set(ready.filter((s) => s.kind === "worker").map((s) => s.taskId));
+      let slots = limit - occupied;
       for (const spec of plan.tasks) {
         if (slots <= 0) break;
         const results = dependencyInputs(session, spec);
-        if (!eligible(spec) || !results) continue;
+        if (!eligible.has(spec.taskId) || !results) continue;
         // Other ready work proceeds without a dependent that cannot start now; it is retried with
         // the deferred pass.
         const skip = (error?: TeamleadError) => {
@@ -1066,6 +1097,10 @@ const make = Effect.gen(function* () {
             ...next,
             reviewer: { ...next.reviewer, control: task.reviewGate.reviewer.control },
           };
+        if (!task.reviewGate?.reviewer && next.status === "running") {
+          const available = yield* capacity(current, plan);
+          if (current.planVersion !== plan.version || available.occupied >= available.limit) return;
+        }
         const revision = yield* store.recordGate(scope, current.revision, row.taskId, next);
         if (revision !== current.revision) advanced = true;
         return true;
@@ -1128,7 +1163,10 @@ const make = Effect.gen(function* () {
         yield* save({ ...reviewAssignment(gate), status: "blocked", reasonCode: "prerequisites" });
         continue;
       }
-      if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
+      if (!gate.reviewer) {
+        const available = yield* capacity(current, plan);
+        if (available.occupied >= available.limit) continue;
+      }
       // A reviewer is admitted only for a result built on the current accepted prerequisites,
       // shown by their workers, and again on recovery until its checkout is done.
       if (!stopping && (first === undefined || first === "preparing")) {
@@ -1667,6 +1705,53 @@ const make = Effect.gen(function* () {
       }).pipe(boundary),
     );
 
+  const retryDecision = Effect.fn("TeamleadExecution.retryDecision")(function* (
+    session: TeamleadSession,
+    task: TeamleadTask,
+    count: number,
+  ) {
+    const grant = session.permissions!;
+    const attempt = task.currentAttempt!;
+    const limit = grant.retries;
+    const outcomeAtMs = task.retrySince ?? (yield* Clock.currentTimeMillis);
+    if (limit !== "automatic")
+      return { retryAtMs: outcomeAtMs + Math.min(60_000, 1000 * 2 ** Math.min(6, count - 1)) };
+    const failed = task.reviewGate?.status === "blocked" ? task.reviewGate.reviewer : attempt;
+    const evidence = failed && workers.retryEvidence ? yield* workers.retryEvidence(failed) : {};
+    const prior =
+      attempt.status === "failed" && attempt.correction && workers.retryEvidence
+        ? yield* store.getAttempt(session.scope, attempt.correction.from)
+        : undefined;
+    const priorFailure =
+      prior && workers.retryEvidence
+        ? (yield* workers.retryEvidence(prior)).error?.failure
+        : undefined;
+    const decision = decideTeamleadRetry({
+      task,
+      adaptiveLimit: (yield* preferences)?.retries ?? limit,
+      stopped: !!session.halted,
+      outcomeAtMs,
+      ...evidence,
+      ...(priorFailure && { previousFailure: priorFailure }),
+    });
+    if (decision.action === "retry" || decision.action === "attachReviewer")
+      return { retryAtMs: decision.retryAtMs };
+    const message = {
+      credentials: "Sign in to the assigned account, then retry.",
+      "missing-reset":
+        "The provider did not report a reset time. Check your usage before retrying.",
+      "no-progress": "The same failure recurred. Change the approach before retrying.",
+      limit: "The automatic retry limit was reached. Review the failure before retrying.",
+      disabled: "Automatic retries are disabled. Retry manually.",
+      "human-input": "Resolve the pending authorization before retrying.",
+      "non-transient": "Resolve the provider error before retrying.",
+    };
+    return {
+      hold: Object.hasOwn(message, decision.reason)
+        ? message[decision.reason as keyof typeof message]
+        : "Review the failure evidence before retrying.",
+    };
+  });
   const waiting = new Set<string>();
   const scheduleRetries = Effect.fn("TeamleadExecution.scheduleRetries")(
     function* (scope: TeamleadScope) {
@@ -1690,10 +1775,23 @@ const make = Effect.gen(function* () {
           .map((value) => encodeURIComponent(String(value)))
           .join(":");
         if (waiting.has(key)) continue;
+        const decision = yield* retryDecision(session, task, retry.count);
+        if ("hold" in decision) {
+          const latest = yield* store.getSession(scope);
+          if (
+            latest?.permissions?.commandId === actor.grant.commandId &&
+            latest.tasks.find((t) => t.taskId === task.taskId)?.currentAttempt?.attemptId ===
+              task.currentAttempt?.attemptId
+          )
+            yield* store.holdRetry(scope, latest.revision, task.taskId, decision.hold);
+          continue;
+        }
+        if (waiting.has(key)) continue;
         waiting.add(key);
         // A new attempt gets its own delay. Unrelated team changes cannot reset this one's timer.
         yield* Effect.gen(function* () {
-          yield* Effect.sleep(Math.min(60_000, 1000 * 2 ** Math.min(6, retry.count - 1)));
+          const remaining = decision.retryAtMs - (yield* Clock.currentTimeMillis);
+          if (remaining > 0) yield* Effect.sleep(remaining);
           const latest = yield* store.getSession(scope);
           const row = latest?.tasks.find((t) => t.taskId === task.taskId);
           if (
@@ -1705,6 +1803,12 @@ const make = Effect.gen(function* () {
             !allowsStanding(latest, plan, actor, retry.action)
           )
             return;
+          const current = yield* retryDecision(latest, row, retry.count);
+          if ("hold" in current)
+            return yield* store
+              .holdRetry(scope, latest.revision, row.taskId, current.hold)
+              .pipe(Effect.asVoid);
+          if (yield* workers.leadStopped(scope)) return;
           yield* command(
             {
               scope,
@@ -2425,9 +2529,42 @@ const make = Effect.gen(function* () {
       discard: true,
     });
   });
+  if (workers.preferenceChanges) {
+    yield* workers.preferenceChanges.pipe(
+      Stream.changesWith((a, b) => a.maxWorkers === b.maxWorkers && a.retries === b.retries),
+      Stream.runForEach(() =>
+        boundary(
+          Effect.gen(function* () {
+            const leads = new Map<ThreadId, TeamleadScope>();
+            for (const { scope } of yield* store.listActive(workers.environmentId))
+              leads.set(scope.leadThreadId, scope);
+            for (const { scope, reconcile: needed } of yield* store.listLaunchable(
+              workers.environmentId,
+            ))
+              if (needed) leads.set(scope.leadThreadId, scope);
+            for (const scope of leads.values()) yield* reconcile(scope).pipe(Effect.ignore);
+          }),
+        ).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
+      ),
+      Effect.forkScoped,
+    );
+  }
   const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
-    return yield* boundary(store.getSession(scope));
+    const session = yield* boundary(store.getSession(scope));
+    if (!session) return null;
+    const plan = yield* boundary(store.getPlan(session));
+    if (!plan) return session;
+    const { occupied, limit, ready, limitedBy } = yield* capacity(session, plan);
+    return {
+      ...session,
+      capacity: { occupied, limit, ready: ready.length, limitedBy },
+      tasks: session.tasks.map((task) =>
+        automaticRetry(session, plan, task)
+          ? { ...task, retryStatus: "Retry scheduled" as const }
+          : task,
+      ),
+    };
   });
   return TeamleadExecution.of({
     drainVerification: verifier.drain,

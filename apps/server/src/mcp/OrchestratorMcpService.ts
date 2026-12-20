@@ -3975,6 +3975,32 @@ const make = Effect.gen(function* () {
           ) === "permitted"
         );
       }),
+      retryEvidence: Effect.fn("OrchestratorMcpService.retryEvidence")(function* (attempt) {
+        if (!attempt.child) return {};
+        const provider = (yield* loadProviders).find(
+          (p) => p.instanceId === attempt.providerInstanceId,
+        );
+        const auth = provider ? { authStatus: provider.auth.status } : {};
+        if (attempt.status !== "failed") return auth;
+        const { runs } = yield* loadThreadRecords(attempt.child.threadId, ["runs"]);
+        const run = delegatedTaskResultRun(
+          runs.filter(
+            (r) => r.id === attempt.childRunId || r.delegatedTaskId === attempt.delegationId,
+          ),
+        );
+        if (!run) return auth;
+        const { turnItems } = yield* loadThreadRecords(attempt.child.threadId, ["turnItems"], {
+          turnItemRunIds: [run.id],
+          turnItemTypes: ["error"],
+        });
+        const error = turnItems.findLast((item) => item.type === "error" && item.runId === run.id);
+        return { ...auth, failedRunId: run.id, ...(error?.type === "error" && { error }) };
+      }, Effect.mapError(workerFailure)),
+      preferences: serverSettings.getSettings.pipe(
+        Effect.map((s) => s.teamlead),
+        Effect.mapError(() => TeamleadExecution.denied("Cannot verify TeamLead settings.")),
+      ),
+      preferenceChanges: serverSettings.streamChanges.pipe(Stream.map((s) => s.teamlead)),
       strictMerge: serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.teamleadStrictMerge),
         Effect.orElseSucceed(() => true),
