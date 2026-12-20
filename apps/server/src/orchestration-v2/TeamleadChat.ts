@@ -131,13 +131,38 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
 // Only a complete informational clause is safe to set aside. In particular, a question
 // mark alone doesn't distinguish a status request from "Can you hold off on that?".
 function informational(text: string) {
+  const question = text
+    .replace(
+      /^(?:(?:can|could|would|will) you (?:please )?)?(?:explain|tell me|check|show me|confirm) (?:(?:whether|if) )?/u,
+      "",
+    )
+    .replace(/[.?!]$/u, "");
+  if (
+    /^(?:(?:what(?:['’]s| is) |how is )?(?:the )?(?:status|progress|latest)|any (?:updates?|news))(?: (?:on|of|for|with) (?:the )?(?:(?:pr|pull request|task|step|branch) )?#?[\w.:-]+)?$/u.test(
+      question,
+    )
+  )
+    return true;
+  const statement = question.replace(
+    /^(?:(?:why|when|how|where) )?(?:(?:is|are|has|have|did|does|will|was|were)(?:n['’]t)? |what happened to |what about |how['’]s |why )/u,
+    "",
+  );
+  const subject =
+    /^(?:the )?(?:ci|checks|tests|build|merge|push|plan|(?:pr|pull request|task|step|branch) #?[\w.:-]+)(?: (.+))?$/u.exec(
+      statement,
+    );
+  if (subject) {
+    const predicate = subject[1];
+    if (!predicate && text.endsWith("?")) return true;
+    if (
+      predicate &&
+      /^(?:(?:is|are|was|has)(?:n['’]t)? )?(?:not )?(?:been )?(?:ready|open|pending|blocked|complete|running|slow|green|red|passing|failing|merged|pushed|passed|failed|started|finished|going|pass|fail|start|finish|run)(?: yet)?$/u.test(
+        predicate,
+      )
+    )
+      return true;
+  }
   return (
-    /^(?:(?:(?:can|could|would) you (?:please )?)?(?:explain|tell me|check|show me|confirm) (?:why|whether|if|what|when|how|the status)|why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were|any (?:updates?|news))\b[^,;!?]*\?$/u.test(
-      text,
-    ) ||
-    /^(?:the )?(?:ci|checks|tests|merge|push|plan|(?:pr|task|step) #?[\w.:-]+) (?:is|are|was|has been) (?:not )?(?:ready|open|pending|blocked|complete|running|slow|green|red|passing|failing)(?: yet)?[.!]?$/u.test(
-      text,
-    ) ||
     /^(?:thanks(?: for the update(?: on (?:the merge of )?(?:pr|task|step) #?[\w.:-]+)?)?|(?:please )?(?:(?:don['’]t|do not) forget to )?update the docs(?: for (?:pr|task|step) #?[\w.:-]+)?|no changes needed in the docs)[.!]?$/u.test(
       text,
     ) ||
@@ -189,7 +214,7 @@ function pendingConflict(
   // Limit a withdrawal to its named object only when the entire instruction is scoped.
   // A new reference in an otherwise unclear reply can be a replacement for the last one.
   const object =
-    /^(?:actually,? )?(?:please )?(?:do not|don['’]t|never|stop|skip|cancel|abort|hold|rethink|revoke|defer|pause|hold off on) (?:the )?(?:(?:merge|merging|push|pushing|accept|accepting)(?: of)? )?(.+?)\??$/u.exec(
+    /^(?:(?:actually|wait|sorry),? )?(?:please )?(?:ignore|disregard|withdraw|do not|don['’]t|never|stop|skip|cancel|abort|hold|rethink|revoke|defer|pause|hold off on) (?:the )?(?:(?:merge|merging|push|pushing|accept|accepting)(?: of)? )?(.+?)\??$/u.exec(
       text,
     )?.[1];
   const scoped =

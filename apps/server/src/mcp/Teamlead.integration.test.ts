@@ -3640,6 +3640,8 @@ const teamleadLayer = (
 };
 
 const pendingWithdrawals = [
+  "Will you please ignore that?",
+  "Why don’t we hold off?",
   "Ignore that.",
   "Disregard that.",
   "Belay that.",
@@ -3665,6 +3667,7 @@ const pendingWithdrawals = [
   "I take that back.",
   "Not now.",
   "Only if CI passes.",
+  "If tests pass.",
   "But only after the tests pass.",
 ];
 
@@ -13548,7 +13551,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.equal((yield* execution.chat(yield* input)).messageId, earlier);
         yield* execution.chat(otherRequest, later).pipe(Effect.flip);
         const separate = yield* send("separate-pr", "Merge PR #21.");
-        yield* send("named-hold", "Don't merge PR #19.");
+        yield* send("named-hold", "Ignore PR #19.");
         yield* refuse(earlier);
         assert.equal((yield* execution.chat(otherRequest)).messageId, separate);
         const first = yield* send("first-pr", "Merge PR #19.");
@@ -13557,6 +13560,8 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         yield* send("question", "Why isn't PR #19 merged yet?");
         yield* send("status", "PR #21 is pending.");
+        yield* send("dictated-status", "How is PR #21 going");
+        yield* send("update", "Any updates on PR #19?");
         yield* send("indirect-question", "Can you explain why PR #19 isn't merged yet?");
         yield* send("related-docs", "Don't forget to update the docs for PR #21.");
         yield* send("mention", "Thanks for the update on the merge of PR #21.");
