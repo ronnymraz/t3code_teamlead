@@ -10187,6 +10187,71 @@ it.live.each(["pending", "running"] as const)(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live("resumes undispatched checks after recovery between successful members", () =>
+  Effect.gen(function* () {
+    const team = yield* stackedTeam(
+      [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff", "node:test"] }],
+      1,
+    );
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const interrupted = Context.get(
+      yield* Layer.build(
+        Layer.fresh(executionLayer).pipe(
+          Layer.provide(
+            Layer.succeed(WorkerRuntime, {
+              ...service.workers,
+              environmentId: team.owner.environmentId,
+              canVerify: () =>
+                Effect.map(
+                  team.task("b"),
+                  (task) => task.verification?.run.status !== "passed",
+                ).pipe(Effect.orDie),
+            }),
+          ),
+        ),
+      ),
+      TeamleadExecution,
+    );
+    yield* team.start(interrupted);
+    const result = yield* team.finish(
+      interrupted,
+      "b",
+      team.write("b.test.js", 'require("node:test")("b", () => {});'),
+    );
+    yield* team.settleReview(interrupted, "b", result.resultSha, "approved", "Reviewed.", [
+      { id: "node:test", reason: "Sandbox port unavailable." },
+    ]);
+    yield* interrupted.drainVerification;
+    const partial = yield* team.task("b");
+    assert.equal(partial.verification?.run.status, "passed");
+    assert.deepEqual(partial.verification?.outstanding, ["node:test"]);
+    assert.deepEqual(partial.verification?.undispatched, ["node:test"]);
+    assert.isNull(partial.acceptedResult);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE teamlead_sessions SET state_json=json_remove(state_json,'$.tasks[0].verification.undispatched')
+      WHERE lead_id=${team.threadId}`;
+    const restarted = yield* TeamleadExecution;
+    yield* restarted.recover;
+    yield* restarted.drainVerification;
+    const completed = yield* team.task("b");
+    assert.deepEqual(completed.verification?.outstanding, []);
+    assert.deepEqual(completed.acceptedResult, result);
+    assert.deepEqual(completed.review, partial.review);
+    const entries = (yield* (yield* Store.TeamleadProjectionStore).history({
+      scope: team.owner,
+      limit: 50,
+    })).entries;
+    assert.sameMembers(
+      entries.flatMap(({ change }) =>
+        change._tag === "verification" && change.run.status === "running"
+          ? change.run.requested.map(({ id }) => id)
+          : [],
+      ),
+      ["git:diff", "node:test"],
+    );
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 it.live.each(["reported", "missing"])(
   "respects %s checks with automatic verification disabled",
   (mode) =>
@@ -10399,12 +10464,14 @@ const deliveryCases = [
   "already-present",
   "pr-present",
   "unlisted-script",
+  "deferred-script",
   "late-grant",
   "unlisted",
 ];
 it.live.each(deliveryCases)(
   "only publishes a verified result once under the current grant after a %s hold",
   (mode) => {
+    const deliveryCheck = mode === "unlisted-script" || mode === "deferred-script";
     let openings = 0;
     const host = gitManagerTestLayer({
       createPullRequest: Effect.fn("Fixture.open")(function* ({
@@ -10443,7 +10510,7 @@ it.live.each(deliveryCases)(
           {
             taskId: "b",
             reviewed: true,
-            ...(mode !== "unlisted-script" && {
+            ...(!deliveryCheck && {
               requiredChecks:
                 mode === "git" || mode === "unlisted"
                   ? ["git:diff"]
@@ -10483,7 +10550,9 @@ it.live.each(deliveryCases)(
               JSON.stringify({
                 scripts: {
                   "check:changed":
-                    'node -e "if (process.env.VITEST || !process.env.CHECK_CHANGED_NO_CACHE) process.exit(1)" && git config --get fixture.available',
+                    mode === "deferred-script"
+                      ? "git config --add fixture.runs check && git remote set-url --push origin ./unavailable && git rev-parse"
+                      : 'node -e "if (process.env.VITEST || !process.env.CHECK_CHANGED_NO_CACHE) process.exit(1)" && git config --get fixture.available',
                 },
               }),
             ),
@@ -10496,7 +10565,7 @@ it.live.each(deliveryCases)(
         "Reviewed.",
         mode === "unlisted"
           ? [{ id: "model-eval", reason: "Live eval missing" }]
-          : mode === "unlisted-script"
+          : deliveryCheck
             ? null
             : mode === "git"
               ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
@@ -10504,6 +10573,18 @@ it.live.each(deliveryCases)(
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
+      if (mode === "deferred-script") {
+        assert.equal(held.deliveryOutcome?.status, "push-deferred");
+        yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin);
+        yield* execution.recover;
+        yield* execution.drainVerification;
+        assert.equal(
+          (yield* team.git(cwd, "config", "--get-all", "fixture.runs")).stdout.trim(),
+          "check",
+        );
+        assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
+        return;
+      }
       if (mode === "unlisted-script") {
         assert.deepEqual(held.acceptedResult, result);
         assert.equal(held.deliveryOutcome?.status, "check-held");
@@ -10517,7 +10598,7 @@ it.live.each(deliveryCases)(
         assert.equal(held.landingCheck?.landing?.state, "landed");
         return;
       }
-      if (mode !== "unlisted-script") assert.isNull(held.acceptedResult);
+      if (!deliveryCheck) assert.isNull(held.acceptedResult);
       if (mode === "unlisted") {
         yield* team.command(execution, { _tag: "accept", result }, human);
         yield* execution.drainVerification;
@@ -10536,7 +10617,7 @@ it.live.each(deliveryCases)(
         );
         return;
       }
-      if (mode !== "unlisted-script") {
+      if (!deliveryCheck) {
         assert.equal(held.verification?.status, "incomplete");
         assert.deepEqual(held.verification?.outstanding, ["check:changed"]);
       }

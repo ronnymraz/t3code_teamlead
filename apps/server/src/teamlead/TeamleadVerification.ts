@@ -14,8 +14,8 @@ interface Requirement {
   readonly kind: "check" | "model-eval";
 }
 
-export function verificationRequirements(ids: readonly TeamleadCheckId[]): Requirement[] {
-  return ids.map((id) => ({ id, kind: id === "model-eval" ? "model-eval" : "check" }));
+export function verificationRequirements(ids: readonly TeamleadCheckId[]) {
+  return ids.map((id) => ({ id, kind: id === "model-eval" ? "model-eval" : "check" }) as const);
 }
 
 export interface VerificationContext {

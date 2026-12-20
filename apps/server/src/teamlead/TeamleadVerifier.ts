@@ -53,7 +53,10 @@ export function canScheduleChecks(task: TeamleadTask) {
     !!task.review?.requiredChecks?.length &&
     (!last ||
       last.target.reviewRevision !== task.review.revision ||
-      (last.status === "cancelled" && last.automaticRetryOf === undefined))
+      (last.status === "cancelled" && last.automaticRetryOf === undefined) ||
+      (last.status !== "running" &&
+        last.status !== "pending" &&
+        !!task.verification?.undispatched?.length))
   );
 }
 
@@ -192,6 +195,7 @@ export const make = Effect.gen(function* () {
     projectId: ProjectId,
     observe: ReturnType<TeamleadLanding["Service"]["observe"]>,
     base: string,
+    checkTarget: TeamleadVerificationRun["target"],
   ) {
     const { scope, permissions } = session;
     const task = session.tasks.find((t) => t.taskId === taskId);
@@ -208,8 +212,20 @@ export const make = Effect.gen(function* () {
       return;
     const spec = (yield* store.getPlan(session))?.tasks.find((t) => t.taskId === taskId);
     if (!spec?.delivery || spec.delivery === "local" || spec.cancelled) return;
+    // A pre-write failure can be retried. Reuse only the delivery check for this exact
+    // review and grant, and still repeat the live destination and checkout checks.
+    const prior = task.deliveryOutcome;
+    let passedChanged =
+      prior?.status === "push-deferred" &&
+      prior.grantCommandId === permissions.commandId &&
+      Equal.equals(prior.passedChangedCheck, checkTarget);
     const record = (status: NonNullable<TeamleadTask["deliveryOutcome"]>["status"]) =>
-      store.recordDelivery(scope, { result, status, grantCommandId: permissions.commandId });
+      store.recordDelivery(scope, {
+        result,
+        status,
+        grantCommandId: permissions.commandId,
+        ...(passedChanged && status === "push-deferred" && { passedChangedCheck: checkTarget }),
+      });
     const ref = "refs/heads/" + branch;
     const target: TeamleadLandingTarget = {
       result,
@@ -278,10 +294,13 @@ export const make = Effect.gen(function* () {
           evidence?.status === "verified" &&
           evidence.run.target.reviewRevision === task.review?.revision &&
           evidence.run.target.required?.some((check) => check.id === "check:changed");
-        if (!ranChanged && (yield* hasChangedCheck(cwd, result.resultSha))) {
+        if (!passedChanged && !ranChanged && (yield* hasChangedCheck(cwd, result.resultSha))) {
           if (!(yield* permitted(scope, "delivery"))) return yield* hold("Publication stopped.");
           if ((yield* execute("check:changed", cwd, base, result.resultSha)) !== "passed")
             return "check-held" as const;
+          if (!(yield* permitted(scope, "delivery")) || (yield* observe)._tag !== "shown")
+            return yield* hold("Reviewed result changed during the project check.");
+          passedChanged = true;
         }
         if (!task.landingCheck) yield* landing.preparePublication(session, checked);
         yield* git
@@ -472,14 +491,24 @@ export const make = Effect.gen(function* () {
           );
           yield* Deferred.succeed(receiptReady, current.revision);
         }
-        yield* deliver(current, taskId, row.cwd, row.projectId, observe, base);
+        yield* deliver(current, taskId, row.cwd, row.projectId, observe, base, target);
         return retryCheck ? current.revision : undefined;
       }
       if ((yield* observe)._tag !== "shown") return;
       const outstanding = task.verification?.outstanding;
-      const requested = required.filter(
-        (c) => c.kind === "check" && (!same || !outstanding?.length || outstanding.includes(c.id)),
-      );
+      const interrupted =
+        !request && same && last.status === "cancelled" && last.automaticRetryOf === undefined
+          ? last
+          : undefined;
+      const requested = required.filter((check) => {
+        if (check.kind !== "check") return false;
+        if (!same) return true;
+        if (request) return !outstanding?.length || outstanding.includes(check.id);
+        return (
+          task.verification?.undispatched?.includes(check.id) ||
+          interrupted?.requested.some((member) => member.id === check.id)
+        );
+      });
       if (!requested.length) return;
       const [epoch] = yield* readEpochs(sql, [scope.leadThreadId]);
       let before = session;
@@ -502,11 +531,9 @@ export const make = Effect.gen(function* () {
           return;
         let dispatch: TeamleadVerificationRun = {
           ...(session.permissions && { grantCommandId: session.permissions.commandId }),
-          ...(!request &&
-            same &&
-            last.status === "cancelled" && {
-              automaticRetryOf: last.sequence,
-            }),
+          ...(interrupted?.requested.some((member) => member.id === check.id) && {
+            automaticRetryOf: interrupted.sequence,
+          }),
           sequence: before.revision + 1,
           target,
           requested: [check],
@@ -586,7 +613,7 @@ export const make = Effect.gen(function* () {
       }
       const after = yield* store.getSession(scope);
       if (after && after.permissions?.commandId === session.permissions?.commandId)
-        yield* deliver(after, taskId, row.cwd, row.projectId, observe, base);
+        yield* deliver(after, taskId, row.cwd, row.projectId, observe, base, target);
       return session.revision + 1;
     },
     Effect.mapError((e) =>

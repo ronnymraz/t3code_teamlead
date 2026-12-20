@@ -154,11 +154,24 @@ function verificationOutcome(
   runs: Map<number, TeamleadVerificationRun>,
 ) {
   const context = { ...target, reviewInputsDigest: null };
-  return effectiveChecks(
+  const outcome = effectiveChecks(
     task,
     context,
     Array.from(runs.values(), (r) => ({ ...r, mode: "execute", source: serverCheckSource })),
   );
+  if (outcome.status !== "incomplete") return outcome;
+  const dispatched = new Set<string>();
+  for (const run of runs.values()) {
+    if (Equal.equals(run.target, target))
+      for (const check of run.requested) dispatched.add(check.id);
+  }
+  const undispatched = (task.review?.requiredChecks ?? []).filter(
+    (id) =>
+      outcome.outstanding.includes(id) &&
+      !dispatched.has(id) &&
+      target.required?.some((c) => c.id === id && c.kind === "check"),
+  );
+  return { ...outcome, undispatched };
 }
 
 const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
@@ -187,23 +200,28 @@ export const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
   for (const stored of state.tasks) {
     const task = { ...stored, currentAttempt: attempts.get(stored.taskId) ?? null };
     const evidence = task.verification;
-    // Older projections only stored the last run. Rebuild the distinction from the audit
-    // history before allowing an explicit merge, never from the last passing member alone.
+    // Older projections only stored the last run. Recover missing dispatches and the
+    // distinction between a failed check and an unrun evaluation from the audit history.
     if (
       evidence?.status === "incomplete" &&
-      evidence.unrunOnly === undefined &&
-      Equal.equals(scope, evidence.run.target.scope) &&
-      evidence.run.status === "passed"
+      (evidence.unrunOnly === undefined || evidence.undispatched === undefined) &&
+      Equal.equals(scope, evidence.run.target.scope)
     ) {
       const { run } = evidence;
       const runs = yield* verificationRuns(sql, run.target);
       const outcome = verificationOutcome(task, run.target, runs);
-      const unrunOnly =
+      const matches =
         outcome.status === "incomplete" &&
-        outcome.unrunOnly === true &&
         Equal.equals(runs.get(run.sequence), run) &&
         Equal.equals(outcome.outstanding, evidence.outstanding);
-      tasks.push({ ...task, verification: { ...evidence, unrunOnly } });
+      tasks.push({
+        ...task,
+        verification: {
+          ...evidence,
+          unrunOnly: matches && outcome.unrunOnly === true,
+          undispatched: matches ? outcome.undispatched : [],
+        },
+      });
     } else tasks.push(task);
   }
   const session = { ...state, tasks };
@@ -1326,6 +1344,7 @@ const make = Effect.gen(function* () {
       status: effective.status,
       unrunOnly: effective.status === "incomplete" && effective.unrunOnly === true,
       outstanding: effective.status === "incomplete" ? effective.outstanding : [],
+      undispatched: effective.status === "incomplete" ? effective.undispatched : [],
       run:
         task.verification &&
         task.verification.run.sequence > run.sequence &&

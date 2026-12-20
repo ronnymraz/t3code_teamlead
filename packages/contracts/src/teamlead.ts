@@ -545,6 +545,7 @@ export const TeamleadVerificationRun = Schema.Struct({
 });
 export type TeamleadVerificationRun = typeof TeamleadVerificationRun.Type;
 const DeliveryOutcome = Schema.Struct({
+  passedChangedCheck: Schema.optionalKey(TeamleadVerificationRun.fields.target),
   result: TeamleadResultRef,
   grantCommandId: CommandId,
   status: Schema.Literals([
@@ -564,6 +565,7 @@ export const TeamleadTask = Schema.Struct({
     Schema.Struct({
       status: Schema.Literals(["verified", "incomplete", "unresolved", "reported-complete"]),
       outstanding: Schema.Array(Schema.String),
+      undispatched: Schema.optionalKey(Schema.Array(TeamleadCheckId)),
       unrunOnly: Schema.optionalKey(Schema.Boolean),
       run: TeamleadVerificationRun,
     }),
