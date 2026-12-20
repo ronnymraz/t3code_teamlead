@@ -10080,7 +10080,11 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     const server = yield* McpServer.McpServer;
     const effort = { id: "reasoningEffort", value: "light" };
     const reviewerEffort = { id: "depth", value: "deep" };
-    const team = yield* stackedTeam([{ taskId: "b", effort, reviewerEffort }], 1);
+    const inherited = { id: "reasoningEffort", value: "deep" };
+    const team = yield* stackedTeam(
+      [{ taskId: "b", effort, reviewerEffort, inheritOptions: true }, { taskId: "c" }],
+      2,
+    );
     const call = (name: string, args: Record<string, unknown>) =>
       server.callTool({ name, arguments: args }).pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, {
@@ -10106,7 +10110,16 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     const proposal = yield* call("teamlead_propose", {
       expectedRevision: 0,
       commandId: "propose-effort",
-      plan: team.plan,
+      plan: {
+        ...team.plan,
+        limits: {
+          ...team.plan.limits,
+          workers: [
+            ...team.plan.limits!.workers,
+            { ...team.plan.limits!.workers[0], effort: inherited },
+          ],
+        },
+      },
     });
     assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
     yield* team.command(
@@ -10120,6 +10133,10 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
       { kind: "user", id: "human" },
     );
     yield* team.finish(execution, "b", team.write("b.txt", "review"));
+    const other = (yield* team.task("c")).currentAttempt!;
+    const dispatched = (yield* team.preparedChild(other.child!.threadId)).runs[0]!.modelSelection;
+    assert.deepInclude([...(dispatched.options ?? [])], inherited);
+    assert.deepEqual(other.dispatchedEffort, inherited);
     const review = (yield* team.task("b")).reviewGate!.reviewer!;
     assert.deepEqual(
       (yield* team.preparedChild(review.child!.threadId)).runs[0]?.modelSelection.options,

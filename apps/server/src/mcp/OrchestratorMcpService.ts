@@ -498,6 +498,17 @@ function capabilityModelOption(descriptor: ProviderOptionDescriptor): Orchestrat
 
 const ACP_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 
+const effortCatalog = (provider: ServerProvider, model: ServerProviderModel) => [
+  {
+    instanceId: provider.instanceId,
+    driver: provider.driver,
+    model,
+    enabled: provider.enabled,
+    constraints: [],
+    workload: 0,
+  },
+];
+
 const advertisedModel = (provider: ServerProvider, model: string) =>
   provider.models.find((candidate) => candidate.slug === model) ??
   provider.models.find((candidate) =>
@@ -3061,16 +3072,7 @@ const make = Effect.gen(function* () {
           ).options?.find((o) => o.id === "serviceTier")
         : undefined;
     const resolved = resolveTeamleadEffort({
-      catalog: [
-        {
-          instanceId: providerInstanceId,
-          driver: provider.driver,
-          model: advertised,
-          enabled: provider.enabled,
-          constraints: [],
-          workload: 0,
-        },
-      ],
+      catalog: effortCatalog(provider, advertised),
       choice,
       approved,
       inherited: tier
@@ -3920,44 +3922,82 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => true),
       ),
       leadStopped,
-      assignReviewers: Effect.fn("OrchestratorMcpService.assignReviewers")(
-        function* (plan, started) {
-          const limits = plan.limits;
-          if (!limits?.reviewers.length) return plan;
-          const providers = yield* loadProviders.pipe(Effect.mapError(workerFailure));
-          const drivers = new Map(providers.map((p) => [p.instanceId, p.driver]));
-          return {
-            ...plan,
-            tasks: plan.tasks.map((task) => {
-              const driver = drivers.get(task.worker.providerInstanceId);
-              if (
-                !driver ||
-                started.has(task.taskId) ||
-                task.cancelled ||
-                task.reviewer ||
-                task.worker.role !== "implementation"
-              )
-                return task;
-              const choice = limits.reviewers.find((review) => {
-                const other = drivers.get(review.providerInstanceId);
-                return (
-                  other &&
-                  independenceAllows(
-                    limits.reviewIndependence,
-                    teamleadIndependence(
-                      { driver, model: task.worker.model },
-                      { driver: other, model: review.model },
-                    ),
-                  )
-                );
-              });
-              return choice
-                ? { ...task, reviewer: { ...choice, autoAccept: limits.autoAccept } }
-                : task;
-            }),
-          };
-        },
-      ),
+      prepareAssignments: Effect.fn("OrchestratorMcpService.prepareAssignments")(function* (
+        scope,
+        plan,
+        started,
+        prior,
+      ) {
+        const limits = plan.limits;
+        if (!limits) return plan;
+        const providers = yield* loadProviders;
+        const drivers = new Map(providers.map((p) => [p.instanceId, p.driver]));
+        const { thread } = yield* loadThreadRecords(scope.leadThreadId, []);
+        const inherited = thread.modelSelection;
+        const provider = providers.find((p) => p.instanceId === inherited.instanceId);
+        const advertised = provider && advertisedModel(provider, inherited.model);
+        const previous = new Map(prior?.tasks.map((task) => [task.taskId, task]));
+        // Freeze inheritance before approval. An existing default must survive unrelated edits.
+        const pin = <T extends TeamleadModelChoice>(
+          choice: T,
+          approved: readonly TeamleadModelChoice[],
+          old?: TeamleadModelChoice,
+        ) => {
+          if (
+            choice.effort ||
+            !provider ||
+            !advertised ||
+            (old?.providerInstanceId === choice.providerInstanceId && old.model === choice.model)
+          )
+            return choice;
+          const resolved = resolveTeamleadEffort({
+            catalog: effortCatalog(provider, advertised),
+            choice,
+            approved,
+            inherited,
+            inheritEffort: true,
+          });
+          return resolved.status === "resolved" && resolved.choice.effort
+            ? { ...choice, effort: resolved.choice.effort }
+            : choice;
+        };
+        return {
+          ...plan,
+          tasks: plan.tasks.map((task) => {
+            if (started.has(task.taskId) || task.cancelled) return task;
+            const old = previous.get(task.taskId);
+            const worker = pin(task.worker, limits.workers, old?.worker);
+            const driver = drivers.get(worker.providerInstanceId);
+            const choice =
+              task.reviewer ??
+              (driver && worker.role === "implementation"
+                ? limits.reviewers.find((review) => {
+                    const other = drivers.get(review.providerInstanceId);
+                    return (
+                      other &&
+                      independenceAllows(
+                        limits.reviewIndependence,
+                        teamleadIndependence(
+                          { driver, model: worker.model },
+                          { driver: other, model: review.model },
+                        ),
+                      )
+                    );
+                  })
+                : undefined);
+            return {
+              ...task,
+              worker,
+              ...(choice && {
+                reviewer: {
+                  ...pin(choice, limits.reviewers, old?.reviewer),
+                  autoAccept: task.reviewer?.autoAccept ?? limits.autoAccept,
+                },
+              }),
+            };
+          }),
+        };
+      }, Effect.mapError(workerFailure)),
       answer: (answer) =>
         threadManagement
           .dispatch(answer)

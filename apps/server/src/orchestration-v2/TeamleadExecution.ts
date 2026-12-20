@@ -116,9 +116,11 @@ export interface Workers {
   readonly canVerify?: (scope: TeamleadScope, automatic: boolean) => Operation<boolean>;
   readonly strictMerge?: Operation<boolean>;
   readonly environmentId: EnvironmentId;
-  readonly assignReviewers?: (
+  readonly prepareAssignments?: (
+    scope: TeamleadScope,
     plan: TeamleadStoredPlan,
     started: ReadonlySet<string>,
+    prior: TeamleadStoredPlan | undefined,
   ) => Operation<TeamleadStoredPlan>;
   readonly answer?: (
     answer: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
@@ -1909,11 +1911,18 @@ const make = Effect.gen(function* () {
           ? applyEdits(target, action.edits, (yield* store.latestVersion(scope)) + 1)
           : target;
       if (isTeamleadError(candidate)) return yield* candidate;
+      const prior = session?.startApproval
+        ? action._tag === "propose" || action._tag === "approveAndStart"
+          ? ((yield* store.getPlan(session)) ?? undefined)
+          : target
+        : undefined;
       const plan =
-        workers.assignReviewers && (action._tag === "propose" || action._tag === "revise")
-          ? yield* workers.assignReviewers(
+        workers.prepareAssignments && (action._tag === "propose" || action._tag === "revise")
+          ? yield* workers.prepareAssignments(
+              scope,
               candidate,
               new Set(session?.tasks.filter((t) => t.currentAttempt).map((t) => t.taskId)),
+              prior,
             )
           : candidate;
       if (
@@ -1989,11 +1998,6 @@ const make = Effect.gen(function* () {
         action._tag === "revise" ||
         action._tag === "retry"
       ) {
-        const prior = session?.startApproval
-          ? action._tag === "revise" || action._tag === "retry"
-            ? target
-            : yield* store.getPlan(session)
-          : undefined;
         yield* workers.validate(
           scope,
           plan,

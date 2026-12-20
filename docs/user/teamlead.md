@@ -4,7 +4,7 @@ Use TeamLead when you want one agent to plan work with you, assign tasks to work
 
 ## Start a team
 
-You can ask for different reasoning effort on each task and its independent review. The lead checks the model’s available settings and includes the choices in the proposed limits. Omitting effort leaves it to the provider. Retries keep the approved choice. The lead can report what was sent, but the provider may not report what it used.
+You can ask for different reasoning effort on each task and its independent review. The lead checks the model’s available settings and includes the choices in the proposed limits. If you leave effort out, a new assignment can inherit the lead’s setting on the same provider instance and model when that setting is listed in the plan limits. Otherwise it uses the provider default. Retries keep the approved choice. The lead can report what was sent, but the provider may not report what it used.
 
 If your project provides a [worktree setup action in `teamlead.json`](./teamlead-json.md#project-actions-scripts), review and import it in **Settings → Projects → Actions** before starting a team. Automatic setup requires **Full access**. While the action is not imported, workers' worktrees skip setup, and **Needs you** and the plan waiting for approval show a warning with a link to the project's actions. You can still approve and start the plan.
 
