@@ -7777,6 +7777,7 @@ it.live.each([
               }
             | undefined;
           let shown: typeof afterMerge;
+          let pendingChecks = false;
           const writes: number[] = [];
           const merges: Array<{
             readonly mergeMethod: string | undefined;
@@ -7834,6 +7835,7 @@ it.live.each([
                           ...(shown?.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
                           baseBranch,
                           state: shown?.state ?? "open",
+                          checksState: pendingChecks ? "pending" : null,
                           isDraft: false,
                           mergeability: "mergeable",
                           additions: 1,
@@ -7975,6 +7977,11 @@ it.live.each([
           assert.isNull((yield* session).tasks[0]!.landingAuthorization);
           headBranch = child.thread.branch!;
           yield* signMerge;
+          pendingChecks = true;
+          yield* wsMerge(42).pipe(Effect.flip);
+          assert.isEmpty(writes, "An explicit approval cannot override pending checks.");
+          assert.deepEqual((yield* session).tasks[0]!.landingAuthorization, destination);
+          pendingChecks = false;
           // t70.4: a stopped team merges nothing, from the lead or from the user, and its
           // authorization waits for the team to resume.
           const steer = Effect.fn("Story.steer")(function* (action: TeamleadCommand["action"]) {

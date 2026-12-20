@@ -1185,17 +1185,25 @@ const make = Effect.gen(function* () {
       const observed = yield* final;
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
       yield* unheld(repository, target.destinationRef);
-      const consent = latest.tasks.find((t) => t.taskId === target.result.taskId)?.landingCheck
-        ?.consent;
+      const member = latest.tasks.find((t) => t.taskId === target.result.taskId)!;
+      const consent = member.landingCheck?.consent;
       if (
-        consent &&
-        !mergeEvidenceStillMatches(consent, {
-          target,
-          pull: null,
-          destinationTipSha: tip,
-          sourceBranch: observed.sourceBranch,
-          ...localProof(task),
-        })
+        target.operation === "merge" &&
+        !mergeEvidenceStillMatches(
+          consent ?? {
+            exact: true,
+            revision: latest.revision,
+            deferCi: false,
+            bindings: [{ target, sourceBranch: observed.sourceBranch, pullNumber: null }],
+          },
+          {
+            target,
+            pull: null,
+            destinationTipSha: tip,
+            sourceBranch: observed.sourceBranch,
+            ...localProof(member),
+          },
+        )
       )
         return yield* blocked("Check the remaining local merges again and obtain fresh consent.");
       // The final observation read the destination at the authorized tip. An empty replay onto it
@@ -1560,12 +1568,36 @@ const make = Effect.gen(function* () {
           target,
           "Merge a pull request from branch " + sourceBranch + ".",
         );
-      const consent = session.tasks.find((t) => t.taskId === target.result.taskId)?.landingCheck
-        ?.consent;
+      const member = session.tasks.find((t) => t.taskId === target.result.taskId)!;
+      const consent = member.landingCheck?.consent;
       if (target.pullNumber && target.pullNumber !== input.number)
         return yield* blocked("Pull request number changed.");
       const sha = target.result.resultSha;
       const pull = `pull request #${input.number}`;
+      // A direct approval also needs a fresh host read. Older approvals pin the source and base
+      // but have no PR number until the host resolves the operation.
+      const confirmExplicit = pr.recheck?.pipe(
+        Effect.map((now) => {
+          const source =
+            now.headRepositoryNameWithOwner ?? (now.sourceIsRepository ? input.repository : null);
+          if (!source || now.number !== input.number) return false;
+          return mergeEvidenceStillMatches(
+            consent ?? {
+              exact: true,
+              revision: session.revision,
+              deferCi: false,
+              bindings: [{ target, sourceBranch, pullNumber: input.number }],
+            },
+            {
+              target,
+              sourceBranch,
+              destinationTipSha: target.destinationTipSha,
+              pull: { ...now, sourceRepositoryId: key(source) },
+              ...localProof(member),
+            },
+          );
+        }),
+      );
       // A landing only when the host shows the pull request merged with the reviewed head.
       const land = yield* remoteLanding(
         session,
@@ -1583,9 +1615,8 @@ const make = Effect.gen(function* () {
         Effect.void,
         standing
           ? pr.confirmPassing
-          : consent
-            ? confirmMerge(session.scope, consent).pipe(Effect.as(true))
-            : undefined,
+          : (confirmExplicit ??
+              (consent ? confirmMerge(session.scope, consent).pipe(Effect.as(true)) : undefined)),
       );
       return { sha, land };
     }, boundary);

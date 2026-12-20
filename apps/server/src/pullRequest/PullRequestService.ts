@@ -2823,11 +2823,21 @@ const make = Effect.gen(function* () {
       read: Effect.gen(function* () {
         const pr = yield* observed;
         const layers = stack ? (yield* stackUncached(input))?.layers : undefined;
+        const fresh = Effect.gen(function* () {
+          yield* (
+            project.api.forgetChangeRequestReads?.({
+              repository: project.repository,
+              number: input.number,
+            }) ?? Effect.void
+          );
+          return yield* read(input.number);
+        }).pipe(verifiedRead);
         return {
           headSha: pr.headSha,
           headBranch: pr.headBranch,
           passing: passing(pr),
-          confirmPassing: Effect.suspend(() => read(input.number)).pipe(
+          recheck: fresh,
+          confirmPassing: fresh.pipe(
             Effect.map(
               (now) =>
                 passing(now) &&
@@ -2836,7 +2846,6 @@ const make = Effect.gen(function* () {
                 now.baseBranch === pr.baseBranch &&
                 source(now) === source(pr),
             ),
-            verifiedRead,
           ),
           headRepositoryNameWithOwner: source(pr),
           baseBranch: pr.baseBranch,
