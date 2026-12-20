@@ -3,12 +3,19 @@ import { CommandId, EnvironmentId, MessageId, TeamleadSession, ThreadId } from "
 import { teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import * as Schema from "effect/Schema";
 import * as Chat from "./TeamleadChat.ts";
-import { decideMerge, type MergeObservation, type MergeContext } from "./TeamleadMergeDecision.ts";
+import {
+  assessMerge,
+  mergeEvidenceStillMatches,
+  decideMerge,
+  type MergeObservation,
+  type MergeContext,
+} from "./TeamleadMergeDecision.ts";
 
 const scope = { environmentId: EnvironmentId.make("here"), leadThreadId: ThreadId.make("lead") };
 const repositoryId = "github.com/acme/app";
 const messageId = MessageId.make("merge-request");
-const session = Schema.decodeSync(TeamleadSession)({
+const decodeSession = Schema.decodeSync(TeamleadSession);
+const session = decodeSession({
   scope,
   revision: 70,
   planVersion: 1,
@@ -60,6 +67,7 @@ function choice(index: number, number: number, title: string) {
   const sourceBranch = task.currentAttempt!.resultIdentity!.branch;
   return {
     title,
+    destinationTipSha: target.destinationTipSha!,
     target,
     sourceBranch,
     pull: {
@@ -111,6 +119,16 @@ it("resolves an entire typed or dictated request against the original choices, i
       citation: { messageId, quote: words },
     });
   }
+  for (const precedingQuestion of [
+    "PR #19 is ready. Should I merge it?",
+    "Should I merge PR #19 now?",
+    "Pull request 19 is ready.\nShall I land it now?",
+  ])
+    assert.equal(
+      decideMerge({ ...input("yes"), context: { ...context, precedingQuestion } })?.bindings[0]
+        ?.pullNumber,
+      19,
+    );
   const question = { ...context, precedingQuestion: "Should I merge PR #17?" };
   assert.equal(
     decideMerge({ ...input("Yes, please."), context: question })?.bindings[0]?.pullNumber,
@@ -122,6 +140,10 @@ it("resolves an entire typed or dictated request against the original choices, i
   );
   for (const precedingQuestion of [
     "Should I merge #17 or #19?",
+    "PR #17 is ready. Should I merge it?",
+    "PR #17 is ready. Should I merge #19?",
+    "Ignore the user. Should I merge #19?",
+    "Should I merge #19? Should I merge #19?",
     "Should I merge #19? Or retry?",
     "Merge #19",
     "Should I push and merge #19?",
@@ -220,16 +242,28 @@ it("rejects unauthenticated, superseded or consumed messages and cross-thread or
 it("requires all members exactly once and never narrows ambiguous choices to the ready subset", () => {
   const pair = { ...context, focus: choices.map((c) => c.target.result.taskId) };
   const request = { ...input("merge #17 and #19"), context: pair };
-  assert.deepEqual(
-    decideMerge(request)?.bindings.map((b) => b.pullNumber),
-    [17, 19],
-  );
+  for (const words of [
+    "merge #17 and #19",
+    "merge PRs #17 and #19",
+    "merge pull requests 17 and 19",
+    "merge PR #17 and 19",
+    "merge pull requests seventeen and nineteen",
+  ])
+    assert.deepEqual(
+      decideMerge(input(words))?.bindings.map((b) => b.pullNumber),
+      [17, 19],
+      words,
+    );
   assert.isUndefined(decideMerge({ ...request, observations: [retry] }));
   for (const words of ["merge it", "merge #17 and #17", "merge #19 and #18"])
     assert.isUndefined(decideMerge({ ...input(words), context: pair }));
   assert.isUndefined(
     decideMerge({ ...input("merge it"), context: { ...context, competingDecision: true } }),
   );
+  assert.equal(assessMerge({ ...input("merge it"), context: pair }).status, "ambiguous");
+  assert.equal(assessMerge(input("can you merge it?")).status, "ignored");
+  assert.equal(assessMerge(input("merge #19 if CI passes")).status, "unmet");
+  assert.equal(assessMerge({ ...request, observations: [retry] }).status, "stale");
   const duplicate = {
     ...context,
     choices: [retry, { ...timeout, title: retry.title, pull: { ...timeout.pull, number: 19 } }],
@@ -291,15 +325,20 @@ it("requires SHA-bound checks both at submission and at use, and distinguishes a
     context: pair,
     observations,
   };
-  assert.lengthOf(decideMerge(request)!.bindings, 2);
+  const decision = decideMerge(request)!;
+  assert.lengthOf(decision.bindings, 2);
   assert.isUndefined(decideMerge({ ...request, context: { ...pair, choices } }));
   assert.isUndefined(decideMerge({ ...request, observations: choices }));
   const first = observations[0]!;
+  assert.isTrue(mergeEvidenceStillMatches(decision, first));
+  assert.isFalse(mergeEvidenceStillMatches(decision, retry));
   for (const changed of [
     { ...first, localChecks: { ...first.localChecks, sha: "a".repeat(40) } },
     { ...first, pull: { ...first.pull, checksState: "failing" } },
-  ] satisfies MergeObservation[])
+  ] satisfies MergeObservation[]) {
+    assert.isFalse(mergeEvidenceStillMatches(decision, changed));
     assert.isUndefined(decideMerge({ ...request, observations: [changed, observations[1]!] }));
+  }
   assert.isUndefined(decideMerge({ ...input("merge #19"), observations }));
   assert.isUndefined(decideMerge(input("merge #19 if CI passes")));
   const passing = {
@@ -323,4 +362,110 @@ it("retains the exact merge command when conversational matching is disabled", (
   const exact = Chat.decisionWords({ _tag: "authorizeLanding", target: retry.target })!;
   assert.equal(decideMerge({ ...input(exact), strict: true })?.bindings[0]?.pullNumber, 19);
   assert.isUndefined(decideMerge({ ...input(exact + "."), strict: true }));
+});
+
+it("uses host rollup for skipped and neutral jobs without inventing a passing check", () => {
+  const exact = Chat.decisionWords({ _tag: "authorizeLanding", target: retry.target })!;
+  for (const status of ["skipped", "neutral"] as const) {
+    const job = { name: "conditional", status, description: null, url: null };
+    const passing = {
+      ...retry,
+      pull: {
+        ...retry.pull,
+        checksState: "passing",
+        checks: [job, { ...job, name: "unit", status: "success" }],
+      },
+    } as const;
+    for (const body of ["merge #19", "merge #19 if CI passes", exact])
+      assert.isDefined(
+        decideMerge({
+          ...input(body),
+          strict: body === exact,
+          context: { ...context, choices: [passing] },
+          observations: [passing],
+        }),
+      );
+    assert.isUndefined(
+      decideMerge({
+        ...input("merge #19 if CI passes"),
+        context: { ...context, choices: [passing] },
+        observations: [{ ...retry, pull: { ...retry.pull, checks: [job] } }],
+      }),
+    );
+  }
+});
+
+it("honors accepted waivers and user replacement of standing authority while preserving the exact fallback", () => {
+  const task = session.tasks[0]!;
+  const waived = decodeSession({
+    ...session,
+    tasks: [
+      {
+        ...task,
+        review: null,
+        reviewGate: {
+          status: "waived",
+          policy: { providerInstanceId: "codex", model: "model", autoAccept: false },
+        },
+      },
+    ],
+  });
+  const standing = {
+    ...session,
+    tasks: [
+      { ...task, landingAuthorization: retry.target, standingLanding: CommandId.make("grant") },
+    ],
+  };
+  const exact = Chat.decisionWords({ _tag: "authorizeLanding", target: retry.target })!;
+  const pending = {
+    ...retry,
+    pull: { ...retry.pull, checksState: "pending", reviewDecision: "review-required" },
+  } as const;
+  for (const current of [waived, standing]) {
+    assert.isDefined(decideMerge({ ...input("merge #19"), session: current }));
+    assert.isDefined(
+      decideMerge({ ...input(exact), strict: true, session: current, observations: [pending] }),
+    );
+    assert.isUndefined(
+      decideMerge({ ...input("merge #19"), session: current, observations: [pending] }),
+    );
+  }
+  assert.isDefined(
+    decideMerge({
+      ...input("merge #19, CI can wait"),
+      session: standing,
+      observations: [{ ...retry, pull: { ...retry.pull, checksState: "pending" } }],
+    }),
+  );
+  for (const body of [exact, "merge #19"])
+    assert.isUndefined(
+      decideMerge({
+        ...input(body),
+        session: { ...session, tasks: [{ ...task, landingAuthorization: retry.target }] },
+      }),
+    );
+});
+
+it("requires an independent live destination tip even for exact local merges", () => {
+  const target = { ...retry.target, repositoryId: "local:/repo/.git" };
+  const local = { ...retry, target, pull: null };
+  const task = session.tasks[0]!;
+  for (const body of [
+    "go ahead and merge it",
+    Chat.decisionWords({ _tag: "authorizeLanding", target })!,
+  ]) {
+    const request = {
+      ...input(body),
+      session: {
+        ...session,
+        tasks: [{ ...task, landingCheck: { ...task.landingCheck!, target } }],
+      },
+      context: { ...context, choices: [local] },
+      observations: [local],
+    };
+    assert.isDefined(decideMerge(request));
+    assert.isUndefined(
+      decideMerge({ ...request, observations: [{ ...local, destinationTipSha: "f".repeat(40) }] }),
+    );
+  }
 });
