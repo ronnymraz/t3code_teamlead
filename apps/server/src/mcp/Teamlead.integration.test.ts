@@ -4378,6 +4378,7 @@ it.live.each([
             "Wait, don't start yet",
             "Actually, don't start it.",
             "Hold off for now",
+            "On second thought, let’s not start yet.",
             "Don't start yet",
           ]) {
             const id = yield* send("start-" + correction, "go ahead", true, "Start plan 1?");
@@ -12911,9 +12912,9 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
   "records an explicit %s from chat after another task is authorized",
   (operation) => {
     const date = "2026-07-01T00:00:00Z";
-    let headBranch = "",
-      headSha = "",
-      pending = false;
+    let pending = false;
+    const heads = new Map<number, { headBranch: string; headSha: string }>();
+    const worktrees = new Set<string>();
     const pulls =
       operation === "PR"
         ? Layer.effect(
@@ -12949,8 +12950,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
                       body: "",
                       url: "https://github.com/acme/app/pull/" + number,
                       author: null,
-                      headBranch,
-                      headSha,
+                      ...heads.get(number)!,
                       headRepositoryNameWithOwner: "acme/app",
 
                       baseBranch: "main",
@@ -13011,18 +13011,19 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
       const ready = Effect.fn("Story.ready")(function* (taskId: string) {
         const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
         yield* team.accept(execution, result);
-        if (operation === "PR" && taskId === "a") {
-          headSha = result.resultSha;
-          headBranch = (yield* team.task("a")).currentAttempt!.resultIdentity!.branch;
+        if (operation === "PR") {
+          const headSha = result.resultSha;
+          const headBranch = (yield* team.task(taskId)).currentAttempt!.resultIdentity!.branch;
           const git = yield* GitVcsDriver.GitVcsDriver;
-          const cwd = yield* team.worktree("a");
+          heads.set(taskId === "a" ? 19 : 21, { headBranch, headSha });
+          worktrees.add(yield* team.worktree(taskId));
           tap.execute = (read) =>
             read.args[0] === "ls-remote"
               ? git.execute({
                   ...read,
                   args: ["ls-remote", "--exit-code", "--refs", origin, read.args.at(-1)!],
                 })
-              : read.cwd === cwd && read.args[0] === "remote"
+              : worktrees.has(read.cwd) && read.args[0] === "remote"
                 ? git.execute(read).pipe(
                     Effect.map((value) => ({
                       ...value,
@@ -13034,11 +13035,12 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         const target: TeamleadLandingTarget =
           operation === "numbered" ||
           operation === "batch" ||
+          operation === "PR" ||
           (operation !== "push" && taskId === "a")
             ? {
                 result,
                 operation: "merge",
-                ...(operation === "PR" && { pullNumber: 19 }),
+                ...(operation === "PR" && { pullNumber: taskId === "a" ? 19 : 21 }),
                 repositoryId:
                   operation === "PR"
                     ? "github.com/acme/app"
@@ -13206,6 +13208,11 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           "Please don't merge a.",
           "Actually, hold off on merging.",
           "Cancel the merge.",
+          "On second thought, don't merge a.",
+          "I changed my mind, do not merge a.",
+          "Sorry, don't merge a.",
+          "Hmm, hold off on merging a.",
+          "Let's not merge a yet.",
         ]) {
           const id = yield* send("retracted-" + correction, "Please merge a.");
           assert.equal((yield* execution.chat(yield* input)).messageId, id);
@@ -13213,13 +13220,25 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           yield* refuse(id);
         }
       }
+      const prTarget = operation === "PR" ? yield* ready("b") : undefined;
+      if (prTarget) {
+        const otherRequest = { ...(yield* input), action: { ...action, target: prTarget } };
+        const first = yield* send("first-pr", "Merge PR #19.");
+        const second = yield* send("second-pr", "Merge PR #21.");
+        assert.equal((yield* execution.chat(yield* input)).messageId, first);
+        assert.equal((yield* execution.chat(otherRequest)).messageId, second);
+        yield* send("hold-both", "Wait, don't merge PR #19 and #21.");
+        yield* refuse(first);
+        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
+        yield* execution.chat(otherRequest, second).pipe(Effect.flip);
+      }
       const early =
         operation === "PR"
           ? yield* send("reply", "Yes", "Checks pass. Should I merge PR #19 into main?")
           : operation === "natural"
             ? yield* send("early", "Please merge a.")
             : undefined;
-      const other = yield* ready("b");
+      const other = prTarget ?? (yield* ready("b"));
       const messageId =
         early ??
         (yield* send(
@@ -13292,6 +13311,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.isNotTrue((yield* decision(messageId)).isError);
         assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
         if (operation === "PR") {
+          const { headBranch, headSha } = heads.get(19)!;
           const guard = execution.landing.merge(threadId);
           const pin = yield* guard({
             projectId: ProjectId.make("project:teamlead"),

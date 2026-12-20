@@ -165,9 +165,21 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const targets =
     merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
   const correction =
-    /^(?:please[ ,]+|actually[ ,]+|no[ ,]+)*(?:actually|wait|hold|stop|cancel|revoke|halt|no|don['’]t|do not|never ?mind|instead|pause|withdraw|scratch|forget|not yet)\b/iu.test(
-      body,
-    );
+    !merge &&
+    !landing &&
+    (/^(?:please[ ,]+)?(?:actually|no|instead)\b/iu.test(body) ||
+      /\b(?:wait|hold|stop|cancel|revoke|halt|(?:do|should|must|would|ca|wo)n['’]?t|no (?=more|merge|push|start|landing|publication)|not|never|nevermind|pause|withdraw|scratch|forget|defer|postpone|delay|retract|changed my mind)\b/iu.test(
+        body,
+      ));
+  // A continued "#21" inherits the namespace of the preceding PR or step.
+  const pulls = new Set<number>();
+  const steps = new Set<number>();
+  for (const [list, label] of body.matchAll(
+    /\b(prs?|pull requests?|tasks?|steps?)\s*#?\d+\b(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|or)\s+)#?\d+\b)*/giu,
+  )) {
+    const numbers = /^p/iu.test(label!) ? pulls : steps;
+    for (const [value] of list.matchAll(/\d+/gu)) numbers.add(Number(value));
+  }
   const words = new Set(
     body
       .toLowerCase()
@@ -178,12 +190,9 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     .filter(
       (task, i) =>
         words.has(task.taskId.toLowerCase()) ||
-        new RegExp("\\b(?:task|step) #?" + (i + 1) + "\\b", "i").test(body) ||
+        steps.has(i + 1) ||
         context.choices.some(
-          (c) =>
-            c.target.result.taskId === task.taskId &&
-            c.pull &&
-            new RegExp("\\bpr #?" + c.pull.number + "\\b", "i").test(body),
+          (c) => c.target.result.taskId === task.taskId && c.pull && pulls.has(c.pull.number),
         ),
     )
     .map((t) => t.taskId);
