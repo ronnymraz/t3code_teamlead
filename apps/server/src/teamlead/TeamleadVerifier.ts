@@ -369,7 +369,7 @@ export const make = Effect.gen(function* () {
           (before !== session && (yield* observe)._tag !== "shown")
         )
           return;
-        const dispatch: TeamleadVerificationRun = {
+        let dispatch: TeamleadVerificationRun = {
           ...(session.permissions && { grantCommandId: session.permissions.commandId }),
           sequence: before.revision + 1,
           target,
@@ -381,7 +381,24 @@ export const make = Effect.gen(function* () {
         const latest = yield* Effect.gen(function* () {
           yield* sql.withTransaction(
             Effect.gen(function* () {
-              yield* store.recordVerification(dispatch, before.revision);
+              // Parallel tasks can finish while observing the worktree. Only rebase an automatic
+              // dispatch, or a later member of an already receipted selection, over unrelated work.
+              if (!request || before !== session) {
+                const live = yield* store.getSession(scope);
+                if (
+                  !live ||
+                  live.halted ||
+                  !Equal.equals(live.permissions, session.permissions) ||
+                  !Equal.equals(
+                    live.tasks.find((t) => t.taskId === taskId),
+                    member,
+                  ) ||
+                  !Equal.equals(epoch, (yield* readEpochs(sql, [scope.leadThreadId]))[0])
+                )
+                  return yield* hold("Verification target changed.");
+                dispatch = { ...dispatch, sequence: live.revision + 1 };
+              }
+              yield* store.recordVerification(dispatch, dispatch.sequence - 1);
               recorded = true;
               if (request && before === session)
                 yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)

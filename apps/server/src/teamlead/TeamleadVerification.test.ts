@@ -226,7 +226,11 @@ it("keeps a replacement, revoked or dissenting reviewer from inheriting verifica
     outstanding: [browser.id],
   });
   const rerun = { ...single(2, browser), target: verificationTarget(next, context)! };
-  assert.equal(effectiveChecks(next, context, [rerun, failure]).status, "reported-complete");
+  for (const status of ["failed", "running", "pending"] as const) {
+    const interrupted = { ...failure, status };
+    assert.equal(effectiveChecks(next, context, [interrupted]).status, "incomplete");
+    assert.equal(effectiveChecks(next, context, [rerun, interrupted]).status, "reported-complete");
+  }
 });
 
 it("keeps manual acceptance independent of the evidence, including later failures", () => {

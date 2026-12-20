@@ -192,6 +192,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
       ...(/\b(?:merg(?:e|ing)|land(?:ing)?)\b/iu.test(body) ? ["merge"] : []),
       ...(/\b(?:push(?:ing)?|publish(?:ing)?)\b/iu.test(body) ? ["push"] : []),
       ...(/\b(?:start(?:ing)?|plan)\b/iu.test(body) ? ["plan"] : []),
+      ...(/\baccept(?:ing|ance)?\b/iu.test(body) ? ["exact"] : []),
     ];
     const conflicts = correction ? mentioned : targets;
     // Unscoped withdrawals hold every plausible decision, including legacy rows without metadata.

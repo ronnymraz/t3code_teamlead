@@ -172,7 +172,9 @@ export function effectiveChecks(
       if (!id.trim() || id.startsWith("aggregate:") || state.kind !== kind)
         return { status: "unresolved" } as const;
       checks.set(id, state);
-      if (run.status === "pending" || run.status === "running") state.pending = true;
+      // An unfinished dispatch for a revoked reviewer can no longer settle on this review.
+      if (sameReview && (run.status === "pending" || run.status === "running"))
+        state.pending = true;
       else if (run.status === "passed" && hasCoverage(kind, covered.get(id))) {
         state.lastPass = Math.max(state.lastPass, run.sequence);
         if (sameSelection)

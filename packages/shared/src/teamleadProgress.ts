@@ -483,8 +483,9 @@ export function teamleadProgress(
         return { kind: "working" };
       }
       if (
-        task.verification?.run.status === "running" ||
-        task.verification?.run.status === "pending"
+        task.verification &&
+        task.verification.run.target.reviewRevision === task.review?.revision &&
+        (task.verification.run.status === "running" || task.verification.run.status === "pending")
       )
         return { kind: "working" };
       if (task.retryHeld) return { kind: "user" };

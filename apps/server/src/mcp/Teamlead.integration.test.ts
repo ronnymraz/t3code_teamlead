@@ -10157,7 +10157,7 @@ it.live.each(["reported", "missing"])(
     ),
 );
 
-it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-request", "no-script"])(
+it.live.each(["manual", "automatic", "existing", "local", "revoked", "pr", "git", "wrong-origin"])(
   "publishes a verified result once after a %s hold",
   (mode) => {
     let openings = 0;
@@ -10197,9 +10197,8 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-reque
           {
             taskId: "b",
             reviewed: true,
-            requiredChecks: mode === "no-script" ? ["git:diff"] : ["git:diff", "check:changed"],
-            delivery:
-              mode === "local" ? "local" : mode === "pull-request" ? "pull-request" : "branch",
+            requiredChecks: mode === "git" ? ["git:diff"] : ["git:diff", "check:changed"],
+            delivery: mode === "local" ? "local" : mode === "pr" ? "pull-request" : "branch",
           },
         ],
         1,
@@ -10225,7 +10224,7 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-reque
       const result = yield* team.finish(
         execution,
         "b",
-        mode === "no-script"
+        mode === "git"
           ? team.write("file.txt", "reviewed")
           : team.write(
               "package.json",
@@ -10242,7 +10241,7 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-reque
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
-      if (mode === "no-script") {
+      if (mode === "git") {
         assert.equal(held.landingCheck?.landing?.state, "landed");
         return;
       }
@@ -10271,6 +10270,8 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-reque
       if (mode === "manual") yield* team.command(execution, { _tag: "accept", result }, human);
       if (mode === "revoked")
         yield* team.command(execution, { ...grant, mode: "supervised" }, human);
+      if (mode === "wrong-origin")
+        yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin + "-elsewhere");
       yield* team.git(cwd, "config", "fixture.available", team.plan.baseSha);
       const expectedRevision = (yield* team.session).revision;
       const retry = server
@@ -10311,19 +10312,20 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-reque
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);
-      if (mode === "local") {
+      if (mode === "local" || mode === "wrong-origin") {
+        if (mode === "wrong-origin") assert.equal(verified.deliveryOutcome?.status, "push-held");
         assert.notEqual((yield* remote).exitCode, 0);
         return;
       }
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
-      if (mode === "pull-request") {
+      if (mode === "pr") {
         assert.equal(openings, 1);
         assert.equal(verified.deliveryOutcome?.status, "pr-held");
       }
       yield* execution.recover;
       yield* execution.reconcile(team.owner);
       yield* execution.drainVerification;
-      if (mode === "pull-request") {
+      if (mode === "pr") {
         assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pr-opened");
         yield* execution.recover;
         yield* execution.drainVerification;
@@ -13234,6 +13236,16 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         operation === "push"
           ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
           : undefined;
+      if (operation === "push") {
+        const accept = {
+          ...(yield* input),
+          action: { _tag: "accept", result: other.result },
+        } as const;
+        const source = yield* send("accept-b", TeamleadChat.decisionWords(accept.action));
+        assert.equal((yield* execution.chat(accept)).messageId, source);
+        yield* send("stop-accept-b", "Please don't accept b.");
+        assert.isUndefined((yield* execution.chat(accept)).messageId);
+      }
       if (operation === "numbered") {
         yield* send("other-choice", "Merge step #2.");
         yield* send("correction", "Actually, do not merge step #2.");

@@ -52,7 +52,6 @@ export {
   eligibleTask,
   occupied,
   reviewing,
-  reviewChecksSatisfied,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";
 
