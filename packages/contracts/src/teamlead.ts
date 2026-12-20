@@ -210,9 +210,7 @@ const planFields = {
   version: PositiveInt,
   brief: Text,
   baseSha: TeamleadSha,
-  maxParallelism: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)).pipe(
-    Schema.withDecodingDefaultKey(Effect.succeed(maxTasks)),
-  ),
+  maxParallelism: PositiveInt.check(Schema.isLessThanOrEqualTo(maxTasks)),
   tasks: Schema.Array(TeamleadTaskSpec).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(maxTasks),
@@ -246,7 +244,13 @@ export function reviewMinimum(plan: TeamleadStoredPlan) {
 }
 
 // Stored plans remain readable independently of proposal admission rules.
-export const TeamleadProposedPlan = Schema.Struct({ ...planFields, limits: TeamleadLimits }).check(
+export const TeamleadProposedPlan = Schema.Struct({
+  ...planFields,
+  maxParallelism: planFields.maxParallelism.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(maxTasks)),
+  ),
+  limits: TeamleadLimits,
+}).check(
   planBudget,
   Schema.makeFilter(
     ({ tasks, limits }) =>
@@ -819,6 +823,9 @@ export const TeamleadLeadAction = Schema.Union([revise, ...leadActions]);
 const personOnly = [
   Schema.TaggedStruct("setPermissions", {
     ...permissionFields,
+    retries: permissionFields.retries.pipe(
+      Schema.withDecodingDefaultKey(Effect.succeed("automatic" as const)),
+    ),
     // Legacy supervised commands revoked the active grant and halted the team.
     change: Schema.optionalKey(Schema.Literals(["supervise", "inherit"])),
   }),
