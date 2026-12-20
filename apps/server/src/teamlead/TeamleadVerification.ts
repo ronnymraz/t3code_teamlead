@@ -1,6 +1,7 @@
 import { TeamleadSha, type TeamleadScope, type TeamleadTask } from "@t3tools/contracts";
 import { active, matchesAttempt } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
+import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 
 interface Requirement {
@@ -11,7 +12,7 @@ interface Requirement {
 interface VerificationContext {
   readonly scope: TeamleadScope;
   readonly repositoryId: string;
-  /** Recomputed by the server from the check definitions, selection and relevant execution inputs. */
+  /** Digest of check definitions and execution inputs, stable as the required set is resolved. */
   readonly inputsDigest: string;
   /** Server digest captured for this review revision, or null if unavailable. */
   readonly reviewInputsDigest: string | null;
@@ -56,11 +57,13 @@ export function verificationTarget(task: TeamleadTask, context: VerificationCont
   )
     return undefined;
 
+  const required: VerificationContext["required"] =
+    context.required?.toSorted((a, b) => Order.String(a.id, b.id)) ?? null;
   return {
     scope: context.scope,
     repositoryId: context.repositoryId,
     inputsDigest: context.inputsDigest,
-    required: context.required,
+    required,
     dependencyDigest: worker.inputs?.digest ?? null,
     result: review.result,
     workerRunId: worker.resultIdentity.runId,
@@ -77,7 +80,7 @@ export const serverCheckSource = Symbol("Teamlead.serverCheckSource");
 
 export interface TeamleadCheckRun {
   readonly target: Target;
-  /** One snapshot per run, ordered by server dispatch sequence, not completion time. */
+  /** One snapshot per run. Sequence spans selections for this review and counts dispatches. */
   readonly sequence: number;
   readonly source: typeof serverCheckSource;
   readonly mode: "execute" | "dry-run";
@@ -88,20 +91,29 @@ export interface TeamleadCheckRun {
   readonly covered: ReadonlyArray<{ readonly id: string; readonly modelSamples?: number }>;
 }
 
-function coveredBy(run: TeamleadCheckRun, check: Requirement) {
-  if (run.status !== "passed") return false;
-  return run.covered.some(
-    ({ id, modelSamples }) =>
-      id === check.id &&
-      (check.kind === "check" ||
-        (check.kind === "model-eval" &&
-          modelSamples !== undefined &&
-          Number.isSafeInteger(modelSamples) &&
-          modelSamples > 0)),
+function hasCoverage(
+  kind: Requirement["kind"],
+  entry: TeamleadCheckRun["covered"][number] | undefined,
+) {
+  if (!entry) return false;
+  if (kind === "check") return true;
+  const { modelSamples } = entry;
+  return (
+    kind === "model-eval" &&
+    modelSamples !== undefined &&
+    Number.isSafeInteger(modelSamples) &&
+    modelSamples > 0
   );
 }
 
-/** Verification never changes the verdict, accepts a result or grants publication. */
+function checkState(kind: Requirement["kind"], required: boolean) {
+  return { kind, required, pending: false, lastFailure: 0, lastPass: 0, lastSelectionPass: 0 };
+}
+
+/**
+ * Only verified establishes execution of every required check. Reported completion can rely
+ * entirely on this reviewer's statement. Neither status accepts or publishes a result.
+ */
 export function effectiveChecks(
   task: TeamleadTask,
   context: VerificationContext,
@@ -114,22 +126,17 @@ export function effectiveChecks(
   const reportedComplete =
     task.reviewGate?.reviewer?.verdict?.checksNotRun === null &&
     context.reviewInputsDigest === target.inputsDigest;
-  const checks = new Map(target.required?.map((check) => [check.id, check]));
-  if (target.required && checks.size !== target.required.length)
-    return { status: "unresolved" } as const;
+  const { required, ...identity } = target;
+  const checks = new Map(required?.map(({ id, kind }) => [id, checkState(kind, true)]));
+  if (required && checks.size !== required.length) return { status: "unresolved" } as const;
   const knownSelection = checks.size > 0;
   if (!knownSelection && !reportedComplete) return { status: "unresolved" } as const;
 
-  const latest = new Map<string, TeamleadCheckRun>();
-  const pending = new Set<string>();
   const seen = new Set<number>();
   for (const run of runs) {
-    if (
-      run.mode !== "execute" ||
-      run.source !== serverCheckSource ||
-      !Equal.equals(run.target, target)
-    )
-      continue;
+    if (run.mode !== "execute" || run.source !== serverCheckSource) continue;
+    const { required: selection, ...dispatched } = run.target;
+    if (!Equal.equals(dispatched, identity)) continue;
     if (
       !Number.isSafeInteger(run.sequence) ||
       run.sequence < 1 ||
@@ -138,24 +145,31 @@ export function effectiveChecks(
     )
       return { status: "unresolved" } as const;
     seen.add(run.sequence);
-    for (const check of run.requested) {
-      const { id } = check;
-      const expected = checks.get(id);
-      if (!id.trim() || id.startsWith("aggregate:") || (expected && expected.kind !== check.kind))
+    // A different selection cannot prove current coverage, but its failures still count.
+    const sameSelection = Equal.equals(selection, required);
+    const covered = new Map(run.covered.map((entry) => [entry.id, entry]));
+    for (const { id, kind } of run.requested) {
+      const state = checks.get(id) ?? checkState(kind, false);
+      if (!id.trim() || id.startsWith("aggregate:") || state.kind !== kind)
         return { status: "unresolved" } as const;
-      if (!knownSelection) checks.set(id, check);
-      if (run.status === "pending" || run.status === "running") pending.add(id);
-      const previous = latest.get(id);
-      if (!previous || previous.sequence < run.sequence) latest.set(id, run);
+      checks.set(id, state);
+      if (run.status === "pending" || run.status === "running") state.pending = true;
+      else if (run.status === "passed" && hasCoverage(kind, covered.get(id))) {
+        state.lastPass = Math.max(state.lastPass, run.sequence);
+        if (sameSelection)
+          state.lastSelectionPass = Math.max(state.lastSelectionPass, run.sequence);
+      } else state.lastFailure = Math.max(state.lastFailure, run.sequence);
     }
   }
 
   let reliesOnReport = !knownSelection;
   const outstanding: string[] = [];
-  for (const check of checks.values()) {
-    const run = latest.get(check.id);
-    if (!run && reportedComplete) reliesOnReport = true;
-    else if (!run || pending.has(check.id) || !coveredBy(run, check)) outstanding.push(check.id);
+  for (const [id, state] of checks) {
+    if (state.pending || state.lastFailure > state.lastPass) outstanding.push(id);
+    else if (state.required && state.lastSelectionPass <= state.lastFailure) {
+      if (reportedComplete) reliesOnReport = true;
+      else outstanding.push(id);
+    }
   }
   if (outstanding.length) return { status: "incomplete", outstanding } as const;
   if (reliesOnReport) return { status: "reported-complete" } as const;

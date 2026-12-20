@@ -158,6 +158,8 @@ it("does not count a grader test, dry run or empty model eval as a real evaluati
       { ...extra, target: evalTarget },
     ]).status;
   const real = { ...run, covered: [{ id: evaluation.id, modelSamples: 1 }] };
+  const withoutEval = { ...pass, target: evalTarget };
+  assert.equal(effectiveChecks(complete, withEval, [withoutEval]).status, "reported-complete");
   assert.equal(verify(single(2, { id: "test:mcp-tool-use", kind: "check" })), "incomplete");
   assert.equal(verify(run), "incomplete");
   assert.equal(verify({ ...run, covered: [{ id: evaluation.id, modelSamples: 0 }] }), "incomplete");
@@ -250,6 +252,49 @@ const complete = {
     reviewer: { ...reviewer, verdict: { ...reviewer.verdict!, checksNotRun: null } },
   },
 };
+
+it("keeps a browser failure when the required checks are reordered", () => {
+  const reversed = { ...context, required: [changed, browser] };
+  const failure = { ...single(1, browser), status: "failed", covered: [] } as const;
+  assert.deepEqual(effectiveChecks(complete, reversed, [failure]), {
+    status: "incomplete",
+    outstanding: [browser.id],
+  });
+  assert.equal(effectiveChecks(task, reversed, [pass]).status, "verified");
+});
+
+it("keeps a failed check when the selection becomes known or changes", () => {
+  for (const selection of [null, [browser]]) {
+    const failure = {
+      ...single(1, browser),
+      target: verificationTarget(complete, { ...context, required: selection })!,
+      status: "failed",
+      covered: [],
+    } as const;
+    assert.deepEqual(effectiveChecks(complete, context, [failure]), {
+      status: "incomplete",
+      outstanding: [browser.id],
+    });
+    const retry = { ...single(2, browser), target: failure.target };
+    assert.equal(
+      effectiveChecks(complete, context, [retry, failure, single(3, changed)]).status,
+      "reported-complete",
+    );
+    assert.equal(
+      effectiveChecks(complete, context, [failure, { ...pass, sequence: 2 }]).status,
+      "verified",
+    );
+  }
+});
+
+it("holds on a failed extra check until that check passes", () => {
+  const types = { id: "check:types", kind: "check" } as const;
+  const failure = { ...single(2, types), status: "failed", covered: [] } as const;
+  const held = { status: "incomplete" as const, outstanding: [types.id] };
+  assert.deepEqual(effectiveChecks(complete, context, [pass, failure]), held);
+  assert.deepEqual(checks(pass, failure), held);
+  assert.equal(checks(pass, failure, single(3, types)).status, "verified");
+});
 
 it("retains reported coverage for untouched checks until every check is verified", () => {
   const verify = (...runs: Run[]) => effectiveChecks(complete, context, runs);
