@@ -290,6 +290,11 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
   return named.length === 1 ? named : "ambiguous";
 }
 
+export function namedMergeTasks(text: string, context: MergeContext) {
+  const choices = select(text, { ...context, focus: [] });
+  if (choices && choices !== "ambiguous") return choices.map((c) => c.target.result.taskId);
+}
+
 export function submissionContext(
   session: TeamleadSession,
   messageId: MessageId,
@@ -348,13 +353,14 @@ export function submissionContext(
   if (!prior) return context;
   const presentation = normalize(prior)
     .replace(/\*\*/gu, "")
-    .replace(/^(?:checks pass\. )?(?:should i|shall i|do you want me to) (?:merge|land) /u, "")
+    .replace(/^(?:should i|shall i|do you want me to) (?:merge|land) /u, "")
     .replace(
       /(?: is ready| are ready| passed review)(?:\. (?:should i|shall i) merge (?:it|them|both))?[.?]?$/u,
       "",
     )
     .replace(/[?!.]$/u, "");
-  const selected = select(presentation, context);
+  const question = mergeQuestion(context);
+  const selected = question && question !== "ambiguous" ? question : select(presentation, context);
   return selected && selected !== "ambiguous"
     ? { ...context, focus: selected.map((c) => c.target.result.taskId) }
     : context;
@@ -389,7 +395,8 @@ function mergeQuestion(context: MergeContext) {
   const choices = select(question[1]!, context);
   if (!choices || choices === "ambiguous") return choices;
   for (const sentence of sentences) {
-    if (/^checks (?:pass|passed)$/u.test(sentence)) continue;
+    if (/^(?:(?:all )?checks (?:pass|passed|are green)|ci (?:is green|passed))$/u.test(sentence))
+      continue;
     const status = /^(?:- )?(.+) (?:passed review|is ready)$/u.exec(sentence);
     if (!status || !Equal.equals(select(status[1]!, context), choices)) return;
   }

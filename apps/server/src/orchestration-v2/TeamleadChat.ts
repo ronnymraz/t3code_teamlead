@@ -3,6 +3,8 @@ import * as Hex from "effect/encoding/Hex";
 import * as Schema from "effect/Schema";
 import {
   decideMerge,
+  namedMergeTasks,
+  type MergeContext,
   submissionContext,
   decisionRevisionMatches,
 } from "./TeamleadMergeDecision.ts";
@@ -112,19 +114,33 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
       .trim();
   const tokens = " " + normalize(remaining) + " ";
   // Bare ids and titles can be articles or ordinary words. Require a target position in the clause.
-  const positions = Array.from(
+  const objects = Array.from(
     tokens.matchAll(
-      /\b(?:tasks?|steps?|branch|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|result|review(?: for)?|control of|retry|cancel|question|inputs for|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort) /gu,
+      /\b(?:(tasks?|steps?|branch|result|review(?: for)?|control of|retry|question|inputs for)|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|cancel|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort|ship|keep|not) /gu,
     ),
-    (match) => match.index + match[0].length,
+    (match) => ({ start: match.index + match[0].length, explicit: !!match[1] }),
+  );
+  const predicates = Array.from(
+    tokens.matchAll(
+      /\b(?:is|isn['’]t|was|wasn['’]t|needs|must|should|shouldn['’]t|can|can['’]t|still|out of|merged|pushed|landed|accepted) /gu,
+    ),
+    (match) => match.index,
   );
   const names = (name: string) => {
     const value = normalize(name) + " ";
+    const article = /^(?:a|an|the) $/u.test(value);
     return (
-      tokens === " " + value ||
-      positions.some((index) => tokens.startsWith(value, index)) ||
-      ["merged", "pushed", "landed", "accepted", "can wait"].some((verb) =>
-        tokens.includes(" " + value + verb + " "),
+      tokens.endsWith(" " + value) ||
+      (!article && tokens.startsWith(" " + value)) ||
+      predicates.some((end) => tokens.endsWith(" " + value, end)) ||
+      objects.some(
+        ({ start, explicit }) =>
+          tokens.startsWith(value, start) &&
+          (explicit ||
+            !article ||
+            /^(?:not|yet|now|into|to|from|please|until|unmerged)\b/u.test(
+              tokens.slice(start + value.length),
+            )),
       )
     );
   };
@@ -149,27 +165,44 @@ type Conflict = {
   operations: readonly string[];
   tasks: readonly string[];
   includeFocus?: boolean;
+  keep?: readonly string[];
 };
 
 function pendingConflict(
   body: string,
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
+  context: MergeContext,
 ): Conflict | undefined {
   const text = body.replace(/[.!?]+$/u, "");
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
-      /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
+      /^(?:(?:no,|sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
       "",
     );
+  // A question about an approval is not a change to it. Strip request wrappers first,
+  // since "Could you cancel that?" is itself an instruction.
+  const informational =
+    /^(?:do you|what|who|where|why|how|which|is|are|has|have|did|does|should|can|could|will|would|any updates?|status|explain|summarize|tell me|show me|check on|thanks? for)\b/u.test(
+      directive,
+    ) ||
+    /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
+    /^(?:pr|task|step|pull request) #?\d+ is (?:pending|running|in progress)$/u.test(directive);
+  if (informational) return;
+
+  const planEdit =
+    /^(?:also )?(?:change|replace|use|switch|drop|remove|add|revise|make|set|have|give|let)\b/u.test(
+      directive,
+    ) && /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism)\b/u.test(text);
+
   // Scope a conditional instruction to the action, not the prerequisite.
   // "Merge #19 only after #21 passes CI" must leave approval for #21 alone.
   const action = directive
     .replace(/^(?:only )?(?:if|when|once|after|unless|provided that) [^,]+, /u, "")
     .replace(/ (?:only with|(?:only )?(?:if|when|after|once|until|unless|provided that)) .+$/u, "");
   const operations = [
-    ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(action) ? ["merge"] : []),
+    ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?(?! page\b))\b/u.test(action) ? ["merge"] : []),
     ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(action) ? ["push"] : []),
     ...(/\bcherry[- ]pick(?:ing)?\b/u.test(action) ? ["cherry-pick"] : []),
     ...(/\b(?:start(?:ing)?|plan)\b/u.test(action) ? ["plan"] : []),
@@ -179,11 +212,6 @@ function pendingConflict(
       ? ["exact"]
       : []),
   ];
-  const replacement =
-    /\b(?:i meant|not that one|wrong (?:one|chat|target)|i changed my mind|i take that back)\b/u.test(
-      text,
-    ) ||
-    (/\binstead\b/u.test(text) && (operations.length > 0 || /#\d+/u.test(text)));
   if (
     /^(?:stop|hold|cancel|pause|revoke|withdraw|don['’]t merge) (?:all|everything|the team)\b/u.test(
       directive,
@@ -200,64 +228,80 @@ function pendingConflict(
   if (standaloneCondition && !operations.length)
     return { operations, tasks: [], includeFocus: true };
 
-  const tasks = referencedTasks(action, plan, session);
-  const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(action);
-  if (named && !tasks.length && !replacement) return;
+  const replacement =
+    /\b(?:i meant|not that one|wrong (?:one|chat|target)|i changed my mind)\b/u.test(text) ||
+    (/\binstead\b/u.test(text) && (operations.length > 0 || /#\d+/u.test(text)));
 
-  const scoped = operations.length > 0 || tasks.length > 0;
-  const conditional =
-    (action !== directive &&
-      (/^(?:do (?:it|this|that)|go ahead|proceed|wait)$/u.test(action) ||
-        (operations.length > 0 &&
-          !/^(?:what|who|where|when|why|how|which|is|are|has|have|did|does)\b/u.test(action)) ||
-        (tasks.length > 0 && /^(?:(?:task|step|pr|pull request)\s*#?|#)\d+$/u.test(action)))) ||
-    /\b(?:review|check|see) (?:it|this|that|them) (?:myself )?first$/u.test(text) ||
-    (scoped &&
-      (/^(?:if|before|until|after|unless|provided|once|wait for)\b/u.test(directive) ||
-        /\bbefore (?:you|we)\b/u.test(text) ||
-        (text.endsWith(" first") && !/^(?:what|who|where|when|why|how|which)\b/u.test(directive))));
-  // A withdrawal verb with an unrelated object ("ignore the warning") cannot
-  // borrow a target from the conversation, even when a prompt is in focus.
-  const holdObject =
-    /^(?:wait|hang on|hold(?: on| off)?|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b(.*)$/u
-      .exec(directive)?.[1]
-      ?.trim();
-  const withdrawal =
-    (holdObject !== undefined &&
-      (scoped ||
-        /^(?:,? ?not yet|please|for now|a moment|a minute|a second|until .+)?$/u.test(holdObject) ||
-        /^(?:on )?(?:it|that|this|them|these|those|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:please|for now|until|yet)\b)/u.test(
-          holdObject,
-        ))) ||
-    /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never ?mind|not (?:yet|now|so fast))\b/u.test(
-      directive,
-    ) ||
-    /\b(?:think (?:about (?:it|that|this)|it over)|rather you didn['’]t|(?:it|that|this) can wait)\b/u.test(
-      text,
-    ) ||
-    /\b(?:\w+n['’]t|no longer|never|not) (?:(?:want|do|allow|approve) (?:it|this|that|them|these|those)|go ahead|proceed)\b/u.test(
-      text,
-    ) ||
-    /\b(?:(?:do|should|ca|must|wo|would)n['’]t|cannot|not|never) (?:ever |yet |want (?:you )?to )?(?:merge|land|push|publish|start|accept|retry|assign|cherry[- ]pick)\b/u.test(
-      text,
-    ) ||
-    (scoped &&
-      /\b(?:hold off|think about|can wait|no longer want|leave .+ unmerged)\b/u.test(text)) ||
-    /^(?:not|don['’]t|do not)$/u.test(directive);
-  const correction =
-    /^(?:accept|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control) /u.test(
-      directive,
-    ) ||
-    /^(?:authorize )?(?:merge|land|push|publish|start|cherry[- ]pick) .+ (?:into|to|if|when|after|once|until|unless) /u.test(
+  // Restrict an existing group without minting an approval or changing its conditions.
+  const restriction =
+    /^(?:(?:only|just) (?:merge |land )?|(?:merge|land) (?:only|just) )(.+?)(?:,? not (.+))?$/u.exec(
       directive,
     );
-  if (withdrawal || replacement || conditional || correction)
-    return { operations, tasks, includeFocus: replacement || !named };
-  if (
-    /^(?:change|replace|use|switch|drop|remove|add|revise)\b/u.test(directive) &&
-    /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism)\b/u.test(text)
-  )
-    return { operations: ["plan"], tasks: [] };
+  if (restriction && !replacement) {
+    const keep = namedMergeTasks(restriction[1]!, context);
+    const exclude = restriction[2] ? referencedTasks(restriction[2], plan, session) : [];
+    if (keep) return { operations: ["merge"], tasks: exclude, keep };
+  }
+
+  const tasks = referencedTasks(action, plan, session);
+  if (planEdit && !tasks.length) return { operations: ["plan"], tasks: [] };
+  if (tasks.length) {
+    // A reference can qualify a separate instruction rather than be its subject.
+    const incidental =
+      /^for (?:task|step|pr|pull request) #?\d+, /u.test(action) ||
+      /\b(?:docs|tests|screenshot|summary|notes) for (?:task|step|pr|pull request) #?\d+$/u.test(
+        action,
+      );
+    if (
+      !operations.length &&
+      incidental &&
+      !replacement &&
+      !/\b(?:not|never|stop|hold|cancel|wait|withdraw|\w+n['’]t)\b/u.test(
+        action.replace(/^don['’]t forget to /u, ""),
+      )
+    )
+      return;
+    return { operations, tasks, includeFocus: replacement };
+  }
+  if (!replacement && /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(action)) return;
+
+  // An operation or a reference back to a decision gives a correction scope. A leading
+  // "no," or a verb with its own unrelated object cannot borrow the latest approval.
+  const refersBack =
+    /^(?:it|that|this|they) (?:is|isn['’]t|was|wasn['’]t|should|shouldn['’]t|can|can['’]t|must)\b/u.test(
+      action,
+    ) ||
+    /\b(?:it|that|this|them|these|those|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|again|myself|first|please|for now|until|yet|anymore|can wait|over)\b)/u.test(
+      action,
+    );
+  const negated = /\b(?:\w+n['’]t|cannot|no longer|never|not|no|against)\b/u.test(action);
+  const hold =
+    /^(?:wait|hang on|hold(?: on| off)?|scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|skip|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b(.*)$/u.exec(
+      action,
+    );
+  const standalone =
+    (hold &&
+      /^(?:,? ?not yet|please|for now|a moment|a minute|a second)?$/u.test(hold[1]!.trim())) ||
+    /^(?:no(?:pe)?(?: thanks)?|never ?mind|not(?: yet| now| so fast)?|don['’]t|do not)$/u.test(
+      action,
+    ) ||
+    /\brather you didn['’]t$/u.test(action);
+  const scoped = refersBack || operations.length > 0 || /\b(?:go ahead|proceed)\b/u.test(action);
+  const conditional =
+    action !== directive &&
+    (operations.length > 0 || /^(?:do (?:it|this|that)|go ahead|proceed|wait)$/u.test(action));
+  const correction =
+    scoped &&
+    (hold ||
+      negated ||
+      conditional ||
+      /\b(?:first|instead|back|can wait|think about|hold off|before|until|unless|wrong|change|delay|reconsider)\b/u.test(
+        action,
+      ) ||
+      /^(?:authorize )?(?:merge|land|push|publish|start|accept|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control|cherry[- ]pick) /u.test(
+        action,
+      ));
+  if (standalone || replacement || correction) return { operations, tasks: [], includeFocus: true };
 }
 
 const fingerprint = (body: string) =>
@@ -266,6 +310,7 @@ const fingerprint = (body: string) =>
     Effect.provide(Digest.layerWebCrypto),
   );
 const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeTargets = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeConsent = Schema.decodeEffect(Schema.fromJsonString(TeamleadMergeConsent));
 export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(function* (
   sql: SqlClient.SqlClient,
@@ -349,38 +394,57 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           .toLowerCase()
           .replace(/\s+/gu, " ")
           .split(/(?<=[.!?;]) /u)
-          .map((sentence) => pendingConflict(sentence, plan, session))
+          .map((sentence) => pendingConflict(sentence, plan, session, context))
           .filter((conflict) => conflict !== undefined);
   if (conflicts.length) {
     // Pending messages are bounded per lead. Resolve focus before deleting anything, so a
     // correction cannot slide backwards to a second independent decision in the same transaction.
-    const pending = yield* sql<{ id: string; operation: string | null; task: string | null }>`
-      SELECT h.message_id AS id,json_extract(h.decision_json,'$.operation') AS operation,t.value AS task
-      FROM teamlead_human_messages h LEFT JOIN json_each(h.decision_json,'$.targets') t
-      WHERE h.lead_id=${leadId} AND h.used_by IS NULL ORDER BY h.rowid DESC`;
+    const rows = yield* sql<{ id: string; operation: string | null; targets: string }>`
+      SELECT message_id AS id,json_extract(decision_json,'$.operation') AS operation,
+        coalesce(json_extract(decision_json,'$.targets'),'[]') AS targets
+      FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL ORDER BY rowid DESC`;
+    const pending = [];
+    for (const row of rows) {
+      const tasks = yield* decodeTargets(row.targets);
+      pending.push({ ...row, tasks, remaining: new Set(tasks) });
+    }
     const remove = new Set<string>();
-    for (const { operations, tasks, includeFocus } of conflicts) {
-      const focused = new Set<string>();
-      for (const row of pending) {
-        const matchesOperation =
-          !operations.length || (row.operation && operations.includes(row.operation));
-        if (matchesOperation && row.task && context.focus.some((id) => id === row.task))
-          focused.add(row.id);
-        const matchesTarget = tasks.length
-          ? row.operation === "plan" || (row.task && tasks.includes(row.task))
-          : !includeFocus;
-        if (!row.operation || (matchesOperation && matchesTarget)) remove.add(row.id);
-      }
-      if (includeFocus && pending.length) {
-        if (!focused.size) {
-          const related = pending.find(
-            (row) => row.operation && operations.includes(row.operation),
-          );
-          if (related) focused.add(related.id);
-          else if (!operations.length) focused.add(pending[0]!.id);
+    const focus = new Set<string>(context.focus);
+    for (const { operations, tasks, includeFocus, keep } of conflicts) {
+      const related = pending.filter(
+        ({ operation }) => !operations.length || (operation && operations.includes(operation)),
+      );
+      for (const row of related) {
+        if (
+          (!tasks.length && !includeFocus && !keep) ||
+          (includeFocus && !focus.size && row === related[0]) ||
+          (tasks.length && row.operation === "plan")
+        ) {
+          remove.add(row.id);
+          continue;
         }
-        for (const id of focused) remove.add(id);
+        const narrow = keep && row.tasks.some((id) => keep.includes(id));
+        for (const id of row.tasks) {
+          if (
+            tasks.includes(id) ||
+            (includeFocus && focus.has(id)) ||
+            (narrow && !keep.includes(id))
+          ) {
+            if (row.operation === "merge") row.remaining.delete(id);
+            else remove.add(row.id);
+          }
+        }
       }
+    }
+    // Keep the original bindings immutable. Only shrink the eligible subset, including
+    // when a later message supersedes one member of a still-pending batch.
+    for (const row of pending) {
+      if (row.remaining.size === row.tasks.length || remove.has(row.id)) continue;
+      if (!row.remaining.size) remove.add(row.id);
+      else
+        yield* sql`UPDATE teamlead_human_messages
+        SET decision_json=json_set(decision_json,'$.targets',json(${yield* encodeSnapshot([...row.remaining])}))
+        WHERE lead_id=${leadId} AND message_id=${row.id} AND used_by IS NULL`;
     }
     if (remove.size)
       yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
@@ -442,9 +506,10 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     usedBy: string | null;
     revision: number;
     consent: string | null;
+    targets: string;
     fingerprint: string;
   }>`
-    SELECT json_extract(h.decision_json,'$.merge') AS consent,a.subject,h.message_id AS messageId,h.session_id AS sessionId,json_extract(m.payload_json,'$.text') AS body,h.body AS fingerprint,h.revision,h.used_by AS usedBy
+    SELECT json_extract(h.decision_json,'$.targets') AS targets,json_extract(h.decision_json,'$.merge') AS consent,a.subject,h.message_id AS messageId,h.session_id AS sessionId,json_extract(m.payload_json,'$.text') AS body,h.body AS fingerprint,h.revision,h.used_by AS usedBy
     FROM teamlead_human_messages h
     JOIN orchestration_v2_projection_messages m ON m.thread_id=h.lead_id AND m.message_id=h.message_id
     JOIN orchestration_v2_projection_threads t ON t.thread_id=h.lead_id AND t.project_id=h.project_id
@@ -482,11 +547,14 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     (row.fingerprint === (yield* fingerprint(row.body)) ||
       (row.usedBy !== null && row.fingerprint === row.body)) &&
     canApproveTeamlead({ subject: row.subject, scopes: [AuthOrchestrationOperateScope] })
-  )
-    return {
-      ...row,
-      merge: row.consent ? yield* decodeConsent(row.consent) : undefined,
-    };
+  ) {
+    if (!row.consent) return { ...row, merge: undefined };
+    const consent = yield* decodeConsent(row.consent);
+    const targets = yield* decodeTargets(row.targets);
+    const bindings = consent.bindings.filter((b) => targets.includes(b.target.result.taskId));
+    if (bindings.length && bindings.length === targets.length)
+      return { ...row, merge: { ...consent, bindings } };
+  }
 });
 
 export function decisionTask(action: TeamleadCommand["action"]) {

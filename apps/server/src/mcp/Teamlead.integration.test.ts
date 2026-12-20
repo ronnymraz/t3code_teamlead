@@ -3668,6 +3668,11 @@ const pendingWithdrawals = [
   "Hang on.",
   "Wait - I changed my mind.",
   "I take that back.",
+  "I take it back.",
+  "Undo that.",
+  "Scrap that.",
+  "Actually, let me read it again first.",
+  "Don't run it.",
   "Not now.",
   "Only if CI passes.",
   "Only after task #4 finishes.",
@@ -4419,6 +4424,8 @@ it.live.each([
           for (const correction of [
             ...pendingWithdrawals,
             "Use opus for the worker instead.",
+            "Also add a docs task before starting.",
+            "Make T2 use a smaller model.",
             "Actually, let's change the worker model first.",
             "Drop the second task before you begin.",
             "Change task #1 before you begin.",
@@ -13989,6 +13996,13 @@ it.live.each(chatDecisionCases)(
         for (const correction of [
           ...pendingWithdrawals,
           "I'd like to hold off on merging a.",
+          "Wait, not a.",
+          "a is not ready.",
+          "It isn't ready.",
+          "a isn't ready.",
+          "Please do not ship a.",
+          "I don't think we should merge a.",
+          "Keep a out of main.",
           "We shouldn't merge a.",
           "We can't merge a yet.",
           "I no longer want a merged.",
@@ -14060,6 +14074,11 @@ it.live.each(chatDecisionCases)(
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         for (const followup of [
+          "No, the button is still broken.",
+          "Ignore a lint warning for now.",
+          "Can you check on PR #21?",
+          "Do you know if PR #19 passed?",
+          "Once you're done, summarize the landing page changes.",
           "For task #4, use the new API.",
           "For task #4, cache results only when offline.",
           "What happens to PR #19 after CI passes?",
@@ -14135,6 +14154,39 @@ it.live.each(chatDecisionCases)(
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
         yield* execution.chat(otherRequest, again).pipe(Effect.flip);
       }
+      if (prTarget) {
+        for (const prompt of [
+          "All checks passed. Should I merge PR #19 into main?",
+          "CI is green. Should I merge PR #19 into main?",
+          "PR #19 is ready. Should I merge it?",
+        ]) {
+          const yes = yield* send(prompt, "Yes", prompt);
+          assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: yes });
+        }
+        const group = yield* send("group", "Merge PRs #19 and #21.");
+        const repeated = yield* send("repeat", "Merge PR #19.");
+        const second = { ...(yield* input), action: { ...action, target: prTarget } };
+        assert.deepInclude((yield* decide(second)).structuredContent, {
+          messageId: group,
+          targets: [prTarget],
+        });
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, {
+          messageId: repeated,
+        });
+        assert.isTrue((yield* decide(yield* input, group)).isError);
+        const receipt = yield* decide(second, group);
+        assert.isNotTrue(receipt.isError);
+        assert.deepInclude(receipt.structuredContent, { quote: "Merge PRs #19 and #21." });
+        assert.deepEqual(
+          (yield* decide(second, group)).structuredContent,
+          receipt.structuredContent,
+        );
+        assert.isNull((yield* team.task("a")).landingAuthorization);
+        assert.deepEqual((yield* team.task("b")).landingAuthorization, prTarget);
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, {
+          messageId: repeated,
+        });
+      }
       const early =
         operation === "PR"
           ? yield* send("reply", "Yes", "Checks pass. Should I merge PR #19 into main?")
@@ -14142,6 +14194,30 @@ it.live.each(chatDecisionCases)(
             ? yield* send("early", "Please merge a.")
             : undefined;
       const other = prTarget ?? (yield* ready("b"));
+      if (operation === "batch") {
+        const second = { ...(yield* input), action: { ...action, target: other } };
+        for (const correction of [
+          "Actually, only task a.",
+          "Just a, not b.",
+          "Not b.",
+          "Wait, not b.",
+          "Only merge task a.",
+          "b is not ready yet.",
+          "b still needs work.",
+          "Merge only task a.",
+        ]) {
+          const group = yield* send("batch-" + correction, "Please merge task a and task b.");
+          assert.deepInclude((yield* decide(second)).structuredContent, { messageId: group });
+          yield* send("narrow-" + correction, correction);
+          assert.isTrue((yield* decide(second, group)).isError, correction);
+          assert.isUndefined((yield* execution.chat(second)).messageId, correction);
+          assert.deepInclude(
+            (yield* decide(yield* input)).structuredContent,
+            { messageId: group, targets: [target] },
+            correction,
+          );
+        }
+      }
       const messageId =
         early ??
         (yield* send(
