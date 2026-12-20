@@ -13,7 +13,9 @@ interface VerificationContext {
   readonly repositoryId: string;
   /** Recomputed by the server from the check definitions, selection and relevant execution inputs. */
   readonly inputsDigest: string;
-  /** Complete server-defined selection of concrete checks. Use null for ambiguous legacy gaps. */
+  /** Server digest captured for this review revision, or null if unavailable. */
+  readonly reviewInputsDigest: string | null;
+  /** Complete server selection. Pass null unless it is known to cover all reported gaps. */
   readonly required: readonly Requirement[] | null;
 }
 
@@ -80,8 +82,8 @@ export interface TeamleadCheckRun {
   readonly source: typeof serverCheckSource;
   readonly mode: "execute" | "dry-run";
   readonly status: "pending" | "running" | "passed" | "failed" | "partial" | "cancelled";
-  /** Expand aggregates to concrete member IDs at dispatch. Bare aggregate:* IDs are invalid. */
-  readonly requested: readonly string[];
+  /** Expand aggregates to concrete members with their server-defined kinds at dispatch. */
+  readonly requested: readonly Requirement[];
   /** Only checks actually completed successfully, including concrete members of an aggregate. */
   readonly covered: ReadonlyArray<{ readonly id: string; readonly modelSamples?: number }>;
 }
@@ -108,6 +110,16 @@ export function effectiveChecks(
   const target = verificationTarget(task, context);
   if (!target) return { status: "unresolved" } as const;
 
+  // Changed or unrecorded inputs require fresh coverage of the full selection.
+  const reportedComplete =
+    task.reviewGate?.reviewer?.verdict?.checksNotRun === null &&
+    context.reviewInputsDigest === target.inputsDigest;
+  const checks = new Map(target.required?.map((check) => [check.id, check]));
+  if (target.required && checks.size !== target.required.length)
+    return { status: "unresolved" } as const;
+  const knownSelection = checks.size > 0;
+  if (!knownSelection && !reportedComplete) return { status: "unresolved" } as const;
+
   const latest = new Map<string, TeamleadCheckRun>();
   const pending = new Set<string>();
   const seen = new Set<number>();
@@ -126,21 +138,21 @@ export function effectiveChecks(
     )
       return { status: "unresolved" } as const;
     seen.add(run.sequence);
-    for (const id of run.requested) {
-      if (!id.trim() || id.startsWith("aggregate:")) return { status: "unresolved" } as const;
+    for (const check of run.requested) {
+      const { id } = check;
+      const expected = checks.get(id);
+      if (!id.trim() || id.startsWith("aggregate:") || (expected && expected.kind !== check.kind))
+        return { status: "unresolved" } as const;
+      if (!knownSelection) checks.set(id, check);
       if (run.status === "pending" || run.status === "running") pending.add(id);
       const previous = latest.get(id);
       if (!previous || previous.sequence < run.sequence) latest.set(id, run);
     }
   }
 
-  const reportedComplete = task.reviewGate?.reviewer?.verdict?.checksNotRun === null;
-  const checks = target.required?.length
-    ? target.required
-    : Array.from(latest.keys(), (id) => ({ id, kind: "check" as const }));
-  let reliesOnReport = !target.required?.length;
+  let reliesOnReport = !knownSelection;
   const outstanding: string[] = [];
-  for (const check of checks) {
+  for (const check of checks.values()) {
     const run = latest.get(check.id);
     if (!run && reportedComplete) reliesOnReport = true;
     else if (!run || pending.has(check.id) || !coveredBy(run, check)) outstanding.push(check.id);

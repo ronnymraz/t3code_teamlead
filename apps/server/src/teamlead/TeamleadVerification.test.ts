@@ -20,12 +20,14 @@ import {
 
 const browser = { id: "browser:settings", kind: "check" } as const;
 const changed = { id: "check:changed", kind: "check" } as const;
+const evaluation = { id: "eval:mcp-tool-use", kind: "model-eval" } as const;
 const required = [browser, changed];
 const context = {
   required,
   scope: { environmentId: EnvironmentId.make("local"), leadThreadId: ThreadId.make("lead") },
   repositoryId: "github.com/acme/app",
   inputsDigest: "a".repeat(64),
+  reviewInputsDigest: "a".repeat(64),
 };
 const result = { planVersion: 2, taskId: "ui", attemptId: "worker", resultSha: "b".repeat(40) };
 const worker = {
@@ -81,21 +83,21 @@ const pass: Run = {
   sequence: 1,
   mode: "execute",
   status: "passed",
-  requested: required.map((check) => check.id),
+  requested: required,
   covered: required.map(({ id }) => ({ id })),
 };
-const single = (sequence: number, id: string): Run => ({
+const single = (sequence: number, check: Run["requested"][number]): Run => ({
   ...pass,
   sequence,
-  requested: [id],
-  covered: [{ id }],
+  requested: [check],
+  covered: [{ id: check.id }],
 });
 const checks = (...runs: Run[]) => effectiveChecks(task, context, runs);
 
 it("resolves the port and store-lock hold with verified coverage or separate passes without rewriting findings", () => {
   assert.equal(checks().status, "incomplete");
   assert.equal(checks(pass).status, "verified");
-  assert.equal(checks(single(1, browser.id), single(2, changed.id)).status, "verified");
+  assert.equal(checks(single(1, browser), single(2, changed)).status, "verified");
   assert.isFalse(accepted(task));
   assert.deepEqual(uncheckedApproval(task), { reason: report });
   assert.equal(task.review?.summary, summary);
@@ -106,29 +108,29 @@ it("requires actual aggregate coverage, including on a later partial rerun", () 
   const missing = { status: "incomplete" as const, outstanding: [browser.id] };
   assert.deepEqual(checks(partial), missing);
   assert.deepEqual(checks(pass, partial), missing);
-  assert.equal(checks(partial, single(3, browser.id)).status, "verified");
-  assert.equal(checks({ ...pass, requested: [changed.id] }).status, "incomplete");
+  assert.equal(checks(partial, single(3, browser)).status, "verified");
+  assert.equal(checks({ ...pass, requested: [changed] }).status, "incomplete");
 });
 
 it("holds every requested member after an aggregate failure even without coverage", () => {
-  const passes = [single(1, browser.id), single(2, changed.id)];
+  const passes = [single(1, browser), single(2, changed)];
   const failure = { ...pass, sequence: 3, status: "failed", covered: [] } as const;
   assert.deepEqual(checks(...passes, failure), {
     status: "incomplete",
     outstanding: [browser.id, changed.id],
   });
-  assert.deepEqual(checks(...passes, failure, single(4, browser.id)), {
+  assert.deepEqual(checks(...passes, failure, single(4, browser)), {
     status: "incomplete",
     outstanding: [changed.id],
   });
-  const unexpanded = { ...failure, requested: ["aggregate:all"] };
+  const unexpanded = { ...failure, requested: [{ ...browser, id: "aggregate:all" }] };
   assert.equal(checks(...passes, unexpanded).status, "unresolved");
 });
 
 it("supersedes individual results by dispatch order and keeps outstanding runs on hold", () => {
-  const failed = { ...single(2, browser.id), status: "failed" } as const;
+  const failed = { ...single(2, browser), status: "failed" } as const;
   assert.deepEqual(checks(failed, pass), { status: "incomplete", outstanding: [browser.id] });
-  assert.equal(checks(single(3, browser.id), failed, pass).status, "verified");
+  assert.equal(checks(single(3, browser), failed, pass).status, "verified");
   assert.equal(checks(pass, { ...failed, sequence: 1 }).status, "unresolved");
   for (const status of ["pending", "running", "partial", "cancelled"] as const)
     assert.equal(checks(pass, { ...failed, status }).status, "incomplete");
@@ -140,24 +142,23 @@ it("supersedes individual results by dispatch order and keeps outstanding runs o
 
 it("ignores dry runs before deciding which execution supersedes another", () => {
   const dry = { ...pass, sequence: 3, mode: "dry-run" } as const;
-  const failure = { ...single(2, browser.id), status: "failed" } as const;
+  const failure = { ...single(2, browser), status: "failed" } as const;
   assert.equal(checks(dry).status, "incomplete");
   assert.equal(checks(pass, dry).status, "verified");
   assert.deepEqual(checks(pass, failure, dry), { status: "incomplete", outstanding: [browser.id] });
 });
 
 it("does not count a grader test, dry run or empty model eval as a real evaluation", () => {
-  const evaluation = { id: "eval:mcp-tool-use", kind: "model-eval" } as const;
   const withEval = { ...context, required: [...required, evaluation] };
   const evalTarget = verificationTarget(task, withEval)!;
-  const run = single(2, evaluation.id);
+  const run = single(2, evaluation);
   const verify = (extra: Run) =>
     effectiveChecks(task, withEval, [
       { ...pass, target: evalTarget },
       { ...extra, target: evalTarget },
     ]).status;
   const real = { ...run, covered: [{ id: evaluation.id, modelSamples: 1 }] };
-  assert.equal(verify(single(2, "test:mcp-tool-use")), "incomplete");
+  assert.equal(verify(single(2, { id: "test:mcp-tool-use", kind: "check" })), "incomplete");
   assert.equal(verify(run), "incomplete");
   assert.equal(verify({ ...run, covered: [{ id: evaluation.id, modelSamples: 0 }] }), "incomplete");
   assert.equal(verify({ ...real, mode: "dry-run" }), "incomplete");
@@ -253,11 +254,11 @@ const complete = {
 it("retains reported coverage for untouched checks until every check is verified", () => {
   const verify = (...runs: Run[]) => effectiveChecks(complete, context, runs);
   const stale = { ...pass, target: { ...target, reviewRevision: 7 }, status: "failed" as const };
-  const rerun = single(1, browser.id);
+  const rerun = single(1, browser);
   assert.equal(verify().status, "reported-complete");
   assert.equal(verify(stale).status, "reported-complete");
   assert.equal(verify(rerun).status, "reported-complete");
-  assert.equal(verify(rerun, single(2, changed.id)).status, "verified");
+  assert.equal(verify(rerun, single(2, changed)).status, "verified");
   assert.equal(verify({ ...pass, mode: "dry-run" }).status, "reported-complete");
   for (const status of ["failed", "cancelled", "partial", "running", "pending"] as const)
     assert.deepEqual(verify({ ...rerun, status }), {
@@ -272,10 +273,50 @@ it("retains reported coverage for untouched checks until every check is verified
 
 it("keeps a complete report without a known selection and still respects rerun failures", () => {
   const unknown = { ...context, required: null };
-  const rerun = { ...single(1, browser.id), target: verificationTarget(complete, unknown)! };
+  const rerun = { ...single(1, browser), target: verificationTarget(complete, unknown)! };
   const failed = { ...rerun, status: "failed" } as const;
   const verify = (...runs: Run[]) => effectiveChecks(complete, unknown, runs);
   assert.equal(verify(rerun).status, "reported-complete");
   assert.deepEqual(verify(failed), { status: "incomplete", outstanding: [browser.id] });
   assert.equal(verify(failed, { ...rerun, sequence: 2 }).status, "reported-complete");
+
+  const evalRun = { ...single(2, evaluation), target: rerun.target };
+  const evalFailure = { ...evalRun, sequence: 1, status: "failed", covered: [] } as const;
+  const retry = (modelSamples: number) => ({
+    ...evalRun,
+    covered: [{ id: evaluation.id, modelSamples }],
+  });
+  const held = { status: "incomplete" as const, outstanding: [evaluation.id] };
+  assert.deepEqual(verify(evalFailure, retry(0)), held);
+  assert.deepEqual(verify(evalFailure, evalRun), held);
+  assert.equal(verify(evalFailure, retry(1)).status, "reported-complete");
+  const misclassified = single(2, { ...evaluation, kind: "check" });
+  assert.equal(
+    verify(evalFailure, { ...misclassified, target: rerun.target }).status,
+    "unresolved",
+  );
+});
+
+it("requires current coverage when the inputs no longer match the review", () => {
+  const current = { ...context, inputsDigest: "d".repeat(64) };
+  const failure = { ...single(1, browser), status: "failed" } as const;
+  const currentTarget = verificationTarget(complete, current)!;
+  assert.deepEqual(effectiveChecks(complete, current, [failure]), {
+    status: "incomplete",
+    outstanding: [browser.id, changed.id],
+  });
+  const retry = { ...single(2, browser), target: currentTarget };
+  assert.deepEqual(effectiveChecks(complete, current, [failure, retry]), {
+    status: "incomplete",
+    outstanding: [changed.id],
+  });
+  assert.equal(
+    effectiveChecks(complete, current, [{ ...pass, target: currentTarget }]).status,
+    "verified",
+  );
+  assert.equal(effectiveChecks(complete, { ...current, required: null }, []).status, "unresolved");
+  assert.equal(
+    effectiveChecks(complete, { ...context, reviewInputsDigest: null }, []).status,
+    "incomplete",
+  );
 });
