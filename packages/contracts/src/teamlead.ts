@@ -49,24 +49,32 @@ export const TEAMLEAD_HISTORY_MAX_BYTES = 256 * 1024;
 const encoder = new TextEncoder();
 const jsonBytes = (value: unknown) => encoder.encode(JSON.stringify(value)).byteLength;
 
+export const TeamleadEffort = Schema.Struct({
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  value: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+}).annotate({ identifier: "TeamleadEffort" });
+export type TeamleadEffort = typeof TeamleadEffort.Type;
+
 export const TeamleadWorker = Schema.Struct({
+  effort: Schema.optionalKey(TeamleadEffort),
   environmentId: EnvironmentId,
   providerInstanceId: ProviderInstanceId,
   model: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   role: OrchestratorMcpTaskRole,
-});
+}).annotate({ identifier: "TeamleadWorker" });
 export type TeamleadWorker = typeof TeamleadWorker.Type;
 
 export const TeamleadModelChoice = Schema.Struct({
+  effort: TeamleadWorker.fields.effort,
   providerInstanceId: ProviderInstanceId,
   model: TeamleadWorker.fields.model,
-});
+}).annotate({ identifier: "TeamleadModelChoice" });
 export type TeamleadModelChoice = typeof TeamleadModelChoice.Type;
 
 export const TeamleadReviewerPolicy = Schema.Struct({
   ...TeamleadModelChoice.fields,
   autoAccept: Schema.Boolean,
-});
+}).annotate({ identifier: "TeamleadReviewerPolicy" });
 export type TeamleadReviewerPolicy = typeof TeamleadReviewerPolicy.Type;
 
 const levels = ["cross-provider", "same-provider", "same-model"] as const;
@@ -112,8 +120,11 @@ export function teamleadModelAllowed(
   choice: TeamleadModelChoice,
 ) {
   return choices.some(
-    ({ providerInstanceId, model }) =>
-      providerInstanceId === choice.providerInstanceId && model === choice.model,
+    ({ providerInstanceId, model, effort }) =>
+      providerInstanceId === choice.providerInstanceId &&
+      model === choice.model &&
+      effort?.id === choice.effort?.id &&
+      effort?.value === choice.effort?.value,
   );
 }
 
@@ -264,13 +275,13 @@ export const TeamleadAttemptRef = Schema.Struct({
   planVersion: PositiveInt,
   taskId: TeamleadTaskId,
   attemptId: TeamleadAttemptId,
-});
+}).annotate({ identifier: "TeamleadAttemptRef" });
 export type TeamleadAttemptRef = typeof TeamleadAttemptRef.Type;
 
 export const TeamleadResultRef = Schema.Struct({
   ...TeamleadAttemptRef.fields,
   resultSha: TeamleadSha,
-});
+}).annotate({ identifier: "TeamleadResultRef" });
 export type TeamleadResultRef = typeof TeamleadResultRef.Type;
 
 const inputResults = Schema.Array(TeamleadResultRef).check(
@@ -321,7 +332,7 @@ export const TeamleadQuestionRef = Schema.Struct({
   child: Child,
   requestId: RuntimeRequestId,
   runId: RunId,
-});
+}).annotate({ identifier: "TeamleadQuestionRef" });
 export type TeamleadQuestionRef = typeof TeamleadQuestionRef.Type;
 
 export const TeamleadQuestion = Schema.Struct({
@@ -363,6 +374,8 @@ export const TeamleadAttempt = Schema.Struct({
   childRunId: Schema.NullOr(RunId),
   providerInstanceId: ProviderInstanceId,
   model: delegate.model,
+  requestedEffort: Schema.optionalKey(TeamleadEffort),
+  dispatchedEffort: Schema.optionalKey(TeamleadEffort),
   executedModel: delegate.executedModel,
   branchProvenance: delegate.branchProvenance,
   setup: delegate.setup,

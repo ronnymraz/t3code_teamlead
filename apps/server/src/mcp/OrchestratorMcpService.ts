@@ -3,6 +3,8 @@ import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjection
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { startSha } from "../orchestration-v2/TeamleadProjection.ts";
 import { checkoutMismatch } from "../orchestration-v2/TeamleadCheckout.ts";
+import { teamleadEffortValues } from "../orchestration-v2/TeamleadCandidateSelection.ts";
+import { resolveTeamleadEffort } from "../orchestration-v2/TeamleadReasoningEffort.ts";
 import * as TeamleadExecution from "../orchestration-v2/TeamleadExecution.ts";
 import * as TeamleadDependencyInputs from "../orchestration-v2/TeamleadDependencyInputs.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
@@ -94,7 +96,12 @@ import {
   liveQuestionRequestIds,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
-import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
+import {
+  normalizeSelectionOptions,
+  createModelSelection,
+  getProviderOptionCurrentValue,
+  withLegacyUltracodeEffort,
+} from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -3000,9 +3007,11 @@ const make = Effect.gen(function* () {
     parent: Pick<OrchestrationV2ThreadProjection, "thread">,
     cwd: string,
     providers: readonly ServerProvider[],
-    { providerInstanceId, model }: TeamleadModelChoice,
+    choice: TeamleadModelChoice,
     reviewer: boolean,
+    approved: readonly TeamleadModelChoice[] = [choice],
   ) {
+    const { providerInstanceId, model } = choice;
     if (
       !(yield* threadManagement.isProviderInstanceEnabledForProject({
         projectId: parent.thread.projectId,
@@ -3034,7 +3043,61 @@ const make = Effect.gen(function* () {
       reviewer ? "approval-required" : undefined,
       target,
     ).pipe(Effect.mapError(workerFailure));
-    return { runtimeMode, modelSelection: target.modelSelection, driver: adapter.driver };
+    const advertised = advertisedModel(provider, model);
+    if (!advertised || advertised.slug !== model) {
+      if (choice.effort)
+        return yield* TeamleadExecution.denied("Effort requires an exact advertised model.");
+      return { runtimeMode, modelSelection: target.modelSelection, driver: adapter.driver };
+    }
+    const inherited = parent.thread.modelSelection;
+    const descriptors = advertised.capabilities?.optionDescriptors;
+    // Migrate old billing selections before filtering out options absent from the live catalog.
+    const tier =
+      inherited.instanceId === providerInstanceId && inherited.model === model
+        ? normalizeSelectionOptions(
+            inherited,
+            provider.driver,
+            advertised.capabilities,
+          ).options?.find((o) => o.id === "serviceTier")
+        : undefined;
+    const resolved = resolveTeamleadEffort({
+      catalog: [
+        {
+          instanceId: providerInstanceId,
+          driver: provider.driver,
+          model: advertised,
+          enabled: provider.enabled,
+          constraints: [],
+          workload: 0,
+        },
+      ],
+      choice,
+      approved,
+      inherited: tier
+        ? {
+            ...inherited,
+            options: [...(inherited.options ?? []).filter((o) => o.id !== "serviceTier"), tier],
+          }
+        : inherited,
+    });
+    if (resolved.status === "hold")
+      return yield* TeamleadExecution.denied(
+        "Cannot dispatch approved effort for " + model + ": " + resolved.reason,
+      );
+    // Session mode stays under the existing target and runtime checks. Effort cannot select it.
+    const modes =
+      target.modelSelection.options?.filter((o) =>
+        descriptors?.some((d) => d.id === o.id && d.role === "mode"),
+      ) ?? [];
+    const options = yield* validateModelOptions(provider, model, [
+      ...(resolved.modelSelection.options ?? []),
+      ...modes,
+    ]).pipe(Effect.mapError(workerFailure));
+    return {
+      runtimeMode,
+      modelSelection: createModelSelection(providerInstanceId, model, options),
+      driver: adapter.driver,
+    };
   });
 
   const validate = Effect.fn("OrchestratorMcpService.validateTeamlead")(function* (
@@ -3415,6 +3478,7 @@ const make = Effect.gen(function* () {
           providers,
           task.worker,
           !!review,
+          review ? plan.limits?.reviewers : plan.limits?.workers,
         ).pipe(
           Effect.mapError(
             (error) =>
@@ -3560,6 +3624,8 @@ const make = Effect.gen(function* () {
     const cwd = child.thread.worktreePath;
     const preparation = run.workspacePreparation;
     if (
+      (attempt.requestedEffort &&
+        !run.modelSelection.options?.some((o) => Equal.equals(o, attempt.requestedEffort))) ||
       preparation?.type !== "worktree" ||
       !preparation.verifyBaseCommit ||
       preparation.baseRef?.toLowerCase() !==
@@ -3803,6 +3869,7 @@ const make = Effect.gen(function* () {
       questions,
       child: childRef,
       childRunId: run.id,
+      ...(attempt.requestedEffort && { dispatchedEffort: attempt.requestedEffort }),
       status:
         cancelRequested && isTerminalTaskStatus(status)
           ? "cancelled"
@@ -4507,7 +4574,21 @@ const make = Effect.gen(function* () {
                 ...(model.name.toLowerCase() === model.slug.toLowerCase()
                   ? {}
                   : { label: model.name }),
-                ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
+                ...(options.length === 0
+                  ? {}
+                  : {
+                      options: options.map((option) => {
+                        const effortValues =
+                          parent?.thread.teamleadRole === "lead" &&
+                          options.filter((d) => d.id === option.id).length === 1
+                            ? teamleadEffortValues(option)
+                            : undefined;
+                        return {
+                          ...capabilityModelOption(option),
+                          ...(effortValues?.length && { effortValues }),
+                        };
+                      }),
+                    }),
                 ...(isFavorite(model) ? { favorite: true as const } : {}),
               };
             }),

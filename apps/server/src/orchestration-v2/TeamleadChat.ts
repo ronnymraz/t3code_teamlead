@@ -337,6 +337,7 @@ export function decisionWords(action: TeamleadCommand["action"]) {
         action.policy.providerInstanceId +
         " " +
         action.policy.model +
+        (action.policy.effort ? " effort " + JSON.stringify(action.policy.effort) : "") +
         " to review " +
         action.result.taskId +
         (action.policy.autoAccept ? " with automatic acceptance" : " with manual acceptance")

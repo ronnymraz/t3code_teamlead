@@ -996,7 +996,8 @@ export function projectAttempt(
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
         !reservedInputs(session, plan, spec, task, attempt) ||
         attempt.providerInstanceId !== spec.worker.providerInstanceId ||
-        attempt.model !== spec.worker.model))
+        attempt.model !== spec.worker.model ||
+        !Equal.equals(attempt.requestedEffort, spec.worker.effort)))
   ) {
     return invalid("Attempt does not match the approved task.");
   }
@@ -1030,6 +1031,8 @@ export function projectAttempt(
     old.delegationId !== attempt.delegationId ||
     old.providerInstanceId !== attempt.providerInstanceId ||
     old.model !== attempt.model ||
+    !Equal.equals(old.requestedEffort, attempt.requestedEffort) ||
+    (attempt.child && !Equal.equals(attempt.requestedEffort, attempt.dispatchedEffort)) ||
     old.baseSha !== attempt.baseSha ||
     !Equal.equals(old.inputs, attempt.inputs) ||
     !Equal.equals(old.correction, attempt.correction) ||
@@ -1205,6 +1208,8 @@ export function projectGate(
     !Equal.equals(target, reviewTarget(attempt)) ||
     reviewer.providerInstanceId !== gate.policy.providerInstanceId ||
     reviewer.model !== gate.policy.model ||
+    !Equal.equals(reviewer.requestedEffort, gate.policy.effort) ||
+    (reviewer.child && !Equal.equals(reviewer.requestedEffort, reviewer.dispatchedEffort)) ||
     reviewer.taskId !== taskId ||
     reviewer.planVersion !== (prior.reviewer?.planVersion ?? session.planVersion) ||
     reviewer.delegationId === attempt.delegationId ||

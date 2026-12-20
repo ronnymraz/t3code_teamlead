@@ -3221,6 +3221,7 @@ const heldProvider = () => {
 };
 
 interface TeamleadHooks {
+  readonly effortOptions?: boolean;
   /** Wraps the worker runtime TeamLead execution uses. */
   readonly workers?: (workers: Omit<Workers, "environmentId">) => Omit<Workers, "environmentId">;
   /** Wraps the Git driver TeamLead execution's landing service reads workers with. */
@@ -3571,7 +3572,43 @@ const teamleadLayer = (
               status: "ready",
               auth: { status: "authenticated" },
               checkedAt: "2026-06-17T00:00:00.000Z",
-              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+              models: [
+                {
+                  slug: model,
+                  name: model,
+                  isCustom: false,
+                  capabilities: hooks.effortOptions
+                    ? {
+                        optionDescriptors: [
+                          {
+                            type: "select",
+                            id: driver === "codex" ? "reasoningEffort" : "depth",
+                            role: "reasoning",
+                            label: "Depth",
+                            options: [
+                              { id: "light", label: "Light" },
+                              { id: "deep", label: "Deep" },
+                            ],
+                          },
+                          {
+                            type: "select",
+                            id: "session",
+                            role: "mode",
+                            label: "Session",
+                            options: [{ id: "build", label: "Build" }],
+                          },
+                          { type: "boolean", id: "ultracode", label: "Ultracode" },
+                          {
+                            type: "select",
+                            id: "serviceTier",
+                            label: "Tier",
+                            options: [{ id: "priority", label: "Fast" }],
+                          },
+                        ],
+                      }
+                    : null,
+                },
+              ],
               slashCommands: [],
               skills: [],
             }),
@@ -9195,6 +9232,9 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     readonly reviewed?: boolean;
     readonly requiredChecks?: readonly string[];
     readonly delivery?: "branch" | "local";
+    readonly effort?: { id: string; value: string };
+    readonly reviewerEffort?: { id: string; value: string };
+    readonly inheritOptions?: boolean;
   }>,
   maxParallelism: number,
   correctionCycles?: number,
@@ -9232,7 +9272,18 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     projectId,
     title: "Lead",
     teamleadRole: "lead",
-    modelSelection: { instanceId, model },
+    modelSelection: {
+      instanceId,
+      model,
+      ...(tasks[0]?.inheritOptions && {
+        options: [
+          { id: "fastMode", value: true },
+          { id: "session", value: "build" },
+          { id: "ultracode", value: true },
+          { id: "reasoningEffort", value: "deep" },
+        ],
+      }),
+    },
     runtimeMode: "full-access",
     interactionMode: "default",
     branch: "main",
@@ -9269,24 +9320,32 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     version: 1,
     brief: "Stacked",
     limits: {
-      workers: [worker],
-      reviewers: [review],
+      workers: tasks.some((t) => t.effort)
+        ? tasks.map((t) => ({ ...worker, ...(t.effort && { effort: t.effort }) }))
+        : [worker],
+      reviewers: tasks.some((t) => t.reviewerEffort)
+        ? tasks.map((t) => ({ ...review, ...(t.reviewerEffort && { effort: t.reviewerEffort }) }))
+        : [review],
       maxTasks: 5,
       requireReview: false,
       ...(correctionCycles === undefined ? {} : { correctionCycles }),
     },
     baseSha,
     maxParallelism,
-    tasks: tasks.map(({ taskId, dependsOn = [], reviewed, requiredChecks, delivery }) => ({
-      ...(delivery && { delivery }),
-      ...(requiredChecks && { requiredChecks }),
-      taskId,
-      title: taskId,
-      brief: `Write ${taskId}.`,
-      dependsOn,
-      worker,
-      ...(reviewed && { reviewer: review }),
-    })),
+    tasks: tasks.map(
+      ({ taskId, dependsOn = [], reviewed, requiredChecks, delivery, effort, reviewerEffort }) => ({
+        ...(delivery && { delivery }),
+        ...(requiredChecks && { requiredChecks }),
+        taskId,
+        title: taskId,
+        brief: `Write ${taskId}.`,
+        dependsOn,
+        worker: { ...worker, ...(effort && { effort }) },
+        ...(reviewed && {
+          reviewer: { ...review, ...(reviewerEffort && { effort: reviewerEffort }) },
+        }),
+      }),
+    ),
   });
   const session = store.getSession(owner).pipe(Effect.map((s) => s!));
   const task = (taskId: string) =>
@@ -9824,6 +9883,170 @@ it.live(
       );
       assert.include(prompt, "Work without a.");
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("proposes advertised effort over MCP and launches its assigned reviewer", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const server = yield* McpServer.McpServer;
+    const effort = { id: "reasoningEffort", value: "light" };
+    const reviewerEffort = { id: "depth", value: "deep" };
+    const team = yield* stackedTeam([{ taskId: "b", effort, reviewerEffort }], 1);
+    const call = (name: string, args: Record<string, unknown>) =>
+      server.callTool({ name, arguments: args }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          environmentId: team.owner.environmentId,
+          requestNamespace: "session:lead",
+          thread: {
+            threadId: team.threadId,
+            providerSessionId: "lead",
+            providerInstanceId: instanceId,
+            teamlead: true,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"] as const),
+          issuedAt: 1,
+        }),
+        Effect.provideService(McpSchema.McpServerClient, stackedClient),
+      );
+    const capabilities = yield* call("orchestrator_capabilities", {});
+    assert.include(
+      JSON.stringify(capabilities.structuredContent),
+      '"effortValues":["light","deep"]',
+    );
+    const proposal = yield* call("teamlead_propose", {
+      expectedRevision: 0,
+      commandId: "propose-effort",
+      plan: team.plan,
+    });
+    assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
+    yield* team.command(
+      execution,
+      {
+        _tag: "approveAndStart",
+        planVersion: 1,
+        confirmedBaseSha: team.plan.baseSha,
+        confirmReviewers: true,
+      },
+      { kind: "user", id: "human" },
+    );
+    yield* team.finish(execution, "b", team.write("b.txt", "review"));
+    const review = (yield* team.task("b")).reviewGate!.reviewer!;
+    assert.deepEqual(
+      (yield* team.preparedChild(review.child!.threadId)).runs[0]?.modelSelection.options,
+      [reviewerEffort],
+    );
+    const status = JSON.stringify((yield* call("teamlead_status", {})).structuredContent);
+    for (const selected of [effort, reviewerEffort]) {
+      assert.include(status, '"requestedEffort":' + JSON.stringify(selected));
+      assert.include(status, '"dispatchedEffort":' + JSON.stringify(selected));
+    }
+  }).pipe(Effect.provide(teamleadLayer(true, false, { effortOptions: true }).layer), Effect.scoped),
+);
+
+it.live("dispatches independent worker and reviewer effort with native keys", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const effort = { id: "reasoningEffort", value: "light" };
+    const reviewerEffort = { id: "depth", value: "deep" };
+    const team = yield* stackedTeam(
+      [{ taskId: "b", reviewed: true, effort, reviewerEffort, inheritOptions: true }],
+      1,
+    );
+    yield* team.start(execution);
+    const worker = (yield* team.task("b")).currentAttempt!;
+    const launched = (yield* team.preparedChild(worker.child!.threadId)).runs[0]!;
+    assert.sameDeepMembers(
+      [...(launched.modelSelection.options ?? [])],
+      [
+        effort,
+        { id: "session", value: "build" },
+        { id: "ultracode", value: true },
+        { id: "serviceTier", value: "priority" },
+      ],
+    );
+    yield* team.finish(execution, "b", team.write("b.txt", "review"));
+    const review = (yield* team.task("b")).reviewGate!.reviewer!;
+    const child = yield* team.preparedChild(review.child!.threadId);
+    assert.deepEqual(child.runs[0]!.modelSelection.options, [reviewerEffort]);
+    assert.deepEqual(worker.requestedEffort, effort);
+    assert.deepEqual(worker.dispatchedEffort, effort);
+    assert.deepEqual(review.requestedEffort, reviewerEffort);
+    assert.deepEqual(review.dispatchedEffort, reviewerEffort);
+  }).pipe(Effect.provide(teamleadLayer(true, false, { effortOptions: true }).layer), Effect.scoped),
+);
+
+it.live(
+  "retains approved effort on retry and pins default effort independently on the same model",
+  () =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const effort = { id: "reasoningEffort", value: "light" };
+      const team = yield* stackedTeam(
+        [{ taskId: "b", effort, inheritOptions: true }, { taskId: "c" }],
+        2,
+      );
+      yield* team.start(execution);
+      const other = (yield* team.task("c")).currentAttempt!;
+      const run = (yield* team.preparedChild(other.child!.threadId)).runs[0]!;
+      assert.isUndefined(other.requestedEffort);
+      assert.sameDeepMembers(
+        [...(run.modelSelection.options ?? [])],
+        [
+          { id: "session", value: "build" },
+          { id: "ultracode", value: true },
+          { id: "serviceTier", value: "priority" },
+        ],
+      );
+      const result = yield* team.finish(execution, "b", team.write("b.txt", "review"));
+      yield* team.command(
+        execution,
+        { _tag: "review", review: { result, verdict: "changes-requested", summary: "Fix." } },
+        { kind: "user", id: "human" },
+      );
+      const { planVersion, taskId, attemptId } = result;
+      yield* team.command(execution, {
+        _tag: "retry",
+        attempt: { planVersion, taskId, attemptId },
+      });
+      const retry = (yield* team.task("b")).currentAttempt!;
+      assert.notEqual(retry.attemptId, result.attemptId);
+      assert.deepInclude(
+        [
+          ...((yield* team.preparedChild(retry.child!.threadId)).runs[0]!.modelSelection.options ??
+            []),
+        ],
+        effort,
+      );
+    }).pipe(
+      Effect.provide(teamleadLayer(true, false, { effortOptions: true }).layer),
+      Effect.scoped,
+    ),
+);
+
+it.live.each(["serviceTier", "session", "reasoningEffort"])(
+  "refuses unsupported effort %s before launch",
+  (id) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam(
+        [
+          {
+            taskId: "b",
+            effort: {
+              id,
+              value: id === "serviceTier" ? "priority" : id === "session" ? "build" : "unknown",
+            },
+          },
+        ],
+        1,
+      );
+      yield* team.start(execution).pipe(Effect.flip);
+      assert.isNull((yield* team.task("b")).currentAttempt);
+    }).pipe(
+      Effect.provide(teamleadLayer(true, false, { effortOptions: true }).layer),
+      Effect.scoped,
+    ),
 );
 
 it.live("recovers an independent approval after sandbox checks run on the reviewed SHA", () =>

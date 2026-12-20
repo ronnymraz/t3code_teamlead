@@ -66,6 +66,29 @@ const target = {
 const command = { scope, commandId: "command", expectedRevision: 3 };
 
 describe("Teamlead supervision", () => {
+  it("binds effort to each approved model and rejects unsupported option shapes", () => {
+    const effort = { id: "depth", value: "deep" };
+    const worker = { ...task.worker, effort };
+    const withEffort = {
+      ...plan,
+      limits: { ...limits, workers: [worker] },
+      tasks: [{ ...task, worker }],
+    };
+    expect(decodePlan(withEffort).tasks[0]?.worker.effort).toEqual(effort);
+    expect(decodeStoredPlan(plan).tasks[0]?.worker.effort).toBeUndefined();
+    expect(() => decodePlan({ ...withEffort, limits })).toThrow();
+    expect(() => decodePlan({ ...withEffort, tasks: [task] })).toThrow();
+    for (const invalid of [
+      { id: "different", value: "deep" },
+      { id: "depth", value: "low" },
+      { id: "depth", value: true },
+      [effort],
+    ]) {
+      expect(() =>
+        decodePlan({ ...withEffort, tasks: [{ ...task, worker: { ...worker, effort: invalid } }] }),
+      ).toThrow();
+    }
+  });
   it("keeps start approval separate from exact landing authority and discards caller authority", () => {
     const start = {
       ...command,

@@ -1386,8 +1386,14 @@ export const buildMessages = (sample: Sample) => {
 };
 
 // Results for T3 tools a case does not mock. The model ids are public in this repo's catalog.
-const claudeModel = (id: string) => ({ id, options: [{ id: "effort", values: EFFORTS }] });
-const codexModel = (id: string) => ({ id, options: [{ id: "reasoningEffort", values: EFFORTS }] });
+const claudeModel = (id: string) => ({
+  id,
+  options: [{ id: "effort", values: EFFORTS, effortValues: EFFORTS }],
+});
+const codexModel = (id: string) => ({
+  id,
+  options: [{ id: "reasoningEffort", values: EFFORTS, effortValues: EFFORTS }],
+});
 // Mirrors the real catalog's main models, so a case's named model is not missing by accident.
 const PROVIDERS = [
   {

@@ -751,6 +751,7 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
 export type OrchestratorMcpCapabilitiesInput = typeof OrchestratorMcpCapabilitiesInput.Type;
 
 export const OrchestratorMcpModelOption = Schema.Struct({
+  effortValues: Schema.optionalKey(Schema.Array(Schema.String)),
   id: Schema.String,
   values: Schema.Array(ProviderOptionSelectionValue),
   default: Schema.optional(ProviderOptionSelectionValue),

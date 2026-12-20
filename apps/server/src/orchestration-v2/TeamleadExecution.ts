@@ -755,6 +755,7 @@ const make = Effect.gen(function* () {
         childRunId: null,
         providerInstanceId: task.worker.providerInstanceId,
         model: task.worker.model,
+        ...(task.worker.effort && { requestedEffort: task.worker.effort }),
         control: "lead",
         status: "queued",
         workState: "working",
@@ -1150,6 +1151,7 @@ const make = Effect.gen(function* () {
         childRunId: null,
         providerInstanceId: gate.policy.providerInstanceId,
         model: gate.policy.model,
+        ...(gate.policy.effort && { requestedEffort: gate.policy.effort }),
         control: "lead",
         status: "queued",
         workState: "working",
@@ -1189,6 +1191,7 @@ const make = Effect.gen(function* () {
           role: "review",
           providerInstanceId: reviewer.providerInstanceId,
           model: gate.policy.model,
+          ...(gate.policy.effort && { effort: gate.policy.effort }),
         },
       };
       const observed = yield* workers
