@@ -148,7 +148,7 @@ function checksAllow(observation: MergeObservation, condition: Condition, deferC
   )
     return false;
   if (condition === "local" && !localChecks) return false;
-  if (!pull) return condition !== "ci" && !deferCi && (condition !== "checks" || !!localChecks);
+  if (!pull) return condition !== "ci" && (condition !== "checks" || !!localChecks);
   if (
     pull.mergeability === "conflicting" ||
     (pull.reviewDecision && pull.reviewDecision !== "approved")

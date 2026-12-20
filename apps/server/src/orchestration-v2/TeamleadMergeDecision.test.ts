@@ -532,20 +532,73 @@ it("honors accepted waivers and user replacement of standing authority while pre
     );
 });
 
+const locals = choices.map((choice) => ({
+  ...choice,
+  target: { ...choice.target, repositoryId: "local:/repo/.git" },
+  pull: null,
+}));
+const localSession = {
+  ...session,
+  tasks: session.tasks.map((task, i) => ({
+    ...task,
+    landingCheck: { ...task.landingCheck!, target: locals[i]!.target },
+  })),
+};
+
+it("allows CI deferral on local merges while enforcing explicit check conditions", () => {
+  const passing = locals.map((local) => ({
+    ...local,
+    localChecks: { sha: local.target.result.resultSha, state: "passing" as const },
+  }));
+  const request = {
+    ...input("merge it, CI can wait"),
+    session: localSession,
+    context: { ...context, choices: locals },
+    observations: locals,
+  };
+  assert.equal(assessMerge(request).status, "authorized");
+  assert.equal(
+    assessMerge({ ...request, message: { ...request.message, body: "merge it if CI passes" } })
+      .status,
+    "unmet",
+  );
+  for (const [body, focus] of [
+    ["merge it if the local checks pass, CI can wait", context.focus],
+    ["land these if the local checks pass, CI can wait", locals.map((c) => c.target.result.taskId)],
+  ] as const) {
+    const checked = {
+      ...request,
+      message: { ...request.message, body },
+      context: { ...context, choices: passing, focus },
+      observations: passing,
+    };
+    const decision = decideMerge(checked)!;
+    assert.lengthOf(decision.bindings, focus.length);
+    const last = focus.length - 1;
+    const missing = locals.map((local, i) => (i === last ? local : passing[i]!));
+    assert.equal(
+      assessMerge({ ...checked, context: { ...checked.context, choices: missing } }).status,
+      "unmet",
+    );
+    assert.equal(assessMerge({ ...checked, observations: missing }).status, "unmet");
+    assert.isTrue(mergeEvidenceStillMatches(decision, passing[last]!));
+    assert.isFalse(mergeEvidenceStillMatches(decision, locals[last]!));
+    assert.isFalse(
+      mergeEvidenceStillMatches(decision, { ...passing[last]!, destinationTipSha: "f".repeat(40) }),
+    );
+  }
+});
+
 it("requires an independent live destination tip even for exact local merges", () => {
-  const target = { ...retry.target, repositoryId: "local:/repo/.git" };
-  const local = { ...retry, target, pull: null };
-  const task = session.tasks[0]!;
+  const local = locals[0]!;
+  const { target } = local;
   for (const body of [
     "go ahead and merge it",
     Chat.decisionWords({ _tag: "authorizeLanding", target })!,
   ]) {
     const request = {
       ...input(body),
-      session: {
-        ...session,
-        tasks: [{ ...task, landingCheck: { ...task.landingCheck!, target } }],
-      },
+      session: localSession,
       context: { ...context, choices: [local] },
       observations: [local],
     };
