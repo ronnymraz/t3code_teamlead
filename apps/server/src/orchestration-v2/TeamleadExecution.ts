@@ -2125,15 +2125,20 @@ const make = Effect.gen(function* () {
       const words = TeamleadChat.decisionWords(action);
       if (!words) return yield* denied("This decision cannot be recorded in chat.");
       const evidence = yield* TeamleadChat.latestMessage(sql, scope, expectedRevision);
+      const approval = action._tag === "approveAndStart";
+      let eligible = evidence?.usedBy === null;
+      if (approval && evidence && eligible) {
+        const session = yield* store.getSession(scope);
+        const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
+        eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
+      }
       if (!messageId)
-        return { words, ...(evidence && !evidence.usedBy && { messageId: evidence.messageId }) };
-      if (
-        !evidence ||
-        messageId !== evidence.messageId ||
-        !TeamleadChat.confirms(evidence.body.trim(), words)
-      )
+        return { words, ...(evidence && eligible && { messageId: evidence.messageId }) };
+      if (!evidence || messageId !== evidence.messageId)
         return yield* TeamleadChat.invalidCitation();
-      const quote = evidence.body.trim();
+      const quote = approval ? evidence.body : evidence.body.trim();
+      if (!approval && !TeamleadChat.confirmsExact(quote, words))
+        return yield* TeamleadChat.invalidCitation();
       const actor: TeamleadActor = {
         kind: "user",
         id: evidence.sessionId,
@@ -2141,7 +2146,7 @@ const make = Effect.gen(function* () {
       };
       const previous = yield* store.getReceipt(input, actor);
       if (previous) return { words, messageId, receipt: previous, quote };
-      if (evidence.usedBy) return yield* TeamleadChat.invalidCitation();
+      if (!eligible) return yield* TeamleadChat.invalidCitation();
       if (action._tag !== "answerQuestion")
         return { words, messageId, quote, receipt: yield* command(input, actor) };
       if (!workers.answer || !Object.keys(action.answers).length)

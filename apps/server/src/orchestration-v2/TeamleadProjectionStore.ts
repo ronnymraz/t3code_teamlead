@@ -1021,7 +1021,6 @@ const make = Effect.gen(function* () {
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     const previous = yield* current(scope, expectedRevision);
-    if (actor.citation) yield* TeamleadChat.consume(sql, command, actor);
     const boundProject =
       action._tag === "setPermissions"
         ? action.projectId
@@ -1045,6 +1044,7 @@ const make = Effect.gen(function* () {
       action._tag === "propose" && !previous?.startApproval
         ? action.plan
         : yield* requirePlan(previous);
+    if (actor.citation) yield* TeamleadChat.consume(sql, command, actor, previous, currentPlan);
     const plan =
       action._tag === "propose"
         ? (proposed ?? action.plan)
