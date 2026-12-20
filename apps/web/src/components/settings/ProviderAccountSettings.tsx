@@ -138,7 +138,18 @@ export function ProviderAccountSettings({
           </div>
         }
       />
-      <AccountUsage environmentId={environmentId} instanceId={instanceId} />
+      <AccountUsage
+        key={JSON.stringify([
+          environmentId,
+          instanceId,
+          provider?.auth.status,
+          provider?.auth.email,
+          provider?.auth.workspaceId,
+          provider?.usageLimits?.credentialFingerprint,
+        ])}
+        environmentId={environmentId}
+        instanceId={instanceId}
+      />
     </>
   );
 }
@@ -193,7 +204,7 @@ function AccountUsage({
       : !hasUsage
         ? gt`Unavailable`
         : unsupported
-          ? gt`Usage limits are unavailable for this provider`
+          ? (limits?.unavailable?.message ?? gt`Usage limits are unavailable for this provider`)
           : needsAccess
             ? gt`Allow usage access to show this agent's limits.`
             : failedCheck && failedCheck.checkedAt === limits?.checkedAt

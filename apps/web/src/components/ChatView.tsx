@@ -1676,25 +1676,28 @@ export default function ChatView(props: ChatViewProps) {
     settings,
     activeProject?.id ?? null,
   );
-  const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
-  const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
+  const activeThreadModelInstanceId = composerThreadModelSelection?.instanceId;
+  const runtimeInstanceId =
+    activeRuntime?.providerInstanceId ?? activeThread?.runtime?.providerInstanceId;
+  const providerSelection = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
     candidateInstanceIds: [
       selectedProviderByThreadId,
-      activeRuntime?.providerInstanceId,
       activeThreadModelInstanceId,
+      runtimeInstanceId,
       activeProjectDefaultModelSelection?.instanceId,
     ],
-    lockedProvider,
-    lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,
+    lockedProvider: modelPickerLockedProvider,
+    lockedInstanceId: runtimeInstanceId ?? activeThreadModelInstanceId,
   });
+  const { selectedProviderEntry, requestedDriverKind } = providerSelection;
   const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
   const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
   const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const activeUsageModel =
     [
       composerModelSelectionApplies ? composerSelectedModelSelection : null,
-      activeThread?.modelSelection,
+      composerThreadModelSelection,
     ].find((selection) => selection?.instanceId === activeProviderInstanceId)?.model ?? null;
   const conversationProviderStatus =
     providerStatuses.find((status) => status.instanceId === activeRuntime?.providerInstanceId) ??
@@ -4515,6 +4518,7 @@ export default function ChatView(props: ChatViewProps) {
                                 respondingRequestIds={respondingRequestIds}
                                 runtimeMode={runtimeMode}
                                 defaultRuntimeMode={defaultRuntimeMode}
+                                providerSelection={providerSelection}
                                 lockedProvider={modelPickerLockedProvider}
                                 providerStatuses={providerStatuses as ServerProvider[]}
                                 providerCatalogKnown={serverConfig !== null}

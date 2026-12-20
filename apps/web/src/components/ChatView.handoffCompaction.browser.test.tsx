@@ -76,7 +76,18 @@ it("sends a Codex follow-up on a cold Claude thread without compacting first", a
   const thread = coldClaudeThread();
   using _environment = installFakeEnvironment([thread], {
     acceptCommands: true,
-    providers: [CLAUDE_PROVIDER, CODEX_PROVIDER],
+    providers: [
+      CLAUDE_PROVIDER,
+      {
+        ...CODEX_PROVIDER,
+        status: "warning",
+        message: "Replacement account warning",
+        usageLimits: {
+          checkedAt: "2026-03-17T19:12:28.000Z",
+          windows: [{ id: "weekly", kind: "weekly", label: "Replacement quota", usedPercent: 16 }],
+        },
+      },
+    ],
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -104,7 +115,11 @@ it("sends a Codex follow-up on a cold Claude thread without compacting first", a
   await userEvent.keyboard("{Escape}");
 
   const editor = page.getByTestId("composer-editor");
+  await expect.element(page.getByText("Replacement account warning")).toBeVisible();
   await userEvent.click(editor);
+  await userEvent.type(editor, "/usage-limits");
+  await userEvent.keyboard("{Escape}{Enter}");
+  await expect.element(page.getByText("Replacement quota")).toBeVisible();
   await userEvent.type(editor, "keep going");
   await userEvent.keyboard("{Enter}");
 
