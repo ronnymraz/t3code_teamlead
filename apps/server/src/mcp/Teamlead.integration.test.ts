@@ -3644,6 +3644,26 @@ const teamleadLayer = (
   };
 };
 
+const independentFollowups = [
+  "Keep going.",
+  "Carry on.",
+  "Are we done?",
+  "What's left?",
+  "What do you think about the naming?",
+  "Why did you pick that library?",
+  "Let me know when everything is finished.",
+  "Tell me when the workers are done.",
+  "Use tabs, not spaces.",
+  "Please look into why the sidebar flickers.",
+  "I noticed the docs are out of date.",
+  "Open a new task for the dark mode bug.",
+  "Thanks, that's all for now.",
+  "Cancel the design meeting.",
+  "Please stop the background build.",
+  "Do you have an ETA for task 1?",
+  "Which files did task 2 touch?",
+];
+
 const plainWithdrawals = [
   "We're not ready.",
   "I'm not ready.",
@@ -4524,6 +4544,14 @@ it.live.each([
             assert.isTrue((yield* decision(source)).isError, id);
           }
           const pendingPlan = yield* send("pending-plan", "Approve plan 1", true);
+          for (const followup of independentFollowups) {
+            yield* send("plan-" + followup, followup, true);
+            assert.deepInclude(
+              (yield* decision()).structuredContent,
+              { messageId: pendingPlan },
+              followup,
+            );
+          }
           yield* send("ordinary-chat", "Make the button blue.", true);
           yield* send("question-about-plan", "What about task 1?", true);
           assert.deepInclude((yield* decision()).structuredContent, { messageId: pendingPlan });
@@ -14295,6 +14323,10 @@ it.live.each(chatDecisionCases)(
           "Does not look right to me.",
           "How can you merge a without asking me?",
           "Who said a could be merged?",
+          "Who authorized the merge?",
+          "No merging.",
+          "Merge after CI passes.",
+          "Please cancel my request.",
           "Did I say you could merge a?",
           "When did I authorize that merge?",
           "Show me why you would merge without approval.",
@@ -14713,6 +14745,7 @@ it.live.each(chatDecisionCases)(
         const second = { ...first, action: { ...action, target: other } };
 
         for (const [followup, keep, prompt] of [
+          ...independentFollowups.map((text) => [text, true, undefined] as const),
           ["No, stop.", false],
           ["Nope, cancel.", false],
           ["Hold up.", false],
@@ -14837,6 +14870,7 @@ it.live.each(chatDecisionCases)(
           ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
           : undefined;
       if (operation === "push") {
+        for (const followup of independentFollowups) yield* send("push-chat-" + followup, followup);
         yield* send("acknowledgement", "Cool.");
         yield* send("question-about-push", "What about task 2?");
         yield* send("another-branch", "Push the other branch when it is ready.");
