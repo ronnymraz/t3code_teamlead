@@ -222,6 +222,10 @@ export function grantCoversModel(
     : matches.length > 0;
 }
 
+export function totalTaskCap(grant: TeamleadPermissions) {
+  return grant.totalTaskCap === undefined ? grant.limits.maxTasks : grant.totalTaskCap;
+}
+
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
   const limits = plan.limits;
   const granted = permissions.limits;
@@ -229,7 +233,7 @@ export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStore
     !!limits &&
     permissions.mode !== "supervised" &&
     plan.maxParallelism <= permissions.maxParallelism &&
-    limits.maxTasks <= granted.maxTasks &&
+    plan.tasks.length <= (totalTaskCap(permissions) ?? Infinity) &&
     limits.correctionCycles <= granted.correctionCycles &&
     (!granted.requireReview || limits.requireReview) &&
     (granted.autoAccept || !limits.autoAccept) &&
@@ -307,7 +311,7 @@ function canRetry(task: TeamleadTask, p: TeamleadPermissions) {
     return false;
   const count =
     a.status === "failed" ? task.failureCount : rejected(task, a) ? task.rejectionCount : undefined;
-  return count !== undefined && (p.retries === "unlimited" || count <= p.retries);
+  return count !== undefined && (typeof p.retries !== "number" || count <= p.retries);
 }
 
 export function automaticRetry(
@@ -352,7 +356,7 @@ export function automaticRetry(
       (gate.reviewer?.status === "cancelled" || gate.reviewer?.status === "interrupted")) ||
     !attempt.resultSha ||
     attempt.status !== "completed" ||
-    (p.retries !== "unlimited" && (task.reviewRetries ?? 0) >= p.retries)
+    (typeof p.retries === "number" && (task.reviewRetries ?? 0) >= p.retries)
   )
     return;
   return {

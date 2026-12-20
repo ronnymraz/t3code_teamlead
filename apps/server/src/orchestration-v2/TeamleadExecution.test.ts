@@ -3191,3 +3191,96 @@ it.effect("sends subscribers each change to what the lead is owed, in order", ()
     ),
   );
 });
+
+it.effect("keeps eight active slots across Full trust growth and permission edits", () =>
+  withExecution(
+    {
+      ...settle(() => "completed"),
+      reconcile: (_, __, task, attempt) =>
+        Effect.succeed({
+          ...attempt,
+          status: "running" as const,
+          childRunId: RunId.make(task.taskId),
+          child: {
+            environmentId: scope.environmentId,
+            threadId: IdAllocator.derive.delegatedTaskThread({
+              commandId: Execution.workerCommandId(attempt.attemptId),
+            }),
+          },
+        }),
+    },
+    Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* Store.TeamleadProjectionStore;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('lead','project','Lead','codex','full-access','default','2026-01-01','2026-01-01','{"teamleadRole":"lead"}')`;
+      const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+      let step = 0;
+      const send = (action: TeamleadCommand["action"], actor: TeamleadActor = lead) =>
+        Effect.flatMap(read, (session) =>
+          execution.command(
+            {
+              scope,
+              commandId: CommandId.make("growth-" + ++step),
+              expectedRevision: session?.revision ?? 0,
+              action,
+            },
+            actor,
+          ),
+        );
+      const reviewer = { providerInstanceId: "opus", model: "reviewer" };
+      const proposal = (version: number, size: number) =>
+        decodePlan({
+          ...plan,
+          version,
+          maxParallelism: 8,
+          limits: { ...plan.limits, maxTasks: size, reviewers: [reviewer], requireReview: true },
+          tasks: Array.from({ length: size }, (_, i) => ({
+            ...plan.tasks[0]!,
+            taskId: "task-" + i,
+            reviewer: { ...reviewer, autoAccept: true },
+          })),
+        });
+      const grant = {
+        _tag: "setPermissions",
+        projectId: ProjectId.make("project"),
+        level: "team",
+        mode: "full-trust",
+        retries: 1,
+      } as const;
+      yield* send({ _tag: "propose", plan: proposal(1, 20) });
+      yield* send(grant, human);
+      const activeIds = () =>
+        read.pipe(
+          Effect.map((s) =>
+            s.tasks.flatMap((t) => (t.currentAttempt ? [t.currentAttempt.attemptId] : [])),
+          ),
+        );
+      const ids = yield* activeIds();
+      assert.lengthOf(ids, 8);
+      yield* send({ _tag: "propose", plan: proposal(2, 22) });
+      assert.equal((yield* read).tasks.length, 22);
+      yield* send({ ...grant, retries: 3 }, human);
+      assert.isFalse(!!(yield* read).halted);
+      yield* execution.recover;
+      assert.deepEqual(yield* activeIds(), ids);
+      yield* send({ ...grant, totalTaskCap: 23 }, human);
+      const add = (n: number) =>
+        send({ _tag: "revise", edits: [{ _tag: "add", task: proposal(1, n).tasks[n - 1]! }] });
+      yield* add(23);
+      assert.equal((yield* read).tasks.length, 23);
+      yield* add(24);
+      assert.equal((yield* read).proposedPlanVersion, 4);
+      yield* send({ _tag: "declineProposal", planVersion: 4 }, human);
+      yield* send({ ...grant, totalTaskCap: null }, human);
+      yield* add(24);
+      assert.equal((yield* read).tasks.length, 24);
+      yield* send({ _tag: "halt", planVersion: 5 }, human);
+      yield* send({ ...grant, retries: 4 }, human);
+      assert.isTrue((yield* read).halted);
+      assert.deepEqual(yield* activeIds(), ids);
+    }),
+  ),
+);

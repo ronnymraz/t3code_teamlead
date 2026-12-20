@@ -1139,11 +1139,21 @@ const make = Effect.gen(function* () {
         ? action.plan
         : yield* requirePlan(previous);
     if (actor.citation) yield* TeamleadChat.consume(sql, command, actor, previous, currentPlan);
+    const editBase =
+      action._tag === "revise" && previous?.proposedPlanVersion
+        ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
+        : currentPlan;
     const plan =
       action._tag === "propose"
         ? (proposed ?? action.plan)
         : action._tag === "revise"
-          ? (proposed ?? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1))
+          ? (proposed ??
+            applyEdits(
+              editBase,
+              action.edits,
+              (yield* latestVersion(scope)) + 1,
+              !!previous?.permissions,
+            ))
           : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
             ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
             : currentPlan;

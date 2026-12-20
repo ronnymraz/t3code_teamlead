@@ -31,6 +31,7 @@ import {
   accepted,
   active,
   coversPlan,
+  totalTaskCap,
   correctionLimitReached,
   correctionStep,
   automaticRetry,
@@ -189,6 +190,7 @@ export function applyEdits(
   current: TeamleadStoredPlan,
   edits: readonly TeamleadTaskEdit[],
   version: number,
+  grow = false,
 ) {
   const tasks = [...current.tasks];
   for (const edit of edits) {
@@ -223,7 +225,15 @@ export function applyEdits(
     if (target < 0) return invalid("Move before another task in this plan.");
     tasks.splice(target, 0, next);
   }
-  const plan = { ...current, tasks, version };
+  const plan = {
+    ...current,
+    tasks,
+    version,
+    ...(grow &&
+      current.limits && {
+        limits: { ...current.limits, maxTasks: Math.max(current.limits.maxTasks, tasks.length) },
+      }),
+  };
   return isProposal(plan)
     ? plan
     : invalid("Tasks must fit the approved limits and have valid dependencies.");
@@ -398,16 +408,36 @@ export function projectCommand(
   switch (action._tag) {
     case "setPermissions": {
       if (actor.kind !== "user") return invalid("Only a person can set permissions.");
-      if (!plan.limits && action.mode !== "supervised")
+      if (!plan.limits && (action.mode !== "supervised" || action.change === "supervise"))
         return invalid("Approve limits before granting standing permissions.");
-      const { _tag, ...settings } = action;
+      const { _tag, change, ...settings } = action;
+      if (
+        change &&
+        (action.mode !== "supervised" || (change === "inherit" && action.level !== "team"))
+      )
+        return invalid("Choose a valid supervision change.");
+      if (change === "inherit")
+        return changePermissions(session, "team", session.projectPermissions, true, false);
+      const prior = action.level === "project" ? session.projectPermissions : session.permissions;
       return changePermissions(
         session,
         action.level,
-        action.mode === "supervised"
+        action.mode === "supervised" && !change
           ? undefined
           : {
               ...settings,
+              totalTaskCap:
+                settings.totalTaskCap !== undefined
+                  ? settings.totalTaskCap
+                  : prior
+                    ? totalTaskCap(prior)
+                    : settings.mode === "full-trust"
+                      ? null
+                      : plan.limits!.maxTasks,
+              workerCeiling:
+                settings.workerCeiling === undefined
+                  ? (prior?.workerCeiling ?? null)
+                  : settings.workerCeiling,
               limits: plan.limits!,
               maxParallelism: plan.maxParallelism,
               commandId: command.commandId,
@@ -426,11 +456,27 @@ export function projectCommand(
       return { ...session, halted };
     }
     case "revise": {
-      if (!sameScope(currentPlan, plan) || plan.version <= currentPlan.version)
+      const scope = currentPlan.limits
+        ? {
+            ...currentPlan,
+            limits: {
+              ...currentPlan.limits,
+              maxTasks: Math.max(currentPlan.limits.maxTasks, plan.tasks.length),
+            },
+          }
+        : currentPlan;
+      if (
+        (!session.proposedPlanVersion && !sameScope(scope, plan)) ||
+        plan.version <= currentPlan.version
+      )
         return invalid("A revision must keep the approved scope.");
       const error = validateRevision(currentPlan, plan, session);
       if (error) return error;
-      if (!session.permissions || !coversPlan(session.permissions, plan))
+      if (
+        session.proposedPlanVersion ||
+        !session.permissions ||
+        !coversPlan(session.permissions, plan)
+      )
         return { ...session, proposedPlanVersion: plan.version };
       return {
         ...Struct.omit(session, ["proposedPlanVersion"]),

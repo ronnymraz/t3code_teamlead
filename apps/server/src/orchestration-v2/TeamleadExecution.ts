@@ -1926,9 +1926,20 @@ const make = Effect.gen(function* () {
       if (!target) return yield* invalid("No proposed plan.");
       const deniedAction = authorityError(action, actor, session, target);
       if (deniedAction) return yield* deniedAction;
+      const pending =
+        action._tag === "revise" && session?.proposedPlanVersion
+          ? yield* store.getPlan({ scope, planVersion: session.proposedPlanVersion })
+          : undefined;
+      if (action._tag === "revise" && session?.proposedPlanVersion && !pending)
+        return yield* invalid("Refresh the pending proposal.");
       const candidate =
         action._tag === "revise"
-          ? applyEdits(target, action.edits, (yield* store.latestVersion(scope)) + 1)
+          ? applyEdits(
+              pending ?? target,
+              action.edits,
+              (yield* store.latestVersion(scope)) + 1,
+              !!session?.permissions,
+            )
           : target;
       if (isTeamleadError(candidate)) return yield* candidate;
       const prior = session?.startApproval
@@ -2068,13 +2079,15 @@ const make = Effect.gen(function* () {
         changesPermissions && action.level === "project"
           ? yield* projectTeams(sql, scope, action.projectId)
           : [];
-      const replacingGrant =
+      const revoking =
         changesPermissions &&
+        action.mode === "supervised" &&
+        !action.change &&
         session?.permissions &&
         session.startApproval &&
         (action.level === "team" || session.permissions.level === "project");
       const heldThreads =
-        action._tag === "halt" || replacingGrant
+        action._tag === "halt" || revoking
           ? [scope.leadThreadId, ...workerThreads]
           : action._tag === "takeControl" || action._tag === "revokeReviewer"
             ? workerThreads
@@ -2120,7 +2133,13 @@ const make = Effect.gen(function* () {
               if (!locked.has(lead_id))
                 return yield* invalid("Project teams changed. Refresh and try again.");
               const other = yield* store.getSession({ ...scope, leadThreadId: lead_id });
-              if (!other?.halted) continue;
+              if (
+                !other?.halted ||
+                action.mode !== "supervised" ||
+                action.change ||
+                other.permissions
+              )
+                continue;
               heldThreads.push(lead_id);
               for (const task of other.tasks)
                 for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer])
@@ -2194,7 +2213,7 @@ const make = Effect.gen(function* () {
         : commit;
       // The lead hears once: its call still waiting on the answer returns, or else a notice.
       const reason = leadAnswerRefusal(
-        { halted: action._tag === "halt", heldWorker: action._tag === "takeControl" },
+        { halted: action._tag === "halt" || !!revoking, heldWorker: action._tag === "takeControl" },
         "hold",
       );
       for (const answer of droppedAnswers)

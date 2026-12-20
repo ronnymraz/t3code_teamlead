@@ -640,13 +640,27 @@ export function decisionWords(action: TeamleadCommand["action"]) {
     }
     case "setPermissions":
       return (
-        "Set " +
+        (action.change === "inherit"
+          ? "Use project defaults for "
+          : action.mode === "supervised" && !action.change
+            ? "Revoke and halt "
+            : "Set ") +
         action.level +
         " permissions to " +
         action.mode.replace("-", " ") +
         " with " +
         action.retries +
         " retries" +
+        (action.totalTaskCap === undefined
+          ? ""
+          : action.totalTaskCap === null
+            ? ", no total task cap"
+            : ", total task cap " + action.totalTaskCap) +
+        (action.workerCeiling === undefined
+          ? ""
+          : action.workerCeiling === null
+            ? ", automatic capacity"
+            : ", worker ceiling " + action.workerCeiling) +
         (action.publication
           ? " for " + action.publication.repositoryId + " " + action.publication.mergeRef
           : "")

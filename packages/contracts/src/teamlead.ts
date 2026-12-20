@@ -691,7 +691,10 @@ const permissionFields = {
   level: Schema.Literals(["team", "project"]),
   projectId: ProjectId,
   mode: Schema.Literals(["supervised", "autonomous", "full-trust"]),
-  retries: Schema.Union([TeamleadRetryLimit, Schema.Literal("unlimited")]),
+  retries: Schema.Union([TeamleadRetryLimit, Schema.Literals(["automatic", "unlimited"])]),
+  // Missing on legacy grants whose displayed task budget may have been intentional.
+  totalTaskCap: Schema.optionalKey(Schema.NullOr(PositiveInt)),
+  workerCeiling: Schema.optionalKey(Schema.NullOr(PositiveInt)),
   publication: Schema.optionalKey(
     Schema.Struct({
       repositoryId: landingFields.repositoryId,
@@ -745,7 +748,11 @@ const leadActions = [
 ] as const;
 export const TeamleadLeadAction = Schema.Union([revise, ...leadActions]);
 const personOnly = [
-  Schema.TaggedStruct("setPermissions", permissionFields),
+  Schema.TaggedStruct("setPermissions", {
+    ...permissionFields,
+    // Legacy supervised commands revoked the active grant and halted the team.
+    change: Schema.optionalKey(Schema.Literals(["supervise", "inherit"])),
+  }),
   Schema.TaggedStruct("answerQuestion", {
     ...questionTarget,
     answers: Schema.Record(Identifier, Text),
