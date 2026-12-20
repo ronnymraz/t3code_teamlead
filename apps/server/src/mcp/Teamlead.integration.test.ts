@@ -9655,7 +9655,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
           type: "run.updated",
           threadId: child.thread.id,
           runId: completed.id,
-          id: EventId.make(`${taskId}-completed`),
+          id: EventId.make(`${completed.id}-completed`),
           occurredAt: completed.requestedAt,
           payload: { ...completed, status: "completed", completedAt: completed.requestedAt },
         },
@@ -10351,45 +10351,69 @@ it.live.each(["pending", "running"] as const)(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live("allows a fresh complete review without inheriting the previous review's local pass", () =>
-  Effect.gen(function* () {
-    const execution = yield* TeamleadExecution;
-    const human = { kind: "user", id: "human" } as const;
-    const team = yield* stackedTeam(
-      [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
-      1,
-      undefined,
-      false,
-    );
-    yield* team.start(execution);
-    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
-    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", [
-      { id: "git:diff", reason: "Sandbox blocked." },
-    ]);
-    yield* execution.drainVerification;
-    const original = yield* team.task("b");
-    assert.equal(original.verification?.status, "verified");
-    assert.isNull(original.acceptedResult);
-    const { planVersion, taskId, attemptId } = result;
-    yield* team.command(
-      execution,
-      { _tag: "revokeReviewer", attempt: { planVersion, taskId, attemptId } },
-      human,
-    );
-    yield* team.command(execution, { _tag: "attachReviewer", result, policy: team.review }, human);
-    yield* team.settleReview(execution, "b", result.resultSha, "approved", "All checks complete.");
-    yield* execution.drainVerification;
-    yield* team.command(execution, { _tag: "accept", result }, human);
-    const current = yield* team.task("b");
-    assert.notEqual(current.review?.revision, original.review?.revision);
-    assert.deepEqual(current.verification, original.verification);
-    assert.isUndefined(localProof(current).localChecks);
-    const target = { ...landingTarget(team, result), operation: "merge" } as const;
-    yield* team.command(execution, { _tag: "checkLanding", target }, human);
-    yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-    yield* team.git(team.workspaceRoot, "checkout", "--detach");
-    yield* execution.landing.land(team.owner, target);
-  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+it.live.each(["reviewer replacement", "worker retry"])(
+  "merges after a complete review following %s without inheriting the previous local pass",
+  (change) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const human = { kind: "user", id: "human" } as const;
+      const team = yield* stackedTeam(
+        [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
+        1,
+        undefined,
+        false,
+      );
+      yield* team.start(execution);
+      let result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
+      yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", [
+        { id: "git:diff", reason: "Sandbox blocked." },
+      ]);
+      yield* execution.drainVerification;
+      const original = yield* team.task("b");
+      assert.equal(original.verification?.status, "verified");
+      assert.isNull(original.acceptedResult);
+      const { planVersion, taskId, attemptId } = result;
+      const attempt = { planVersion, taskId, attemptId };
+      if (change === "worker retry") {
+        yield* team.command(execution, { _tag: "retry", attempt }, human);
+        result = yield* team.finish(execution, "b", team.write("b.txt", "replacement\n"));
+        assert.notEqual(result.resultSha, original.review?.result.resultSha);
+      } else {
+        yield* team.command(execution, { _tag: "revokeReviewer", attempt }, human);
+        yield* team.command(
+          execution,
+          { _tag: "attachReviewer", result, policy: team.review },
+          human,
+        );
+      }
+      yield* team.settleReview(
+        execution,
+        "b",
+        result.resultSha,
+        "approved",
+        "All checks complete.",
+      );
+      yield* execution.drainVerification;
+      yield* team.command(execution, { _tag: "accept", result }, human);
+      if (change === "worker retry") {
+        assert.isUndefined((yield* team.task("b")).verification);
+        // Also exercise a persisted projection that still has the previous attempt's evidence.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE teamlead_sessions
+        SET state_json=json_set(state_json,'$.tasks[0].verification',json(${JSON.stringify(original.verification)}))
+        WHERE lead_id=${team.threadId}`;
+      }
+      const current = yield* team.task("b");
+      assert.notEqual(current.review?.revision, original.review?.revision);
+      assert.deepEqual(current.verification, original.verification);
+      assert.isUndefined(localProof(current).localChecks);
+      const target = { ...landingTarget(team, result), operation: "merge" } as const;
+      yield* team.command(execution, { _tag: "checkLanding", target }, human);
+      yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+      yield* team.git(team.workspaceRoot, "checkout", "--detach");
+      yield* execution.landing.land(team.owner, target);
+      assert.equal((yield* team.task("b")).landingCheck?.landing?.state, "landed");
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 it.live("resumes undispatched checks after recovery between successful members", () =>

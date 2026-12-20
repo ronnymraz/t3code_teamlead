@@ -369,7 +369,11 @@ export function submissionContext(
 
 export function localProof(task: TeamleadTask): Pick<MergeObservation, "localChecks"> {
   const evidence = task.verification;
-  if (!evidence) return {};
+  if (
+    !evidence ||
+    !Equal.equals(evidence.run.target.result, task.review?.result ?? task.acceptedResult)
+  )
+    return {};
   const { run } = evidence;
   const sha = run.target.result.resultSha;
   if (run.status === "running" || run.status === "pending")
@@ -378,7 +382,6 @@ export function localProof(task: TeamleadTask): Pick<MergeObservation, "localChe
     run.status === "passed" &&
     evidence.status === "verified" &&
     run.target.reviewRevision !== task.review?.revision &&
-    Equal.equals(run.target.result, task.review?.result) &&
     reviewChecksSatisfied(task)
   )
     // A complete replacement review removes the hold but cannot supply local proof from the old one.
