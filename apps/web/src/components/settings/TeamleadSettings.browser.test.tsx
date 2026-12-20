@@ -6,6 +6,7 @@ import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ServerConfig,
+  type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
@@ -132,17 +133,21 @@ function setup({
       scopes: writable ? [AuthSettingsWriteScope] : [],
     }),
   );
+  const applyPatch = (patch: ServerSettingsPatch) => {
+    settings = applyServerSettingsPatch(settings, patch);
+    publish();
+    return settings;
+  };
   resources.use(
-    vi.spyOn(serverEnvironment.updateSettings, "run").mockImplementation((_, request) =>
-      Effect.sync(() => {
-        settings = applyServerSettingsPatch(settings, request.input.patch);
-        publish();
-        return settings;
-      }),
-    ),
+    vi
+      .spyOn(serverEnvironment.updateSettings, "run")
+      .mockImplementation((_, request) => Effect.sync(() => applyPatch(request.input.patch))),
   );
   const cleanup = resources.move();
   return {
+    receive(patch: ServerSettingsPatch) {
+      return act(() => applyPatch(patch));
+    },
     get preferences() {
       return settings.teamlead;
     },
@@ -181,7 +186,11 @@ it("cancels only edited limits on Escape and leaves composing keys to the IME", 
   await input.click();
   await userEvent.keyboard("{Escape}");
   expect(dismiss).toHaveBeenCalledTimes(1);
-  await input.fill("3");
+  await input.fill("31");
+  await userEvent.keyboard("{ArrowLeft}");
+  await server.receive({ teamlead: { maxWorkers: 7 } });
+  await expect.element(input).toHaveFocus();
+  await userEvent.keyboard("2");
   for (const init of [
     { key: "Enter", isComposing: true },
     { key: "Escape", isComposing: true },
@@ -197,12 +206,47 @@ it("cancels only edited limits on Escape and leaves composing keys to the IME", 
     });
     expect(event.defaultPrevented).toBe(false);
     await expect.element(input).toHaveFocus();
-    await expect.element(input).toHaveValue("3");
+    await expect.element(input).toHaveValue("321");
   }
   await userEvent.keyboard("{Escape}");
-  await expect.element(input).toHaveValue("");
+  await expect.element(input).toHaveValue("7");
   expect(dismiss).toHaveBeenCalledTimes(1);
-  expect(server.preferences.maxWorkers).toBeNull();
+  await server.receive({ teamlead: { maxWorkers: 9 } });
+  await userEvent.tab();
+  await expect.element(input).toHaveValue("9");
+  expect(serverEnvironment.updateSettings.run).not.toHaveBeenCalled();
+});
+
+it("keeps local edits and does not write an untouched limit over a newer save", async () => {
+  using server = setup();
+  await using screen = await render(<Panel />);
+  const limit = screen.getByRole("textbox", { name: workers });
+  const retry = screen.getByRole("textbox", { name: retries });
+  await server.receive({ teamlead: { maxWorkers: 2, retries: 1 } });
+  await expect.element(limit).toHaveValue("2");
+  await expect.element(retry).toHaveValue("1");
+  await limit.click();
+  await server.receive({ teamlead: { maxWorkers: 5 } });
+  await expect.element(limit).toHaveFocus();
+  await expect.element(limit).toHaveValue("2");
+  await userEvent.tab();
+  await expect.element(limit).toHaveValue("5");
+  expect(server.preferences.maxWorkers).toBe(5);
+
+  await retry.fill("12");
+  await userEvent.keyboard("{ArrowLeft}");
+  await server.receive({ teamlead: { retries: 0 } });
+  await expect.element(retry).toHaveFocus();
+  await expect.element(retry).toHaveValue("12");
+  await userEvent.keyboard("{Delete}3{Enter}");
+  await vi.waitFor(() => expect(server.preferences.retries).toBe(13));
+
+  await retry.fill("4");
+  await server.receive({ teamlead: { retries: 2 } });
+  await screen.getByRole("button", { name: `Reset ${retries} to Auto` }).click();
+  await vi.waitFor(() => expect(server.preferences.retries).toBeNull());
+  await expect.element(retry).toHaveValue("");
+  expect(serverEnvironment.updateSettings.run).toHaveBeenCalledTimes(2);
 });
 
 it("saves valid limits on Enter and blur, reloads them, and clears to Auto", async () => {
@@ -237,6 +281,8 @@ it("saves valid limits on Enter and blur, reloads them, and clears to Auto", asy
   await userEvent.keyboard("{Escape}");
   await expect.element(retry).toHaveValue("0");
   await limit.clear();
+  await server.receive({ teamlead: { maxWorkers: 6 } });
+  await expect.element(limit).toHaveValue("");
   await userEvent.keyboard("{Enter}");
   await screen.getByRole("button", { name: `Reset ${retries} to Auto` }).click();
   await vi.waitFor(() => expect(server.preferences).toEqual(DEFAULT_SERVER_SETTINGS.teamlead));

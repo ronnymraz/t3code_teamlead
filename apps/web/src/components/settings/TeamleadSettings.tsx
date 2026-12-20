@@ -54,11 +54,13 @@ function PreferenceRow({
       managedPaths={[`teamlead.${field}`]}
       resetAction={
         value !== null && (
-          <SettingResetButton
-            ariaLabel={gt`Reset ${{ title }} to Auto`}
-            tooltip={gt`Reset to Auto`}
-            onClick={() => update({ teamlead: { [field]: null } })}
-          />
+          <span className="contents" data-teamlead-reset={field}>
+            <SettingResetButton
+              ariaLabel={gt`Reset ${{ title }} to Auto`}
+              tooltip={gt`Reset to Auto`}
+              onClick={() => update({ teamlead: { [field]: null } })}
+            />
+          </span>
         )
       }
       control={control}
@@ -79,7 +81,13 @@ function LimitInput({
   const update = useUpdateScopedSettings();
   const errorId = useId();
   const saved = value?.toString() ?? "";
-  const [draft, setDraft] = useState(saved);
+  const [edit, setEdit] = useState<{
+    initial: string;
+    text: string;
+    focused: boolean;
+  } | null>(null);
+  if (edit && !edit.focused && edit.initial !== saved) setEdit(null);
+  const draft = edit?.text ?? saved;
   const number = Number(draft);
   const invalid =
     draft !== "" &&
@@ -97,11 +105,22 @@ function LimitInput({
           value={draft}
           aria-invalid={invalid}
           aria-describedby={invalid ? errorId : undefined}
-          onChange={(event) => setDraft(event.target.value)}
-          onBlur={() => {
-            if (invalid) return;
+          onFocus={() => setEdit({ initial: saved, text: draft, focused: true })}
+          onChange={(event) =>
+            setEdit({ initial: edit?.initial ?? saved, text: event.target.value, focused: true })
+          }
+          onBlur={(event) => {
+            // Pressing Reset blurs the input before the button receives its click.
+            const resetting = event.currentTarget
+              .closest('[data-slot="settings-row"]')
+              ?.querySelector(`[data-teamlead-reset="${field}"]:active`);
+            if (invalid && !resetting && edit?.initial === saved) {
+              setEdit({ ...edit, focused: false });
+              return;
+            }
+            setEdit(null);
+            if (resetting || invalid || draft === edit?.initial) return;
             const next = draft === "" ? null : number;
-            setDraft(saved);
             if (next !== value) update({ teamlead: { [field]: next } });
           }}
           onKeyDown={(event) => {
@@ -112,7 +131,7 @@ function LimitInput({
             if (event.key === "Escape" && draft !== saved) {
               event.preventDefault();
               event.stopPropagation();
-              setDraft(saved);
+              setEdit({ initial: saved, text: saved, focused: true });
             }
             if (event.key === "Enter") {
               event.preventDefault();
@@ -325,14 +344,7 @@ export function TeamleadSettingsPanel() {
           {...workers}
           field="maxWorkers"
           description={gt`Auto leaves the limit to the plan. Enter a hard maximum for workers and reviewers running together. Clear to restore Auto.`}
-          control={
-            <LimitInput
-              key={prefs.maxWorkers}
-              field="maxWorkers"
-              title={workers.title}
-              value={prefs.maxWorkers}
-            />
-          }
+          control={<LimitInput field="maxWorkers" title={workers.title} value={prefs.maxWorkers} />}
         />
       </SettingsSection>
       <RoleModelsSection />
@@ -341,14 +353,7 @@ export function TeamleadSettingsPanel() {
           {...retries}
           field="retries"
           description={gt`Enter 0 if you prefer to retry manually. Automatic retries still require permission.`}
-          control={
-            <LimitInput
-              key={prefs.retries}
-              field="retries"
-              title={retries.title}
-              value={prefs.retries}
-            />
-          }
+          control={<LimitInput field="retries" title={retries.title} value={prefs.retries} />}
         />
         <PreferenceRow
           {...review}
