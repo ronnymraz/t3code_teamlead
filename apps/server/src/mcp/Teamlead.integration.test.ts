@@ -14057,6 +14057,17 @@ it.live.each(chatDecisionCases)(
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         for (const followup of [
           "For task #4, use the new API.",
+          "For task #4, cache results only when offline.",
+          "Once the docs build finishes, summarize it for me.",
+          "Ignore the lint warning for now.",
+          "If you have time, tidy the README.",
+          "Hold on, I also want a dark mode toggle.",
+          "Skip the screenshot.",
+          "Defer the README update.",
+          "Before lunch, send me a summary.",
+          "Ignore that lint warning.",
+          "Only update the docs after the build.",
+          "Wait for task #4 before writing the docs.",
           "Sounds good, thanks!",
           "Great, thanks.",
           "Can you summarize what changed?",
@@ -14087,6 +14098,8 @@ it.live.each(chatDecisionCases)(
           );
         }
         yield* send("focused-chat", "Nice work!", "Should I merge PR #19 into main?");
+        yield* send("focused-lint", "Ignore the lint warning.", "Should I merge PR #19 into main?");
+        yield* send("other-pr", "Only merge PR #42 after CI passes.");
         yield* send("question", "Why isn't PR #19 merged yet?");
         yield* send("status", "PR #21 is pending.");
         yield* send("dictated-status", "How is PR #21 going");
@@ -14096,19 +14109,23 @@ it.live.each(chatDecisionCases)(
         yield* send("mention", "Thanks for the update on the merge of PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
+        yield* send("conditional", "Merge PR #19 only after CI passes.");
+        assert.isUndefined((yield* execution.chat(yield* input)).messageId);
+        assert.equal((yield* execution.chat(otherRequest)).messageId, second);
+        const restored = yield* send("restored-pr", "Merge PR #19.");
         yield* send("focused-hold", "Only after CI passes.", "Should I merge PR #21 into main?");
-        assert.equal((yield* execution.chat(yield* input)).messageId, first);
+        assert.equal((yield* execution.chat(yield* input)).messageId, restored);
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
         yield* execution.chat(otherRequest, second).pipe(Effect.flip);
         const renewed = yield* send("renewed", "Merge PR #21.");
         assert.equal((yield* execution.chat(otherRequest)).messageId, renewed);
         yield* send("unclear", "Why is PR #19 not merged? Rethink the merge of PR #21.");
-        assert.equal((yield* execution.chat(yield* input)).messageId, first);
+        assert.equal((yield* execution.chat(yield* input)).messageId, restored);
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
         yield* execution.chat(otherRequest, renewed).pipe(Effect.flip);
         const again = yield* send("again-pr", "Merge PR #21.");
         yield* send("hold-both", "Wait, don't merge PR #19 and #21.");
-        yield* refuse(first);
+        yield* refuse(restored);
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
         yield* execution.chat(otherRequest, again).pipe(Effect.flip);
       }

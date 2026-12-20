@@ -186,29 +186,60 @@ function pendingConflict(
   )
     return { operations, tasks: [] };
 
-  const tasks = referencedTasks(text, plan, session);
-  const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
-  // A task named in a condition is not necessarily the operation's target.
-  const conditional =
-    /^(?:if|before|until|after|unless|provided|once|wait for)\b/u.test(directive) ||
-    /\b(?:only (?:if|when|with|after|once)|before (?:you|we)|unless|provided that)\b/u.test(text) ||
-    /\b(?:do (?:it|this|that)|go ahead|proceed) (?:if|when|after|once|until)\b/u.test(text) ||
-    (text.endsWith(" first") && !/^(?:what|who|where|when|why|how|which)\b/u.test(directive));
-  if (named && !tasks.length && !replacement && !conditional) return;
-  // Names and operations scope a correction. Mentioning either in a status
-  // question or an update does not change the user's decision.
-  const withdrawal =
-    /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never ?mind|wait|hang on|not (?:yet|now|so fast)|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|hold|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b/u.test(
+  // A standalone condition qualifies the focused decision. A task in the
+  // prerequisite ("only after task #4 finishes") is not the decision's target.
+  const standaloneCondition =
+    /^(?:only (?:if|when|with|after|once)|unless|provided that) [^,]+$/u.test(directive) ||
+    /^(?:if|when|once|after|until|wait for) [^,]+ (?:pass(?:es)?|succeed(?:s)?|finish(?:es)?|complete(?:s)?|is green|are green)$/u.test(
       directive,
     ) ||
-    /\b(?:hold off|think (?:about|it over)|rather you didn['’]t|can wait)\b/u.test(text) ||
+    /^wait for (?:(?:the|my) )?(?:ci|tests|checks|review|approval|confirmation)$/u.test(directive);
+  if (standaloneCondition && !operations.length)
+    return { operations, tasks: [], includeFocus: true };
+
+  const tasks = referencedTasks(text, plan, session);
+  const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
+  if (named && !tasks.length && !replacement) return;
+
+  // A withdrawal verb with an unrelated object ("ignore the warning") cannot
+  // borrow a target from the conversation, even when a prompt is in focus.
+  const scoped = operations.length > 0 || tasks.length > 0;
+  const conditional =
+    /\b(?:do (?:it|this|that)|go ahead|proceed) (?:only )?(?:if|when|after|once|until|unless|with)\b/u.test(
+      text,
+    ) ||
+    /\b(?:review|check|see) (?:it|this|that|them) (?:myself )?first$/u.test(text) ||
+    (scoped &&
+      (/^(?:if|before|until|after|unless|provided|once|wait for)\b/u.test(directive) ||
+        /\b(?:only (?:if|when|with|after|once)|before (?:you|we)|unless|provided that)\b/u.test(
+          text,
+        ) ||
+        (text.endsWith(" first") && !/^(?:what|who|where|when|why|how|which)\b/u.test(directive))));
+  const holdObject =
+    /^(?:wait|hang on|hold(?: on| off)?|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b(.*)$/u
+      .exec(directive)?.[1]
+      ?.trim();
+  const withdrawal =
+    (holdObject !== undefined &&
+      (scoped ||
+        /^(?:,? ?not yet|please|for now|a moment|a minute|a second|until .+)?$/u.test(holdObject) ||
+        /^(?:on )?(?:it|that|this|them|these|those|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:please|for now|until|yet)\b)/u.test(
+          holdObject,
+        ))) ||
+    /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never ?mind|not (?:yet|now|so fast))\b/u.test(
+      directive,
+    ) ||
+    /\b(?:think (?:about (?:it|that|this)|it over)|rather you didn['’]t|(?:it|that|this) can wait)\b/u.test(
+      text,
+    ) ||
     /\b(?:\w+n['’]t|no longer|never|not) (?:(?:want|do|allow|approve) (?:it|this|that|them|these|those)|go ahead|proceed)\b/u.test(
       text,
     ) ||
     /\b(?:(?:do|should|ca|must|wo|would)n['’]t|cannot|not|never) (?:ever |yet |want (?:you )?to )?(?:merge|land|push|publish|start|accept|retry|assign|cherry[- ]pick)\b/u.test(
       text,
     ) ||
-    /\b(?:no longer want|leave .+ unmerged)\b/u.test(text) ||
+    (scoped &&
+      /\b(?:hold off|think about|can wait|no longer want|leave .+ unmerged)\b/u.test(text)) ||
     /^(?:not|don['’]t|do not)$/u.test(directive);
   const correction =
     /^(?:accept|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control) /u.test(
@@ -218,7 +249,7 @@ function pendingConflict(
       directive,
     );
   if (withdrawal || replacement || conditional || correction)
-    return { operations, tasks, includeFocus: replacement || conditional || !named };
+    return { operations, tasks, includeFocus: replacement || !named };
   if (
     /^(?:change|replace|use|switch|drop|remove|add|revise)\b/u.test(directive) &&
     /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism)\b/u.test(text)
