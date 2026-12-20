@@ -339,7 +339,7 @@ export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(funct
         (json_extract(entry_json,'$.change._tag')='command'
           AND json_extract(entry_json,'$.change.action._tag') IN ('checkLanding','authorizeLanding','revokeLanding')
           AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId})
-        OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification')
+        OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification','delivery')
           AND coalesce(json_extract(entry_json,'$.change.taskId'),json_extract(entry_json,'$.change.attempt.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='command'
           AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','retry','cancel','decide','attachReviewer')

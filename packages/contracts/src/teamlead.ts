@@ -536,7 +536,13 @@ export const TeamleadVerificationRun = Schema.Struct({
   }),
 });
 export type TeamleadVerificationRun = typeof TeamleadVerificationRun.Type;
+const DeliveryOutcome = Schema.Struct({
+  result: TeamleadResultRef,
+  grantCommandId: CommandId,
+  status: Schema.Literals(["push-held", "pushed", "pr-held", "pr-opened"]),
+});
 export const TeamleadTask = Schema.Struct({
+  deliveryOutcome: Schema.optionalKey(DeliveryOutcome),
   verification: Schema.optionalKey(
     Schema.Struct({
       status: Schema.Literals(["verified", "incomplete", "unresolved", "reported-complete"]),
@@ -734,6 +740,7 @@ export const TeamleadHistoryEntry = Schema.Struct({
       actor: TeamleadActor,
       reason: Text,
     }),
+    Schema.TaggedStruct("delivery", { taskId: TeamleadTaskId, outcome: DeliveryOutcome }),
     Schema.TaggedStruct("verification", {
       taskId: TeamleadTaskId,
       run: TeamleadVerificationRun,

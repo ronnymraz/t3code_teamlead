@@ -33,6 +33,7 @@ import {
   type TeamleadSnapshot,
   type TeamleadReviewGate,
   type TeamleadVerificationRun,
+  type TeamleadTask,
   TeamleadTaskId,
   type TeamleadUpdate,
   type ThreadId,
@@ -500,6 +501,10 @@ export class TeamleadProjectionStore extends Context.Service<
       proposed?: TeamleadStoredPlan,
       inspectedLandingRevision?: number,
     ) => Write<TeamleadReceipt>;
+    readonly recordDelivery: (
+      scope: TeamleadScope,
+      outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
+    ) => Write<void>;
     readonly recordVerification: (
       run: TeamleadVerificationRun,
       expectedRevision: number,
@@ -1201,6 +1206,32 @@ const make = Effect.gen(function* () {
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
+  const recordDelivery = Effect.fn("TeamleadProjectionStore.recordDelivery")(function* (
+    scope: TeamleadScope,
+    outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
+  ) {
+    const session = yield* getSession(scope);
+    const taskId = outcome.result.taskId;
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    if (
+      !session ||
+      !task ||
+      !Equal.equals(task.acceptedResult, outcome.result) ||
+      session.permissions?.commandId !== outcome.grantCommandId ||
+      Equal.equals(task.deliveryOutcome, outcome)
+    )
+      return;
+    yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === task ? { ...task, deliveryOutcome: outcome } : t)),
+      },
+      yield* requirePlan(session),
+      { _tag: "delivery", taskId, outcome },
+    );
+  }, sql.withTransaction);
+
   const recordVerification = Effect.fn("TeamleadProjectionStore.recordVerification")(function* (
     run: TeamleadVerificationRun,
     expectedRevision: number,
@@ -1597,6 +1628,7 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordDelivery,
     recordVerification,
     recordGate,
     reserveLaunch: writeAttempt(true),

@@ -345,6 +345,7 @@ export type TeamleadLeadDecision = {
 export type TeamleadMilestone = { readonly key: string } & (
   | {
       readonly kind: "accepted";
+      readonly deliveryOutcome?: NonNullable<TeamleadTask["deliveryOutcome"]>;
       readonly taskId: TeamleadTaskId;
       readonly result: TeamleadResultRef;
       /** The approval this result was accepted on, unless its review gate was waived. */
@@ -576,8 +577,12 @@ export function teamleadProgress(
         result.attemptId,
         result.resultSha,
         ...(verifiedReview(task) ? ["verified"] : []),
+        ...(task.deliveryOutcome
+          ? [task.deliveryOutcome.status, task.deliveryOutcome.grantCommandId]
+          : []),
       ].join(":"),
       kind: "accepted",
+      ...(task.deliveryOutcome && { deliveryOutcome: task.deliveryOutcome }),
       taskId: spec.taskId,
       result,
       review: task.reviewGate?.status === "waived" ? null : task.review,

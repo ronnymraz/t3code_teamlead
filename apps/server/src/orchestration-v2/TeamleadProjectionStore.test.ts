@@ -184,6 +184,11 @@ it.effect("binds standing actions to the reviewed result, scope and human holds"
     assert.isTrue(canPublish(team, push));
     assert.isFalse(canPublish(team, merge));
     assert.isTrue(canPublish(full, merge));
+    for (const delivery of ["local", "branch", "pull-request"] as const) {
+      const scoped = { ...full, tasks: [{ ...task, review: { ...task.review, delivery } }] };
+      assert.equal(canPublish(scoped, merge), delivery === "pull-request");
+      assert.equal(canPublish(scoped, push), delivery !== "local");
+    }
     for (const wrong of [
       { ...merge, repositoryId: "github.com/acme/other" },
       { ...merge, destinationRef: "refs/heads/other" },

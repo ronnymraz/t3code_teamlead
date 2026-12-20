@@ -46,6 +46,7 @@ import {
   type TeamleadLeadMessage,
   type TeamleadMilestone,
   automaticRetry,
+  reviewChecksSatisfied,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Context from "effect/Context";
@@ -528,6 +529,17 @@ function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete")
     return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.`;
   const { taskId, result, review, unchecked } = milestone;
+  if (milestone.deliveryOutcome) {
+    const detail = {
+      "push-held":
+        "Branch push held or failed. Report the hold and check the destination before retrying.",
+      "pr-held":
+        "Branch pushed. Pull request opening held or failed. Report the hold and check for an existing PR before retrying.",
+      pushed: "Branch pushed. Do not repeat the push.",
+      "pr-opened": "Branch pushed and pull request opened. Do not repeat delivery.",
+    }[milestone.deliveryOutcome.status];
+    return taskId + " at " + result.resultSha + ". " + detail;
+  }
   const verdict = !review
     ? "accepted without independent review"
     : `review ${review.verdict}${review.summary ? `: ${clip(review.summary)}` : ""}`;
@@ -1705,18 +1717,23 @@ const make = Effect.gen(function* () {
   ) {
     const current = yield* store.getSession(scope);
     for (const task of current?.tasks ?? []) {
-      if (
-        !task.review?.requiredChecks ||
-        task.review.verdict !== "approved" ||
-        (task.verification &&
-          task.verification.run.target.reviewRevision === task.review.revision &&
-          task.verification.run.status !== "cancelled" &&
-          !(
-            task.acceptedResult &&
-            task.verification.status === "verified" &&
-            task.review.delivery &&
-            task.review.delivery !== "local"
-          ))
+      const { review, verification, deliveryOutcome } = task;
+      if (review?.verdict !== "approved" || current?.halted || userControlled(task)) continue;
+      if (reviewChecksSatisfied(task)) {
+        if (
+          !task.acceptedResult ||
+          !current?.permissions?.publication ||
+          !review.delivery ||
+          review.delivery === "local" ||
+          deliveryOutcome?.status === "pushed" ||
+          deliveryOutcome?.status === "pr-opened"
+        )
+          continue;
+      } else if (
+        !review.requiredChecks ||
+        (verification &&
+          verification.run.target.reviewRevision === review.revision &&
+          verification.run.status !== "cancelled")
       )
         continue;
       yield* verifier.schedule(scope, task.taskId, afterVerification(scope));

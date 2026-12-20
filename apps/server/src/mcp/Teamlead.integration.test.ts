@@ -38,6 +38,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
 import * as GitManager from "../git/GitManager.ts";
+import { gitManagerTestLayer } from "../../testkit/PullRequestFixtures.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as Exit from "effect/Exit";
@@ -9252,7 +9253,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     readonly dependsOn?: readonly string[];
     readonly reviewed?: boolean;
     readonly requiredChecks?: readonly string[];
-    readonly delivery?: "branch" | "local";
+    readonly delivery?: "branch" | "local" | "pull-request";
     readonly effort?: { id: string; value: string };
     readonly reviewerEffort?: { id: string; value: string };
     readonly inheritOptions?: boolean;
@@ -10156,10 +10157,38 @@ it.live.each(["reported", "missing"])(
     ),
 );
 
-it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
+it.live.each(["manual", "automatic", "existing", "local", "revoked", "pull-request", "no-script"])(
   "publishes a verified result once after a %s hold",
-  (mode) =>
-    Effect.gen(function* () {
+  (mode) => {
+    let openings = 0;
+    const host = gitManagerTestLayer({
+      createPullRequest: Effect.fn("Fixture.open")(function* ({
+        cwd,
+        baseBranch,
+        headBranch,
+        title,
+      }) {
+        const guard = yield* beforePush;
+        yield* guard!(cwd, "origin", "refs/heads/" + headBranch, {
+          base: baseBranch!,
+          crossRepository: false,
+        }).pipe(Effect.orDie);
+        if (++openings === 1)
+          return yield* new GitManager.GitPushHooksUnapprovedError({
+            branch: headBranch!,
+            files: [],
+            commands: [],
+            digest: "fixture",
+          });
+        return {
+          status: "created" as const,
+          baseBranch: baseBranch!,
+          headBranch: headBranch!,
+          title,
+        };
+      }),
+    });
+    return Effect.gen(function* () {
       const execution = yield* TeamleadExecution;
       const server = yield* McpServer.McpServer;
       const fs = yield* FileSystem.FileSystem;
@@ -10168,8 +10197,9 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
           {
             taskId: "b",
             reviewed: true,
-            requiredChecks: ["git:diff", "check:changed"],
-            delivery: mode === "local" ? "local" : "branch",
+            requiredChecks: mode === "no-script" ? ["git:diff"] : ["git:diff", "check:changed"],
+            delivery:
+              mode === "local" ? "local" : mode === "pull-request" ? "pull-request" : "branch",
           },
         ],
         1,
@@ -10195,10 +10225,12 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
       const result = yield* team.finish(
         execution,
         "b",
-        team.write(
-          "package.json",
-          '{"scripts":{"check:changed":"git config --get fixture.available"}}',
-        ),
+        mode === "no-script"
+          ? team.write("file.txt", "reviewed")
+          : team.write(
+              "package.json",
+              '{"scripts":{"check:changed":"git config --get fixture.available"}}',
+            ),
       );
       yield* team.settleReview(
         execution,
@@ -10210,6 +10242,10 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
+      if (mode === "no-script") {
+        assert.equal(held.landingCheck?.landing?.state, "landed");
+        return;
+      }
       assert.isNull(held.acceptedResult);
       assert.equal(held.verification?.status, "incomplete");
       assert.deepEqual(held.verification?.outstanding, ["check:changed"]);
@@ -10264,6 +10300,7 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
         );
       const receipt = yield* retry;
       if (mode === "revoked") {
+        yield* execution.drainVerification;
         assert.notEqual((yield* remote).exitCode, 0);
         return;
       }
@@ -10279,9 +10316,19 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
         return;
       }
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
+      if (mode === "pull-request") {
+        assert.equal(openings, 1);
+        assert.equal(verified.deliveryOutcome?.status, "pr-held");
+      }
       yield* execution.recover;
       yield* execution.reconcile(team.owner);
       yield* execution.drainVerification;
+      if (mode === "pull-request") {
+        assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pr-opened");
+        yield* execution.recover;
+        yield* execution.drainVerification;
+        assert.equal(openings, 2);
+      }
       const entries = (yield* (yield* Store.TeamleadProjectionStore).history({
         scope: team.owner,
         limit: 50,
@@ -10296,7 +10343,8 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
         entries.filter((e) => e.change._tag === "verification" && e.change.accepted),
         mode === "manual" ? 0 : 1,
       );
-    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+    }).pipe(Effect.provide(teamleadLayer().layer.pipe(Layer.provide(host))), Effect.scoped);
+  },
 );
 
 it.live("leaves an approval whose reviewer reports an unrun check for the user to accept", () =>

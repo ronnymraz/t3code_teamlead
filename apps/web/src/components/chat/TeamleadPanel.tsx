@@ -1581,6 +1581,12 @@ function Permissions({
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
+  if (change._tag === "delivery")
+    return (
+      <strong>
+        {change.taskId} · {change.outcome.status} · {change.outcome.result.resultSha}
+      </strong>
+    );
   if (change._tag === "verification")
     return (
       <strong>
