@@ -3518,7 +3518,11 @@ const teamleadLayer = (
                             if (lead) yield* held.hooks.beforeOpen;
                             const session = yield* makeCapturingCodexAdapter(leadTurns, {
                               response: "Ready",
-                              modelSelection: { instanceId: id, model },
+                              ...(id === reviewer.instanceId && { driver }),
+                              modelSelection: {
+                                instanceId: id,
+                                model: id === reviewer.instanceId ? reviewer.model : model,
+                              },
                               holdTurn: held.holdTurn,
                             }).openSession(input);
                             return {
@@ -9680,9 +9684,8 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     yield* command(execution, { _tag: "accept", result });
     assert.deepEqual((yield* task(result.taskId)).acceptedResult, result);
   });
-  // The running reviewer submits its verdict on the task's result, then its run completes.
-  const settleReview = Effect.fn("Story.settleReview")(function* (
-    execution: TeamleadExecution["Service"],
+  // The running reviewer submits its verdict before its provider ends the turn.
+  const submitReview = Effect.fn("Story.submitReview")(function* (
     taskId: string,
     resultSha: string,
     verdict: "approved" | "changes-requested",
@@ -9714,6 +9717,13 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
         Effect.provideService(McpSchema.McpServerClient, stackedClient),
       );
     assert.isNotTrue(submittedVerdict.isError, JSON.stringify(submittedVerdict));
+    return { reviewId, reviewRun };
+  });
+  const settleReview = Effect.fn("Story.settleReview")(function* (
+    execution: TeamleadExecution["Service"],
+    ...review: Parameters<typeof submitReview>
+  ) {
+    const { reviewId, reviewRun } = yield* submitReview(...review);
     const submitted = (yield* orchestrator.getThreadProjection(reviewId)).runs[0]!;
     yield* (yield* EventSinkV2).write({
       events: [
@@ -9764,6 +9774,7 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     write,
     accept,
     settleReview,
+    submitReview,
     worktree,
     preparedChild,
     prompt,
@@ -15287,7 +15298,7 @@ const acceptedWake = (task: TeamleadTask) => {
 const wakeStory = Effect.fn("Story.wake")(function* (
   setup: ReturnType<typeof teamleadLayer>,
   held: ReturnType<typeof heldProvider>,
-  taskIds: readonly string[] = ["a"],
+  taskIds: readonly (string | Parameters<typeof stackedTeam>[0][number])[] = ["a"],
   /** The first server stops between committing a decision and queueing its wake. */
   stopsBeforeWake = false,
   correctionCycles?: number,
@@ -15298,7 +15309,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
   const recovery = yield* ProviderRuntimeRecoveryService;
   const quiet = QuietServer.make({ controller: setup.quiescence, events, effects });
   const team = yield* stackedTeam(
-    taskIds.map((taskId) => ({ taskId })),
+    taskIds.map((task) => (typeof task === "string" ? { taskId: task } : task)),
     taskIds.length,
     correctionCycles,
   );
@@ -15543,6 +15554,7 @@ const wakeStory = Effect.fn("Story.wake")(function* (
     team,
     sent,
     rawSent,
+    runEnd,
     wakeRuns,
     releaseQueueNow,
     resume,
@@ -15581,7 +15593,7 @@ const wakeRow = <E>(
   ) => Effect.Effect<void, E, WakeServices>,
   options: {
     readonly continueThreads?: boolean;
-    readonly tasks?: readonly string[];
+    readonly tasks?: Parameters<typeof wakeStory>[2];
     /** Sees every span the server opens, from its layers' first fiber on. */
     readonly tracer?: Tracer.Tracer;
     /** The first server stops before it queues any wake. */
@@ -15625,6 +15637,70 @@ describe("lead wakes, counted at the lead's provider", () => {
       assert.deepEqual(yield* story.sent, [plan, story.review(a), reported.join("\n")]);
     }),
   );
+
+  for (const held of [true, false]) {
+    wakeRow(
+      "reports automatic branch delivery to an idle lead once when " + (held ? "held" : "pushed"),
+      (story) =>
+        Effect.gen(function* () {
+          const { team } = story;
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* team.worktree("a");
+          yield* story.quiet;
+          const origin = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-delivery-wake-" }),
+          );
+          yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+          yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+          if (held)
+            yield* team.put(
+              cwd,
+              "package.json",
+              JSON.stringify({ scripts: { "check:changed": "exit 1" } }),
+            );
+          const result = yield* story.finish("a");
+          const { execution } = story.server();
+          yield* team.preparedChild((yield* team.task("a")).reviewGate!.reviewer!.child!.threadId);
+          yield* story.quiet;
+          const { reviewId } = yield* team.submitReview(
+            "a",
+            result.resultSha,
+            "approved",
+            "Reviewed.",
+          );
+          const sequence = yield* story.events.latestSequence();
+          yield* story.held.endTurn(reviewId);
+          yield* story.runEnd(reviewId, sequence);
+          yield* story.quiet;
+          yield* story.endTurn;
+          assert.include((yield* story.sent).at(-1)!, "was accepted");
+          yield* story.endTurn;
+          yield* story.command({
+            _tag: "setPermissions",
+            level: "team",
+            projectId: ProjectId.make("project:teamlead"),
+            mode: "autonomous",
+            retries: 0,
+            publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
+          });
+          yield* execution.drainVerification;
+          yield* story.quiet;
+          const detail = held ? "No push attempted" : "Branch pushed";
+          assert.equal(
+            (yield* team.task("a")).deliveryOutcome?.status,
+            held ? "check-held" : "pushed",
+          );
+          assert.include((yield* story.sent).at(-1)!, detail);
+          yield* story.endTurn;
+          yield* story.restart;
+          assert.lengthOf(
+            (yield* story.sent).filter((message) => message.includes(detail)),
+            1,
+          );
+        }).pipe(Effect.scoped),
+      { tasks: [{ taskId: "a", reviewed: true, delivery: "branch" }] },
+    );
+  }
 
   wakeRow("keeps delivery with the lead under a grant when the plan omits delivery", (story) =>
     Effect.gen(function* () {
