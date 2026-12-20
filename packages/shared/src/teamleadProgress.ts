@@ -8,6 +8,7 @@ import {
   type TeamleadAttemptRef,
   type TeamleadInputConflict,
   type TeamleadLimits,
+  type TeamleadModelChoice,
   type TeamleadPermissions,
   independenceAllows,
   teamleadModelAllowed,
@@ -206,6 +207,21 @@ export function uncheckedApproval(
   };
 }
 
+// A standing grant can name just the model. Once it lists any effort for that
+// model, an omitted entry covers only the default, as it does in a concrete plan.
+export function grantCoversModel(
+  granted: readonly TeamleadModelChoice[],
+  choice: TeamleadModelChoice,
+) {
+  const matches = granted.filter(
+    (entry) =>
+      entry.providerInstanceId === choice.providerInstanceId && entry.model === choice.model,
+  );
+  return matches.some((entry) => entry.effort)
+    ? teamleadModelAllowed(matches, choice)
+    : matches.length > 0;
+}
+
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
   const limits = plan.limits;
   const granted = permissions.limits;
@@ -218,8 +234,8 @@ export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStore
     (!granted.requireReview || limits.requireReview) &&
     (granted.autoAccept || !limits.autoAccept) &&
     independenceAllows(granted.reviewIndependence, limits.reviewIndependence) &&
-    limits.workers.every((choice) => teamleadModelAllowed(granted.workers, choice)) &&
-    limits.reviewers.every((choice) => teamleadModelAllowed(granted.reviewers, choice))
+    limits.workers.every((choice) => grantCoversModel(granted.workers, choice)) &&
+    limits.reviewers.every((choice) => grantCoversModel(granted.reviewers, choice))
   );
 }
 

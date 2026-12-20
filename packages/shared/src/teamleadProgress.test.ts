@@ -40,7 +40,7 @@ const plan = Schema.decodeUnknownSync(TeamleadStoredPlan)({
   })),
 });
 const decodeGrant = Schema.decodeUnknownSync(TeamleadPermissions);
-it("does not expand standing effort grants", () => {
+it("distinguishes model-only grants from effort restrictions for each role", () => {
   const grants = decodeGrant({
     level: "team",
     projectId: "project",
@@ -57,7 +57,24 @@ it("does not expand standing effort grants", () => {
     workers: [{ ...plan.limits!.workers[0]!, effort: { id: "depth", value: "deep" } }],
   };
   expect(coversPlan(grants, plan)).toBe(true);
-  expect(coversPlan(grants, { ...plan, limits: elevated })).toBe(false);
+  const deep = { ...plan, limits: elevated };
+  expect(coversPlan(grants, deep)).toBe(true);
+  const limited = { ...grants, limits: elevated };
+  expect(coversPlan(limited, deep)).toBe(true);
+  const light = { ...elevated.workers[0]!, effort: { id: "depth", value: "light" } };
+  const mixed = {
+    ...grants,
+    limits: { ...plan.limits!, workers: [...plan.limits!.workers, light] },
+  };
+  expect(coversPlan(mixed, deep)).toBe(false);
+  expect(coversPlan(mixed, plan)).toBe(true);
+  expect(coversPlan(grants, { ...plan, limits: { ...elevated, reviewers: [light] } })).toBe(false);
+  expect(
+    coversPlan(grants, {
+      ...plan,
+      limits: { ...elevated, workers: [{ ...light, model: "other" }] },
+    }),
+  ).toBe(false);
   expect(coversPlan({ ...grants, limits: elevated }, plan)).toBe(false);
 });
 

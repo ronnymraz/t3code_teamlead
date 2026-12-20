@@ -182,6 +182,24 @@ it.effect("binds standing actions to the reviewed result, scope and human holds"
       destinationTipSha: baseSha,
     } as const;
     assert.isTrue(canPublish(team, push));
+    const explicitReview = {
+      ...team,
+      tasks: [
+        {
+          ...task,
+          reviewGate: { ...gate, policy: { ...policy, effort: { id: "depth", value: "deep" } } },
+        },
+      ],
+    };
+    assert.isTrue(canPublish(explicitReview, push));
+    const restricted = {
+      ...permissions,
+      limits: {
+        ...permissions.limits,
+        reviewers: [{ ...policy, effort: { id: "depth", value: "light" } }],
+      },
+    };
+    assert.isFalse(canPublish({ ...explicitReview, permissions: restricted }, push));
     assert.isFalse(canPublish(team, merge));
     assert.isTrue(canPublish(full, merge));
     for (const delivery of ["local", "branch", "pull-request"] as const) {

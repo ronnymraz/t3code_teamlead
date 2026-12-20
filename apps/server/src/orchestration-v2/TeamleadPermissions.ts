@@ -6,12 +6,12 @@ import {
   type TeamleadStoredPlan,
   type TeamleadLandingTarget,
   independenceAllows,
-  teamleadModelAllowed,
 } from "@t3tools/contracts";
 import {
   accepted,
   reviewChecksSatisfied,
   coversPlan,
+  grantCoversModel,
   userControlled,
   canRetry,
 } from "@t3tools/shared/teamleadProgress";
@@ -49,7 +49,7 @@ export function canPublish(session: TeamleadSession, target: TeamleadLandingTarg
     !Equal.equals(gate.target, { ...target.result, ...task.currentAttempt.resultIdentity }) ||
     !gate.independence ||
     !independenceAllows(p.limits.reviewIndependence, gate.independence) ||
-    !teamleadModelAllowed(p.limits.reviewers, gate.policy) ||
+    !grantCoversModel(p.limits.reviewers, gate.policy) ||
     !gate.reviewer?.verdict ||
     !reviewChecksSatisfied(task) ||
     gate.reviewer.verdict.verdict !== "approved" ||
