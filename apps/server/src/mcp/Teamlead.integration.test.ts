@@ -3694,6 +3694,11 @@ const pendingWithdrawals = [
   "Actually, let me read it again first.",
   "Don't run it.",
   "Not now.",
+  "Don’t proceed.",
+  "I withdraw my consent.",
+  "Hold on a minute.",
+  "No, please don’t.",
+  "Please pause for a bit.",
   "Only if CI passes.",
   "Only after task #4 finishes.",
   "Go ahead only after task #4 finishes.",
@@ -4441,6 +4446,10 @@ it.live.each([
             assert.isUndefined((yield* execution.chat(approval)).messageId, id);
             assert.isTrue((yield* decision(source)).isError, id);
           }
+          const pendingPlan = yield* send("pending-plan", "Approve plan 1", true);
+          yield* send("ordinary-chat", "Make the button blue.", true);
+          yield* send("question-about-plan", "What about task 1?", true);
+          assert.deepInclude((yield* decision()).structuredContent, { messageId: pendingPlan });
           for (const correction of [
             ...pendingWithdrawals,
             "Use opus for the worker instead.",
@@ -14153,6 +14162,8 @@ it.live.each(chatDecisionCases)(
           "Wait, can you hold off on the merge?",
           "Please do not merge task #1.",
           "Merge a into dev instead.",
+          "Merge a into dev.",
+          "What about task 1, do not merge it yet.",
         ]) {
           const id = yield* send("retracted-" + correction, "Please merge a.");
           assert.equal((yield* execution.chat(yield* input)).messageId, id);
@@ -14205,6 +14216,10 @@ it.live.each(chatDecisionCases)(
           "No, the button is still broken.",
           "Ignore a lint warning for now.",
           "PR #21 ready yet?",
+          "PR #21 is not merged yet.",
+          "How long is the wait for PR #21?",
+          "What about #21?",
+          "What about PR #19?",
           "PR #19 looks good.",
           "Any news on PR #19?",
           "Can you check on PR #21?",
@@ -14350,6 +14365,23 @@ it.live.each(chatDecisionCases)(
           ["Merge the docs changes too.", true],
           ["Push the other branch when it is ready.", true],
           ["Merge the settings work next.", true],
+          ["Make the button blue.", true],
+          ["The wait time on the login page is long.", true],
+          ["Can you shorten the wait time?", true],
+          ["The button needs work.", true],
+          ["Also, can you add tests for the settings page?", true],
+          ["Cool.", true],
+          ["Yes please.", true],
+          ["Run the tests again.", true],
+          ["By the way the login page looks off.", true],
+          ["👍", true],
+          ["Perfect, thank you.", true],
+          ["Ok sounds good, keep going.", true],
+          ["Can you also check the flaky test?", true],
+          ["The reviewer should use opus for the next task.", true],
+          ["What about task 1?", true],
+          ["What about task b?", true],
+          ["What about task 2", true, "Should I merge task a?"],
         ] as const) {
           const a = yield* send("a-" + followup, "Please merge task a.");
           const b = yield* send("b-" + followup, "Please merge task b.");
@@ -14409,6 +14441,8 @@ it.live.each(chatDecisionCases)(
           ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
           : undefined;
       if (operation === "push") {
+        yield* send("acknowledgement", "Cool.");
+        yield* send("question-about-push", "What about task 2?");
         yield* send("another-branch", "Push the other branch when it is ready.");
         yield* send("only-merges", "Cancel both merges.");
         assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId });

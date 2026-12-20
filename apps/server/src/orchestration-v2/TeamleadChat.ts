@@ -168,71 +168,28 @@ type Conflict = {
   keep?: readonly string[];
 };
 
-// Only clearly independent conversation can leave a pending decision live.
-// In particular, a question mark can also end a request to wait.
-function independentFollowup(
-  directive: string,
-  action: string,
-  operations: readonly string[],
-  tasks: readonly string[],
-) {
+// Strip request wrappers before recognizing inquiries. A question mark alone
+// cannot distinguish "Did you wait?" from "Could you wait?".
+function progressReportOrInquiry(directive: string) {
   if (
-    /\b(?:but|instead|hold off|changed my mind)\b|, (?:no|wait|don['’]t|not|stop)\b/u.test(
+    /\b(?:but|instead|hold off|changed my mind)\b|, (?:no|wait|do not|cancel|pause|don['’]t|not|stop)\b/u.test(
       directive,
     )
   )
     return false;
-  if (
-    /^(?:what(?! if| about)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?|progress)|status)\b/u.test(
-      directive,
-    ) ||
-    /^(?:give|send) (?:me|us) (?:an? )?(?:status |progress )?(?:update|report)(?: on [^,]+)?$/u.test(
+  return (
+    /^(?:what(?! if)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?|progress)|status)\b/u.test(
       directive,
     ) ||
     /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
     /^(?:is|are) [^,]+ (?:merged|pushed|ready|done|running|going|blocked|finished|passing|green|pending)(?: yet| now)?$/u.test(
       directive,
-    )
-  )
-    return true;
-  if (
-    /^(?:ok(?:ay)?|lgtm|thanks?|thank you|great|nice work|good (?:work|job)|(?:looks|sounds) good)(?:,? (?:thanks|thank you|on (?:task|step|pr) #?\w+))?$/u.test(
+    ) ||
+    /^(?:task|step|pr|pull request) #?\S+ (?:is not|isn['’]t|hasn['’]t been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
       directive,
     ) ||
-    /^(?:thanks?,? )?(?:the (?:tests|checks) for )?(?:task|step|pr|pull request) #?\S+ (?:looks (?:good|great)|(?:is )?(?:ready|pending|running|in progress)(?: yet)?|passed(?: with no issues)?)$/u.test(
-      directive,
-    ) ||
-    /^(?:ci|(?:the )?(?:checks|tests)) (?:is |are )?(?:not )?(?:running|pending|green|passed|passing|failed)(?: yet)?$/u.test(
-      directive,
-    )
-  )
-    return true;
-
-  if (/\bfirst\b/u.test(directive)) return false;
-  const work = action
-    .replace(/^(?:before|once|after|if) [^,]+, /u, "")
-    .replace(/^(?:for (?:task|step|pr) #?\w+, |don['’]t forget to |only |also )/u, "");
-  if (/\b(?:before|until|unless|not yet|wait|pause|stop|cancel)\b/u.test(work)) return false;
-  if (/^(?:explain|summarize|tell me|show me|check on|thanks? for) /u.test(work)) return true;
-  if (operations.length) {
-    return (
-      !tasks.length &&
-      /^(?:merge|push|publish|land) (?:the other .+|.+ (?:too|next))$/u.test(action)
-    );
-  }
-  if (/\b(?:approval|request|decision|permission|instruction|previous|last|plan)\b/u.test(work))
-    return false;
-  return (
-    /^(?:add|fix|update|write|tidy|implement|look at|send me|cache|refactor|document|investigate|debug|build|create|rename) (?!it\b|that\b|this\b).+/u.test(
-      work,
-    ) ||
-    /^(?:skip|ignore|defer) (?:the|a|that) (?:[\w.-]+ )*(?:warning|error|update|file|screenshot|issue|readme|docs)(?: for now)?$/u.test(
-      work,
-    ) ||
-    /^(?:i['’]m going to (?:lunch|bed|work)|i['’]ll be back (?:after|in|at) [\w: ]+|no changes needed in [\w. ]+|(?:no, )?the [\w ]+ is still broken)$/u.test(
-      directive,
-    ) ||
-    /^(?:hold on, )?i also want (?:a|an|the) /u.test(work)
+    (/^(?:explain|summarize|tell me|show me|check on|thanks? for) /u.test(directive) &&
+      !/\b(?:before|first|until)\b/u.test(directive))
   );
 }
 
@@ -246,9 +203,10 @@ function pendingConflict(
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
-      /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
+      /^(?:(?:sorry|hmm|actually|on second thought|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
       "",
     );
+  if (progressReportOrInquiry(directive)) return;
   const planEdit =
     /^(?:also )?(?:change|replace|use|switch|drop|remove|add|revise|make|set|have|give|let)\b/u.test(
       directive,
@@ -310,8 +268,6 @@ function pendingConflict(
     /\b(?:it|that|this|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|again|myself|first|please|for now|until|yet|anymore|can wait|over|open|on hold)\b)/u.test(
       action,
     );
-  if (!replacement && !planEdit && independentFollowup(directive, action, operations, tasks))
-    return;
   const group =
     /^(?:they|both|these|those) (?:are|aren['’]t|should|shouldn['’]t|can|can['’]t|must)\b/u.test(
       action,
@@ -319,6 +275,53 @@ function pendingConflict(
     /\b(?:both|all|any|anything|everything|them|these|those|the team|approvals|requests|decisions|(?:both|all) (?:tasks|work))(?:,? (?:please|for now|now|yet|anymore|thanks))?$/u.test(
       action,
     );
+
+  // A reference scopes a change of intent. On its own it says nothing about
+  // whether the user wants to withdraw an earlier decision.
+  const targeted = tasks.length > 0 || refersBack || group;
+  const scoped =
+    targeted ||
+    operations.length > 0 ||
+    /\b(?:approval|permission|consent|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
+      action,
+    );
+  const negated =
+    /^(?:no,? )?(?:please )?(?:no(?:pe)?|nah|never ?mind|not|don['’]t|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please)\b)/u.test(
+      action,
+    ) ||
+    /\brather you didn['’]t\b/u.test(action) ||
+    (scoped &&
+      /\b(?:\w+n['’]t|cannot|no longer|never|not|no (?:more |further )?(?:merges?|push(?:es)?|approvals?)|against)\b/u.test(
+        action,
+      ) &&
+      !/^don['’]t forget to /u.test(action));
+  const withdrawal =
+    /^(?:(?:(?:can|could|should) we )?wait|hang on|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
+      action,
+    ) ||
+    /\b(?:can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
+      action,
+    ) ||
+    /^(?:(?:can|could|should) we )?(?:hold(?: on)?|stop|cancel|pause|abort|revoke|withdraw|forget|delay|postpone)(?: please| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
+      action,
+    ) ||
+    (scoped &&
+      /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
+        action,
+      ));
+  const redirect =
+    targeted &&
+    !body.endsWith("?") &&
+    /^(?:merge|land|push|publish|cherry[- ]pick) .+ (?:into|to|onto) /u.test(action);
+  const condition =
+    /\bfirst$/u.test(directive) ||
+    (operations.length > 0 && /\b(?:before|until|unless)\b/u.test(directive)) ||
+    (action !== directive &&
+      (/^(?:do (?:it|this|that)|go ahead|proceed|merge|land|push|publish|start|accept)$/u.test(
+        action,
+      ) ||
+        (operations.length > 0 && targeted)));
+  if (!replacement && !planEdit && !negated && !withdrawal && !condition && !redirect) return;
   if (tasks.length) {
     return { operations, tasks, ...(replacement && { reference: "context" }) };
   }
