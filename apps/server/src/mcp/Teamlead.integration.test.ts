@@ -4229,6 +4229,7 @@ it.live.each([
         assert.deepEqual(yield* rpc("desktop-bootstrap")(grant), receipt);
         const started = yield* store.getSession(owner);
         assert.equal(started?.permissions?.mode, "autonomous");
+        assert.isNull(started?.permissions?.totalTaskCap);
         assert.equal(started?.startApproval?.planVersion, 1);
         assert.equal(started?.tasks[0]?.reviewGate?.policy.providerInstanceId, selected.instanceId);
         const history = yield* store.history({ scope: owner, limit: 20 });

@@ -437,9 +437,7 @@ export function projectCommand(
                   ? settings.totalTaskCap
                   : prior
                     ? totalTaskCap(prior)
-                    : settings.mode === "full-trust"
-                      ? null
-                      : plan.limits!.maxTasks,
+                    : null,
               workerCeiling:
                 settings.workerCeiling === undefined
                   ? (prior?.workerCeiling ?? null)
