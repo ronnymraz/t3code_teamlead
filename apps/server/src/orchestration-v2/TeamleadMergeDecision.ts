@@ -94,6 +94,7 @@ function verified(
   session: TeamleadSession,
   choice: Choice,
   observations: readonly MergeObservation[],
+  exact: boolean,
 ) {
   const { target, sourceBranch } = choice;
   const { result } = target;
@@ -104,9 +105,7 @@ function verified(
     target.operation !== "merge" ||
     !task ||
     !accepted(task) ||
-    task.review?.verdict !== "approved" ||
-    !Equal.equals(task.review.result, result) ||
-    task.reviewGate?.status === "waived" ||
+    (!exact && task.reviewGate?.status === "waived") ||
     task.inputsChanged ||
     userControlled(task) ||
     task.currentAttempt?.supersededBy ||
@@ -505,7 +504,7 @@ export function assessMerge(input: MergeInput) {
       )
     )
       return { status: "stale" } as const;
-    const live = verified(session, choice, observations);
+    const live = verified(session, choice, observations, exact.length === 1);
     if (!live) return { status: "stale" } as const;
     if (
       !checksAllow(choice, intent.condition, intent.deferCi) ||

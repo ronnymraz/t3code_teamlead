@@ -36,6 +36,8 @@ export function canPublish(session: TeamleadSession, target: TeamleadLandingTarg
     session.halted ||
     userControlled(task) ||
     task.landingRevoked ||
+    task.review?.delivery === "local" ||
+    (target.operation === "merge" && !!task.review?.delivery) ||
     !p?.publication ||
     p.mode === "supervised" ||
     p.publication.repositoryId !== target.repositoryId ||

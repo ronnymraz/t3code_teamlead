@@ -71,6 +71,16 @@ export function verifiedReview(task: TeamleadTask) {
     evidence?.run.target.reviewRevision === task.review?.revision &&
     !!evidence &&
     evidence.status === "verified" &&
+    evidence.run.target.workerRunId === task.currentAttempt?.resultIdentity?.runId &&
+    evidence.run.target.dependencyDigest === (task.currentAttempt?.inputs?.digest ?? null) &&
+    evidence.run.target.reviewerRunId === task.reviewGate?.reviewer?.childRunId &&
+    evidence.run.target.reviewerDelegationId === task.reviewGate?.reviewer?.delegationId &&
+    evidence.run.target.reviewerDelegationId === task.review?.reviewerDelegationId &&
+    !!task.review?.requiredChecks?.length &&
+    evidence.run.target.required?.length === task.review.requiredChecks.length &&
+    task.review.requiredChecks.every((id) =>
+      evidence.run.target.required?.some((check) => check.id === id),
+    ) &&
     Equal.equals(evidence.run.target.result, task.review?.result)
   );
 }

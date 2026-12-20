@@ -98,6 +98,11 @@ type AttemptRow = {
 export class TeamleadLanding extends Context.Service<
   TeamleadLanding,
   {
+    readonly publicationTip: (
+      cwd: string,
+      repositoryId: string,
+      ref: string,
+    ) => Effect.Effect<TeamleadSha | null, TeamleadError>;
     readonly confirmMerge: (
       scope: TeamleadScope,
       consent: TeamleadMergeConsent,
@@ -295,6 +300,35 @@ const make = Effect.gen(function* () {
       blocked("TeamLead needs a single verifiable origin URL. Check the worker remote and retry."),
     ),
   );
+  const advertisedTip = Effect.fn("TeamleadLanding.advertisedTip")(function* (
+    cwd: string,
+    url: string,
+    refName: string,
+  ) {
+    const advertised = yield* git.execute({
+      operation: "TeamleadLanding.destination",
+      cwd,
+      args: ["ls-remote", "--exit-code", "--refs", "--", url, refName],
+      allowNonZeroExit: true,
+    });
+    if (advertised.stdoutTruncated || (advertised.exitCode !== 0 && advertised.exitCode !== 2))
+      return yield* blocked("Cannot read the destination. Check access to origin and retry.");
+    if (advertised.exitCode === 2 && advertised.stdout === "") return null;
+    const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
+    if (advertised.exitCode !== 0 || !isSha(sha) || ref !== refName || extra.length)
+      return yield* blocked("Cannot verify the advertised destination ref. Retry the check.");
+    return sha;
+  }, boundary);
+  const publicationTip = Effect.fn("TeamleadLanding.publicationTip")(function* (
+    cwd: string,
+    repositoryId: string,
+    refName: string,
+  ) {
+    const { id, url } = yield* origin(cwd, true);
+    if (id !== repositoryId)
+      return yield* blocked("Worker origin does not match the publication grant.");
+    return yield* advertisedTip(cwd, url, refName);
+  });
   // A worker shows a result only from a full, clean checkout of it on its branch.
   const workerStatus = Effect.fn("TeamleadLanding.workerStatus")(function* (
     cwd: string,
@@ -537,32 +571,9 @@ const make = Effect.gen(function* () {
         destinationTip === "ignored"
           ? readUrl.pipe(Effect.map((now) => (now === url ? null : changedRepository)))
           : Effect.gen(function* () {
-              const advertised = yield* git.execute({
-                operation: "TeamleadLanding.destination",
-                cwd,
-                args: ["ls-remote", "--exit-code", "--refs", "--", url, target.destinationRef],
-                allowNonZeroExit: true,
-              });
-              if (
-                advertised.stdoutTruncated ||
-                (advertised.exitCode !== 0 && advertised.exitCode !== 2)
-              )
-                return yield* blocked(
-                  "Cannot read the destination. Check access to origin and retry.",
-                );
+              const tip = yield* advertisedTip(cwd, url, target.destinationRef);
               if ((yield* readUrl) !== url) return changedRepository;
-              if (advertised.exitCode === 2 && advertised.stdout === "") return tipIssue(null);
-              const [sha, ref, ...extra] = advertised.stdout.replace(/\r?\n$/u, "").split("\t");
-              if (
-                advertised.exitCode !== 0 ||
-                !isSha(sha) ||
-                ref !== target.destinationRef ||
-                extra.length
-              )
-                return yield* blocked(
-                  "Cannot verify the advertised destination ref. Retry the check.",
-                );
-              return tipIssue(sha);
+              return tipIssue(tip);
             });
       const tip = target.destinationTipSha;
       if (target.operation === "push" && tip !== null) {
@@ -1343,6 +1354,7 @@ const make = Effect.gen(function* () {
         if (
           !live ||
           !task?.acceptedResult ||
+          (task.review?.requiredChecks && !reviewChecksSatisfied(task)) ||
           !isAccepted(task) ||
           userControlled(task) ||
           live.halted ||
@@ -1369,7 +1381,9 @@ const make = Effect.gen(function* () {
           return yield* blocked("Push the accepted branch with TeamLead authorization first.");
         if (
           published.standing_grant &&
-          (published.standing_grant !== live.permissions?.commandId ||
+          (task.review?.delivery === "branch" ||
+            task.review?.delivery === "local" ||
+            published.standing_grant !== live.permissions?.commandId ||
             (caller && caller !== row.lead) ||
             live.permissions.publication?.mergeRef !== "refs/heads/" + opening.base ||
             !canPublish(live, target))
@@ -1569,6 +1583,7 @@ const make = Effect.gen(function* () {
       return { sha, land };
     }, boundary);
   return TeamleadLanding.of({
+    publicationTip,
     confirmMerge,
     request,
     prepareLanding,

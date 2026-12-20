@@ -158,9 +158,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           t.landingCheck &&
           (t.landingCheck.target.operation !== "merge" ||
             (!t.landingCheck.target.pullNumber &&
-              !t.landingCheck.target.repositoryId.startsWith("local:") &&
-              t.review?.verdict === "approved" &&
-              t.reviewGate?.status !== "waived")) &&
+              !t.landingCheck.target.repositoryId.startsWith("local:"))) &&
           body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
       )
       .map((t) => t.taskId);

@@ -1235,7 +1235,11 @@ const make = Effect.gen(function* () {
         (prior.status !== "running" && prior.status !== "pending"))
     )
       return;
-    if (!prior && (run.status !== "running" || run.sequence !== session.revision + 1)) return;
+    if (
+      !prior &&
+      (!["pending", "running"].includes(run.status) || run.sequence !== session.revision + 1)
+    )
+      return;
     runs.set(run.sequence, run);
     const effective = effectiveChecks(
       task,
@@ -1245,7 +1249,12 @@ const make = Effect.gen(function* () {
     const verification = {
       status: effective.status,
       outstanding: effective.outstanding ?? [],
-      run,
+      run:
+        task.verification &&
+        task.verification.run.sequence > run.sequence &&
+        Equal.equals(task.verification.run.target, run.target)
+          ? task.verification.run
+          : run,
     };
     const accept =
       effective.status === "verified" &&

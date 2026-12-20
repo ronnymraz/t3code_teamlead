@@ -66,6 +66,21 @@ const target = {
 const command = { scope, commandId: "command", expectedRevision: 3 };
 
 describe("Teamlead supervision", () => {
+  it("requires an approved publication check and accepts only known check ids", () => {
+    const delivery = { ...task, delivery: "branch" };
+    for (const requiredChecks of [
+      undefined,
+      ["git:diff"],
+      ["check:changed", "check:changed"],
+      ["check:changed", "run shell"],
+    ]) {
+      expect(() =>
+        decodePlan({ ...plan, limits, tasks: [{ ...delivery, requiredChecks }] }),
+      ).toThrow();
+    }
+    const selected = { ...delivery, requiredChecks: ["git:diff", "check:changed"] };
+    expect(decodePlan({ ...plan, limits, tasks: [selected] }).tasks[0]).toEqual(selected);
+  });
   it("binds effort to each approved model and rejects unsupported option shapes", () => {
     const effort = { id: "depth", value: "deep" };
     const worker = { ...task.worker, effort };

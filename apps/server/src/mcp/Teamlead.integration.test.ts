@@ -10049,44 +10049,46 @@ it.live.each(["serviceTier", "session", "reasoningEffort"])(
     ),
 );
 
-it.live("recovers an independent approval after sandbox checks run on the reviewed SHA", () =>
-  Effect.gen(function* () {
-    const execution = yield* TeamleadExecution;
-    const team = yield* stackedTeam(
-      [
-        { taskId: "b", reviewed: true, requiredChecks: ["git:diff"] },
-        { taskId: "next", dependsOn: ["b"] },
-      ],
-      1,
-    );
-    yield* team.start(execution);
-    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
-    const reason =
-      "Sandbox denied port binding. The package store was locked. Required checks did not start.";
-    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", reason);
-    const cwd = yield* team.worktree("b");
-    const rerun = yield* team.git(cwd, "diff", "--check", team.plan.baseSha, result.resultSha);
-    assert.equal(rerun.exitCode, 0);
-    yield* execution.reconcile(team.owner);
-    const task = yield* team.task("b");
-    assert.equal(task.reviewGate?.reviewer?.verdict?.checksNotRun, reason);
-    assert.deepEqual(task.acceptedResult, result);
-    assert.isDefined((yield* team.task("next")).currentAttempt?.child);
-    const revision = (yield* team.session).revision;
-    yield* (yield* Store.TeamleadProjectionStore).recordVerification(
-      {
-        ...task.verification!.run,
-        sequence: revision + 1,
-        status: "running",
-        covered: [],
-      },
-      revision,
-    );
-    yield* execution.recover;
-    const interrupted = yield* team.task("b");
-    assert.equal(interrupted.verification?.run.status, "cancelled");
-    assert.deepEqual(interrupted.verification?.outstanding, ["git:diff"]);
-  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+it.live.each(["pending", "running"] as const)(
+  "recovers an independent approval after sandbox checks run on the reviewed SHA and cancels interrupted %s checks",
+  (status) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam(
+        [
+          { taskId: "b", reviewed: true, requiredChecks: ["git:diff"] },
+          { taskId: "next", dependsOn: ["b"] },
+        ],
+        1,
+      );
+      yield* team.start(execution);
+      const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed\n"));
+      const reason =
+        "Sandbox denied port binding. The package store was locked. Required checks did not start.";
+      yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", reason);
+      const cwd = yield* team.worktree("b");
+      const rerun = yield* team.git(cwd, "diff", "--check", team.plan.baseSha, result.resultSha);
+      assert.equal(rerun.exitCode, 0);
+      yield* execution.reconcile(team.owner);
+      const task = yield* team.task("b");
+      assert.equal(task.reviewGate?.reviewer?.verdict?.checksNotRun, reason);
+      assert.deepEqual(task.acceptedResult, result);
+      assert.isDefined((yield* team.task("next")).currentAttempt?.child);
+      const revision = (yield* team.session).revision;
+      yield* (yield* Store.TeamleadProjectionStore).recordVerification(
+        {
+          ...task.verification!.run,
+          sequence: revision + 1,
+          status,
+          covered: [],
+        },
+        revision,
+      );
+      yield* execution.recover;
+      const interrupted = yield* team.task("b");
+      assert.equal(interrupted.verification?.run.status, "cancelled");
+      assert.deepEqual(interrupted.verification?.outstanding, ["git:diff"]);
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
 it.live("keeps a hold with automatic verification disabled", () =>
@@ -10120,7 +10122,7 @@ it.live("keeps a hold with automatic verification disabled", () =>
   ),
 );
 
-it.live.each(["manual", "automatic", "revoked"])(
+it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
   "publishes a verified result once after a %s hold",
   (mode) =>
     Effect.gen(function* () {
@@ -10133,7 +10135,7 @@ it.live.each(["manual", "automatic", "revoked"])(
             taskId: "b",
             reviewed: true,
             requiredChecks: ["git:diff", "check:changed"],
-            delivery: "branch",
+            delivery: mode === "local" ? "local" : "branch",
           },
         ],
         1,
@@ -10185,6 +10187,16 @@ it.live.each(["manual", "automatic", "revoked"])(
         "refs/heads/" + branch,
       );
       assert.notEqual((yield* remote).exitCode, 0);
+      if (mode === "existing") {
+        const seeded = yield* team.git(
+          cwd,
+          "--git-dir=" + origin,
+          "fetch",
+          team.workspaceRoot,
+          "main:refs/heads/" + branch,
+        );
+        assert.equal(seeded.exitCode, 0);
+      }
       if (mode === "manual") yield* team.command(execution, { _tag: "accept", result }, human);
       if (mode === "revoked")
         yield* team.command(execution, { ...grant, mode: "supervised" }, human);
@@ -10226,6 +10238,10 @@ it.live.each(["manual", "automatic", "revoked"])(
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);
+      if (mode === "local") {
+        assert.notEqual((yield* remote).exitCode, 0);
+        return;
+      }
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
       yield* execution.recover;
       yield* execution.reconcile(team.owner);

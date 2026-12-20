@@ -247,7 +247,8 @@ export const TeamleadProposedPlan = Schema.Struct({ ...planFields, limits: Teaml
       tasks.length <= limits.maxTasks &&
       (!limits.requireReview || limits.reviewers.length > 0) &&
       tasks.every(
-        ({ worker, reviewer }) =>
+        ({ worker, reviewer, delivery, requiredChecks }) =>
+          (!delivery || delivery === "local" || !!requiredChecks?.includes("check:changed")) &&
           teamleadModelAllowed(limits.workers, worker) &&
           (!reviewer ||
             (teamleadModelAllowed(limits.reviewers, reviewer) &&
@@ -435,6 +436,7 @@ export const TeamleadReview = Schema.Struct({
 export type TeamleadReview = typeof TeamleadReview.Type;
 /** A verdict as recorded, with the session revision that recorded it. */
 export const TeamleadRecordedReview = Schema.Struct({
+  delivery: TeamleadTaskSpec.fields.delivery,
   requiredChecks: Schema.optionalKey(RequiredChecks),
   ...TeamleadReview.fields,
   revision: Schema.optionalKey(PositiveInt),
@@ -514,6 +516,7 @@ const CheckRequirement = Schema.Struct({
   kind: Schema.Literals(["check", "model-eval"]),
 });
 export const TeamleadVerificationRun = Schema.Struct({
+  grantCommandId: Schema.optionalKey(CommandId),
   sequence: PositiveInt,
   status: Schema.Literals(["pending", "running", "failed", "cancelled", "passed", "partial"]),
   requested: Schema.Array(CheckRequirement),

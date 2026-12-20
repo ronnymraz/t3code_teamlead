@@ -510,7 +510,7 @@ it("uses host rollup for skipped and neutral jobs without inventing a passing ch
   }
 });
 
-it("honors accepted waivers and user replacement of standing authority while preserving the exact fallback", () => {
+it("requires review for natural requests and keeps exact confirmation after a separate user waiver", () => {
   const task = session.tasks[0]!;
   const waived = decodeSession({
     ...session,
@@ -536,8 +536,10 @@ it("honors accepted waivers and user replacement of standing authority while pre
     ...retry,
     pull: { ...retry.pull, checksState: "pending", reviewDecision: "review-required" },
   } as const;
+  assert.isUndefined(decideMerge({ ...input("merge #19"), session: waived }));
+  assert.isDefined(decideMerge({ ...input("merge #19"), session: standing }));
   for (const current of [waived, standing]) {
-    assert.isDefined(decideMerge({ ...input("merge #19"), session: current }));
+    assert.isDefined(decideMerge({ ...input(exact), strict: true, session: current }));
     assert.isUndefined(
       decideMerge({ ...input(exact), strict: true, session: current, observations: [pending] }),
     );

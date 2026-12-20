@@ -1235,13 +1235,14 @@ export function projectGate(
     return invalid("Only a settled, verified reviewer may sign off.");
   const { planVersion, attemptId, resultSha } = target;
   const result = { taskId, planVersion, attemptId, resultSha };
-  const requiredChecks = plan.tasks.find((t) => t.taskId === taskId)?.requiredChecks;
+  const { requiredChecks, delivery } = plan.tasks.find((t) => t.taskId === taskId) ?? {};
   return replace(next, {
     ...(verdict.verdict === "changes-requested" ? count(task, attemptId, "rejectionCount") : task),
     reviewGate: gate,
     review: {
       result,
       ...(requiredChecks && { requiredChecks }),
+      ...(delivery && { delivery }),
       reviewerDelegationId: reviewer.delegationId,
       verdict: verdict.verdict,
       summary: verdict.summary,
