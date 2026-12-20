@@ -23,6 +23,8 @@ import * as FiberSet from "effect/FiberSet";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ProcessRunner } from "../processRunner.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
@@ -55,12 +57,32 @@ export function canScheduleChecks(task: TeamleadTask) {
   );
 }
 
+// A held write may have reached the host. Reconciliation cannot safely repeat it.
+export function deliverySettled(task: TeamleadTask, session: TeamleadSession) {
+  const outcome = task.deliveryOutcome;
+  return (
+    !!outcome &&
+    Equal.equals(outcome.result, task.acceptedResult) &&
+    (outcome.status === "pushed" ||
+      outcome.status === "pr-opened" ||
+      outcome.grantCommandId === session.permissions?.commandId)
+  );
+}
+
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const store = yield* TeamleadProjectionStore;
   const landing = yield* TeamleadLanding;
   const workers = yield* WorkerRuntime;
   const runner = yield* ProcessRunner;
+  const slots = yield* Semaphore.make(2);
+  const checkEnv = Object.fromEntries(
+    Object.entries(yield* HostProcess.Environment).filter(([key]) =>
+      /^(?:PATH|HOME|USERPROFILE|SYSTEMROOT|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR|LOCALAPPDATA|APPDATA|LANG|LC_ALL)$/iu.test(
+        key,
+      ),
+    ),
+  );
   const git = yield* GitVcsDriver;
   const manager = Option.getOrUndefined(yield* Effect.serviceOption(GitManager));
   const digest = yield* Digest.Digest;
@@ -100,12 +122,17 @@ export const make = Effect.gen(function* () {
             ? {
                 command: "vp",
                 args: ["run", "check:changed", base],
-                env: { CHECK_CHANGED_NO_CACHE: "1" },
               }
             : undefined;
     if (!command) return "cancelled" as const;
     const output = yield* runner
-      .run({ ...command, cwd, timeout: "15 minutes" })
+      .run({
+        ...command,
+        cwd,
+        timeout: "15 minutes",
+        extendEnv: false,
+        env: id === "check:changed" ? { ...checkEnv, CHECK_CHANGED_NO_CACHE: "1" } : checkEnv,
+      })
       .pipe(Effect.option);
     if (Option.isNone(output) || output.value.timedOut || output.value.code === null)
       return "cancelled" as const;
@@ -140,8 +167,7 @@ export const make = Effect.gen(function* () {
       !result ||
       !branch ||
       !reviewChecksSatisfied(task) ||
-      task.deliveryOutcome?.status === "pr-opened" ||
-      task.deliveryOutcome?.status === "pushed"
+      deliverySettled(task, session)
     )
       return;
     const spec = (yield* store.getPlan(session))?.tasks.find((t) => t.taskId === taskId);
@@ -500,7 +526,7 @@ export const make = Effect.gen(function* () {
     active.set(id, { request, receipt });
     yield* FiberSet.run(
       jobs,
-      run(scope, taskId, receipt, request).pipe(
+      slots.withPermit(run(scope, taskId, receipt, request)).pipe(
         Effect.onExit((exit) => Deferred.done(receipt, exit)),
         Effect.flatMap((revision) => (revision ? settled : Effect.void)),
         Effect.tapError(Effect.logWarning),

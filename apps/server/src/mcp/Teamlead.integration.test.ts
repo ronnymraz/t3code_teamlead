@@ -10290,6 +10290,7 @@ const deliveryCases = [
   "local",
   "revoked",
   "pr",
+  "pr-held",
   "git",
   "wrong-origin",
   "late-grant",
@@ -10311,7 +10312,8 @@ it.live.each(deliveryCases)(
           base: baseBranch!,
           crossRepository: false,
         }).pipe(Effect.orDie);
-        if (++openings === 1)
+        openings++;
+        if (mode === "pr-held")
           return yield* new GitManager.GitPushHooksUnapprovedError({
             branch: headBranch!,
             files: [],
@@ -10337,7 +10339,8 @@ it.live.each(deliveryCases)(
             reviewed: true,
             requiredChecks:
               mode === "git" || mode === "unlisted" ? ["git:diff"] : ["git:diff", "check:changed"],
-            delivery: mode === "local" ? "local" : mode === "pr" ? "pull-request" : "branch",
+            delivery:
+              mode === "local" ? "local" : mode.startsWith("pr") ? "pull-request" : "branch",
           },
         ],
         1,
@@ -10370,7 +10373,7 @@ it.live.each(deliveryCases)(
               JSON.stringify({
                 scripts: {
                   "check:changed":
-                    'node -e "if (!process.env.CHECK_CHANGED_NO_CACHE) process.exit(1)" && git config --get fixture.available',
+                    'node -e "if (process.env.VITEST || !process.env.CHECK_CHANGED_NO_CACHE) process.exit(1)" && git config --get fixture.available',
                 },
               }),
             ),
@@ -10483,7 +10486,14 @@ it.live.each(deliveryCases)(
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);
       if (mode === "local" || mode === "wrong-origin") {
-        if (mode === "wrong-origin") assert.equal(verified.deliveryOutcome?.status, "push-held");
+        if (mode === "wrong-origin") {
+          assert.equal(verified.deliveryOutcome?.status, "push-held");
+          yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin);
+          yield* execution.recover;
+          yield* execution.reconcile(team.owner);
+          yield* execution.drainVerification;
+          assert.deepEqual((yield* team.task("b")).deliveryOutcome, verified.deliveryOutcome);
+        }
         assert.notEqual((yield* remote).exitCode, 0);
         return;
       }
@@ -10494,18 +10504,16 @@ it.live.each(deliveryCases)(
         assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
       }
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
-      if (mode === "pr") {
+      if (mode.startsWith("pr")) {
         assert.equal(openings, 1);
-        assert.equal(verified.deliveryOutcome?.status, "pr-held");
+        assert.equal(verified.deliveryOutcome?.status, mode === "pr" ? "pr-opened" : "pr-held");
       }
       yield* execution.recover;
       yield* execution.reconcile(team.owner);
       yield* execution.drainVerification;
-      if (mode === "pr") {
-        assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pr-opened");
-        yield* execution.recover;
-        yield* execution.drainVerification;
-        assert.equal(openings, 2);
+      if (mode.startsWith("pr")) {
+        assert.deepEqual((yield* team.task("b")).deliveryOutcome, verified.deliveryOutcome);
+        assert.equal(openings, 1);
       }
       const entries = (yield* (yield* Store.TeamleadProjectionStore).history({
         scope: team.owner,

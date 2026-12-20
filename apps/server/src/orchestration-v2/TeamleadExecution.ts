@@ -1718,7 +1718,7 @@ const make = Effect.gen(function* () {
   ) {
     const current = yield* store.getSession(scope);
     for (const task of current?.tasks ?? []) {
-      const { review, deliveryOutcome } = task;
+      const { review } = task;
       if (review?.verdict !== "approved" || current?.halted || userControlled(task)) continue;
       if (reviewChecksSatisfied(task)) {
         if (
@@ -1726,8 +1726,7 @@ const make = Effect.gen(function* () {
           !current?.permissions?.publication ||
           !review.delivery ||
           review.delivery === "local" ||
-          deliveryOutcome?.status === "pushed" ||
-          deliveryOutcome?.status === "pr-opened"
+          TeamleadVerifier.deliverySettled(task, current)
         )
           continue;
       } else if (!TeamleadVerifier.canScheduleChecks(task)) continue;
