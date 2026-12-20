@@ -2394,7 +2394,8 @@ const make = Effect.gen(function* () {
 });
 
 /** Execution over a provided landing service, which reads the prerequisite evidence. */
-export const layerWithoutLanding = Layer.effect(TeamleadExecution, make).pipe(
+export const layerWithExecutor = Layer.effect(TeamleadExecution, make);
+export const layerWithoutLanding = layerWithExecutor.pipe(
   Layer.provide(ThreadCommandExecutor.layer),
 );
 

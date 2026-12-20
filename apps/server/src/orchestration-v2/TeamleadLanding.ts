@@ -673,13 +673,10 @@ const make = Effect.gen(function* () {
     actor: TeamleadActor,
     target: Target,
     reason: string | null,
+    pull?: MergeObservation["pull"],
   ) {
     const previous = yield* store.getReceipt(input, actor);
     if (previous) return previous;
-    const pull =
-      !reason && target.operation === "merge" && target.pullNumber
-        ? (yield* mergeObservation(input.scope, target)).pull
-        : null;
     const receipt = yield* store.commitCommand(input, actor);
     const check: TeamleadLandingCheck = {
       ...(pull && {
@@ -757,8 +754,18 @@ const make = Effect.gen(function* () {
   ) {
     const { session } = yield* current(input.scope, target);
     const final = yield* inspectTarget(input.scope, yield* plan(input.scope, session), target);
+    const pull =
+      target.operation === "merge" && target.pullNumber
+        ? (yield* mergeObservation(input.scope, target)).pull
+        : null;
     const outcome = yield* final;
-    return yield* record(input, actor, target, typeof outcome === "string" ? outcome : null);
+    return yield* record(
+      input,
+      actor,
+      target,
+      typeof outcome === "string" ? outcome : null,
+      typeof outcome === "string" ? null : pull,
+    );
   }, boundary);
 
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (

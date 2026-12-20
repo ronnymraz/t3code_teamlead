@@ -64,7 +64,7 @@ import {
   answeringLead,
   layer as executionLayer,
   teamleadWakeAtStart,
-  layerWithoutLanding,
+  layerWithExecutor,
   WorkerRuntime,
   TeamleadExecution,
   type Workers,
@@ -3221,6 +3221,7 @@ const heldProvider = () => {
 };
 
 interface TeamleadHooks {
+  readonly pulls?: Layer.Layer<PullRequestService.PullRequestService>;
   readonly effortOptions?: boolean;
   /** Wraps the worker runtime TeamLead execution uses. */
   readonly workers?: (workers: Omit<Workers, "environmentId">) => Omit<Workers, "environmentId">;
@@ -3310,10 +3311,12 @@ const teamleadLayer = (
   const { workers: wrapWorkers = (workers) => workers, landingGit } = hooks;
   const execution =
     hooks.workers || landingGit
-      ? layerWithoutLanding.pipe(
+      ? Layer.fresh(layerWithExecutor).pipe(
+          Layer.provide(ThreadCommandExecutor.layer),
           Layer.provide(
             landingGit
               ? Layer.fresh(Landing.layer).pipe(
+                  Layer.provide(hooks.pulls ?? Layer.empty),
                   Layer.provide(
                     Layer.effect(
                       GitVcsDriver.GitVcsDriver,
@@ -10915,13 +10918,14 @@ it.live.each(
 
 // Lets a row act when a dependent's result is verified, or replace how TeamLead execution's
 // landing service runs Git, once the team's workers exist.
-const tappedTeamlead = () => {
+const tappedTeamlead = (pulls?: Layer.Layer<PullRequestService.PullRequestService>) => {
   const tap: {
     strict?: boolean;
     verified?: Effect.Effect<void> | undefined;
     execute?: GitVcsDriver.GitVcsDriver["Service"]["execute"] | undefined;
   } = {};
   const { layer } = teamleadLayer(true, false, {
+    ...(pulls && { pulls }),
     workers: (workers) => ({
       ...workers,
       strictMerge: Effect.sync(() => tap.strict ?? false),
@@ -12819,10 +12823,86 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
+it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
   "records an explicit %s from chat after another task is authorized",
   (operation) => {
-    const { tap, layer } = tappedTeamlead();
+    const date = "2026-07-01T00:00:00Z";
+    let headBranch = "",
+      headSha = "",
+      pending = false;
+    const pulls =
+      operation === "PR"
+        ? Layer.effect(
+            PullRequestService.PullRequestService,
+            makePullRequestServiceHarness({
+              projects: [
+                {
+                  id: ProjectId.make("project:teamlead"),
+                  title: "Teamlead",
+                  workspaceRoot: "/repo",
+                  repositoryIdentity: {
+                    canonicalKey: "github.com/acme/app",
+                    locator: {
+                      source: "git-remote",
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/app.git",
+                    },
+                    provider: SourceControlProviderKind.make("github"),
+                    displayName: "acme/app",
+                  },
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: date,
+                  updatedAt: date,
+                },
+              ],
+              providers: [
+                fakePullRequestProvider("github", {
+                  getChangeRequest: ({ number }) =>
+                    Effect.succeed({
+                      number,
+                      title: "Work",
+                      body: "",
+                      url: "https://github.com/acme/app/pull/" + number,
+                      author: null,
+                      headBranch,
+                      headSha,
+                      headRepositoryNameWithOwner: "acme/app",
+
+                      baseBranch: "main",
+                      state: "open",
+                      checksState: pending ? "pending" : null,
+                      isDraft: false,
+                      mergeability: "mergeable",
+                      additions: 1,
+                      deletions: 0,
+                      createdAt: date,
+                      updatedAt: date,
+                      reviewRequestLogins: [],
+                      labels: [],
+                      changedFiles: 1,
+                      mergedAt: null,
+                      closedAt: null,
+                      reviewers: [],
+                      checks: [],
+                      mergeCapabilities: { merge: true, squash: true, rebase: true },
+                      viewerPermissions: {
+                        actions: ["merge"],
+                        comment: true,
+                        resolve: true,
+                        verdicts: [],
+                        requestReviewers: true,
+                      },
+                    }),
+                }),
+              ],
+            }).pipe(
+              Effect.map(({ service }) => service),
+              Effect.provideServiceEffect(Layer.CurrentMemoMap, Layer.makeMemoMap),
+            ),
+          )
+        : undefined;
+    const { tap, layer } = tappedTeamlead(pulls);
     return Effect.gen(function* () {
       const execution = yield* TeamleadExecution;
       const server = yield* McpServer.McpServer;
@@ -12847,6 +12927,26 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
       const ready = Effect.fn("Story.ready")(function* (taskId: string) {
         const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
         yield* team.accept(execution, result);
+        if (operation === "PR" && taskId === "a") {
+          headSha = result.resultSha;
+          headBranch = (yield* team.task("a")).currentAttempt!.resultIdentity!.branch;
+          const git = yield* GitVcsDriver.GitVcsDriver;
+          const cwd = yield* team.worktree("a");
+          tap.execute = (read) =>
+            read.args[0] === "ls-remote"
+              ? git.execute({
+                  ...read,
+                  args: ["ls-remote", "--exit-code", "--refs", origin, read.args.at(-1)!],
+                })
+              : read.cwd === cwd && read.args[0] === "remote"
+                ? git.execute(read).pipe(
+                    Effect.map((value) => ({
+                      ...value,
+                      stdout: "https://github.com/acme/app.git",
+                    })),
+                  )
+                : git.execute(read);
+        }
         const target: TeamleadLandingTarget =
           operation === "numbered" ||
           operation === "batch" ||
@@ -12854,10 +12954,13 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
             ? {
                 result,
                 operation: "merge",
+                ...(operation === "PR" && { pullNumber: 19 }),
                 repositoryId:
-                  operation !== "merge"
-                    ? "local:" + team.workspaceRoot + "/.git"
-                    : "file:" + origin,
+                  operation === "PR"
+                    ? "github.com/acme/app"
+                    : operation !== "merge"
+                      ? "local:" + team.workspaceRoot + "/.git"
+                      : "file:" + origin,
                 destinationRef: "refs/heads/main",
                 destinationTipSha: team.plan.baseSha,
               }
@@ -12884,7 +12987,11 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
       VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
       const threadId = team.threadId;
       const projection = yield* ProjectionStore.ProjectionStoreV2;
-      const send = Effect.fn("Story.sendLanding")(function* (id: string, body = text) {
+      const send = Effect.fn("Story.sendLanding")(function* (
+        id: string,
+        body = text,
+        prompt?: string,
+      ) {
         const messageId = MessageId.make(id);
         for (const current of (yield* orchestrator.getThreadProjection(threadId)).runs) {
           if (current.status === "completed") continue;
@@ -12895,6 +13002,30 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
             id: EventId.make("lead-completed-" + current.id),
             occurredAt: current.requestedAt,
             payload: { ...current, status: "completed", completedAt: current.requestedAt },
+          });
+        }
+        if (prompt) {
+          const current = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          yield* projection.apply({
+            type: "message.updated",
+            id: EventId.make("question-" + id),
+            threadId,
+            runId: current.id,
+            occurredAt: current.requestedAt,
+            payload: {
+              id: MessageId.make("question-" + id),
+              threadId,
+              runId: current.id,
+              nodeId: null,
+              createdBy: "agent",
+              creationSource: "provider",
+              role: "assistant",
+              text: prompt,
+              attachments: [],
+              streaming: false,
+              createdAt: current.requestedAt,
+              updatedAt: current.requestedAt,
+            },
           });
         }
         const message = {
@@ -12978,7 +13109,18 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
         yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
         yield* refuse(replaced);
       }
-      const early = operation === "natural" ? yield* send("early", "Please merge a.") : undefined;
+      if (operation === "PR") {
+        yield* refuse(
+          yield* send("wrong-base", "Yes", "Checks pass. Should I merge PR #19 into dev?"),
+        );
+        yield* refuse(yield* send("wrong-op", "Yes", "Should I push branch main?"));
+      }
+      const early =
+        operation === "PR"
+          ? yield* send("reply", "Yes", "Checks pass. Should I merge PR #19 into main?")
+          : operation === "natural"
+            ? yield* send("early", "Please merge a.")
+            : undefined;
       const other = yield* ready("b");
       const messageId =
         early ??
@@ -13028,7 +13170,12 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
             Effect.provideService(McpSchema.McpServerClient, stackedClient),
           );
       const preview = yield* decision();
-      if (operation === "natural" || operation === "batch" || operation === "numbered") {
+      if (
+        operation === "PR" ||
+        operation === "natural" ||
+        operation === "batch" ||
+        operation === "numbered"
+      ) {
         assert.deepInclude(preview.structuredContent, { messageId });
         tap.strict = true;
         assert.isUndefined((yield* execution.chat(request)).messageId);
@@ -13036,6 +13183,31 @@ it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
         tap.strict = false;
         assert.isNotTrue((yield* decision(messageId)).isError);
         assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+        if (operation === "PR") {
+          const guard = execution.landing.merge(threadId);
+          const pin = yield* guard({
+            projectId: ProjectId.make("project:teamlead"),
+            host: "github.com",
+            repository: "acme/app",
+            number: 19,
+            unattended: false,
+            read: Effect.succeed({
+              headBranch,
+              headSha,
+              headRepositoryNameWithOwner: "acme/app",
+              baseBranch: "main",
+            }),
+          });
+          assert.equal(pin?.sha, headSha);
+          let writes = 0;
+          const write = Effect.sync(() => ++writes);
+          pending = true;
+          yield* pin!.land!(write).pipe(Effect.flip);
+          assert.equal(writes, 0);
+          pending = false;
+          yield* pin!.land!(write);
+          assert.equal(writes, 1);
+        }
         if (operation === "batch") {
           assert.deepEqual((yield* team.task("b")).landingAuthorization, other);
           assert.isNotTrue((yield* decision(messageId)).isError);
