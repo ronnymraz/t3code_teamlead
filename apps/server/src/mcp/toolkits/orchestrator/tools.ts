@@ -121,7 +121,7 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
 
 const TeamleadChatTool = Tool.make("teamlead_chat_decision", {
   description:
-    "Lead only. Read teamlead_status. Omit messageId to preview the exact confirmation words and current eligible message ID. Cite only those words in the person's latest message after the item appeared. Supply that messageId and the same exact action, revision and commandId to record it once. Quote the returned quote in chat with the exact action and target only after receipt. Never use for native permissions.",
+    "Lead only. Read teamlead_status. Omit messageId to preview confirmation words and an eligible user message ID. Only approveAndStart accepts natural replies like 'yes, go ahead with plan 1' or 'looks good, start it' directly after 'Approve and start plan 1?' with no competing decision. Use the pending version and exact proposed base. Set confirmReviewers only for reviewer assignments the user approved with that plan. Other actions require the exact words. If unclear, conditional, a question or no matching ID, clarify instead. Never cite prior or forwarded consent. Record once with that messageId and identical action, revision and commandId. Only after receipt quote the returned quote and name the action and target. Never use for native permissions.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,

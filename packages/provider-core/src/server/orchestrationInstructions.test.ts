@@ -91,7 +91,9 @@ describe("T3 Teamlead", () => {
       assert.notInclude(lead, "use your native tool");
       for (const rule of [
         ".teamlead/memory/MEMORY.md",
-        "confirmation",
+        "Approve and start plan N?",
+        "Only approveAndStart accepts natural approval",
+        "Other actions need exact confirmation",
         'role:"implementation"',
         "teamlead_propose",
         "teamlead_status",

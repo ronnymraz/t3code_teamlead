@@ -8,7 +8,7 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 
 1. Open a Git project with at least one commit in the desktop or web app. Choose **New TeamLead** beside **New thread** in the sidebar, or search for **New TeamLead** in the command palette.
 2. Choose a model that can use orchestration tools. Describe your goal, any constraints and how you want the team to check the result. To switch back to an ordinary thread before sending, choose **Remove the TeamLead role**.
-3. Choose **TeamLead** in the thread header. Review the objective, starting commit, tasks, dependencies and parallelism. Check the allowed workers and reviewers, how independent reviews must be, and the limits on tasks and corrections. Ask for changes in chat or choose **Approve and start** in the panel.
+3. Choose **TeamLead** in the thread header. Review the objective, starting commit, tasks, dependencies and parallelism. Check the allowed workers and reviewers, how independent reviews must be, and the limits on tasks and corrections. Ask for changes, approve the plan in chat or choose **Approve and start** in the panel.
 
 The lead can propose adding, splitting, reordering, reassigning, cancelling or restoring tasks. Cancelled tasks still count toward the task limit. In Supervised mode, review changes before approving the revised plan. Work continues under the current plan while you review the proposal. Choose **Decline** to keep the current plan.
 
@@ -29,7 +29,9 @@ Use **Revoke permissions** to withdraw a grant. Replacing or removing an active 
 
 ## Decide in the lead conversation
 
-Ask the lead for the exact words for a decision, then type or dictate them as a message on their own in that lead thread. For example, send `Approve plan 1` after reviewing that proposal. The lead quotes your message and names the action and target once TeamLead records it. You can check the decision in **History**. Each message works once. If the item changes, check it again before confirming.
+After reviewing a proposed plan, type or dictate a reply in the lead thread. For example, send `approve plan 1` or `Yes, go ahead with plan 1!` If the lead just asked `Approve and start plan 1?` and there’s no other decision waiting, `go ahead` or `looks good, start it` works too. If your reply could refer to something else, the lead asks you to clarify. Questions and conditional replies leave the plan pending.
+
+For other decisions, ask the lead for the exact words and send them in a message on their own. The lead quotes your message and names the action and target once TeamLead records it. You can check the decision in **History**. Each message works once. If the item changes, check it again before confirming.
 
 You can approve or decline plans, assign or revoke reviews, accept held results, retry after a limit, answer or reserve a worker question, release it to the lead, change permissions and control the team. For Git operations, verify the exact commit, repository, branch and destination tip before authorizing or revoking. **Accept without independent review** is a separate decision only you can make when that option is available. Provider permission requests still require you to respond in the worker thread.
 

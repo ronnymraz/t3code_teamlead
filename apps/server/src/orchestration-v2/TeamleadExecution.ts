@@ -1752,8 +1752,12 @@ const make = Effect.gen(function* () {
       .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
   });
 
-  const command: TeamleadExecution["Service"]["command"] = Effect.fn("TeamleadExecution.command")(
-    function* (input: TeamleadCommand, actor: TeamleadActor) {
+  const command: (
+    input: TeamleadCommand,
+    actor: TeamleadActor,
+    chatLandingRevision?: number,
+  ) => Operation<TeamleadReceipt> = Effect.fn("TeamleadExecution.command")(
+    function* (input: TeamleadCommand, actor: TeamleadActor, chatLandingRevision?: number) {
       const { scope, action } = input;
       const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
       if (scope.environmentId !== workers.environmentId || !permits(action, actor, scope))
@@ -1786,7 +1790,11 @@ const make = Effect.gen(function* () {
         return previous;
       }
       const session = yield* store.getSession(scope);
-      if ((session?.revision ?? 0) !== input.expectedRevision) {
+      const expectedRevision =
+        action._tag === "authorizeLanding" && actor.citation
+          ? (chatLandingRevision ?? input.expectedRevision)
+          : input.expectedRevision;
+      if ((session?.revision ?? 0) !== expectedRevision) {
         const raced = yield* store.getReceipt(input, actor);
         if (raced) return raced;
         return yield* new TeamleadError({
@@ -1813,7 +1821,7 @@ const make = Effect.gen(function* () {
             message: "Its prerequisite results changed. Refresh the TeamLead plan.",
             currentRevision: (yield* store.getSession(scope))?.revision ?? 0,
           });
-        final = (yield* landing.inspect(scope, action.target, input.expectedRevision)).confirm;
+        final = (yield* landing.inspect(scope, action.target, expectedRevision)).confirm;
       }
       const target =
         action._tag === "propose"
@@ -2006,6 +2014,7 @@ const make = Effect.gen(function* () {
             input,
             actor,
             action._tag === "propose" || action._tag === "revise" ? plan : undefined,
+            chatLandingRevision,
           );
           if (changesPermissions && action.level === "project") {
             const locked = new Set(affected.map((a) => a.lead_id));
@@ -2120,20 +2129,33 @@ const make = Effect.gen(function* () {
 
   const chat = Effect.fn("TeamleadExecution.chat")(
     function* (input: TeamleadCommand, messageId?: MessageId) {
-      const { scope, action, expectedRevision } = input;
+      const { scope, action } = input;
       if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
       const words = TeamleadChat.decisionWords(action);
       if (!words) return yield* denied("This decision cannot be recorded in chat.");
-      const evidence = yield* TeamleadChat.latestMessage(sql, scope, expectedRevision);
+      const evidence = yield* TeamleadChat.latestMessage(sql, input);
+      const approval = action._tag === "approveAndStart";
+      let eligible = evidence?.usedBy === null;
+      if (approval && evidence && eligible) {
+        const session = yield* store.getSession(scope);
+        const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
+        eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
+      }
+      let chatLandingRevision: number | undefined;
+      if (action._tag === "authorizeLanding" && evidence && eligible) {
+        const session = yield* store.getSession(scope);
+        eligible =
+          TeamleadChat.confirmsExact(evidence.body.trim(), words) &&
+          (yield* TeamleadChat.unchangedLanding(sql, input, evidence, session));
+        if (eligible) chatLandingRevision = session?.revision;
+      }
       if (!messageId)
-        return { words, ...(evidence && !evidence.usedBy && { messageId: evidence.messageId }) };
-      if (
-        !evidence ||
-        messageId !== evidence.messageId ||
-        !TeamleadChat.confirms(evidence.body.trim(), words)
-      )
+        return { words, ...(evidence && eligible && { messageId: evidence.messageId }) };
+      if (!evidence || messageId !== evidence.messageId)
         return yield* TeamleadChat.invalidCitation();
-      const quote = evidence.body.trim();
+      const quote = approval ? evidence.body : evidence.body.trim();
+      if (!approval && !TeamleadChat.confirmsExact(quote, words))
+        return yield* TeamleadChat.invalidCitation();
       const actor: TeamleadActor = {
         kind: "user",
         id: evidence.sessionId,
@@ -2141,7 +2163,34 @@ const make = Effect.gen(function* () {
       };
       const previous = yield* store.getReceipt(input, actor);
       if (previous) return { words, messageId, receipt: previous, quote };
-      if (evidence.usedBy) return yield* TeamleadChat.invalidCitation();
+      if (!eligible) return yield* TeamleadChat.invalidCitation();
+      if (action._tag === "authorizeLanding" && chatLandingRevision !== undefined) {
+        let revision = chatLandingRevision;
+        for (;;) {
+          const recorded = yield* command(input, actor, revision).pipe(Effect.result);
+          if (recorded._tag === "Success")
+            return { words, messageId, quote, receipt: recorded.success };
+          // Another decision can commit during Git verification. Return a duplicate's receipt,
+          // or repeat the full check once if only another task's landing advanced.
+          const raced = yield* store.getReceipt(input, actor);
+          if (raced) return { words, messageId, quote, receipt: raced };
+          const error = recorded.failure;
+          if (
+            revision !== chatLandingRevision ||
+            (error.code !== "stale-revision" && error.code !== "landing-blocked")
+          )
+            return yield* error;
+          const live = yield* store.getSession(scope);
+          if (
+            !live ||
+            live.revision <= revision ||
+            !(yield* TeamleadChat.unchangedLanding(sql, input, evidence, live)) ||
+            !NodeUtil.isDeepStrictEqual(evidence, yield* TeamleadChat.latestMessage(sql, input))
+          )
+            return yield* error;
+          revision = live.revision;
+        }
+      }
       if (action._tag !== "answerQuestion")
         return { words, messageId, quote, receipt: yield* command(input, actor) };
       if (!workers.answer || !Object.keys(action.answers).length)

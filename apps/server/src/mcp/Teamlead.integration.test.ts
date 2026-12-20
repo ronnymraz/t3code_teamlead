@@ -3595,9 +3595,32 @@ const teamleadLayer = (
   };
 };
 
+const chatApprovals = new Map<string, { reply: string; prompt?: string }>([
+  ["chat decision", { reply: "approve plan 1" }],
+  [
+    "chat decision dictated",
+    { reply: "  YES,  go ahead with Plan 1!  ", prompt: "Approve and start plan 1?" },
+  ],
+  [
+    "chat decision start",
+    { reply: "looks good, start it", prompt: "**Approve and start plan 1?**" },
+  ],
+  [
+    "chat decision short",
+    {
+      reply: "go ahead",
+      prompt: "Plan 1:\n\n- one worker at the proposed commit\n\nApprove and start plan 1?",
+    },
+  ],
+  [
+    "chat decision revised",
+    { reply: "go ahead", prompt: "One worker at the proposed commit. Approve and start plan 1?" },
+  ],
+]);
+
 it.live.each([
   "permissions",
-  "chat decision",
+  ...chatApprovals.keys(),
   "implementation",
   "review",
   "ordinary review",
@@ -4178,7 +4201,9 @@ it.live.each([
         assert.isUndefined(revoked?.permissions);
         return;
       }
-      if (scenario === "chat decision") {
+      const chat = chatApprovals.get(scenario);
+      if (chat) {
+        const { reply } = chat;
         const sql = yield* SqlClient.SqlClient;
         yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
           VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
@@ -4186,6 +4211,7 @@ it.live.each([
           id: string,
           text: string,
           client: boolean,
+          prompt?: string,
         ) {
           const messageId = MessageId.make(id);
           const current = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
@@ -4197,6 +4223,29 @@ it.live.each([
             occurredAt: current.requestedAt,
             payload: { ...current, status: "completed", completedAt: current.requestedAt },
           });
+          if (prompt) {
+            yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+              type: "message.updated",
+              id: EventId.make("question-" + id),
+              threadId,
+              runId: current.id,
+              occurredAt: current.requestedAt,
+              payload: {
+                id: MessageId.make("question-" + id),
+                threadId,
+                runId: current.id,
+                nodeId: null,
+                createdBy: "agent",
+                creationSource: "provider",
+                role: "assistant",
+                text: prompt,
+                attachments: [],
+                streaming: false,
+                createdAt: current.requestedAt,
+                updatedAt: current.requestedAt,
+              },
+            });
+          }
           const message = {
             type: "message.dispatch",
             commandId: CommandId.make("send-" + id),
@@ -4206,7 +4255,7 @@ it.live.each([
             attachments: [],
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
-            creationSource: "web",
+            creationSource: scenario === "chat decision dictated" ? "mobile" : "web",
           } as const;
           if (!client) {
             for (const fields of [
@@ -4236,35 +4285,88 @@ it.live.each([
             );
           return messageId;
         });
-        const previewTool = yield* server
-          .callTool({
-            name: "teamlead_chat_decision",
-            arguments: {
-              commandId: approval.commandId,
-              action: approval.action,
-              expectedRevision: 1,
-            },
-          })
-          .pipe(
-            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-            Effect.provideService(McpSchema.McpServerClient, mcpClient),
-          );
+        const decision = (messageId?: MessageId, command: TeamleadCommand = approval) =>
+          server
+            .callTool({
+              name: "teamlead_chat_decision",
+              arguments: {
+                ...(messageId && { messageId }),
+                commandId: command.commandId,
+                action: command.action,
+                expectedRevision: command.expectedRevision,
+              },
+            })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+        const previewTool = yield* decision();
         assert.isNotTrue(previewTool.isError, JSON.stringify(previewTool));
         assert.include(JSON.stringify(previewTool), "Approve plan 1");
         const preview = yield* execution.chat(approval);
         assert.isUndefined(preview.messageId);
-        for (const [id, text, client] of [
-          ["synthetic", "Approve plan 1", false],
-          ["ambiguous", "Maybe approve plan 1?", true],
-          ["other", "Approve plan 2", true],
-        ] as const) {
-          const source = yield* send(id, text, client);
-          yield* execution.chat(approval, source).pipe(Effect.flip);
+        if (scenario === "chat decision") {
+          for (const [id, text, client, prompt] of [
+            ["synthetic", "Approve plan 1", false],
+            ["ambiguous", "Maybe approve plan 1?", true],
+            ["question", "approve plan 1?", true],
+            ["quoted", '"approve plan 1"', true],
+            ["discussion", "What happens if I say approve plan 1", true],
+            ["negated", "Don't approve plan 1", true],
+            ["condition", "Approve plan 1 if tests pass", true],
+            ["mixed", "Approve plan 1 and push it", true],
+            ["other", "Yes, go ahead with plan 2!", true],
+            ["assent", "yes", true, "Start plan 1?"],
+            ["unrelated", "go ahead", true, "Should I explain the tests?"],
+            ["competing", "go ahead", true, "Retry the worker? Start plan 1?"],
+            ["separate decisions", "go ahead", true, "Retry the worker?\n\n**Start plan 1?**"],
+            ["choice", "go ahead", true, "Should I explain the tests first, or\nstart plan 1?"],
+            [
+              "negated prompt",
+              "go ahead",
+              true,
+              "Do you want me to wait, or would you rather I not\nstart plan 1?",
+            ],
+            ["stale", "looks good, start it", true, "Start plan 2?"],
+          ] as const) {
+            const source = yield* send(id, text, client, prompt);
+            assert.isUndefined((yield* execution.chat(approval)).messageId, id);
+            assert.isTrue((yield* decision(source)).isError, id);
+          }
+          assert.isNull((yield* store.getSession(owner))?.startApproval);
+        }
+        if (scenario === "chat decision dictated") {
+          const spoken = yield* send("spoken", "Approve and start plan one.", true);
+          assert.equal((yield* execution.chat(approval)).messageId, spoken);
         }
         const superseded = yield* send("superseded", "Approve plan 1", true);
-        const source = yield* send("ok", "Approve plan 1", true);
+        const source = yield* send("ok", reply, true, chat.prompt);
         yield* execution.chat(approval, superseded).pipe(Effect.flip);
         assert.equal((yield* execution.chat(approval)).messageId, source);
+        if (scenario === "chat decision revised") {
+          yield* store.commitCommand(
+            {
+              ...approval,
+              commandId: CommandId.make("replace"),
+              action: { _tag: "propose", plan: { ...plan, version: 2 } },
+            },
+            { kind: "agent", id: threadId },
+          );
+          assert.isUndefined((yield* execution.chat(approval)).messageId);
+          assert.isTrue((yield* decision(source)).isError);
+          yield* execution
+            .chat(
+              {
+                ...approval,
+                expectedRevision: 2,
+                action: { ...approval.action, planVersion: 2 },
+              },
+              source,
+            )
+            .pipe(Effect.flip);
+          assert.isNull((yield* store.getSession(owner))?.startApproval);
+          return;
+        }
         yield* execution
           .chat(
             { ...approval, scope: { ...owner, leadThreadId: ThreadId.make("foreign") } },
@@ -4279,10 +4381,14 @@ it.live.each([
         yield* sql`UPDATE auth_sessions SET revoked_at=NULL,subject='mcp-client'`;
         yield* execution.chat(approval, source).pipe(Effect.flip);
         yield* sql`UPDATE auth_sessions SET subject='desktop-bootstrap'`;
-        const record = execution.chat(approval, source);
-        const [first, second] = yield* Effect.all([record, record], { concurrency: "unbounded" });
+        const [recorded, first] = yield* Effect.all(
+          [decision(source), execution.chat(approval, source)],
+          { concurrency: "unbounded" },
+        );
+        assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+        const second = yield* execution.chat(approval, source);
         assert.deepEqual(first, second);
-        assert.equal(first.quote, "Approve plan 1");
+        assert.equal(first.quote, reply);
         assert.isDefined(first.receipt);
         const session = (yield* store.getSession(owner))!;
         yield* execution
@@ -4296,13 +4402,74 @@ it.live.each([
             source,
           )
           .pipe(Effect.flip);
-        assert.equal(
-          (yield* store.history({ scope: owner, limit: 20 })).entries.filter(
-            ({ change }) =>
-              change._tag === "command" && change.actor.citation?.messageId === source,
-          ).length,
-          1,
+        assert.equal(session.startApproval?.planVersion, 1);
+        if (scenario === "chat decision") {
+          const halt = yield* send("lowercase-halt", "halt team", true);
+          yield* execution
+            .chat(
+              {
+                ...approval,
+                commandId: CommandId.make("halt"),
+                expectedRevision: session.revision,
+                action: { _tag: "halt", planVersion: 1 },
+              },
+              halt,
+            )
+            .pipe(Effect.flip);
+          assert.isFalse((yield* store.getSession(owner))!.halted);
+        }
+        const history = yield* store.history({ scope: owner, limit: 20 });
+        assert.deepEqual(
+          history.entries.flatMap(({ change }) =>
+            change._tag === "command" && change.actor.citation ? [change.actor.citation] : [],
+          ),
+          [{ messageId: source, quote: reply }],
         );
+        if (scenario === "chat decision short") {
+          const worker = session.tasks[0]!.currentAttempt!;
+          yield* execution.command(
+            {
+              scope: owner,
+              commandId: CommandId.make("propose-revision"),
+              expectedRevision: session.revision,
+              action: {
+                _tag: "propose",
+                plan: { ...plan, version: 2, limits: { ...limits, reviewers: [] } },
+              },
+            },
+            { kind: "agent", id: threadId },
+          );
+          const revision = Effect.map(store.getSession(owner), (current) => current!.revision);
+          const approveRevision = (expectedRevision: number) => ({
+            ...approval,
+            commandId: CommandId.make("approve-revision"),
+            expectedRevision,
+            action: { ...approval.action, planVersion: 2 },
+          });
+          yield* store.recordAttempt(owner, yield* revision, {
+            ...worker,
+            pendingApproval: {
+              kind: "command",
+              requestId: RuntimeRequestId.make("worker-approval"),
+              runId: worker.childRunId!,
+            },
+          });
+          const prompt = "The new plan changes parallelism.\nApprove and start plan 2?";
+          const ambiguous = yield* send("held", reply, true, prompt);
+          const held = approveRevision(yield* revision);
+          assert.isUndefined((yield* execution.chat(held)).messageId);
+          assert.isTrue((yield* decision(ambiguous, held)).isError);
+          assert.equal((yield* store.getSession(owner))!.proposedPlanVersion, 2);
+
+          yield* store.recordAttempt(owner, yield* revision, worker);
+          const clear = approveRevision(yield* revision);
+          assert.isTrue((yield* decision(ambiguous, clear)).isError);
+          const fresh = yield* send("clear", reply, true, prompt);
+          assert.equal((yield* execution.chat(clear)).messageId, fresh);
+          const recorded = yield* decision(fresh, clear);
+          assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+          assert.equal((yield* store.getSession(owner))!.startApproval?.planVersion, 2);
+        }
         return;
       }
       if (scenario === "implementation") {
@@ -6413,9 +6580,13 @@ it.live.each([
         const checkout = yield* fs.readFileString(gitFile);
         const failReads = fs.writeFileString(gitFile, "gitdir: unavailable");
         const restore = fs.writeFileString(gitFile, checkout);
-        yield* failReads;
-        yield* execution.recover;
-        yield* restore;
+        // A deferred recovery can withdraw the result while the landing test switches branches.
+        // That case exercises unreadable checkouts during verification instead.
+        if (scenario !== "landing") {
+          yield* failReads;
+          yield* execution.recover;
+          yield* restore;
+        }
         yield* execution.recover;
         const session = store.getSession(owner).pipe(Effect.map((s) => s!));
         // What the lead's next wake names: it waits unstarted behind the lead's running turn, and
@@ -12206,6 +12377,312 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live.each(["push", "merge"] as const)(
+  "records an explicit %s from chat after another task is authorized",
+  (operation) => {
+    const { tap, layer } = tappedTeamlead();
+    return Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b" }], 2);
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.start(execution);
+      const origin = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-chat-" }),
+      );
+      yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+      yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+      yield* team.git(
+        team.workspaceRoot,
+        "--git-dir=" + origin,
+        "fetch",
+        team.workspaceRoot,
+        "main:refs/heads/main",
+      );
+      const ready = Effect.fn("Story.ready")(function* (taskId: string) {
+        const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
+        yield* team.accept(execution, result);
+        const target: TeamleadLandingTarget =
+          operation === "merge" && taskId === "a"
+            ? {
+                result,
+                operation,
+                repositoryId: "file:" + origin,
+                destinationRef: "refs/heads/main",
+                destinationTipSha: team.plan.baseSha,
+              }
+            : {
+                result,
+                operation: "push",
+                repositoryId: "file:" + origin,
+                destinationRef: (yield* team.git(
+                  yield* team.worktree(taskId),
+                  "symbolic-ref",
+                  "HEAD",
+                )).stdout.trim(),
+                destinationTipSha: null,
+              };
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        const check = (yield* team.task(taskId)).landingCheck;
+        assert.equal(check?.status, "ready", check?.reason);
+        return target;
+      });
+      const target = yield* ready("a");
+      const action = { _tag: "authorizeLanding", target } as const;
+      const text = `Authorize ${operation} a ${target.result.resultSha} to ${target.repositoryId} ${target.destinationRef} at ${target.destinationTipSha ?? "new branch"}`;
+      yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
+      VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
+      const threadId = team.threadId;
+      const send = Effect.fn("Story.sendLanding")(function* (id: string, body = text) {
+        const messageId = MessageId.make(id);
+        for (const current of (yield* orchestrator.getThreadProjection(threadId)).runs) {
+          if (current.status === "completed") continue;
+          yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+            type: "run.updated",
+            threadId,
+            runId: current.id,
+            id: EventId.make("lead-completed-" + current.id),
+            occurredAt: current.requestedAt,
+            payload: { ...current, status: "completed", completedAt: current.requestedAt },
+          });
+        }
+        const message = {
+          type: "message.dispatch",
+          commandId: CommandId.make("send-" + id),
+          messageId,
+          threadId,
+          text: body,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        } as const;
+        yield* orchestrator
+          .dispatch(message)
+          .pipe(
+            Effect.provideService(
+              TeamleadChat.submission,
+              TeamleadChat.clientSubmission(message, human.id),
+            ),
+          );
+        return messageId;
+      });
+      const input = Effect.map(team.session, ({ revision }) => ({
+        commandId: CommandId.make("chat-" + revision),
+        expectedRevision: revision,
+        action,
+        scope: team.owner,
+      }));
+      const refuse = Effect.fn("Story.refuseLanding")(function* (messageId: MessageId) {
+        const request = yield* input;
+        assert.isUndefined((yield* execution.chat(request)).messageId);
+        yield* execution.chat(request, messageId).pipe(Effect.flip);
+        assert.isNull((yield* team.task("a")).landingAuthorization);
+      });
+      if (operation === "push") {
+        const controlled = yield* send("controlled");
+        const attempt = (yield* team.task("b")).currentAttempt!;
+        yield* team.command(execution, { _tag: "takeControl", attempt }, human);
+        yield* team.command(execution, { _tag: "releaseControl", attempt }, human);
+        yield* refuse(controlled);
+        yield* refuse(yield* send("conditional", text + " if CI passes"));
+        const original = yield* send("original");
+        yield* send("competing", "Wait");
+        yield* refuse(original);
+        const changed = yield* send("changed");
+        yield* team.command(
+          execution,
+          { _tag: "checkLanding", target: { ...target, destinationRef: "refs/heads/other" } },
+          human,
+        );
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        yield* refuse(changed);
+        yield* team.command(
+          execution,
+          { _tag: "checkLanding", target: { ...target, destinationRef: "refs/heads/other" } },
+          human,
+        );
+        const premature = yield* send("premature");
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        yield* refuse(premature);
+        const revoked = yield* send("revoked");
+        yield* team.command(execution, action, human);
+        yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+        yield* refuse(revoked);
+        const halted = yield* send("halted");
+        yield* team.command(execution, { _tag: "halt", planVersion: 1 }, human);
+        yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
+        yield* refuse(halted);
+        const grant = {
+          _tag: "setPermissions",
+          level: "team",
+          projectId: ProjectId.make("project:teamlead"),
+          mode: "autonomous",
+          retries: 2,
+        } as const;
+        yield* team.command(execution, grant, human);
+        const replaced = yield* send("grant");
+        yield* team.command(execution, { ...grant, mode: "supervised" }, human);
+        yield* team.command(execution, grant, human);
+        yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
+        yield* refuse(replaced);
+      }
+      const other = yield* ready("b");
+      const messageId = yield* send("authorize-a");
+      const request = yield* input;
+      const { commandId, expectedRevision } = request;
+      const decision = (id?: MessageId) =>
+        server
+          .callTool({
+            name: "teamlead_chat_decision",
+            arguments: { commandId, expectedRevision, action, ...(id && { messageId: id }) },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: team.owner.environmentId,
+              requestNamespace: "session:lead",
+              thread: {
+                threadId,
+                providerSessionId: "lead",
+                providerInstanceId: instanceId,
+                teamlead: true,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, stackedClient),
+          );
+      const preview = yield* decision();
+      assert.deepEqual(preview.structuredContent, { words: text, messageId });
+      yield* team.command(execution, { _tag: "authorizeLanding", target: other }, human);
+      const live = yield* input;
+      assert.equal((yield* execution.chat(live)).messageId, messageId);
+      yield* execution.command(request, human).pipe(Effect.flip);
+      for (const mismatch of [
+        other,
+        { ...target, repositoryId: "file:/different" },
+        { ...target, destinationRef: "refs/heads/other" },
+        { ...target, destinationTipSha: target.result.resultSha },
+        { ...target, result: { ...target.result, attemptId: other.result.attemptId } },
+        { ...target, result: { ...target.result, resultSha: other.result.resultSha } },
+        { ...target, operation: "cherry-pick" as const, destinationTipSha: team.plan.baseSha },
+      ]) {
+        const wrong = { ...live, action: { ...action, target: mismatch } };
+        assert.isUndefined((yield* execution.chat(wrong)).messageId);
+        yield* execution.chat(wrong, messageId).pipe(Effect.flip);
+      }
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const restarted = yield* TeamleadExecution.pipe(
+        Effect.provide(
+          Layer.fresh(executionLayer).pipe(
+            Layer.provide(
+              Layer.succeed(WorkerRuntime, {
+                ...service.workers,
+                environmentId: team.owner.environmentId,
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* restarted.recover;
+      assert.equal((yield* restarted.chat(request)).messageId, messageId);
+      const [recorded, duplicate] = yield* Effect.all([decision(messageId), decision(messageId)], {
+        concurrency: "unbounded",
+      });
+      assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+      assert.isNotTrue(duplicate.isError, JSON.stringify(duplicate));
+      assert.deepEqual(duplicate.structuredContent, recorded.structuredContent);
+      const retry = yield* restarted.chat(request, messageId);
+      assert.equal(retry.quote, text);
+      assert.equal(retry.receipt?.revision, expectedRevision + 2);
+      yield* restarted.chat(live, messageId).pipe(Effect.flip);
+      assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+      assert.deepEqual((yield* team.task("b")).landingAuthorization, other);
+      const store = yield* Store.TeamleadProjectionStore;
+      const history = (yield* store.history({ scope: team.owner, limit: 1 })).entries[0]!;
+      assert.deepEqual(history.change, {
+        _tag: "command",
+        commandId,
+        action,
+        actor: { ...human, citation: { messageId, quote: text } },
+      });
+      yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+      yield* send("later", "Thanks");
+      const retried = yield* decision(messageId);
+      assert.isNotTrue(retried.isError, JSON.stringify(retried));
+      assert.deepEqual(retried.structuredContent, recorded.structuredContent);
+      assert.deepEqual(yield* restarted.chat(request, messageId), retry);
+      const conflict = yield* restarted.chat({ ...live, commandId }, messageId).pipe(Effect.flip);
+      assert.equal(conflict.code, "command-conflict");
+      assert.isNull((yield* team.task("a")).landingAuthorization);
+
+      if (operation === "merge") {
+        // B commits while A is reading the checkout, before A takes the lead's lock.
+        yield* team.command(execution, { _tag: "revokeLanding", target: other }, human);
+        const pending = yield* send("simultaneous");
+        const before = yield* input;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        tap.execute = (read) => {
+          if (!read.args.includes("--show-toplevel")) return git.execute(read);
+          tap.execute = undefined;
+          return git
+            .execute(read)
+            .pipe(
+              Effect.tap(() =>
+                team
+                  .command(execution, { _tag: "authorizeLanding", target: other }, human)
+                  .pipe(Effect.orDie),
+              ),
+            );
+        };
+        const simultaneous = yield* execution.chat(before, pending);
+        assert.equal(simultaneous.receipt?.revision, before.expectedRevision + 2);
+        yield* team.command(execution, { _tag: "revokeLanding", target }, human);
+      }
+      const fresh = yield* send("fresh");
+      const current = yield* input;
+      assert.equal((yield* execution.chat(current)).messageId, fresh);
+      if (operation === "push") {
+        yield* team.git(
+          team.workspaceRoot,
+          "--git-dir=" + origin,
+          "update-ref",
+          target.destinationRef,
+          team.plan.baseSha,
+        );
+        yield* execution.chat(current, fresh).pipe(Effect.flip);
+        assert.equal((yield* team.task("a")).landingCheck?.status, "stale");
+      } else {
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        tap.execute = (input) =>
+          input.operation === "TeamleadLanding.destination"
+            ? git
+                .execute(input)
+                .pipe(
+                  Effect.tap(() =>
+                    sql`UPDATE auth_sessions SET revoked_at=issued_at WHERE session_id='human'`.pipe(
+                      Effect.orDie,
+                    ),
+                  ),
+                )
+            : git.execute(input);
+        const error = yield* execution.chat(current, fresh).pipe(Effect.flip);
+        assert.equal(error.code, "forbidden");
+        assert.isUndefined((yield* execution.chat(current)).messageId);
+      }
+      assert.isNull((yield* team.task("a")).landingAuthorization);
+      assert.equal(
+        (yield* team.session).revision,
+        current.expectedRevision + (operation === "push" ? 2 : 0),
+      );
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  },
+);
+
 // t53.2: a landing authorization reads origin's destination after it takes the lead's lock.
 it.live.each(["push", "merge"] as const)(
   "refuses a remote %s authorization when origin's destination moves while it waits for the lead's lock",
@@ -12314,10 +12791,10 @@ it.live("refuses to land a result when a replacement hides a prerequisite's stag
     const target = landingTarget(team, b);
     yield* team.command(execution, { _tag: "checkLanding", target }, human);
     yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
-    // a's commit is replaced with the plan base, and its index and files follow the replacement.
     const aCwd = yield* team.worktree("a");
     yield* team.git(team.workspaceRoot, "replace", a.resultSha, team.plan.baseSha);
-    yield* team.git(aCwd, "read-tree", "--reset", "-u", "HEAD");
+    // Stage the replacement tree explicitly even when the review runner sets GIT_NO_REPLACE_OBJECTS.
+    yield* team.git(aCwd, "read-tree", "--reset", "-u", team.plan.baseSha);
     assert.equal(yield* team.head(aCwd), a.resultSha);
     const standalone = yield* Landing.TeamleadLanding.pipe(Effect.provide(Landing.layer));
     assert.deepInclude(yield* standalone.verify(team.owner, target).pipe(Effect.flip), {
