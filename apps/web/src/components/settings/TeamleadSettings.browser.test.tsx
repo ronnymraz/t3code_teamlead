@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { createTeamleadAtoms, type TeamleadReader } from "@t3tools/client-runtime/state/teamlead";
 import { PrimaryConnectionTarget } from "@t3tools/client-runtime/connection";
 import {
   AuthSettingsWriteScope,
@@ -7,10 +8,15 @@ import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ServerConfig,
+  TeamleadSnapshot,
+  TeamleadStoredPlan,
+  ThreadId,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import * as Stream from "effect/Stream";
+import { TeamleadPanel } from "../chat/TeamleadPanel";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -109,7 +115,15 @@ function setup({
     resources.defer(appAtomRegistry.mount(atom));
     appAtomRegistry.ensureNode(atom).setInitialValue(value);
   };
-  const publish = () =>
+  const liveConfig = serverEnvironment.configValueAtom(environmentId);
+  resources.defer(appAtomRegistry.mount(liveConfig));
+  const publish = () => {
+    const serverConfig = {
+      ...config,
+      settings,
+      ...(supported && { teamleadPreferences: true as const }),
+    };
+    appAtomRegistry.ensureNode(liveConfig).setInitialValue(serverConfig);
     appAtomRegistry.ensureNode(environmentPresentations.presentationsAtom).setInitialValue(
       new Map([
         [
@@ -118,11 +132,12 @@ function setup({
             entry: { target, enabled: true, profile: Option.none() },
             connection: { phase: "connected", error: null, traceId: null },
             refusedRouteIds: [],
-            serverConfig: { ...config, settings, ...(supported && { teamleadPreferences: true }) },
+            serverConfig,
           },
         ],
       ]),
     );
+  };
   resources.defer(appAtomRegistry.mount(environmentPresentations.presentationsAtom));
   publish();
   seed(environmentPresentations.providersByEnvironmentAtom, new Map([[environmentId, providers]]));
@@ -171,6 +186,8 @@ function Panel() {
   );
 }
 
+const decodePlan = Schema.decodeSync(TeamleadStoredPlan);
+const decodeSnapshot = Schema.decodeSync(TeamleadSnapshot);
 const workers = "Concurrent workers per team";
 const retries = "Retries per task";
 
@@ -251,6 +268,96 @@ it("keeps local edits and does not write an untouched limit over a newer save", 
   await vi.waitFor(() => expect(server.preferences.retries).toBeNull());
   await expect.element(retry).toHaveValue("");
   expect(serverEnvironment.updateSettings.run).toHaveBeenCalledTimes(2);
+});
+
+it("shows live settings changes and a draining team in chat without another approval", async () => {
+  using server = setup();
+  const scope = { environmentId, leadThreadId: ThreadId.make("settings-lead") };
+  const baseSha = "a".repeat(40);
+  const worker = {
+    environmentId,
+    providerInstanceId: "codex",
+    model: "test",
+    role: "implementation" as const,
+  };
+  const plan = decodePlan({
+    version: 1,
+    baseSha,
+    brief: "Test the slots",
+    maxParallelism: 8,
+    tasks: ["build", "docs"].map((taskId) => ({
+      taskId,
+      title: taskId,
+      brief: taskId,
+      dependsOn: [],
+      worker,
+    })),
+  });
+  const snapshot = decodeSnapshot({
+    _tag: "snapshot",
+    scope,
+    session: {
+      scope,
+      revision: 3,
+      planVersion: 1,
+      startApproval: { planVersion: 1, confirmedBaseSha: baseSha },
+      tasks: plan.tasks.map(({ taskId }) => ({
+        taskId,
+        review: null,
+        acceptedResult: null,
+        landingCheck: null,
+        landingAuthorization: null,
+        currentAttempt: {
+          planVersion: 1,
+          taskId,
+          attemptId: taskId,
+          delegationId: taskId,
+          child: { environmentId, threadId: taskId },
+          childRunId: taskId,
+          providerInstanceId: "codex",
+          model: "test",
+          status: "running",
+          workState: "working",
+          hasPendingChildRuns: false,
+          pendingApproval: null,
+          questions: [],
+        },
+      })),
+    },
+  });
+  const readerAtom = Atom.make<TeamleadReader<never> | null>({
+    snapshot: () => Effect.succeed(snapshot),
+    plan: () => Effect.succeed(plan),
+    history: () => Effect.never,
+    subscribe: () => Stream.concat(Stream.succeed(snapshot), Stream.never),
+  });
+  const registration = Atom.make({ readerAtom });
+  const leads = createTeamleadAtoms({
+    registrationAtom: () => registration,
+    command: {
+      label: "teamlead",
+      permissionAtom: () => Atom.make(false),
+      run: () => Effect.die("Unexpected approval"),
+    },
+  });
+  await using screen = await render(
+    <RegistryContext value={appAtomRegistry}>
+      <Panel />
+      <TeamleadPanel chat leads={leads} scope={scope} openChild={vi.fn()} />
+    </RegistryContext>,
+  );
+  await expect.element(screen.getByText("Slots in use 2/8")).toBeVisible();
+  const input = screen.getByRole("textbox", { name: workers });
+  await input.fill("1");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByText("Slots in use 2/1")).toBeVisible();
+  const draining = screen.getByText(/Waiting for active work to finish/);
+  await expect.element(draining).toBeVisible();
+  await server.receive({ teamlead: { maxWorkers: 4 } });
+  await expect.element(screen.getByText("Slots in use 2/4")).toBeVisible();
+  await expect.element(draining).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: `Reset ${workers} to Auto` }).click();
+  await expect.element(screen.getByText("Slots in use 2/8")).toBeVisible();
 });
 
 it("saves valid limits on Enter and blur, reloads them, and clears to Auto", async () => {
