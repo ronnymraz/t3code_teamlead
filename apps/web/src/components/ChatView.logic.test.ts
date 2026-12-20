@@ -370,18 +370,21 @@ describe("resolveComposerProviderSelection", () => {
     ).toBe("Sign in to Antigravity in provider settings before sending.");
   });
 
-  it("does not continue an existing Antigravity thread in another profile after deletion", () => {
-    const missingInstanceId = ProviderInstanceId.make("google_work");
-    const selection = resolveComposerProviderSelection({
-      entries: [entry("antigravity")],
-      candidateInstanceIds: [missingInstanceId],
-      lockedProvider: ProviderDriverKind.make("antigravity"),
-      lockedInstanceId: missingInstanceId,
-    });
+  it.each(["antigravity", "cursor"])(
+    "does not continue a locked %s thread in another profile after deletion",
+    (driver) => {
+      const missingInstanceId = ProviderInstanceId.make("google_work");
+      const selection = resolveComposerProviderSelection({
+        entries: [entry(driver)],
+        candidateInstanceIds: [missingInstanceId],
+        lockedProvider: ProviderDriverKind.make(driver),
+        lockedInstanceId: missingInstanceId,
+      });
 
-    expect(selection.selectedProviderEntry).toBeUndefined();
-    expect(selection.unavailableProviderInstanceId).toBe(missingInstanceId);
-  });
+      expect(selection.selectedProviderEntry).toBeUndefined();
+      expect(selection.unavailableProviderInstanceId).toBe(missingInstanceId);
+    },
+  );
 });
 
 describe("waitForRevertedMessage", () => {

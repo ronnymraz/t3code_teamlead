@@ -1,3 +1,4 @@
+import { sharesProviderContinuation } from "@t3tools/client-runtime/handoff";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { UnifiedSettings } from "@t3tools/contracts";
 import { createModelSelection, normalizeSelectionOptions } from "@t3tools/shared/model";
@@ -140,29 +141,10 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     if (!activeThread) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
     const entry = providerStatuses.find((snapshot) => snapshot.instanceId === instanceId);
-    const resolvedDriverKind = entry?.driver ?? null;
-    if (
-      !supportsProviderSwitchingViaHandoff &&
-      lockedProvider !== null &&
-      resolvedDriverKind !== null &&
-      resolvedDriverKind !== lockedProvider
-    ) {
-      if (options?.focusComposer !== false) scheduleComposerFocus();
-      return;
-    }
-    if (
-      !supportsProviderSwitchingViaHandoff &&
-      lockedProvider !== null &&
-      activeRuntime?.providerInstanceId
-    ) {
-      const currentEntry = providerStatuses.find(
-        (snapshot) => snapshot.instanceId === activeRuntime.providerInstanceId,
-      );
-      if (
-        currentEntry?.continuation?.groupKey &&
-        entry?.continuation?.groupKey &&
-        currentEntry.continuation.groupKey !== entry.continuation.groupKey
-      ) {
+    if (!supportsProviderSwitchingViaHandoff && lockedProvider !== null) {
+      const lockedId = activeRuntime?.providerInstanceId ?? activeThread.modelSelection.instanceId;
+      const current = providerStatuses.find((snapshot) => snapshot.instanceId === lockedId);
+      if (entry?.driver !== lockedProvider || !sharesProviderContinuation(current, entry)) {
         if (options?.focusComposer !== false) scheduleComposerFocus();
         return;
       }

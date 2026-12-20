@@ -1,3 +1,4 @@
+import { threadAllowsProviderSwitch } from "@t3tools/client-runtime/state/thread-workflows";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
 import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
@@ -61,6 +62,7 @@ import {
   composerSettingsAtom,
   environmentProjects,
   environmentThreadShells,
+  environmentThreadDetails,
   selectThreadModel,
   setComposerRuntimeMode,
 } from "../../state/threads.ts";
@@ -138,7 +140,14 @@ export function useThreadPicks(ref: ThreadRef | null) {
         )
       : null) ??
     (draftProjectId ? defaultNewThreadModel(config, project) : null);
-  const options = buildModelOptions(config, selection, projectId);
+  const canSwitch = useAtomValue(
+    ref ? environmentThreadDetails.threadAtom(ref) : NO_SHELL,
+    (detail) => threadAllowsProviderSwitch({ thread: shell, projection: detail?.projection }),
+  );
+  const lockedId = canSwitch
+    ? undefined
+    : (shell?.runtime?.providerInstanceId ?? shell?.modelSelection.instanceId);
+  const options = buildModelOptions(config, selection, projectId, lockedId);
   const current = findModelOption(config, options, selection);
   return {
     config,

@@ -10,7 +10,7 @@ import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
-import type { ThreadStructure } from "./models.ts";
+import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
@@ -146,6 +146,27 @@ export function threadCanSteer(
     run: projection?.runs.find((run) => run.id === input.activeRunId),
     messages: projection?.messages,
   });
+}
+
+type ThreadStartMarkers = Pick<
+  EnvironmentThreadShell,
+  "latestRun" | "latestUserMessageAt" | "runtime"
+>;
+
+function threadShellHasStarted(thread: ThreadStartMarkers | null | undefined): boolean {
+  return Boolean(
+    thread &&
+    (thread.latestRun !== null || thread.latestUserMessageAt !== null || thread.runtime !== null),
+  );
+}
+
+export function threadAllowsProviderSwitch(input: {
+  readonly thread: ThreadStartMarkers | null | undefined;
+  readonly projection: ThreadStructure | null | undefined;
+}): boolean {
+  return input.projection != null
+    ? threadSupportsProviderHandoff(input.projection)
+    : !threadShellHasStarted(input.thread);
 }
 
 export function threadSupportsProviderHandoff(projection: Projection | null | undefined): boolean {

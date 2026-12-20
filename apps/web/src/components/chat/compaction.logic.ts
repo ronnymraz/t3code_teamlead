@@ -1,3 +1,4 @@
+import { sharesProviderContinuation } from "@t3tools/client-runtime/handoff";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { mSource, msg } from "gt-react";
 
@@ -22,13 +23,10 @@ export function hasAvailableCompactionProvider(input: {
   const driverProviders = input.providers.filter(
     (provider) => provider.driverKind === input.driverKind,
   );
-  const lockedContinuationGroupKey = input.lockedInstanceId
-    ? driverProviders.find((provider) => provider.instanceId === input.lockedInstanceId)
-        ?.continuationGroupKey
-    : undefined;
-  const compatibleProviders = lockedContinuationGroupKey
-    ? driverProviders.filter(
-        (provider) => provider.continuationGroupKey === lockedContinuationGroupKey,
+  const locked = driverProviders.find((provider) => provider.instanceId === input.lockedInstanceId);
+  const compatibleProviders = input.lockedInstanceId
+    ? driverProviders.filter((provider) =>
+        sharesProviderContinuation(locked?.snapshot, provider.snapshot),
       )
     : driverProviders;
 

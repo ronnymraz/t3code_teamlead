@@ -15,8 +15,15 @@ import { PortalContainerContext } from "../ui/portal-container";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 
 const instanceId = ProviderInstanceId.make("codex");
+const otherId = ProviderInstanceId.make("codex_work");
 
-function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig }) {
+function Picker({
+  keybindings = [],
+  locked = false,
+}: {
+  keybindings?: ResolvedKeybindingsConfig;
+  locked?: boolean;
+}) {
   const [model, setModel] = useState("original");
   return (
     <>
@@ -25,9 +32,9 @@ function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig 
         environmentId={null}
         activeInstanceId={instanceId}
         model={model}
-        lockedProvider={null}
-        instanceEntries={deriveProviderInstanceEntries([
-          {
+        lockedProvider={locked ? ProviderDriverKind.make("codex") : null}
+        instanceEntries={deriveProviderInstanceEntries(
+          [instanceId, otherId].map((instanceId) => ({
             instanceId,
             driver: ProviderDriverKind.make("codex"),
             enabled: true,
@@ -39,11 +46,12 @@ function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig 
             models: [],
             slashCommands: [],
             skills: [],
-          },
-        ])}
+          })),
+        )}
         keybindings={keybindings}
         modelOptionsByInstance={
           new Map([
+            [otherId, [{ slug: "alternate", name: "Alternate model" }]],
             [
               instanceId,
               [
@@ -59,6 +67,14 @@ function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig 
     </>
   );
 }
+
+it("keeps locked search on the current account when the server omits continuation groups", async () => {
+  await using _screen = await render(<Picker locked />);
+  await page.getByRole("button", { name: "Choose model" }).click();
+  await page.getByPlaceholder("Search models...").fill("model");
+  await expect.element(page.getByRole("option", { name: /Target model/ })).toBeVisible();
+  expect(page.getByRole("option", { name: /Alternate model/ }).elements()).toHaveLength(0);
+});
 
 it("keeps composition keys out of model selection and dismissal", async () => {
   await using screen = await render(<Picker />);
