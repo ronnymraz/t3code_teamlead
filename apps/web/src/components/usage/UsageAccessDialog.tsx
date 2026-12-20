@@ -6,7 +6,12 @@ import {
   withProviderUsageAccess,
 } from "@t3tools/contracts";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import { usageAccessReadsLabel } from "@t3tools/client-runtime/state/usage-access";
+import {
+  canAnswerUsageRequest,
+  usageAccessReadsLabel,
+  usagePromptKey,
+  usagePromptSelected,
+} from "@t3tools/client-runtime/state/usage-access";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -42,24 +47,21 @@ export interface UsageAccessPrompt {
   readonly driver: ProviderDriverKind;
 }
 
-const promptKey = (prompt: UsageAccessPrompt) => `${prompt.environmentId}\0${prompt.instanceId}`;
-
 /** Each environment keeps its own answer per agent; one choice here saves to every listed environment. */
-function useUsageAccessChoices(prompts: readonly UsageAccessPrompt[], onAnswered: () => void) {
+function useUsageAccessChoices(
+  prompts: readonly UsageAccessPrompt[],
+  onAnswered: () => void,
+  allowChangingDenial = false,
+) {
   const gt = useGT();
   const mutateProviderInstance = useAtomCommand(serverEnvironment.mutateProviderInstance, {
     reportFailure: false,
   });
-  const [declined, setDeclined] = useState<ReadonlySet<string>>(() => new Set());
+  const [selections, setSelections] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [saving, setSaving] = useState(false);
 
   const toggle = (prompt: UsageAccessPrompt, checked: boolean) =>
-    setDeclined((current) => {
-      const next = new Set(current);
-      if (checked) next.delete(promptKey(prompt));
-      else next.add(promptKey(prompt));
-      return next;
-    });
+    setSelections((current) => new Map(current).set(usagePromptKey(prompt), checked));
 
   const answer = async (allowSelected: boolean) => {
     const configs = prompts.map((prompt) =>
@@ -73,9 +75,10 @@ function useUsageAccessChoices(prompts: readonly UsageAccessPrompt[], onAnswered
     setSaving(true);
     const results = await Promise.all(
       prompts.map((prompt, index) => {
-        const access: ProviderUsageAccess =
-          allowSelected && !declined.has(promptKey(prompt)) ? "allowed" : "denied";
         const config = configs[index];
+        if (!config || !canAnswerUsageRequest(config, prompt, allowChangingDenial)) return;
+        const access: ProviderUsageAccess =
+          allowSelected && usagePromptSelected(selections, prompt) ? "allowed" : "denied";
         return mutateProviderInstance({
           environmentId: prompt.environmentId,
           input: {
@@ -84,7 +87,7 @@ function useUsageAccessChoices(prompts: readonly UsageAccessPrompt[], onAnswered
               operation: "upsert",
               instanceId: prompt.instanceId,
               instance: withProviderUsageAccess(
-                config?.settings.providerInstances[prompt.instanceId],
+                config.settings.providerInstances[prompt.instanceId],
                 prompt.driver,
                 access,
               ),
@@ -95,7 +98,7 @@ function useUsageAccessChoices(prompts: readonly UsageAccessPrompt[], onAnswered
     );
     setSaving(false);
     const failure = results.find(
-      (result) => result._tag === "Failure" && !isAtomCommandInterrupted(result),
+      (result) => result?._tag === "Failure" && !isAtomCommandInterrupted(result),
     );
     if (failure !== undefined && failure._tag === "Failure") {
       const cause = squashAtomCommandFailure(failure);
@@ -110,11 +113,11 @@ function useUsageAccessChoices(prompts: readonly UsageAccessPrompt[], onAnswered
   };
 
   return {
-    declined,
+    selections,
     toggle,
     saving,
     answer,
-    noneSelected: prompts.every((prompt) => declined.has(promptKey(prompt))),
+    noneSelected: !prompts.some((prompt) => usagePromptSelected(selections, prompt)),
   };
 }
 
@@ -128,7 +131,7 @@ function usePromptLabels(prompts: readonly UsageAccessPrompt[]) {
       ?.serverConfig?.providers.find((provider) => provider.instanceId === prompt.instanceId);
     return {
       prompt,
-      key: promptKey(prompt),
+      key: usagePromptKey(prompt),
       accentColor: snapshot?.accentColor,
       label: resolveProviderInstanceDisplayName(
         snapshot ?? { instanceId: prompt.instanceId, driver: prompt.driver },
@@ -139,12 +142,12 @@ function usePromptLabels(prompts: readonly UsageAccessPrompt[]) {
 
 function UsageAccessRows({
   prompts,
-  declined,
+  selections,
   disabled,
   onToggle,
 }: {
   readonly prompts: readonly UsageAccessPrompt[];
-  readonly declined: ReadonlySet<string>;
+  readonly selections: ReadonlyMap<string, boolean>;
   readonly disabled: boolean;
   readonly onToggle: (prompt: UsageAccessPrompt, checked: boolean) => void;
 }) {
@@ -178,7 +181,7 @@ function UsageAccessRows({
                   </div>
                   <Switch
                     aria-label={label}
-                    checked={!declined.has(key)}
+                    checked={usagePromptSelected(selections, prompt)}
                     disabled={disabled}
                     onCheckedChange={(checked) => onToggle(prompt, Boolean(checked))}
                   />
@@ -242,7 +245,7 @@ export function UsageAccessQuestion({
       </div>
       <UsageAccessRows
         prompts={prompts}
-        declined={choices.declined}
+        selections={choices.selections}
         disabled={choices.saving}
         onToggle={choices.toggle}
       />
@@ -261,7 +264,7 @@ export function UsageAccessDialog({
   readonly prompts: readonly UsageAccessPrompt[];
   readonly onOpenChange: (open: boolean) => void;
 }) {
-  const choices = useUsageAccessChoices(prompts, () => onOpenChange(false));
+  const choices = useUsageAccessChoices(prompts, () => onOpenChange(false), true);
   return (
     <Dialog open onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-md">
@@ -276,7 +279,7 @@ export function UsageAccessDialog({
         <DialogPanel>
           <UsageAccessRows
             prompts={prompts}
-            declined={choices.declined}
+            selections={choices.selections}
             disabled={choices.saving}
             onToggle={choices.toggle}
           />

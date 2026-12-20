@@ -40,6 +40,7 @@ import {
   reuseUnchanged,
   type ServerConfigProjection,
   withoutEnvironmentThemes,
+  withPermittedUsage,
 } from "./serverConfigProjection.ts";
 
 const cachedConfigSnapshotEvent = (config: ServerConfig): ServerConfigStreamEvent => ({
@@ -164,11 +165,10 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
       ),
     );
     const state = yield* SubscriptionRef.make<Option.Option<ServerConfigProjection>>(
-      Option.map(cachedConfig, (cached) => ({
-        config: withoutEnvironmentThemes(cached),
-        latestEvent: cachedConfigSnapshotEvent(withoutEnvironmentThemes(cached)),
-        source: "cache" as const,
-      })),
+      Option.map(cachedConfig, (cached) => {
+        const config = withPermittedUsage(withoutEnvironmentThemes(cached));
+        return { config, latestEvent: cachedConfigSnapshotEvent(config), source: "cache" as const };
+      }),
     );
     const persistence = yield* Queue.sliding<ServerConfig>(1);
     const pendingPersistence = yield* Ref.make<Option.Option<ServerConfig>>(Option.none());
@@ -459,7 +459,7 @@ export function resolveServerConfigValue(
   ) {
     return projection.config;
   }
-  return initialConfig ?? projection?.config ?? null;
+  return initialConfig ? withPermittedUsage(initialConfig) : (projection?.config ?? null);
 }
 
 /**

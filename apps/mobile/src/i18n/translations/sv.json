@@ -8223,7 +8223,7 @@
   "89e943b7b71b1bef": "Den här anslutningen har inte åtkomst till diagnostik och användning.",
   "9f57a1daf0a75a15": "Sessionshistorik och inloggning",
   "a8c1a1e41c6653b5": "Användningsdatabas och Go-nyckel",
-  "38d3b175ee996092": "Kontots användning från Cursor",
+  "363406ca4c04fcfa": "T3 Code använder din webbläsarinloggning eller API-nyckel för att hämta kontots användningsuppgifter från Grok Build.",
   "991b6ef93df44316": "Sessionshistorik",
   "ffe2543835965fb9": ["Uppdaterar ", ["provider"], "…"],
   "5bf4e4a7d3901fc7": ["Uppdaterar ", ["count"], " leverantörer…"],

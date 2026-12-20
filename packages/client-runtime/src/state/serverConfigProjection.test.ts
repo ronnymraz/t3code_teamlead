@@ -55,6 +55,60 @@ describe("applyServerConfigProjection provider catalogs", () => {
     Option.getOrThrow(applyServerConfigProjection(current, event as ServerConfigStreamEvent)).config
       .providers[0]!;
 
+  it("clears revoked usage before remote probes finish and ignores late readings", () => {
+    const work = provider({
+      instanceId: "cursor_work",
+      driver: "cursor",
+      enabled: true,
+      installed: true,
+      auth: { status: "authenticated" },
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-10-25T00:00:00.000Z",
+        windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+      },
+    });
+    const settings = (usageAccess: "allowed" | "denied") => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: { cursor_work: { driver: work.driver, usageAccess } },
+    });
+    const initial = applyServerConfigProjection(Option.none(), {
+      version: 1,
+      type: "snapshot",
+      config: { ...Option.getOrThrow(projection([work])).config, settings: settings("allowed") },
+    });
+    expect(Option.getOrThrow(initial).config.providers[0]?.usageLimits?.windows).toHaveLength(1);
+    const signedOut = applyServerConfigProjection(initial, {
+      version: 1,
+      type: "providerStatuses",
+      payload: { providers: [{ ...work, auth: { status: "unauthenticated" } }] },
+    });
+    expect(Option.getOrThrow(signedOut).config.providers[0]?.usageLimits).toBeUndefined();
+    const revoked = applyServerConfigProjection(initial, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: settings("denied") },
+    });
+    const late = applyServerConfigProjection(revoked, {
+      version: 1,
+      type: "providerStatusDeltas",
+      payload: { providers: [work] },
+    });
+    for (const state of [revoked, late]) {
+      expect(Option.getOrThrow(state).config.providers[0]?.usageLimits).toMatchObject({
+        needsUsageAccess: true,
+        windows: [],
+      });
+    }
+    const removed = applyServerConfigProjection(late, {
+      version: 1,
+      type: "providerStatusDeltas",
+      payload: { providers: [] },
+    });
+    expect(Option.getOrThrow(removed).config.providers).toEqual([]);
+  });
+
   it("keeps held slash commands and skills when the server sends a digest in their place", () => {
     const slashCommands = [{ name: "compact" }];
     const skills = [{ name: "review", path: "/skills/review", enabled: true }];

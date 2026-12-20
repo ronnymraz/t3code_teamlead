@@ -1,5 +1,8 @@
 import {
   AuthDiagnosticsReadScope,
+  defaultInstanceIdForDriver,
+  resolveProviderInstanceEnabled,
+  type EnvironmentId,
   sessionGrantsScope,
   type ServerConfig,
   type SessionGrantInput,
@@ -7,6 +10,7 @@ import {
   type UsageSummary,
 } from "@t3tools/contracts";
 
+import { providerClients } from "../providerClients.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -62,13 +66,44 @@ export function unansweredUsageAccessRequests(input: {
   const { config } = input;
   // An answer is saved by rewriting the instance from live settings, so nothing is asked before they load.
   if (!input.canAnswer || config === null) return [];
-  return (input.summary?.accessRequests ?? []).filter(
-    (request) =>
-      config.settings.providerInstances[request.instanceId]?.usageAccess === undefined &&
-      // An agent removed or turned off since the scan must not be saved back into settings.
-      config.providers.some(
-        (provider) => provider.instanceId === request.instanceId && provider.enabled,
-      ),
+  return (input.summary?.accessRequests ?? []).filter((request) =>
+    canAnswerUsageRequest(config, request),
+  );
+}
+
+type UsageAgent = Pick<UsageAccessRequest, "instanceId" | "driver">;
+
+export function canAnswerUsageRequest(
+  config: Pick<ServerConfig, "settings" | "providers">,
+  { instanceId, driver }: UsageAgent,
+  allowChangingDenial = false,
+) {
+  const instance = config.settings.providerInstances[instanceId];
+  if (instance ? instance.driver !== driver : instanceId !== defaultInstanceIdForDriver(driver)) {
+    return false;
+  }
+  return (
+    (instance?.usageAccess === undefined ||
+      (allowChangingDenial && instance.usageAccess === "denied")) &&
+    resolveProviderInstanceEnabled(instance ?? { driver }) &&
+    config.providers.some(
+      (provider) =>
+        provider.instanceId === instanceId && provider.driver === driver && provider.enabled,
+    )
+  );
+}
+
+export function usagePromptKey(prompt: UsageAgent & { readonly environmentId: EnvironmentId }) {
+  return JSON.stringify([prompt.environmentId, prompt.instanceId, prompt.driver]);
+}
+
+export function usagePromptSelected(
+  choices: ReadonlyMap<string, boolean>,
+  prompt: Parameters<typeof usagePromptKey>[0],
+) {
+  return (
+    choices.get(usagePromptKey(prompt)) ??
+    !providerClients.get(prompt.driver)?.usageLimitsRequireAccess
   );
 }
 
@@ -82,7 +117,11 @@ export function usageAccessReadsLabel(driver: string, resolve: M = mSource): str
     case "opencode":
       return resolve(msg("Usage database and Go key"));
     case "cursor":
-      return resolve(msg("Account usage from Cursor"));
+      return resolve(
+        msg(
+          "T3 Code uses your browser sign-in or API key to request account usage from Grok Build.",
+        ),
+      );
     default:
       return resolve(msg("Session history"));
   }

@@ -13,6 +13,8 @@ import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 
+import { providerClients } from "../providerClients.ts";
+
 export interface ServerConfigProjection {
   readonly config: ServerConfig;
   readonly latestEvent: ServerConfigStreamEvent;
@@ -82,6 +84,32 @@ export function reuseUnchanged<T>(previous: unknown, next: T): T {
 }
 
 type ServerProviders = ServerConfig["providers"];
+
+// Settings and provider reports arrive separately. A probe started before revocation can
+// still arrive after it, including during reconnect.
+export function withPermittedUsage(config: ServerConfig): ServerConfig {
+  let providers: Array<ServerProviders[number]> | undefined;
+  for (const [index, provider] of config.providers.entries()) {
+    const limits = provider.usageLimits;
+    if (!limits) continue;
+    if (provider.auth.status === "unauthenticated") {
+      const { usageLimits: _limits, ...signedOut } = provider;
+      providers ??= [...config.providers];
+      providers[index] = signedOut;
+      continue;
+    }
+    if (!providerClients.get(provider.driver)?.usageLimitsRequireAccess) continue;
+    const instance = config.settings.providerInstances[provider.instanceId];
+    if (instance?.driver === provider.driver && instance.usageAccess === "allowed") continue;
+    if (limits.needsUsageAccess && limits.windows.length === 0) continue;
+    providers ??= [...config.providers];
+    providers[index] = {
+      ...provider,
+      usageLimits: { checkedAt: limits.checkedAt, windows: [], needsUsageAccess: true },
+    };
+  }
+  return providers ? { ...config, providers } : config;
+}
 
 /**
  * A provider sent with a catalog digest comes without its slash commands and skills. Keep the
@@ -191,7 +219,7 @@ export function applyServerConfigProjection(
         heldPressure !== undefined && event.config.environment.capabilities.hostPressure === true
           ? heldPressure
           : undefined;
-      const config: ServerConfig = {
+      const config = withPermittedUsage({
         ...event.config,
         providers: withHeldProviderCatalogs(
           Option.getOrUndefined(current)?.config.providers,
@@ -200,7 +228,7 @@ export function applyServerConfigProjection(
         ...(carriedThemes === undefined ? {} : { environmentThemes: carriedThemes }),
         ...(carriedSources === undefined ? {} : { usageLimitSources: carriedSources }),
         ...(carriedPressure === undefined ? {} : { hostPressure: carriedPressure }),
-      };
+      });
       return Option.some({
         // Every reconnect re-sends the whole config, usually unchanged apart from timestamps.
         config: Option.isSome(current) ? reuseUnchanged(current.value.config, config) : config,
@@ -227,10 +255,10 @@ export function applyServerConfigProjection(
             ? event.payload.providers
             : applyServerProviderDeltas(previous, event.payload.providers);
         return {
-          config: {
+          config: withPermittedUsage({
             ...projection.config,
             providers: reuseUnchanged(previous, withHeldProviderCatalogs(previous, providers)),
-          },
+          }),
           latestEvent: event,
           source: "live",
         };
@@ -242,7 +270,7 @@ export function applyServerConfigProjection(
           config:
             settings === projection.config.settings
               ? projection.config
-              : { ...projection.config, settings },
+              : withPermittedUsage({ ...projection.config, settings }),
           latestEvent: event,
           source: "live",
         };

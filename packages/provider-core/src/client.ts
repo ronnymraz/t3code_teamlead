@@ -48,6 +48,8 @@ export interface ProviderClientDefinition {
   };
   /** A limits-only probe works even before the first report. */
   readonly canRefreshUsageLimits?: boolean;
+  /** Every limits report requires an explicit usage grant, including browser sign-ins. */
+  readonly usageLimitsRequireAccess?: boolean;
   readonly settingsSchema: ProviderSettingsSchema;
   readonly environmentFields?: ReadonlyArray<ProviderEnvironmentField>;
   readonly hasDefaultInstance?: boolean;

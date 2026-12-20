@@ -8290,7 +8290,7 @@
   "89e943b7b71b1bef": "Esta conexão não tem acesso ao diagnóstico e ao uso.",
   "9f57a1daf0a75a15": "Histórico de sessões e login",
   "a8c1a1e41c6653b5": "Banco de dados de uso e chave do Go",
-  "38d3b175ee996092": "Uso da conta obtido da Cursor",
+  "363406ca4c04fcfa": "O T3 Code usa seu login pelo navegador ou sua chave de API para consultar o uso da sua conta no Grok Build.",
   "991b6ef93df44316": "Histórico de sessões",
   "ffe2543835965fb9": ["Atualizando ", ["provider"], "…"],
   "5bf4e4a7d3901fc7": ["Atualizando ", ["count"], " provedores…"],

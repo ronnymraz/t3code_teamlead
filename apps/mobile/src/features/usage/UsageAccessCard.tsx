@@ -1,6 +1,11 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import { usageAccessReadsLabel } from "@t3tools/client-runtime/state/usage-access";
+import {
+  canAnswerUsageRequest,
+  usageAccessReadsLabel,
+  usagePromptKey,
+  usagePromptSelected,
+} from "@t3tools/client-runtime/state/usage-access";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -34,8 +39,6 @@ export interface UsageAccessPrompt extends UsageAccessRequest {
   readonly environmentLabel: string;
 }
 
-const promptKey = (prompt: UsageAccessPrompt) => `${prompt.environmentId}\0${prompt.instanceId}`;
-
 /** Asks before T3 reads an agent's usage files or sign-in. It stays until every agent is answered. */
 export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageAccessPrompt[] }) {
   const gt = useGT();
@@ -45,7 +48,7 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
     reportDefect: false,
   });
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
-  const [declined, setDeclined] = useState<ReadonlySet<string>>(() => new Set());
+  const [selections, setSelections] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const showEnvironment = new Set(prompts.map((prompt) => prompt.environmentId)).size > 1;
@@ -63,9 +66,10 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
     setError(null);
     const results = await Promise.all(
       prompts.map((prompt, index) => {
-        const access: ProviderUsageAccess =
-          allowSelected && !declined.has(promptKey(prompt)) ? "allowed" : "denied";
         const config = configs[index];
+        if (!config || !canAnswerUsageRequest(config, prompt)) return;
+        const access: ProviderUsageAccess =
+          allowSelected && usagePromptSelected(selections, prompt) ? "allowed" : "denied";
         return mutateProviderInstance({
           environmentId: prompt.environmentId,
           input: {
@@ -74,7 +78,7 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
               operation: "upsert",
               instanceId: prompt.instanceId,
               instance: withProviderUsageAccess(
-                config?.settings.providerInstances[prompt.instanceId],
+                config.settings.providerInstances[prompt.instanceId],
                 prompt.driver,
                 access,
               ),
@@ -85,7 +89,7 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
     );
     setSaving(false);
     const failure = results.find(
-      (result) => result._tag === "Failure" && !isAtomCommandInterrupted(result),
+      (result) => result?._tag === "Failure" && !isAtomCommandInterrupted(result),
     );
     if (failure !== undefined && failure._tag === "Failure") {
       const cause = squashAtomCommandFailure(failure);
@@ -109,14 +113,14 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
           footer={gt`You can change this for each agent in web or desktop Settings → Providers.`}
         >
           {prompts.map((prompt) => {
-            const key = promptKey(prompt);
+            const key = usagePromptKey(prompt);
             const snapshot = providersByEnvironment
               .get(prompt.environmentId)
               ?.find((provider) => provider.instanceId === prompt.instanceId);
             const label = resolveProviderInstanceDisplayName(
               snapshot ?? { instanceId: prompt.instanceId, driver: prompt.driver },
             );
-            const allowed = !declined.has(key);
+            const allowed = usagePromptSelected(selections, prompt);
             return (
               <ListRowLayout
                 key={key}
@@ -137,12 +141,7 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
                     style={{ alignSelf: "center" }}
                     value={allowed}
                     onValueChange={(value) =>
-                      setDeclined((current) => {
-                        const next = new Set(current);
-                        if (value) next.delete(key);
-                        else next.add(key);
-                        return next;
-                      })
+                      setSelections((current) => new Map(current).set(key, value))
                     }
                   />
                 }
@@ -157,7 +156,7 @@ export function UsageAccessCard({ prompts }: { readonly prompts: readonly UsageA
             tone="primary"
             fullWidth
             loading={saving}
-            disabled={prompts.every((prompt) => declined.has(promptKey(prompt)))}
+            disabled={!prompts.some((prompt) => usagePromptSelected(selections, prompt))}
             onPress={() => void answer(true)}
           />
           <Button
