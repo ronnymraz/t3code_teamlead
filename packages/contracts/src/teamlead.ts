@@ -247,8 +247,7 @@ export const TeamleadProposedPlan = Schema.Struct({ ...planFields, limits: Teaml
       tasks.length <= limits.maxTasks &&
       (!limits.requireReview || limits.reviewers.length > 0) &&
       tasks.every(
-        ({ worker, reviewer, delivery, requiredChecks }) =>
-          (!delivery || delivery === "local" || !!requiredChecks?.includes("check:changed")) &&
+        ({ worker, reviewer }) =>
           teamleadModelAllowed(limits.workers, worker) &&
           (!reviewer ||
             (teamleadModelAllowed(limits.reviewers, reviewer) &&

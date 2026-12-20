@@ -1,4 +1,3 @@
-import { reviewChecksSatisfied } from "@t3tools/shared/teamleadProgress";
 import { allowsStanding, changePermissions, canPublish } from "./TeamleadPermissions.ts";
 import {
   TeamleadError,
@@ -39,6 +38,7 @@ import {
   occupied,
   rejected,
   reviewing,
+  reviewChecksSatisfied,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
@@ -52,6 +52,7 @@ export {
   eligibleTask,
   occupied,
   reviewing,
+  reviewChecksSatisfied,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";
 
@@ -790,7 +791,6 @@ export function projectLandingClaim(session: TeamleadSession, claim: TeamleadLan
       message: "Review and accept the current completed attempt first.",
     });
   if (
-    (task.review?.requiredChecks && !reviewChecksSatisfied(task)) ||
     task.landingCheck?.status !== "ready" ||
     !Equal.equals(task.landingCheck.target, target) ||
     !Equal.equals(task.landingAuthorization, target) ||
@@ -1236,7 +1236,7 @@ export function projectGate(
   const { planVersion, attemptId, resultSha } = target;
   const result = { taskId, planVersion, attemptId, resultSha };
   const { requiredChecks, delivery } = plan.tasks.find((t) => t.taskId === taskId) ?? {};
-  return replace(next, {
+  const reviewed = {
     ...(verdict.verdict === "changes-requested" ? count(task, attemptId, "rejectionCount") : task),
     reviewGate: gate,
     review: {
@@ -1248,12 +1248,11 @@ export function projectGate(
       summary: verdict.summary,
       revision: next.revision,
     },
-
+  };
+  return replace(next, {
+    ...reviewed,
     acceptedResult:
-      verdict.verdict === "approved" &&
-      gate.policy.autoAccept &&
-      verdict.checksNotRun === null &&
-      !requiredChecks
+      verdict.verdict === "approved" && gate.policy.autoAccept && reviewChecksSatisfied(reviewed)
         ? result
         : null,
   });

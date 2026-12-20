@@ -85,11 +85,12 @@ export function verifiedReview(task: TeamleadTask) {
   );
 }
 export function reviewChecksSatisfied(task: TeamleadTask) {
-  if (
-    task.review?.requiredChecks ||
-    (task.verification?.run.target.reviewRevision === task.review?.revision && task.verification)
-  )
-    return verifiedReview(task);
+  const evidence = task.verification;
+  if (evidence && Equal.equals(evidence.run.target.result, task.review?.result)) {
+    // A replacement reviewer cannot dismiss outstanding server failures or inherit passes.
+    if (evidence.run.target.reviewRevision === task.review?.revision) return verifiedReview(task);
+    if (evidence.status !== "verified") return false;
+  }
   return task.reviewGate?.reviewer?.verdict?.checksNotRun === null;
 }
 export function accepted(task: TeamleadTask | undefined) {

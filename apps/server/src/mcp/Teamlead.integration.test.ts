@@ -10112,35 +10112,45 @@ it.live.each(["pending", "running"] as const)(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live("keeps a hold with automatic verification disabled", () =>
-  Effect.gen(function* () {
-    const execution = yield* TeamleadExecution;
-    const team = yield* stackedTeam(
-      [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
-      1,
-    );
-    yield* team.start(execution);
-    const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed"));
-    yield* team.settleReview(
-      execution,
-      "b",
-      result.resultSha,
-      "approved",
-      "Reviewed.",
-      "Port unavailable.",
-    );
-    yield* execution.reconcile(team.owner);
-    const task = yield* team.task("b");
-    assert.isNull(task.acceptedResult);
-    assert.isUndefined(task.verification);
-  }).pipe(
-    Effect.provide(
-      teamleadLayer(true, false, {
-        workers: (workers) => ({ ...workers, canVerify: () => Effect.succeed(false) }),
-      }).layer,
+it.live.each(["reported", "missing"])(
+  "respects %s checks with automatic verification disabled",
+  (mode) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const team = yield* stackedTeam(
+        [{ taskId: "b", reviewed: true, requiredChecks: ["git:diff"] }],
+        1,
+      );
+      yield* team.start(execution);
+      const result = yield* team.finish(execution, "b", team.write("b.txt", "reviewed"));
+      yield* team.settleReview(
+        execution,
+        "b",
+        result.resultSha,
+        "approved",
+        "Reviewed.",
+        mode === "reported" ? null : "Port unavailable.",
+      );
+      yield* execution.reconcile(team.owner);
+      const task = yield* team.task("b");
+      assert.deepEqual(task.acceptedResult, mode === "reported" ? result : null);
+      assert.isUndefined(task.verification);
+      if (mode === "missing") {
+        const human = { kind: "user", id: "human" } as const;
+        yield* team.command(execution, { _tag: "accept", result }, human);
+        const target = landingTarget(team, result);
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        yield* team.command(execution, { _tag: "authorizeLanding", target }, human);
+        assert.deepEqual((yield* team.task("b")).landingAuthorization, target);
+      }
+    }).pipe(
+      Effect.provide(
+        teamleadLayer(true, false, {
+          workers: (workers) => ({ ...workers, canVerify: () => Effect.succeed(false) }),
+        }).layer,
+      ),
+      Effect.scoped,
     ),
-    Effect.scoped,
-  ),
 );
 
 it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
