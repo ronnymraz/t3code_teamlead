@@ -3645,6 +3645,21 @@ const teamleadLayer = (
 };
 
 const plainWithdrawals = [
+  "We're not ready.",
+  "I'm not ready.",
+  "Let me look at the diff first.",
+  "I want to look at the diff first.",
+  "Show me the diff first.",
+  "We're in a code freeze.",
+  "Please revert.",
+  "We are not ready yet.",
+  "Code freeze starts now.",
+  "We have a demo today, no deploys.",
+  "One sec.",
+  "The login page crashes with this change.",
+  "I need to check something.",
+  "Rebase it first.",
+  "Squash the commits first.",
   "I've revoked it.",
   "My approval is withdrawn.",
   "My approval is off the table.",
@@ -14267,6 +14282,11 @@ it.live.each(chatDecisionCases)(
           );
         }
         for (const correction of [
+          "Nothing should land today.",
+          "The release window closed.",
+          "Thanks. Let me double-check.",
+          "We need a second opinion.",
+          "The PR needs another look.",
           "don't merge #1",
           "Please don't merge #1.",
           "Actually, hold #1.",
@@ -14607,6 +14627,19 @@ it.live.each(chatDecisionCases)(
           const yes = yield* send(prompt, "Yes", prompt);
           assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: yes });
         }
+        for (const reply of ["Go ahead", "Do it", "Sure", "Yes do it", "Merge PR 19 for me"]) {
+          const id = yield* send(reply, reply, "Checks pass. Should I merge PR #19 into main?");
+          assert.deepInclude(
+            (yield* decide(yield* input)).structuredContent,
+            { messageId: id },
+            reply,
+          );
+        }
+        const answer = yield* send("prompt-edit", "Sure", "Should I merge PR #19?");
+        assert.equal((yield* execution.chat(yield* input)).messageId, answer);
+        yield* sql`UPDATE orchestration_v2_projection_messages SET updated_at='2099-01-01T00:00:00Z'
+          WHERE thread_id=${threadId} AND message_id='question-prompt-edit'`;
+        yield* refuse(answer);
         const group = yield* send("group", "Merge PRs #19 and #21.");
         const repeated = yield* send("repeat", "Merge PR #19.");
         const second = { ...(yield* input), action: { ...action, target: prTarget } };
@@ -14633,7 +14666,7 @@ it.live.each(chatDecisionCases)(
       }
       const early =
         operation === "PR"
-          ? yield* send("reply", "Yes", "Checks pass. Should I merge PR #19 into main?")
+          ? yield* send("reply", "Go ahead", "Checks pass. Should I merge PR #19 into main?")
           : operation === "natural"
             ? yield* send("early", "Please merge a.")
             : undefined;

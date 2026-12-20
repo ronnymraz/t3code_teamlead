@@ -185,9 +185,10 @@ it("binds a direct answer only to a single unambiguous merge question and consis
     "Checks pass. Should I merge PR #19 into release?",
     "Should I merge #19 if CI passes?",
   ])
-    assert.isUndefined(
-      decideMerge({ ...input("yes"), context: { ...context, precedingQuestion } }),
-    );
+    for (const reply of ["yes", "go ahead", "do it", "sure", "yes do it"])
+      assert.isUndefined(
+        decideMerge({ ...input(reply), context: { ...context, precedingQuestion } }),
+      );
 });
 
 it("does not convert discussion, hidden instructions, suggestions, or unrelated assent to decisions", () => {

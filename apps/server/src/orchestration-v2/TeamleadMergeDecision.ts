@@ -418,12 +418,12 @@ function mergeQuestion(context: MergeContext) {
 
 function request(body: string, context: MergeContext) {
   const words = normalize(body).replace(/[.!。！]$/u, "");
-  const yes = /^(?:yes|yes,? please|yes,? go ahead)$/u.test(words);
+  const yes = /^(?:yes(?:,? (?:please|go ahead|do it))?|go ahead|do it|sure)$/u.test(words);
   if (yes) {
     const choices = mergeQuestion(context);
     if (!choices || choices === "ambiguous") return choices;
     if (context.competingDecision || choices.length !== 1) return "ambiguous";
-    return { choices, condition: undefined, deferCi: false };
+    return { choices, condition: undefined, deferCi: false, usesPrompt: true };
   }
   const instruction = words
     .replace(/^(?:yes|ok|okay|sure|looks good|let['’]s),? /u, "")
@@ -444,15 +444,14 @@ function request(body: string, context: MergeContext) {
           : undefined;
   const deferCi = !!match[3];
   if (deferCi && condition && condition !== "local") return;
-  const choices = select(match[1]!, context);
+  const target = match[1]!;
+  const requested = target.replace(/,? for me$/u, "");
+  const choices = select(pullNumber(requested) === undefined ? target : requested, context);
   if (!choices || choices === "ambiguous") return choices;
-  if (
-    context.precedingQuestion &&
-    (singular.test(match[1]!) || plural.test(match[1]!)) &&
-    !Equal.equals(mergeQuestion(context), choices)
-  )
+  const usesPrompt = singular.test(match[1]!) || plural.test(match[1]!);
+  if (context.precedingQuestion && usesPrompt && !Equal.equals(mergeQuestion(context), choices))
     return "ambiguous";
-  return { choices, condition, deferCi };
+  return { choices, condition, deferCi, usesPrompt };
 }
 
 type MergeInput = {
@@ -503,7 +502,7 @@ export function assessMerge(input: MergeInput) {
   if (exact.length > 1) return { status: "ambiguous" } as const;
   const intent =
     exact.length === 1
-      ? { choices: exact, condition: undefined, deferCi: false }
+      ? { choices: exact, condition: undefined, deferCi: false, usesPrompt: false }
       : input.strict || /[\r\n]/u.test(quote)
         ? undefined
         : request(quote, context);
@@ -544,6 +543,7 @@ export function assessMerge(input: MergeInput) {
   return {
     status: "authorized",
     decision: {
+      usesPrompt: intent.usesPrompt,
       exact: exact.length === 1,
       scope: session.scope,
       revision: context.revision,

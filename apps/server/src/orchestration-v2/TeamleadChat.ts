@@ -190,6 +190,7 @@ function progressReportOrInquiry(directive: string) {
   )
     return false;
   if (
+    /^(?:give me |get )?(?:an? )?(?:status|update|progress)(?: report)?$/u.test(directive) ||
     /^(?:(?:give me |get )?(?:an? )?(?:status|update|progress)(?: (?:on|of|for))? (?:(?:task|step|pr|pull request) )?#?\d+|(?:(?:task|step|pr|pull request) )?#?\d+ (?:status|update|progress))$/u.test(
       directive,
     )
@@ -223,88 +224,67 @@ function progressReportOrInquiry(directive: string) {
 const withdrawalVerb =
   /\b(?:scratch|belay|undo|scrap|stop(?:s|ped|ping)?|cancel(?:s|l?(?:ed|ing))?|paus(?:e[ds]?|ing)|revok(?:e[ds]?|ing)|unapprov(?:e[ds]?|ing)|withdraw(?:s|n|ing)?|withdrew|hold(?:s|ing)?|held|skip(?:s|ped|ping)?|park(?:s|ed|ing)?|shelv(?:e[ds]?|ing)|exclude|abort|ignore|retract(?:s|ed|ing)?|rescind(?:s|ed|ing)?|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
 
-// A bare command still stands when followed by a reason. A separate object
-// ("stop the dev server", "ignore a lint warning") needs a decision reference.
-function standaloneWithdrawal(directive: string) {
-  const reply = directive.replace(/^(?:i|we)(?:'ve| have| am| are|'m|'re)? (?:just )?/u, "");
-  const verb = withdrawalVerb.exec(reply);
-  if (verb?.index !== 0) return false;
-  const rest = reply.slice(verb[0].length).trimStart();
-  return (
-    !rest ||
-    withdrawalVerb.exec(rest)?.index === 0 ||
-    /^[,:-]|^(?:please|now|right|immediately|for|until|because|while|before|as|i|we|there|something|what|(?:a|one) (?:minute|moment|bit|second|while))\b/u.test(
-      rest,
-    ) ||
-    reportsProblem(rest)
-  );
-}
+const artifact =
+  /\b(?:readme|docs|tests?|parser|imports?|typos?|header|sidebar|fonts?|button|color|layout|screenshots?|page|toggle|dark mode|wait time|menu|icon|dialog|toolbar|footer|styles?)\b/u;
 
-const objection =
-  /\b(?:freeze|wrong|broken|bugs?|regressions?|problems?|issues?|errors?|security hole|vulnerable|unsafe|fail(?:s|ed|ing|ure)?|premature|mistake|needs? (?:more )?(?:work|changes?|fixes|review)|can wait|postponing)\b/u;
-
-// A correction can be implicit even when the user doesn't repeat the target.
-// Distinguish a report about the pending work from one about a separate subject.
-function reportsProblem(reply: string) {
-  return (
-    objection.test(reply) &&
-    /^(?:(?:i|we)(?:'ve| have)? (?:just )?(?:found|noticed|spotted|see|saw|made)|there(?:'s| is| are)|something|(?:the )?(?:build|checks?|tests?|ci|review)|(?:a |an )?(?:bug|regression|problem|issue|error|mistake))\b/u.test(
-      reply,
-    )
-  );
-}
-
-function changesDecision(directive: string, scoped: boolean) {
-  const reply = directive
-    .replaceAll("’", "'")
-    .replace(/\bdont\b/gu, "don't")
-    .replace(/^(?:can|could|should) we /u, "");
+// Preserve positively identified side conversations. An unfamiliar follow-up
+// may withdraw consent even if it names neither an operation nor a target.
+function separateFollowup(text: string, previousSentence?: string) {
+  const words = text.replaceAll("’", "'");
   if (
-    /^(?:no(?:pe)?|nah)(?:$|,? (?:no|stop|cancel|wait|i|we|please|don't|keep|not)\b)/u.test(
-      reply,
+    /^(?:thanks?|thank you|good (?:morning|afternoon|evening)|hi|hey|hello|ok(?:ay)?|cool|great|perfect|nice work|great job|lgtm|sounds good|looks good|yes please|👍)(?:,? (?:thanks|thank you|sounds good|keep going))*$/u.test(
+      words,
     ) ||
-    /^(?:(?:maybe|probably|definitely|absolutely) )?not\b(?! (?:a problem|an issue|bad)\b)/u.test(
-      reply,
-    ) ||
-    /^(?:don't|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please|sure|ready)\b)/u.test(
-      reply,
-    ) ||
-    /^(?:nvm|never ?mind|wait(?! time)|hang on|hold up|hold your horses|give me (?:a|one) (?:minute|moment|sec|second)|i need another look|let me (?:read|check|review|look at) (?:it|this|that)|are we sure about this)\b/u.test(
-      reply,
-    ) ||
-    /\b(?:stand down|do nothing|don't ship|do not ship|release freeze|spoke too soon|jumped the gun|sleep on it|second thoughts|don't think so|rather not|(?:rather|prefer) you (?:did|would)n't)\b/u.test(
-      reply,
-    ) ||
-    /^(?:i(?:'m| am) )?(?:not (?:so |too )?(?:sure|certain)|unsure)(?: anymore| now)?$/u.test(
-      reply,
-    ) ||
-    /\b(?:halt|retract|rescind|reconsider|hold off|on hold|take (?:it|that|this) back|think about it|call (?:it |this |that |them )?off)\b/u.test(
-      reply,
-    ) ||
-    /^(?:hold on(?!, i also want )|wrong (?:branch|target)|(?:maybe )?later|tomorrow|next (?:week|month|time))\b/u.test(
-      reply,
-    ) ||
-    /\b(?:checks?|ci|tests?|review|approval|confirmation)\b.*\bfirst$/u.test(reply)
+    /^(?:no (?:issues|problems?|changes needed)(?: (?:with|in) (?:the )?(?:tests|docs|build))?|ci is (?:not )?running(?: yet)?|i(?:'m| am) going to lunch|i(?:'ll| will) be back after lunch)$/u.test(
+      words,
+    )
+  )
+    return true;
+  if (
+    previousSentence &&
+    artifact.test(previousSentence) &&
+    /^(?:fix it|it feels (?:cramped|cluttered|slow)|it would be nice to have)$/u.test(words)
   )
     return true;
 
-  if (!scoped) return standaloneWithdrawal(reply) || reportsProblem(reply);
-  return (
-    withdrawalVerb.test(reply) ||
-    /\b(?:(?:remove|no) (?:my |the |that )?(?:approvals?|permission|consent|authorization)|except|(?:everything|all|both) but)\b/u.test(
-      reply,
+  const work = words
+    .replace(/^(?:cool, |by the way |if you have time, |now |also,? |no, (?=the ))/u, "")
+    .replace(/^(?:can|could|would) you /u, "")
+    .replace(/^also /u, "")
+    .replace(/^hold on, i also want /u, "add ");
+  if (
+    /^(?:(?:before|after) lunch, send me a summary|only update the docs after the build|(?:merge|land) the [\w-]+ (?:changes|work) (?:too|next)|push the other branch when it is ready)$/u.test(
+      work,
     ) ||
-    /\b(?:\w+n't|cannot|no longer|never|not|no more|against|abandon|reject|close|revert|request changes|send .+ back|keep .+ (?:open|out of))\b/u.test(
-      reply,
-    ) ||
-    objection.test(reply) ||
-    /\b(?:before|first|until|unless|only|later|tomorrow|next (?:week|month|time)|another day|manually|myself)\b/u.test(
-      reply,
-    ) ||
-    /\b(?:i(?:'ll| will)|let me|i(?:'m| am) going to) (?:handle|do|merge|push|publish|start|accept|land|cherry[- ]pick)\b/u.test(
-      reply,
+    /^(?:don'?t change the color|stop the dev server|i've cancell?ed the team meeting|(?:ignore|skip|defer|drop) (?:a|the|that) (?:lint warning|screenshot|readme update|unused import)(?: for now)?)$/u.test(
+      work,
     )
-  );
+  )
+    return true;
+
+  // Require a separate subject and a complete request or observation. Just
+  // mentioning a page in a report about "this change" isn't enough.
+  if (
+    !artifact.test(work) ||
+    withdrawalVerb.test(work) ||
+    /\b(?:before|first|until|unless|but|then|this|that|changes?|approval|merge|push|land|ship|release|deploy|revert|freeze(?! in the )|wait(?! time)|not ready)\b/u.test(
+      work,
+    )
+  )
+    return false;
+  return work
+    .split(/, | and /u)
+    .every(
+      (clause, i) =>
+        /^(?:add|write|update|tidy|fix|refactor|make|check|shorten|run|resize|look at|don'?t forget to update|i like|i'm not sure about|a few notes on) [\w -]+$/u.test(
+          clause,
+        ) ||
+        /^i found a typo in [\w -]+$/u.test(clause) ||
+        /^the [\w -]+ (?:looks? (?:great|off)|feels? (?:a bit )?cramped|is (?:still )?(?:broken|long)|doesn't work|needs work|has \w+ bugs)$/u.test(
+          clause,
+        ) ||
+        (i > 0 && /^(?:it says \w+|can you look at it|please fix both)$/u.test(clause)),
+    );
 }
 
 // A pronoun can be the subject of an objection or the object of a decision.
@@ -374,6 +354,7 @@ function pendingConflict(
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
   context: MergeContext,
+  previousSentence?: string,
 ): Conflict | undefined {
   const text = body.replace(/[.!?]+$/u, "");
   const directive = text
@@ -460,33 +441,8 @@ function pendingConflict(
   // recognized inquiry, acknowledgment or separate task can leave it pending.
   if (tasks.length) return { operations, tasks, ...(replacement && { reference: "context" }) };
 
+  if (!replacement && separateFollowup(directive, previousSentence)) return;
   const reference = decisionReference(action);
-  const namesDecision =
-    /\b(?:approvals?|authorizations?|consent|(?:the|this|that|my|no) (?:merges?|push(?:es)?|publication|landing(?! page\b)|plan|decision|permissions?))\b/u.test(
-      action,
-    );
-  const scoped =
-    !!reference ||
-    operations.length > 0 ||
-    /\b(?:approve[ds]?|authorize[ds]?|permissions?|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
-      action,
-    );
-  const condition =
-    action !== directive &&
-    (!!reference || /^(?:go ahead|proceed|merge|land|push|publish|accept|start)$/u.test(action));
-  const instruction =
-    /^(?:authorize|merge|land|push|publish|accept|retry|assign|reserve|release|answer|take|recheck)\b/u.test(
-      action,
-    ) && !!reference;
-  if (
-    !replacement &&
-    !planEdit &&
-    !namesDecision &&
-    !condition &&
-    !instruction &&
-    !changesDecision(directive, scoped)
-  )
-    return;
   if (reference === "group" || (operations.length && !reference && !replacement))
     return { operations, tasks: [] };
   return { operations, tasks: [], reference: reference ?? "context" };
@@ -570,7 +526,8 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
       )?.landingCheck?.target
     : undefined;
-  const planResponse = planReply(body, session.proposedPlanVersion ?? session.planVersion);
+  const planResponse =
+    !merge && planReply(body, session.proposedPlanVersion ?? session.planVersion);
   const planDecision = !!planResponse || /^decline plan /iu.test(body);
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
@@ -582,7 +539,9 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           .toLowerCase()
           .replace(/\s+/gu, " ")
           .split(/(?<=[.!?;]) /u)
-          .map((sentence) => pendingConflict(sentence, plan, session, context))
+          .map((sentence, i, sentences) =>
+            pendingConflict(sentence, plan, session, context, sentences[i - 1]),
+          )
           .filter((conflict) => conflict !== undefined);
   if (conflicts.length) {
     // Pending messages are bounded per lead. Resolve focus before deleting anything, so a
@@ -663,8 +622,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     merge,
     plan: planDecision,
     ...(prior &&
-      (planResponse === "short" ||
-        (merge && /^(?:yes\b|.*\b(?:it|them|these|those|both|that|this)\b)/iu.test(body))) && {
+      (planResponse === "short" || (decision && decision.usesPrompt)) && {
         prior: { id: prior.id, updated: prior.updated },
       }),
   });
