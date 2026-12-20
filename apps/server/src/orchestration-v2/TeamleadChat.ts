@@ -144,7 +144,7 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
       )
     );
   };
-  return plan.tasks
+  const direct = plan.tasks
     .filter(({ taskId, title }, i) => {
       const task = session.tasks.find((t) => t.taskId === taskId);
       const target = task?.landingCheck?.target;
@@ -159,6 +159,13 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
       );
     })
     .map((t) => t.taskId);
+  // A destination alone can refer to several pending landings. An explicit
+  // PR or task on that branch narrows the instruction to that result.
+  if (direct.length || pulls.size || steps.size) return direct;
+  return session.tasks.flatMap(({ taskId, landingCheck }) => {
+    const ref = landingCheck?.target.destinationRef;
+    return ref && (names(ref) || names(ref.replace(/^refs\/heads\//u, ""))) ? [taskId] : [];
+  });
 }
 
 type Conflict = {
@@ -171,7 +178,12 @@ type Conflict = {
 // Strip request wrappers before recognizing inquiries. A question mark alone
 // cannot distinguish "Did you wait?" from "Could you wait?".
 function progressReportOrInquiry(directive: string) {
-  if (/\b(?:but|instead|hold off|changed my mind)\b|, /u.test(directive)) return false;
+  if (
+    /\b(?:but|instead|hold off|changed my mind|and (?:please |then )?(?:don[’']?t|do not|stop|halt|hold|wait|retract|rescind|cancel|pause|withdraw))\b|, /u.test(
+      directive,
+    )
+  )
+    return false;
   return (
     /^(?:what(?! if)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?|progress)|status)\b/u.test(
       directive,
@@ -189,71 +201,56 @@ function progressReportOrInquiry(directive: string) {
 }
 
 const withdrawalVerb =
-  /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
+  /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|retract|rescind|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
 
-function withdrawsConsent(action: string, scoped: boolean) {
-  const reply = action
-    .replaceAll("’", "'")
-    .replace(/\bdont\b/gu, "don't")
-    .replace(/^(?:can|could|should) we /u, "");
-  // A refusal needs no target. Preserve acknowledgements and reports
-  // about a separate subject, such as "No, the button is still broken".
-  const refusal = /^(?:no(?:pe)?|nah)\b[, ]*/u.exec(reply);
-  if (refusal) {
-    const rest = reply.slice(refusal[0].length);
-    const report =
-      /^(?:problems?|issues?|worries|trouble|changes?|updates?|news|errors?|failures?)\b/u.test(
-        rest,
-      ) ||
-      (!scoped &&
-        /^(?:the|my|our|your|a|an) .+ (?:is|are|was|were|looks?|seems?|needs?|works?)\b/u.test(
-          rest,
-        ));
-    if (!report) return true;
-  }
+// Retention requires positive evidence. An unfamiliar reply may be a
+// correction even when it contains no known withdrawal verb.
+function separateFollowup(directive: string) {
+  const work = directive
+    .replace(
+      /^(?:also,? |now |by the way |if you have time, |before lunch, |hold on, i also want |only |don[’']?t forget to )/u,
+      "",
+    )
+    .replace(/^(?:can|could|would) you (?:also )?/u, "");
   if (
-    /^(?:not|don't|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please|sure|ready)\b)/u.test(
-      reply,
+    /^(?:(?:ok(?:ay)?|cool|great|perfect|nice(?: work)?|sounds good|looks good|thank you|thanks|good work|lgtm|yes please|keep going|👍)(?:,? |$))+$/u.test(
+      work,
     ) ||
-    /^stop(?:,| (?:right|there|whatever|everything|doing|for|it|this|that)\b)/u.test(reply) ||
-    /^(?:nvm|never ?mind|wait|hang on|hold up|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
-      reply,
+    /^(?:no (?:problems?|issues|changes needed)(?: (?:with|in) (?:the )?(?:tests|docs|build))?|ci is (?:not )?running(?: yet)?|it would be nice to have|i['’]m going to lunch|i['’]ll be back after lunch|give me an update|send me a summary)$/u.test(
+      work,
     ) ||
-    /\b(?:rather|prefer) (?:not|you (?:did|would)n'?t)(?:,? (?:please|thanks|for now))?$/u.test(
-      reply,
-    ) ||
-    /\b(?:don't think so|can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
-      reply,
-    ) ||
-    /^(?:wrong (?:branch|target)|(?:maybe )?later|tomorrow|next (?:week|month|time))\b/u.test(
-      reply,
-    ) ||
-    (/\b(?:i(?:'ll| will)|let me|i(?:'m| am) going to) (?:handle|do|merge|push|publish|start|accept|land|cherry[- ]pick)\b/u.test(
-      reply,
-    ) &&
-      scoped) ||
-    /^(?:hold(?: on)?|stop|cancel|pause|abort|revoke|withdraw|forget|delay|postpone|drop|call off)(?:,? please| (?:right )?now| immediately| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
-      reply,
-    ) ||
-    /^(?:i|we) (?:spoke too soon|jumped the gun)\b/u.test(reply) ||
-    /^(?:i(?:'m| am) )?(?:not (?:so |too )?(?:sure|certain)|unsure|having second thoughts)(?: anymore| now| about (?:it|that|this))?$/u.test(
-      reply,
+    /^(?:merge|push) (?:the )?(?:other branch|[\w-]+ (?:work|changes))(?: too| next| when it is ready)?$/u.test(
+      work,
     )
   )
     return true;
 
-  // "Drop the merge" refers to a pending decision. "Drop the unused import" does not.
-  if (!scoped) return false;
-  return (
-    (/\b(?:\w+n't|cannot|no longer|never|not|no (?:more |further )?(?:merges?|push(?:es)?|approvals?)|against)\b/u.test(
-      reply,
-    ) &&
-      !/^don't forget to /u.test(reply)) ||
-    withdrawalVerb.test(reply) ||
-    /\b(?:call (?:it |this |that |them )?off|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
-      reply,
+  // A separate implementation request or a report with its own subject.
+  // Don't allow an unrelated first clause to mask a later qualification.
+  if (
+    /\b(?:approval|permission|consent|request|decision|instruction|previous|last|go ahead|proceed|instead|first|unless|until|before|but|except|freeze|ship|release|branch|pr|pull request|team|result|deploy|plan|merge|push|publish|landing|start|accept|revert|reject)\b/u.test(
+      work,
     )
-  );
+  )
+    return false;
+  const subject = work.replace(/^no, /u, "");
+  return subject
+    .split(/, | and /u)
+    .every(
+      (clause) =>
+        /^(?:add|fix|write|implement|update|refactor|run|check|look at|make|shorten|tidy|resize|debug|investigate|build|rename|review) (?!nothing\b|no\b|sure\b)[\w ./’-]+$/u.test(
+          clause,
+        ) ||
+        /^(?:the |that |a |an )?[\w -]+\b(?:button|toggle|page|parser|tests?|screenshots?|warning|server|import|readme|docs|header|color|time|typo|dark mode) (?:is|are|looks?|needs?|has|doesn['’]?t) [\w -]+$/u.test(
+          clause,
+        ) ||
+        /^(?:drop|stop|skip|defer|ignore|don['’]?t change) (?:the |that |a |an )?[\w -]*(?:warning|server|import|screenshots?|readme update|color)(?: for now)?$/u.test(
+          clause,
+        ) ||
+        /^(?:(?:a|an|the) [\w -]+ (?:toggle|page|feature)|it says [\w-]+|(?:can|could) you (?:fix|look at) it|please fix both)$/u.test(
+          clause,
+        ),
+    );
 }
 
 // A pronoun can be the subject of an objection or the object of a decision.
@@ -327,16 +324,25 @@ function pendingConflict(
     );
   if (progressReportOrInquiry(directive)) return;
   const planEdit =
-    /^(?:also )?(?:change|replace|use|switch|drop|remove|add|revise|make|set|have|give|let)\b/u.test(
+    /^(?:the )?(?:reviewer|worker) should /u.test(directive) ||
+    (/^(?:also )?(?:change|replace|use|switch|drop|remove|add|include|revise|make|set|have|give|let)\b/u.test(
       directive,
-    ) && /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism)\b/u.test(text);
+    ) &&
+      /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism|objective|scope|brief)\b/u.test(
+        text,
+      ));
 
   // Scope a conditional instruction to the action, not the prerequisite.
   // "Merge #19 only after #21 passes CI" must leave approval for #21 alone.
   const action = directive
     .replace(/^(?:only )?(?:if|when|once|after|unless|provided that) [^,]+, /u, "")
     .replace(/ (?:only with|(?:only )?(?:if|when|after|once|until|unless|provided that)) .+$/u, "");
-  if (action !== directive && /^(?:summarize|explain|show me|tell me) /u.test(action)) return;
+  if (
+    action !== directive &&
+    /^(?:summarize|explain|show me|tell me) /u.test(action) &&
+    progressReportOrInquiry(action)
+  )
+    return;
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?(?! page\b))\b/u.test(action) ? ["merge"] : []),
     ...(/\b(?:push(?:es|ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(action) ? ["push"] : []),
@@ -381,31 +387,13 @@ function pendingConflict(
   )
     return;
 
+  if (/^(?:halt|stop|stand down|freeze|do nothing|don['’]?t ship|do not ship)$/u.test(action))
+    return { operations: [], tasks: [] };
   const reference = decisionReference(action);
 
-  // A follow-up about the decision can change intent without a withdrawal verb.
-  // Keep neutral updates and separate work, hold other references by default.
-  const targeted = tasks.length > 0 || reference !== undefined;
-  const scoped =
-    targeted ||
-    operations.length > 0 ||
-    /\b(?:approval|permission|consent|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
-      action,
-    );
-  const withdrawal = withdrawsConsent(action, scoped);
-  const deferred =
-    operations.length > 0 &&
-    /\b(?:later|tomorrow|next (?:week|month|time)|another day)\b/u.test(directive);
-  const condition =
-    /\bfirst$/u.test(directive) ||
-    (operations.length > 0 && /\b(?:before|until|unless)\b/u.test(directive)) ||
-    (action !== directive &&
-      (/^(?:do (?:it|this|that)|go ahead|proceed|merge|land|push|publish|start|accept)$/u.test(
-        action,
-      ) ||
-        (operations.length > 0 && targeted)));
-  const objection = targeted && !neutralFollowup(directive);
-  if (!replacement && !planEdit && !withdrawal && !condition && !deferred && !objection) return;
+  if (!replacement && !planEdit && neutralFollowup(directive)) return;
+  if (!tasks.length && !reference && !replacement && !planEdit && separateFollowup(directive))
+    return;
   if (tasks.length) {
     return { operations, tasks, ...(replacement && { reference: "context" }) };
   }

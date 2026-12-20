@@ -3641,6 +3641,16 @@ const teamleadLayer = (
 };
 
 const pendingWithdrawals = [
+  "Halt.",
+  "Retract that.",
+  "I retract my approval.",
+  "Stand down.",
+  "Forget what I said.",
+  "Do nothing.",
+  "Freeze.",
+  "Rescind that.",
+  "Hold your horses.",
+  "Give me a sec.",
   "Actually, hold that thought.",
   "That was premature.",
   "Revert that.",
@@ -4474,6 +4484,9 @@ it.live.each([
           assert.deepInclude((yield* decision()).structuredContent, { messageId: pendingPlan });
           for (const correction of [
             ...pendingWithdrawals,
+            "Abandon the plan.",
+            "Also include a docs task.",
+            "I need to change the objective.",
             "Use opus for the worker instead.",
             "Also add a docs task before starting.",
             "Make T2 use a smaller model.",
@@ -13827,7 +13840,6 @@ it.live.each(chatDecisionCases)(
       const fs = yield* FileSystem.FileSystem;
       const team = yield* stackedTeam([{ taskId: "a" }, { taskId: "b" }], 2);
       const human = { kind: "user", id: "human" } as const;
-      yield* team.start(execution);
       const origin = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "t3-teamlead-chat-" }),
       );
@@ -13840,6 +13852,7 @@ it.live.each(chatDecisionCases)(
         team.workspaceRoot,
         "main:refs/heads/main",
       );
+      yield* team.start(execution);
       const ready = Effect.fn("Story.ready")(function* (taskId: string) {
         const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
         yield* team.accept(execution, result);
@@ -14114,6 +14127,9 @@ it.live.each(chatDecisionCases)(
         const withdrawn = yield* send("pending-push");
         yield* send("stop-push", "Nope, dont push it.");
         yield* refuse(withdrawn);
+        const frozen = yield* send("pending-freeze");
+        yield* send("freeze-push", "Leave " + target.destinationRef + " alone.");
+        yield* refuse(frozen);
         const changed = yield* send("changed");
         yield* team.command(
           execution,
@@ -14272,6 +14288,7 @@ it.live.each(chatDecisionCases)(
           yield* refuse(id);
         }
         for (const correction of [
+          "Retract approval for PR #19.",
           "Nevermind #19.",
           "Drop #19.",
           "Close #19.",
@@ -14289,6 +14306,16 @@ it.live.each(chatDecisionCases)(
           });
         }
         for (const withdrawal of [
+          "Don't ship.",
+          "Fix the typo and stand down.",
+          "Check on CI and hold off.",
+          "Something feels wrong.",
+          "Let's sleep on it.",
+          "Do not touch main.",
+          "There's a release freeze on main.",
+          "Leave main alone.",
+          "Retract the merge.",
+          "I found a bug, don't ship.",
           "On reflection, no.",
           "I'd prefer you didn't.",
           "Hmm, I'm not so sure anymore.",
