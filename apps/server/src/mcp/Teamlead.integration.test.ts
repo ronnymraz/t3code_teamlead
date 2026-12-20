@@ -3641,6 +3641,24 @@ const teamleadLayer = (
 };
 
 const pendingWithdrawals = [
+  "No, stop.",
+  "Nope, cancel.",
+  "No no no.",
+  "No, I need another look.",
+  "Stop right there.",
+  "Whoa stop.",
+  "Hold up.",
+  "Nevermind, dont.",
+  "Nevermind that.",
+  "Please dont.",
+  "I'd rather not.",
+  "I don't think so.",
+  "That was a mistake.",
+  "Call it off.",
+  "Drop it.",
+  "Kill that.",
+  "I'm not sure.",
+  "Can we not?",
   "No, keep it open.",
   "Leave it.",
   "Nah.",
@@ -14058,6 +14076,9 @@ it.live.each(chatDecisionCases)(
         const original = yield* send("original");
         yield* send("competing", "Wait");
         yield* refuse(original);
+        const withdrawn = yield* send("pending-push");
+        yield* send("stop-push", "Nope, dont push it.");
+        yield* refuse(withdrawn);
         const changed = yield* send("changed");
         yield* team.command(
           execution,
@@ -14126,6 +14147,11 @@ it.live.each(chatDecisionCases)(
         }
         for (const correction of [
           ...pendingWithdrawals,
+          "Dont merge it.",
+          "Drop the merge.",
+          "Nevermind the merge.",
+          "Call off the merge.",
+          "Unmerge it.",
           "I'd like to hold off on merging a.",
           "Wait, not a.",
           "a is not ready.",
@@ -14198,6 +14224,15 @@ it.live.each(chatDecisionCases)(
           assert.equal((yield* execution.chat(yield* input)).messageId, id);
           yield* send("redirect-" + correction, correction);
           yield* refuse(id);
+        }
+        for (const correction of ["Nevermind #19.", "Drop #19."]) {
+          const original = yield* send("original-" + correction, "Merge PR #19.");
+          const independent = yield* send("other-" + correction, "Merge PR #21.");
+          yield* send("withdraw-" + correction, correction);
+          yield* refuse(original);
+          assert.deepInclude((yield* decide(otherRequest)).structuredContent, {
+            messageId: independent,
+          });
         }
         const earlier = yield* send("earlier-pr", "Merge PR #19.");
         const later = yield* send("later-pr", "Merge PR #21.");
@@ -14346,6 +14381,11 @@ it.live.each(chatDecisionCases)(
         const second = { ...first, action: { ...action, target: other } };
 
         for (const [followup, keep, prompt] of [
+          ["No, stop.", false],
+          ["Nope, cancel.", false],
+          ["Hold up.", false],
+          ["Dont merge anything.", false],
+          ["No more merges.", false],
           ["Don't merge anything.", false],
           ["Cancel both merges.", false],
           ["Stop merging.", false],
@@ -14365,6 +14405,12 @@ it.live.each(chatDecisionCases)(
           ["Merge the docs changes too.", true],
           ["Push the other branch when it is ready.", true],
           ["Merge the settings work next.", true],
+          ["No problem.", true],
+          ["No issues with the tests.", true],
+          ["Drop the unused import.", true],
+          ["Stop the dev server.", true],
+          ["Dont change the color.", true],
+          ["Did you call off the merge?", true],
           ["Make the button blue.", true],
           ["The wait time on the login page is long.", true],
           ["Can you shorten the wait time?", true],

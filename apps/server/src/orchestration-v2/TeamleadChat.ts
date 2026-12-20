@@ -116,7 +116,7 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
   // Bare ids and titles can be articles or ordinary words. Require a target position in the clause.
   const objects = Array.from(
     tokens.matchAll(
-      /\b(?:(tasks?|steps?|branch|result|review(?: for)?|control of|retry|question|inputs for)|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|cancel|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort|ship|keep|not) /gu,
+      /\b(?:(tasks?|steps?|branch|result|review(?: for)?|control of|retry|question|inputs for)|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|cancel|drop|kill|call off|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort|ship|keep|not) /gu,
     ),
     (match) => ({ start: match.index + match[0].length, explicit: !!match[1] }),
   );
@@ -172,7 +172,7 @@ type Conflict = {
 // cannot distinguish "Did you wait?" from "Could you wait?".
 function progressReportOrInquiry(directive: string) {
   if (
-    /\b(?:but|instead|hold off|changed my mind)\b|, (?:no|wait|do not|cancel|pause|don['’]t|not|stop)\b/u.test(
+    /\b(?:but|instead|hold off|changed my mind)\b|, (?:no|wait|do not|cancel|pause|don['’]?t|not|stop|never ?mind|drop|call off|hold up)\b/u.test(
       directive,
     )
   )
@@ -193,6 +193,58 @@ function progressReportOrInquiry(directive: string) {
   );
 }
 
+function withdrawsConsent(action: string, scoped: boolean) {
+  const reply = action
+    .replaceAll("’", "'")
+    .replace(/\bdont\b/gu, "don't")
+    .replace(/^(?:can|could|should) we /u, "");
+  // A refusal needs no target. Preserve acknowledgements and reports
+  // about a separate subject, such as "No, the button is still broken".
+  const refusal = /^(?:no(?:pe)?|nah)\b[, ]*/u.exec(reply);
+  if (refusal) {
+    const rest = reply.slice(refusal[0].length);
+    const report =
+      /^(?:problems?|issues?|worries|trouble|changes?|updates?|news|errors?|failures?)\b/u.test(
+        rest,
+      ) ||
+      (!scoped &&
+        /^(?:the|my|our|your|a|an) .+ (?:is|are|was|were|looks?|seems?|needs?|works?)\b/u.test(
+          rest,
+        ));
+    if (!report) return true;
+  }
+  if (
+    /^(?:not|don't|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please|sure|ready)\b)/u.test(
+      reply,
+    ) ||
+    /^stop(?:,| (?:right|there|whatever|everything|doing|for|it|this|that)\b)/u.test(reply) ||
+    /^(?:never ?mind|wait|hang on|hold up|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
+      reply,
+    ) ||
+    /\b(?:rather (?:not|you didn'?t)|don't think so|can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
+      reply,
+    ) ||
+    /^(?:it|this|that) (?:was|is) a mistake\b/u.test(reply) ||
+    /^(?:hold(?: on)?|stop|cancel|pause|abort|revoke|withdraw|forget|delay|postpone|drop|call off)(?:,? please| (?:right )?now| immediately| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
+      reply,
+    ) ||
+    /^i(?:'m| am) (?:not sure|unsure|having second thoughts)$/u.test(reply)
+  )
+    return true;
+
+  // "Drop the merge" refers to a pending decision. "Drop the unused import" does not.
+  if (!scoped) return false;
+  return (
+    (/\b(?:\w+n't|cannot|no longer|never|not|no (?:more |further )?(?:merges?|push(?:es)?|approvals?)|against)\b/u.test(
+      reply,
+    ) &&
+      !/^don't forget to /u.test(reply)) ||
+    /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|call (?:it |this |that |them )?off|unmerge|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
+      reply,
+    )
+  );
+}
+
 function pendingConflict(
   body: string,
   plan: TeamleadStoredPlan,
@@ -203,7 +255,7 @@ function pendingConflict(
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
-      /^(?:(?:sorry|hmm|actually|on second thought|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
+      /^(?:(?:sorry|hmm|whoa|actually|on second thought|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
       "",
     );
   if (progressReportOrInquiry(directive)) return;
@@ -265,7 +317,7 @@ function pendingConflict(
     /^(?:it|that|this) (?:is|isn['’]t|was|wasn['’]t|should|shouldn['’]t|can|can['’]t|must)\b/u.test(
       action,
     ) ||
-    /\b(?:it|that|this|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|again|myself|first|please|for now|until|yet|anymore|can wait|over|open|on hold)\b)/u.test(
+    /\b(?:it|that|this|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|off|again|myself|first|please|for now|until|yet|anymore|can wait|over|open|on hold)\b)/u.test(
       action,
     );
   const group =
@@ -285,30 +337,7 @@ function pendingConflict(
     /\b(?:approval|permission|consent|request|decision|instruction|previous|last|pr|branch|pull request|go ahead|proceed)\b/u.test(
       action,
     );
-  const negated =
-    /^(?:no,? )?(?:please )?(?:no(?:pe)?|nah|never ?mind|not|don['’]t|do not)(?:$| (?:thanks|wait|yet|now|today|so fast|anymore|please)\b)/u.test(
-      action,
-    ) ||
-    /\brather you didn['’]t\b/u.test(action) ||
-    (scoped &&
-      /\b(?:\w+n['’]t|cannot|no longer|never|not|no (?:more |further )?(?:merges?|push(?:es)?|approvals?)|against)\b/u.test(
-        action,
-      ) &&
-      !/^don['’]t forget to /u.test(action));
-  const withdrawal =
-    /^(?:(?:(?:can|could|should) we )?wait|hang on|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
-      action,
-    ) ||
-    /\b(?:can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
-      action,
-    ) ||
-    /^(?:(?:can|could|should) we )?(?:hold(?: on)?|stop|cancel|pause|abort|revoke|withdraw|forget|delay|postpone)(?: please| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
-      action,
-    ) ||
-    (scoped &&
-      /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
-        action,
-      ));
+  const withdrawal = withdrawsConsent(action, scoped);
   const redirect =
     targeted &&
     !body.endsWith("?") &&
@@ -321,7 +350,7 @@ function pendingConflict(
         action,
       ) ||
         (operations.length > 0 && targeted)));
-  if (!replacement && !planEdit && !negated && !withdrawal && !condition && !redirect) return;
+  if (!replacement && !planEdit && !withdrawal && !condition && !redirect) return;
   if (tasks.length) {
     return { operations, tasks, ...(replacement && { reference: "context" }) };
   }
