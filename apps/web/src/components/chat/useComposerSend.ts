@@ -1,3 +1,4 @@
+import { useRightPanelStore } from "~/rightPanelStore";
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -1727,6 +1728,11 @@ export function useComposerSend(input: ComposerSendInput) {
         baseBranchForWorktree === undefined && !sendQueuesBehindSetup && isCurrentRouteThread()
           ? beginWorktreeSetup({ environmentId, threadId: threadIdForSend }, true)
           : undefined;
+      const teamLaunch =
+        sentDraftThreadRef && sendsTeamleadRole === "lead" ? sentDraftThreadRef : null;
+      const panels = useRightPanelStore.getState();
+      const panelRevision = teamLaunch ? panels.getUserActionRevision(teamLaunch) : undefined;
+      if (teamLaunch) panels.setTeamleadLaunchPending(teamLaunch, true);
       const launch = startThreadTurn({
         environmentId,
         input: {
@@ -1778,9 +1784,11 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       const startResult = await startPromise;
       if (startResult._tag === "Failure") {
+        if (teamLaunch) panels.setTeamleadLaunchPending(teamLaunch, false);
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (teamLaunch) panels.openLaunchedTeam(teamLaunch, panelRevision);
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

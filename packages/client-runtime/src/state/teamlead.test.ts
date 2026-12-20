@@ -249,7 +249,7 @@ describe("Teamlead projection", () => {
       yield* SubscriptionRef.set(b.session, replacement.transport);
       yield* b.wait("live", 4);
       expect(b.queue()).toEqual(a.queue());
-      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
         "releaseQuestion",
       );
       expect(planReads).toBe(0);
@@ -262,7 +262,7 @@ describe("Teamlead projection", () => {
       yield* SubscriptionRef.set(b.session, (yield* connect()).transport);
       yield* b.wait("live", 5);
       expect(b.queue()).toEqual(a.queue());
-      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
         "reserveQuestion",
       );
       expect(planReads).toBe(1);
@@ -859,10 +859,28 @@ describe("Teamlead attention", () => {
         inputsChanged: true,
         review: { result, verdict: "approved" },
         ...changes,
-      }).needsYou.map(({ kind }) => kind);
-    expect(changed({})).toEqual(["inputs-changed"]);
+      });
+    const approved = changed({ acceptedResult: result });
+    expect(approved.needsYou.map(({ kind }) => kind)).toEqual(["inputs-changed"]);
+    expect(approved.tasks[0]).toMatchObject({ accepted: false, acceptance: "stale", review: null });
+    const review = { result, verdict: "changes-requested", summary: "Missing coverage." };
+    const gate = {
+      status: "settled",
+      policy: { providerInstanceId: "other", model: "reviewer", autoAccept: false },
+    };
+    for (const rejected of [{ review }, { review, reviewGate: gate }]) {
+      expect(changed(rejected).tasks[0]).toMatchObject({
+        acceptance: "stale",
+        accepted: false,
+        review,
+        summary: review.summary,
+      });
+    }
+    const replacement = changed({ review, currentAttempt: { ...attempt, attemptId: "next" } });
+    expect(replacement.tasks[0]).toMatchObject({ review: null, summary: undefined });
     // A running attempt keeps working; the item appears once it ends.
-    expect(changed({ currentAttempt: { ...attempt, status: "running" } })).toEqual(["setup"]);
+    const running = changed({ currentAttempt: { ...attempt, status: "running" } });
+    expect(running.needsYou.map(({ kind }) => kind)).toEqual(["setup"]);
   });
   it("keeps earlier attempts and their verdicts, but only requests attention for a newer proposal", () => {
     const policy = { providerInstanceId: "other", model: "reviewer", autoAccept: true };
@@ -894,6 +912,7 @@ describe("Teamlead attention", () => {
     expect(next.proposal).toEqual({ planVersion: 4, stale: false });
     expect(next.tasks[0]).toMatchObject({
       accepted: true,
+      acceptance: "unknown",
       result,
       independence: "same-provider",
       signoff: "requested",
@@ -941,6 +960,30 @@ describe("Teamlead attention", () => {
     const ran = approved({ checksNotRun: null });
     expect(ran.tasks[0]?.unchecked).toBeUndefined();
     expect(ran.needsYou.map(({ kind }) => kind)).toEqual(["accept"]);
+    const task = ran.session.tasks[0]!;
+    const gate = task.reviewGate!;
+    const target = { ...result, runId: "run", branch: "feature", driver: "codex" };
+    const settled = { ...task, reviewGate: { ...gate, target } };
+    expect(view(settled).tasks[0]?.acceptance).toBe("pending");
+    expect(view(settled).needsYou).toEqual([]);
+    const accepted = { ...settled, acceptedResult: result };
+    expect(view(accepted).tasks[0]?.acceptance).toBe("automatic");
+    for (const change of [
+      { review: { ...task.review, reviewerDelegationId: "other" } },
+      { currentAttempt: { ...attempt, resultIdentity: { ...target, runId: "other" } } },
+      { reviewGate: { ...gate, target: { ...target, planVersion: 2 } } },
+      { acceptedResult: { ...result, attemptId: "previous" } },
+    ]) {
+      const stale = view({ ...accepted, ...change });
+      expect(stale.complete).toBe(false);
+      expect(stale.needsYou.map(({ kind }) => kind)).toEqual(["review"]);
+      expect(stale.tasks[0]).toMatchObject({
+        acceptance: "stale",
+        accepted: false,
+        review: null,
+        checksNotRun: undefined,
+      });
+    }
   });
   it("warns about an unimported worktree setup action only while a plan waits for approval", () => {
     const setup = { actionName: "Setup Worktree", fileName: "teamlead.json" } as const;
@@ -999,10 +1042,10 @@ describe("Teamlead attention", () => {
       },
       3,
     );
-    expect(first.needsYou.find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+    expect(first.needsYou.find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
       "reserveQuestion",
     );
-    expect(reserved.needsYou.find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+    expect(reserved.needsYou.find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
       "releaseQuestion",
     );
     expect(reserved.needsYou.find((item) => item.kind === "question")?.key).toBe(
@@ -1091,5 +1134,19 @@ describe("Teamlead attention", () => {
     expect(kinds(landing("landed"))).toEqual([]);
     expect(kinds(landing("claimed"))).toEqual([]);
     expect(kinds(landing("submitted"))).toEqual([]);
+  });
+  it("keeps a claimed landing in progress when the server clears acceptance", () => {
+    const landingCheck = { ...check, landing: { sha: baseSha, state: "claimed" } };
+    const reset = view({ landingCheck, currentAttempt: null });
+    const changed = view({ landingCheck, inputsChanged: true });
+    for (const snapshot of [reset, changed]) {
+      expect(snapshot.tasks[0]).toMatchObject({
+        signoff: "landing",
+        accepted: false,
+        landed: false,
+      });
+    }
+    expect(reset.needsYou).toEqual([]);
+    expect(changed.needsYou.map(({ kind }) => kind)).toEqual(["inputs-changed"]);
   });
 });
