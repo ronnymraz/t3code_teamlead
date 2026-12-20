@@ -1,3 +1,4 @@
+import { providerAuthenticationState } from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
@@ -31,18 +32,9 @@ export function ProviderWizardAuthenticationStep({
     useMessages(),
   );
   const auth = query.data;
-  const active =
-    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
-  const signedIn =
-    provider?.auth.status === "authenticated" ||
-    (provider?.auth.status === "unknown" && auth?.phase === "succeeded");
-  const isDiscovering =
-    provider?.setup?.canAuthenticate !== false &&
-    !signedIn &&
-    !query.error &&
-    auth?.methods === undefined;
-  const canAuthenticate =
-    provider?.setup?.canAuthenticate !== false && (auth?.methods?.length ?? 0) > 0;
+  const status = provider && providerAuthenticationState(provider, auth);
+  const signedIn = status?.signedIn;
+  const isDiscovering = !query.error && (!provider || status?.discovering);
 
   return (
     <>
@@ -60,19 +52,12 @@ export function ProviderWizardAuthenticationStep({
               onEnable={() => undefined}
               displayName={provider.displayName ?? provider.driver}
             />
-          ) : provider && (canAuthenticate || signedIn) ? (
+          ) : provider && (status?.canAuthenticate || status?.active || signedIn) ? (
             <ProviderAuthenticationSection
               environmentId={environmentId}
               environmentLabel={environmentLabel}
               instanceId={instanceId}
-              provider={{
-                ...provider,
-                setup: {
-                  ...provider.setup,
-                  canInstall: provider.setup?.canInstall ?? false,
-                  canAuthenticate,
-                },
-              }}
+              provider={provider}
               readOnly={false}
             />
           ) : (
@@ -110,7 +95,7 @@ export function ProviderWizardAuthenticationStep({
         <Button
           size="sm"
           variant={signedIn ? "default" : "outline"}
-          disabled={active}
+          disabled={status?.active}
           onClick={onFinish}
         >
           {signedIn ? gt`Done` : gt`Skip for now`}

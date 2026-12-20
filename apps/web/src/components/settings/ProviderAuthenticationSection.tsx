@@ -27,7 +27,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SettingsRow } from "./settingsLayout";
-import { providerClients } from "./providerDriverMeta";
+import { providerAuthenticationState } from "@t3tools/client-runtime/provider-clients";
 import { ProviderAuthEmail } from "./RedactedSensitiveText";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { readProviderAuthCallbackMode } from "./providerSignInRouting";
@@ -66,23 +66,18 @@ export function ProviderAuthenticationSection({
   const terminalSending = useRef(false);
   const auth = query.data;
   const interaction = auth?.interaction;
-  const active =
-    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
-  const signedIn =
-    provider.auth.status === "authenticated" ||
-    (provider.auth.status === "unknown" && auth?.phase === "succeeded");
-  const client = providerClients.get(provider.driver);
-  const reconnect = signedIn && !!client?.separateAccount;
-  const authentication = client?.authentication;
-  const canAuthenticate = provider.setup?.canAuthenticate === true && auth?.methods?.length !== 0;
-  const isDiscovering =
-    authentication?.discoverMethods === true &&
-    !active &&
-    !signedIn &&
-    !query.error &&
-    auth?.methods === undefined;
-  const needsExternalSetup = !active && !signedIn && !canAuthenticate;
-  const usesCredentials = authentication?.credentialTypes?.includes(provider.auth.type ?? "");
+  const {
+    active,
+    signedIn,
+    canAuthenticate,
+    canSignOut,
+    discovering,
+    needsExternalSetup,
+    reconnect,
+    usesCredentials,
+    callbackIsCode,
+  } = providerAuthenticationState(provider, auth);
+  const isDiscovering = discovering && !query.error;
   const accountDescription = active
     ? auth?.phase === "starting"
       ? (auth.message ?? (usesCredentials ? gt`Connecting…` : gt`Starting sign-in…`))
@@ -338,7 +333,7 @@ export function ProviderAuthenticationSection({
                         : gt`Sign in`}
               </Button>
             ) : null}
-            {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
+            {canSignOut ? (
               <Button
                 size="sm"
                 variant="ghost"
@@ -459,8 +454,7 @@ export function ProviderAuthenticationSection({
               }}
             >
               <label className="grid gap-1">
-                {/* Claude Code's remote sign-in ends on claude.ai's code page, not a localhost URL. */}
-                {authentication?.callbackCode ? (
+                {callbackIsCode ? (
                   gt`Paste the code`
                 ) : (
                   <T>If the final localhost page does not load, paste its full URL here.</T>
@@ -468,7 +462,7 @@ export function ProviderAuthenticationSection({
                 <Input
                   size="sm"
                   id={`provider-callback-${instanceId}`}
-                  type={authentication?.callbackCode ? "password" : "url"}
+                  type={callbackIsCode ? "password" : "url"}
                   autoComplete="off"
                   value={values.callback ?? ""}
                   disabled={disabled}

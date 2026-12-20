@@ -187,6 +187,21 @@ describe("Antigravity setup", () => {
     resetSetup();
     const callbackUrl = "http://127.0.0.1:5555/?state=test-only&code=test-only";
     await using screen = await renderSetup();
+    setup.auth = authState({
+      interaction: {
+        id: "browser-code",
+        type: "browser",
+        url: "https://example.test/sign-in",
+        requiresConsent: false,
+        acceptsCallback: true,
+        callbackKind: "code",
+      },
+    });
+    await publish();
+    expect(screen.callbackInput().type).toBe("password");
+    setup.auth = authState();
+    await publish();
+    expect(screen.callbackInput().type).toBe("url");
     await userEvent.fill(screen.callbackInput(), callbackUrl);
     await screen.click("Continue");
 

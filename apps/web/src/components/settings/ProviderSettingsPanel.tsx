@@ -1,3 +1,4 @@
+import { hasProviderAuthentication } from "@t3tools/client-runtime/provider-clients";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -1028,8 +1029,7 @@ export function EnvironmentProviderSettings({
         accountSettings={
           mode === "editor" &&
           (account ||
-            liveProvider?.setup?.canAuthenticate ||
-            liveProvider?.auth.canLogout ||
+            (liveProvider && hasProviderAuthentication(liveProvider)) ||
             liveProvider?.usageLimits ||
             client?.canRefreshUsageLimits) ? (
             <ProviderAccountSettings
@@ -1539,9 +1539,7 @@ function ProviderInstanceRow({
         ) : mode === "editor" &&
           !readOnly &&
           liveProvider &&
-          (liveProvider.setup?.canAuthenticate ||
-            liveProvider.auth.canLogout ||
-            (driverOption?.authentication?.discoverMethods && liveProvider.installed)) ? (
+          hasProviderAuthentication(liveProvider) ? (
           <ProviderAuthenticationSection
             key={`${environmentId}:${instanceId}`}
             environmentId={environmentId}
