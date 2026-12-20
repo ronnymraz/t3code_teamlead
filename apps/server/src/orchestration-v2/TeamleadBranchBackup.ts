@@ -1,51 +1,56 @@
 import {
-  type CommandId,
-  type ProjectId,
-  type TeamleadAttemptRef,
+  CommandId,
+  ProjectId,
+  PositiveInt,
+  TrimmedNonEmptyString,
+  TeamleadAttemptRef,
   TeamleadLandingTarget,
-  type TeamleadScope,
+  TeamleadScope,
   type TeamleadSession,
   TeamleadSha,
   type TeamleadTaskSpec,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { accepted, matchesAttempt, userControlled } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { launchConfirmed } from "./TeamleadProjection.ts";
 
-type Destination = {
-  readonly scope: TeamleadScope;
-  readonly projectId: ProjectId;
-  readonly repositoryId: string;
-};
+const Destination = Schema.Struct({
+  scope: TeamleadScope,
+  projectId: ProjectId,
+  repositoryId: TrimmedNonEmptyString,
+});
 
 // Record once after the server has finished naming and reserving the isolated worktree.
-export type BackupAssignment = Destination & {
-  readonly attempt: TeamleadAttemptRef;
-  readonly childThreadId: ThreadId;
-  readonly worktree: string;
-  readonly commonDir: string;
-  readonly branch: string;
-  readonly baseBranch: string;
-  readonly baseSha: TeamleadSha;
-};
+export const BackupAssignment = Schema.Struct({
+  ...Destination.fields,
+  attempt: TeamleadAttemptRef,
+  childThreadId: ThreadId,
+  worktree: Schema.NonEmptyString,
+  commonDir: Schema.NonEmptyString,
+  branch: TrimmedNonEmptyString,
+  baseBranch: TrimmedNonEmptyString,
+  baseSha: TeamleadSha,
+});
+export type BackupAssignment = typeof BackupAssignment.Type;
 
-type BackupClaim = {
-  readonly phase: "prepared" | "started";
-  readonly revision: number;
-  readonly grantId: CommandId;
-  readonly assignment: BackupAssignment;
-  readonly sha: TeamleadSha;
-  readonly expectedTip: TeamleadSha | null;
-  readonly ref: string;
-};
+const BackupClaim = Schema.Struct({
+  phase: Schema.Literals(["prepared", "started"]),
+  revision: PositiveInt,
+  grantId: CommandId,
+  assignment: BackupAssignment,
+  sha: TeamleadSha,
+  expectedTip: Schema.NullOr(TeamleadSha),
+  ref: TeamleadLandingTarget.members[1].fields.destinationRef,
+});
 
-export type BackupRecord = {
-  readonly assignment: BackupAssignment;
-  readonly confirmedSha: TeamleadSha | null;
-  readonly pending: BackupClaim | null;
-};
+export const BackupRecord = Schema.Struct({
+  assignment: BackupAssignment,
+  confirmedSha: Schema.NullOr(TeamleadSha),
+  pending: Schema.NullOr(BackupClaim),
+});
+export type BackupRecord = typeof BackupRecord.Type;
 
 export type BackupInput = {
   readonly session: TeamleadSession;
@@ -53,7 +58,10 @@ export type BackupInput = {
     readonly worker: Pick<TeamleadTaskSpec["worker"], "role">;
   };
   readonly paused: boolean;
-  readonly grant?: Destination & { readonly enabled: boolean; readonly commandId: CommandId };
+  readonly grant?: typeof Destination.Type & {
+    readonly enabled: boolean;
+    readonly commandId: CommandId;
+  };
   readonly record: BackupRecord;
   readonly checkout: {
     readonly projectId: ProjectId;
@@ -67,7 +75,7 @@ export type BackupInput = {
     readonly sha: TeamleadSha;
     // Canonical repository identities of every effective origin URL, including push overrides.
     readonly fetch: readonly string[];
-    readonly push: readonly string[];
+    readonly push: readonly { readonly id: string; readonly url: string }[];
   };
   readonly remote:
     | "offline"
@@ -118,7 +126,7 @@ function currentWorker(input: BackupInput) {
     userControlled(task) ||
     session.halted ||
     input.paused !== false ||
-    (worker.status !== "running" && worker.status !== "completed") ||
+    (worker.status !== "running" && worker.status !== "waiting" && worker.status !== "completed") ||
     (worker.status === "completed" && worker.resultSha !== checkout.sha)
   )
     return;
@@ -133,8 +141,8 @@ function destination(input: BackupInput) {
   } = input;
   const ref = "refs/heads/" + a.branch;
   const branch = a.branch.toLowerCase();
+  if (typeof remote === "string") return remote;
   if (
-    typeof remote === "string" ||
     !checkout.isolated ||
     !checkout.exclusive ||
     checkout.projectId !== a.projectId ||
@@ -143,27 +151,35 @@ function destination(input: BackupInput) {
     !a.commonDir ||
     checkout.commonDir !== a.commonDir ||
     checkout.branch !== a.branch ||
+    checkout.baseBranch !== a.baseBranch
+  )
+    return "checkout-changed";
+  if (
     !isRef(ref) ||
     /^(?:-|refs\/|head$|main$|master$)/u.test(branch) ||
-    checkout.baseBranch !== a.baseBranch ||
     ![a.baseBranch, remote.defaultBranch].every(
       (name) => !name.startsWith("refs/") && isRef("refs/heads/" + name),
     ) ||
     branch === a.baseBranch.toLowerCase() ||
     branch === remote.defaultBranch.toLowerCase() ||
-    remote.protected !== false ||
-    remote.ref !== ref ||
+    remote.ref !== ref
+  )
+    return "unsafe-ref";
+  if (remote.protected !== false) return "protected";
+  if (
     !a.repositoryId ||
     a.repositoryId.startsWith("local:") ||
     remote.repositoryId !== a.repositoryId ||
-    ![checkout.fetch, checkout.push].every(
-      (ids) => ids.length === 1 && ids[0] === a.repositoryId,
-    ) ||
-    !commit(a.baseSha) ||
-    !commit(checkout.sha) ||
-    (remote.tip !== null && !commit(remote.tip))
+    checkout.fetch.length !== 1 ||
+    checkout.fetch[0] !== a.repositoryId ||
+    checkout.push.length !== 1 ||
+    checkout.push[0]?.id !== a.repositoryId ||
+    !checkout.push[0].url ||
+    /[\r\n]/u.test(checkout.push[0].url)
   )
-    return;
+    return "origin-changed";
+  if (!commit(a.baseSha) || !commit(checkout.sha) || (remote.tip !== null && !commit(remote.tip)))
+    return "invalid-commit";
   return { ref, tip: remote.tip };
 }
 
@@ -180,13 +196,73 @@ export function beginBackup(input: BackupInput) {
   return { ...input.record, pending: { ...pending, phase: "started" } } as const;
 }
 
+// Supply the single effective push URL and its canonical ID from the same origin read.
+// The lease is only issued after proving fast-forward ancestry from that exact old tip.
+export function planBackupWrite(input: BackupInput) {
+  const record = beginBackup(input);
+  if (!record) return;
+  const origin = input.checkout.push[0]!;
+  const { ref, sha, expectedTip } = record.pending;
+  return {
+    record,
+    args: [
+      "push",
+      "--porcelain",
+      "--no-follow-tags",
+      "--recurse-submodules=no",
+      "--force-with-lease=" + ref + ":" + (expectedTip ?? ""),
+      "--",
+      origin.url,
+      sha + ":" + ref,
+    ],
+  } as const;
+}
+
+type BlockReason =
+  | Exclude<Extract<ReturnType<typeof destination>, string>, "offline" | "error">
+  | "grant-mismatch"
+  | "claim-mismatch"
+  | "tip-changed"
+  | "not-fast-forward";
+
 export function reconcileBackup(input: BackupInput, writer: "active" | "settled") {
-  const { record, grant, checkout, remote } = input;
-  const { assignment, confirmedSha, pending } = record;
+  const { grant, checkout, remote } = input;
+  const { assignment, confirmedSha, pending } = input.record;
+  // A prepared claim never reached Git. Re-evaluate it against the current revision.
+  const record =
+    writer === "settled" && pending?.phase === "prepared"
+      ? { ...input.record, pending: null }
+      : input.record;
   const status = (
-    state: "disabled" | "paused" | "blocked" | "offline" | "error" | "pending" | "current" | "idle",
+    state: "disabled" | "paused" | "offline" | "error" | "pending" | "current" | "idle",
     next = record,
   ) => ({ state, localSha: checkout.sha, record: next }) as const;
+  const blocked = (reason: BlockReason) =>
+    ({ state: "blocked", reason, localSha: checkout.sha, record }) as const;
+  if (writer === "active") return status("pending");
+  if (
+    pending &&
+    (!Equal.equals(pending.assignment, assignment) ||
+      pending.ref !== "refs/heads/" + assignment.branch ||
+      !isRef(pending.ref) ||
+      pending.expectedTip !== confirmedSha ||
+      !commit(pending.sha))
+  )
+    return blocked("claim-mismatch");
+  // Confirmation concerns the original destination, even if its worker is no longer current.
+  if (pending?.phase === "started") {
+    if (typeof remote === "string") return status(remote);
+    if (remote.repositoryId !== assignment.repositoryId) return blocked("origin-changed");
+    if (remote.ref !== pending.ref) return blocked("unsafe-ref");
+    if (remote.tip === pending.sha) {
+      const next = { assignment, confirmedSha: pending.sha, pending: null };
+      if (!grant?.enabled) return status("disabled", next);
+      if (!currentWorker(input)) return status("paused", next);
+      return status(checkout.sha === pending.sha ? "current" : "pending", next);
+    }
+    if (remote.tip === confirmedSha) return status("error", { ...record, pending: null });
+    return blocked("tip-changed");
+  }
   if (grant?.enabled !== true || !grant.commandId) return status("disabled");
   if (!currentWorker(input)) return status("paused");
   if (
@@ -194,28 +270,11 @@ export function reconcileBackup(input: BackupInput, writer: "active" | "settled"
     grant.repositoryId !== assignment.repositoryId ||
     grant.projectId !== assignment.projectId
   )
-    return status("blocked");
-  if (typeof remote === "string") return status(remote);
+    return blocked("grant-mismatch");
   const live = destination(input);
-  if (!live) return status("blocked");
-  if (writer === "active") return status("pending");
-  if (pending) {
-    if (
-      !Equal.equals(pending.assignment, assignment) ||
-      pending.ref !== live.ref ||
-      pending.expectedTip !== confirmedSha ||
-      !commit(pending.sha)
-    )
-      return status("blocked");
-    if (pending.phase === "started" && live.tip === pending.sha) {
-      const next = { assignment, confirmedSha: pending.sha, pending: null };
-      return status(checkout.sha === pending.sha ? "current" : "pending", next);
-    }
-    // The old writer stopped without advancing the ref. Retire the claim before a fresh retry.
-    if (live.tip === confirmedSha) return status("error", { ...record, pending: null });
-    return status("blocked");
-  }
-  if (live.tip !== confirmedSha) return status("blocked");
+  if (live === "offline" || live === "error") return status(live);
+  if (typeof live === "string") return blocked(live);
+  if (live.tip !== confirmedSha) return blocked("tip-changed");
   if (checkout.sha === confirmedSha) return status("current");
   if (checkout.sha === assignment.baseSha && confirmedSha === null) return status("idle");
   if (input.checkedSha !== checkout.sha) return status("pending");
@@ -224,8 +283,8 @@ export function reconcileBackup(input: BackupInput, writer: "active" | "settled"
     input.fastForward?.from !== (confirmedSha ?? assignment.baseSha) ||
     input.fastForward.to !== checkout.sha
   )
-    return status("blocked");
-  const claim: BackupClaim = {
+    return blocked("not-fast-forward");
+  const claim: typeof BackupClaim.Type = {
     phase: "prepared",
     revision: input.session.revision,
     grantId: grant.commandId,
@@ -257,7 +316,8 @@ export function reviewedBackupPresent(input: BackupInput) {
     Equal.equals(task.landingCheck.target, target) &&
     !input.record.pending &&
     target.repositoryId === input.record.assignment.repositoryId &&
-    target.destinationRef === live?.ref &&
+    typeof live !== "string" &&
+    target.destinationRef === live.ref &&
     live.tip === input.checkout.sha &&
     live.tip === input.checkedSha &&
     live.tip === input.record.confirmedSha &&

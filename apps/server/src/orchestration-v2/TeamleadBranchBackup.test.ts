@@ -23,7 +23,8 @@ import {
   reconcileBackup,
   reviewedBackupPresent,
   type BackupInput,
-  type BackupRecord,
+  BackupRecord,
+  planBackupWrite,
 } from "./TeamleadBranchBackup.ts";
 
 const layer = GitVcsDriver.layer.pipe(
@@ -42,6 +43,7 @@ const childThreadId = ThreadId.make("worker");
 const branch = "t3/worker-1";
 const ref = "refs/heads/" + branch;
 
+const decodeRecord = Schema.decodeUnknownSync(Schema.fromJsonString(BackupRecord));
 const decodeSession = Schema.decodeSync(TeamleadSession);
 
 function fixture(
@@ -109,7 +111,7 @@ function fixture(
       exclusive: true,
       sha,
       fetch: [repositoryId],
-      push: [repositoryId],
+      push: [{ id: repositoryId, url: "https://" + repositoryId }],
     },
     remote: { repositoryId, ref, tip: null, defaultBranch: "main", protected: false },
     checkedSha: sha,
@@ -128,6 +130,17 @@ it("requires a distinct current backup grant, a live implementation attempt and 
   assert.equal(ready.state, "ready");
   const claimed = { ...input, record: ready.record };
   assert.isDefined(beginBackup(claimed));
+  const waiting = {
+    ...session,
+    tasks: [{ ...task, currentAttempt: { ...worker, status: "waiting" as const } }],
+  };
+  assert.isDefined(beginBackup({ ...claimed, session: waiting }));
+  const refreshed = reconcileBackup(
+    { ...claimed, session: { ...session, revision: 4 } },
+    "settled",
+  );
+  assert.equal(refreshed.state, "ready");
+  assert.equal(refreshed.record.pending?.revision, 4);
   for (const changed of [
     { ...claimed, grant: { ...grant, enabled: false } },
     { ...claimed, grant: { ...grant, commandId: CommandId.make("replacement") } },
@@ -147,7 +160,7 @@ it("requires a distinct current backup grant, a live implementation attempt and 
     { control: "user" },
     { attemptId: TeamleadAttemptId.make("replacement") },
     { status: "cancelled" },
-    { status: "waiting" },
+    { status: "interrupted" },
   ] as const)
     assert.isUndefined(
       beginBackup({
@@ -160,8 +173,13 @@ it("requires a distinct current backup grant, a live implementation attempt and 
 it("never adopts a pre-existing branch, alternate origin, unsafe ref or unverified update", () => {
   const input = fixture();
   const { record, remote, checkout } = input;
-  const blocked = (value: BackupInput) =>
-    assert.equal(reconcileBackup(value, "settled").state, "blocked");
+  const blocked = (value: BackupInput) => {
+    const result = reconcileBackup(value, "settled");
+    if (result.state !== "blocked") assert.fail("Expected a blocked backup, got " + result.state);
+    return result.reason;
+  };
+  assert.equal(blocked({ ...input, remote: { ...remote, tip: checkout.sha } }), "tip-changed");
+  assert.equal(blocked({ ...input, remote: { ...remote, protected: true } }), "protected");
   for (const change of [
     { tip: checkout.sha },
     { tip: record.assignment.baseSha },
@@ -177,7 +195,7 @@ it("never adopts a pre-existing branch, alternate origin, unsafe ref or unverifi
     { exclusive: false },
     { worktree: "/other" },
     { commonDir: "/unrelated/.git" },
-    { push: ["github.com/other/app"] },
+    { push: [{ id: "github.com/other/app", url: "https://github.com/other/app" }] },
     { fetch: [] },
     { push: [...checkout.push, ...checkout.push] },
   ])
@@ -219,6 +237,24 @@ it("retains an uncertain write until the writer stops and a fresh read permits r
   const prepared = reconcileBackup(input, "settled").record;
   const started = beginBackup({ ...input, record: prepared })!;
   const outstanding = { ...input, record: started };
+  assert.deepEqual(decodeRecord(JSON.stringify(started)), started);
+  assert.throws(() =>
+    decodeRecord(
+      JSON.stringify({ ...started, pending: { ...started.pending, ref: "refs/tags/v1" } }),
+    ),
+  );
+  assert.isUndefined(
+    planBackupWrite({ ...input, record: prepared, checkout: { ...input.checkout, push: [] } }),
+  );
+  for (const remote of [
+    { ...input.remote, tip: input.checkout.sha, ref: "refs/heads/other" },
+    { ...input.remote, tip: input.checkout.sha, repositoryId: "github.com/other/repo" },
+  ]) {
+    const refused = reconcileBackup({ ...outstanding, paused: true, remote }, "settled");
+    assert.equal(refused.state, "blocked");
+    assert.isNull(refused.record.confirmedSha);
+    assert.deepEqual(refused.record.pending, started.pending);
+  }
   assert.isUndefined(beginBackup(outstanding));
   assert.equal(reconcileBackup(outstanding, "active").state, "pending");
   for (const remote of ["offline", "error"] as const) {
@@ -249,8 +285,8 @@ it.live(
       );
       const origin = path.join(root, "origin.git");
       const cwd = path.join(root, "worker");
-      const run = Effect.fn("BackupTest.git")(function* (dir: string, ...args: string[]) {
-        const result = yield* git.execute({
+      const execute = (dir: string, ...args: string[]) =>
+        git.execute({
           operation: "TeamleadBranchBackup.test",
           cwd: dir,
           allowNonZeroExit: true,
@@ -261,6 +297,8 @@ it.live(
             GIT_ALLOW_PROTOCOL: "file",
           },
         });
+      const run = Effect.fn("BackupTest.git")(function* (dir: string, ...args: string[]) {
+        const result = yield* execute(dir, ...args);
         assert.equal(result.exitCode, 0, result.stderr);
         return result.stdout.trim();
       });
@@ -282,6 +320,7 @@ it.live(
         yield* run(cwd, "merge-base", "--is-ancestor", from, sha);
         const current = yield* run(cwd, "ls-remote", "origin", ref);
         const tip = current ? current.split("\t")[0]! : null;
+        const url = yield* run(cwd, "remote", "get-url", "--push", "--all", "origin");
         const checkout = {
           ...spec.checkout,
           commonDir: yield* run(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"),
@@ -289,7 +328,7 @@ it.live(
           sha,
           branch: yield* run(cwd, "branch", "--show-current"),
           fetch: ["file:" + (yield* run(cwd, "remote", "get-url", "--all", "origin"))],
-          push: ["file:" + (yield* run(cwd, "remote", "get-url", "--push", "--all", "origin"))],
+          push: [{ id: "file:" + url, url }],
         };
         return {
           ...spec,
@@ -315,9 +354,28 @@ it.live(
         yield* run(cwd, "remote", "set-url", "--push", "origin", root);
         assert.isUndefined(beginBackup(yield* read()));
         yield* run(cwd, "remote", "set-url", "--push", "origin", origin);
-        record = beginBackup(yield* read())!;
+        const plan = planBackupWrite(yield* read())!;
+        record = decodeRecord(JSON.stringify(plan.record));
         const claim = record.pending!;
+        assert.include(plan.args, "--force-with-lease=" + ref + ":" + (claim.expectedTip ?? ""));
+        assert.equal(plan.args.at(-1), claim.sha + ":" + ref);
+        yield* run(cwd, "push", "--dry-run", ...plan.args.slice(1));
         assert.equal(claim.ref, ref);
+        if (claim.expectedTip) {
+          // The branch was absent when the competing creator checked it.
+          const stale = {
+            ...before,
+            record: spec.record,
+            remote: spec.remote,
+            fastForward: { from: base, to: claim.sha },
+          };
+          const prepared = reconcileBackup(stale, "settled").record;
+          const race = planBackupWrite({ ...stale, record: prepared })!;
+          const rejected = yield* execute(cwd, "push", "--dry-run", ...race.args.slice(1));
+          assert.notEqual(rejected.exitCode, 0);
+          assert.include(rejected.stdout, "!\t" + claim.sha + ":" + ref);
+          assert.equal(yield* run(origin, "rev-parse", ref), claim.expectedTip);
+        }
         // Transfer objects and exercise the expected-old-value lease entirely inside the fixture.
         yield* run(origin, "fetch", "--no-tags", "--no-write-fetch-head", cwd, claim.sha);
         yield* run(
@@ -329,7 +387,34 @@ it.live(
         );
         const lost = reconcileBackup({ ...spec, record, remote: "offline" }, "settled");
         record = lost.record;
-        const recovered = reconcileBackup(yield* read(), "settled");
+        const after = yield* read();
+        const workerTask = spec.session.tasks[0]!;
+        const worker = workerTask.currentAttempt!;
+        for (const stopped of [
+          { ...after, paused: true },
+          { ...after, session: { ...after.session, halted: true } },
+          { ...after, grant: { ...spec.grant, enabled: false } },
+          ...(
+            [
+              { status: "failed" },
+              { status: "interrupted" },
+              { control: "user" },
+              { attemptId: TeamleadAttemptId.make("replacement") },
+            ] as const
+          ).map((change) => ({
+            ...after,
+            session: {
+              ...after.session,
+              tasks: [{ ...workerTask, currentAttempt: { ...worker, ...change } }],
+            },
+          })),
+        ]) {
+          const confirmed = reconcileBackup(stopped, "settled");
+          assert.equal(confirmed.record.confirmedSha, claim.sha);
+          assert.isNull(confirmed.record.pending);
+          assert.notEqual(confirmed.state, "ready");
+        }
+        const recovered = reconcileBackup(after, "settled");
         assert.equal(recovered.state, "current");
         record = recovered.record;
         assert.equal(record.confirmedSha, claim.sha);
