@@ -163,6 +163,7 @@ export function ThreadDetailsUsage({
       >
         {limits?.needsUsageAccess && providerInstanceId !== null ? (
           <UsageAccessRow
+            key={JSON.stringify([environmentId, providerInstanceId])}
             environmentId={environmentId}
             instanceId={providerInstanceId}
             providers={providers}

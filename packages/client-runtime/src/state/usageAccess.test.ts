@@ -74,20 +74,32 @@ describe("unansweredUsageAccessRequests", () => {
     providers: ReadonlyArray<{ instanceId: ProviderInstanceId; enabled: boolean }>,
   ) => ({ settings: { providerInstances }, providers }) as unknown as ServerConfig;
   const live = [
-    { instanceId: codex, enabled: true },
-    { instanceId: custom, enabled: true },
+    { instanceId: codex, driver: "codex", enabled: true },
+    { instanceId: custom, driver: "codex", enabled: true },
   ];
 
   it("asks about live agents that have no saved answer", () => {
     expect(
-      unansweredUsageAccessRequests({ canAnswer: true, summary, config: config({}, live) }).map(
-        (entry) => entry.instanceId,
-      ),
+      unansweredUsageAccessRequests({
+        canAnswer: true,
+        summary,
+        config: config({ [custom]: { driver: "codex" } }, live),
+      }).map((entry) => entry.instanceId),
     ).toEqual([codex, custom]);
   });
 
+  it("does not recreate a removed account while the provider list catches up", () => {
+    const removed = config({}, live);
+    expect(unansweredUsageAccessRequests({ canAnswer: true, summary, config: removed })).toEqual([
+      request(codex),
+    ]);
+  });
+
   it("drops an agent answered since the summary was scanned", () => {
-    const answered = config({ codex: { driver: "codex", usageAccess: "denied" } }, live);
+    const answered = config(
+      { codex: { driver: "codex", usageAccess: "denied" }, [custom]: { driver: "codex" } },
+      live,
+    );
     expect(
       unansweredUsageAccessRequests({ canAnswer: true, summary, config: answered }).map(
         (entry) => entry.instanceId,

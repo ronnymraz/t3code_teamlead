@@ -389,6 +389,37 @@ describe("EnvironmentProviderSettings routing", () => {
     },
   );
 
+  it("discards a pending usage check when a different login replaces the account", async () => {
+    await setup();
+    const initial = provider();
+    await setProviders([initial]);
+    const pending = Promise.withResolvers<AsyncResult.AsyncResult<undefined, Error>>();
+    state.refresh.mockReturnValueOnce(pending.promise);
+    await using screen = await render(panel({ targetInstanceId: codexId }));
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await setProviders([
+      {
+        ...initial,
+        auth: { status: "authenticated", email: "replacement@example.test" },
+      },
+    ]);
+    await act(async () => pending.resolve(AsyncResult.failure(Cause.fail(new Error("Offline")))));
+    expect(document.body.textContent).not.toContain("Could not read limits.");
+    await expect.element(screen.getByText("Not checked", { exact: true })).toBeVisible();
+    await setProviders([
+      {
+        ...initial,
+        usageLimits: {
+          checkedAt: initial.checkedAt,
+          windows: [],
+          unavailable: { reason: "unsupported", message: "This endpoint has no usage reports." },
+        },
+      },
+    ]);
+    await expect.element(screen.getByText("This endpoint has no usage reports.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Check again" }).elements()).toHaveLength(0);
+  });
+
   it("keeps model limits and changes on the selected Antigravity instance and hides unsupported actions", async () => {
     await setup();
     const driver = ProviderDriverKind.make("antigravity");
@@ -756,34 +787,41 @@ describe("EnvironmentProviderSettings instance removal", () => {
       .toBeVisible();
   });
 
-  it("removes a default account and resets the device default only after confirmation", async () => {
-    await setup();
-    state.settings = {
-      ...DEFAULT_UNIFIED_SETTINGS,
-      defaultModelSelection: { instanceId: customId, model: "chosen" },
-      providerInstances: {
-        [customId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
-      },
-    };
-    await using _screen = await render(panel({ targetInstanceId: customId }));
-    const remove = page.getByRole("button", { name: `Delete instance ${customId}` });
-    await userEvent.click(remove);
-
-    expect(state.mutateProviderInstance).not.toHaveBeenCalled();
-    expect(state.confirm).toHaveBeenCalledOnce();
-
-    state.confirm.mockResolvedValue(true);
-    await userEvent.click(remove);
-    await vi.waitFor(() =>
-      expect(state.mutateProviderInstance).toHaveBeenCalledWith(
-        {
-          operation: "remove",
-          instanceId: customId,
+  it.each([customId, codexId])(
+    "removes an account only after confirmation and respects the latest default (%s)",
+    async (latestDefault) => {
+      await setup();
+      state.settings = {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        defaultModelSelection: { instanceId: customId, model: "chosen" },
+        providerInstances: {
+          [customId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
         },
-        { defaultModelSelection: null },
-      ),
-    );
-  });
+      };
+      await using screen = await render(panel({ targetInstanceId: customId }));
+      const remove = page.getByRole("button", { name: `Delete instance ${customId}` });
+      await userEvent.click(remove);
+      expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+      expect(state.confirm).toHaveBeenCalledOnce();
+
+      const confirm = Promise.withResolvers<boolean>();
+      state.confirm.mockReturnValueOnce(confirm.promise);
+      await userEvent.click(remove);
+      await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(2));
+      state.settings = {
+        ...state.settings,
+        defaultModelSelection: { instanceId: latestDefault, model: "chosen" },
+      };
+      await screen.rerender(panel({ targetInstanceId: customId }));
+      await act(async () => confirm.resolve(true));
+      await vi.waitFor(() => expect(state.mutateProviderInstance).toHaveBeenCalledOnce());
+      const mutation = { operation: "remove", instanceId: customId };
+      expect(state.mutateProviderInstance.mock.calls[0]).toEqual(
+        latestDefault === customId ? [mutation, { defaultModelSelection: null }] : [mutation],
+      );
+    },
+  );
+
   it("lets a provider manager without settings access turn on automatic CLI updates", async () => {
     await setup();
     state.canWriteSettings = false;

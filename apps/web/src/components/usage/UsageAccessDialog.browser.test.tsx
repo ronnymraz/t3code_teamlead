@@ -39,19 +39,31 @@ const prompt = (driver: string): UsageAccessPrompt => ({
 });
 
 it("says what each agent's access reads and saves only the agents left on", async () => {
-  state.config = Atom.make({ settings: { providerInstances: {} } });
+  const providers = ["claudeAgent", "codex", "cursor"].map((driver) => ({
+    ...prompt(driver),
+    enabled: true,
+  }));
+  state.config = Atom.make({
+    providers,
+    settings: {
+      providerInstances: { cursor: { driver: "cursor", enabled: true, displayName: "Work" } },
+    },
+  });
   state.mutateProviderInstance.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   await using screen = await render(
     <RegistryContext.Provider value={appAtomRegistry}>
-      <UsageAccessQuestion prompts={[prompt("claudeAgent"), prompt("codex")]} />
+      <UsageAccessQuestion prompts={[prompt("claudeAgent"), prompt("codex"), prompt("cursor")]} />
     </RegistryContext.Provider>,
   );
   await expect.element(screen.getByText("Session history and sign-in")).toBeVisible();
   await expect.element(screen.getByText("Session history", { exact: true })).toBeVisible();
 
+  await expect
+    .element(screen.getByRole("switch", { name: /Grok Build/ }))
+    .toHaveAttribute("aria-checked", "false");
   await screen.getByRole("switch", { name: /Codex/ }).click();
   await screen.getByRole("button", { name: "Allow", exact: true }).click();
-  await vi.waitFor(() => expect(state.mutateProviderInstance).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(state.mutateProviderInstance).toHaveBeenCalledTimes(3));
 
   const saved = state.mutateProviderInstance.mock.calls.map(
     ([call]) => call.input.providerInstanceMutation.instance,
@@ -59,5 +71,6 @@ it("says what each agent's access reads and saves only the agents left on", asyn
   expect(saved).toEqual([
     { driver: "claudeAgent", usageAccess: "allowed" },
     { driver: "codex", usageAccess: "denied" },
+    { driver: "cursor", enabled: true, displayName: "Work", usageAccess: "denied" },
   ]);
 });

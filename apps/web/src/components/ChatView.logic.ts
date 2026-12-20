@@ -597,6 +597,7 @@ export function resolveComposerProviderSelection(input: {
       ? (input.lockedInstanceId ?? requestedInstanceId)
       : requestedInstanceId;
   return {
+    providerInstanceEntries: input.entries,
     selectedProviderEntry,
     requestedInstanceId,
     requestedDriverKind,

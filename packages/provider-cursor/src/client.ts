@@ -19,6 +19,7 @@ export const cursorClient = defineProviderClient({
     ],
   },
   canRefreshUsageLimits: true,
+  usageLimitsRequireAccess: true,
   environmentFields: [
     {
       name: "CURSOR_API_KEY",

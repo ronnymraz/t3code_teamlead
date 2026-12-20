@@ -903,6 +903,10 @@ export function EnvironmentProviderSettings({
       persistInstance(instanceId, next),
   );
 
+  // Another client can change the default while the confirmation dialog is open.
+  const currentDefaultInstanceId = useStableCallback(
+    () => settings.defaultModelSelection?.instanceId,
+  );
   const deleteInstance = useStableCallback(
     async (instanceId: ProviderInstanceId, instance: ProviderInstanceConfig) => {
       const live = serverProviders.find((provider) => provider.instanceId === instanceId);
@@ -916,7 +920,7 @@ export function EnvironmentProviderSettings({
       if (!confirmed || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
       const remove = { operation: "remove", instanceId } as const;
       const updateResult =
-        settings.defaultModelSelection?.instanceId === instanceId &&
+        currentDefaultInstanceId() === instanceId &&
         readEnvironmentScope(environmentId, AuthSettingsWriteScope)
           ? await persistProviderInstance(remove, { defaultModelSelection: null })
           : await persistProviderInstance(remove);
