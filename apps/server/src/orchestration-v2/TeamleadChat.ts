@@ -661,10 +661,15 @@ export function decisionWords(action: TeamleadCommand["action"]) {
           : action.workerCeiling === null
             ? ", automatic capacity"
             : ", worker ceiling " + action.workerCeiling) +
+        (action.backupRepositoryId
+          ? ", back up isolated worker branches before review to " + action.backupRepositoryId
+          : "") +
         (action.publication
           ? " for " + action.publication.repositoryId + " " + action.publication.mergeRef
           : "")
       );
+    case "retryBackup":
+      return "Retry backup for " + action.attempt.taskId + " attempt " + action.attempt.attemptId;
     case "recheckInputs":
       return "Recheck inputs for " + action.taskId;
     default:

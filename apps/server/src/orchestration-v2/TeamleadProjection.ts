@@ -416,6 +416,8 @@ export function projectCommand(
         (action.mode !== "supervised" || (change === "inherit" && action.level !== "team"))
       )
         return invalid("Choose a valid supervision change.");
+      if (action.backupRepositoryId && (action.mode === "supervised" || action.level !== "team"))
+        return invalid("Worker backups require a separate team grant.");
       if (change === "inherit")
         return changePermissions(session, "team", session.projectPermissions, true, false);
       const prior = action.level === "project" ? session.projectPermissions : session.permissions;
@@ -609,6 +611,20 @@ export function projectCommand(
         review: null,
         reviewGate: { ...reviewAssignment(task.reviewGate), status: "revoked" },
       });
+    }
+    case "retryBackup": {
+      const task = session.tasks.find((t) => t.taskId === action.attempt.taskId);
+      if (
+        !task?.backup ||
+        task.review ||
+        session.halted ||
+        userControlled(task) ||
+        !matches(task.currentAttempt, action.attempt) ||
+        session.permissions?.backupRepositoryId !== task.backup.record.assignment.repositoryId ||
+        !["blocked", "error", "offline"].includes(task.backup.state)
+      )
+        return invalid("Check the current worker and backup permission.");
+      return replace(session, { ...task, backup: { ...task.backup, state: "pending" } });
     }
     case "recheckInputs": {
       const task = session.tasks.find((t) => t.taskId === action.taskId);

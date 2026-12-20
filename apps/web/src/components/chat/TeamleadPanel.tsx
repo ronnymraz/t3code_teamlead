@@ -1266,6 +1266,52 @@ function PlanTaskStatus({ row }: { row: Task | undefined }) {
   );
 }
 
+function BackupStatus({ backup }: { backup: NonNullable<Task["task"]["backup"]> }) {
+  const gt = useGT();
+  const labels = {
+    pending: gt`Pending`,
+    paused: gt`Paused`,
+    current: gt`Backed up`,
+    error: gt`Backup failed`,
+    offline: gt`Offline`,
+    blocked: gt`Backup blocked`,
+    idle: gt`Waiting for a commit`,
+    disabled: gt`Disabled`,
+  };
+  return (
+    <span className="break-all text-muted-foreground">
+      {gt`Worker backup`} · {labels[backup.state]} · {gt`Local`}{" "}
+      <code>{backup.localSha.slice(0, 8)}</code> · {gt`Origin`}{" "}
+      <code>{backup.record.confirmedSha?.slice(0, 8) ?? gt`Not confirmed`}</code>
+    </span>
+  );
+}
+
+function BackupRetry({ row }: { row: Task }) {
+  const gt = useGT();
+  const { scope, leads } = use(Panel)!;
+  const enabled = useAtomValue(
+    leads.teamAtom(scope),
+    (team) =>
+      !team?.session.halted &&
+      team?.session.permissions?.backupRepositoryId ===
+        row.task.backup?.record.assignment.repositoryId,
+  );
+  const backup = row.task.backup;
+  if (
+    !enabled ||
+    !backup ||
+    row.review ||
+    row.attempt?.control === "user" ||
+    !["blocked", "error", "offline"].includes(backup.state)
+  )
+    return null;
+  return (
+    <Command
+      action={{ _tag: "retryBackup", attempt: backup.record.assignment.attempt }}
+    >{gt`Retry backup`}</Command>
+  );
+}
 function TeamTask({
   listed,
   row,
@@ -1304,6 +1350,7 @@ function TeamTask({
             <> · {leadHeld ? gt`Waiting for you` : gt`Waiting for the lead`}</>
           )}
         </span>
+        {task.backup && <BackupStatus backup={task.backup} />}
         {task.reviewGate?.status === "settled" && (
           <>
             {" "}
@@ -1313,6 +1360,15 @@ function TeamTask({
       </summary>
       {expanded && (
         <div className="space-y-2 pb-3">
+          {task.backup && (
+            <>
+              <Field label={gt`Local`}>{task.backup.localSha}</Field>
+              <Field label={gt`Origin`}>
+                {task.backup.record.confirmedSha ?? gt`Not confirmed`}
+              </Field>
+              <BackupRetry row={row} />
+            </>
+          )}
           {spec && (
             <>
               <details>
@@ -1668,6 +1724,11 @@ function PermissionSummary({ settings }: { settings: Settings | TeamleadPermissi
           <ScopeDetails plan={settings} />
         </details>
       )}
+      {settings.backupRepositoryId && (
+        <p>
+          {gt`Backup repository`} · <code>{settings.backupRepositoryId}</code>
+        </p>
+      )}
       {settings.publication && (
         <code>
           {settings.publication.repositoryId} · {settings.publication.mergeRef}
@@ -1686,6 +1747,8 @@ type PermissionDraft = {
   total?: string;
   ceiling?: string;
   unlimited?: boolean;
+  backup?: boolean;
+  backupRepository?: string;
   publish?: boolean;
   repository?: string;
   branch?: string;
@@ -1720,6 +1783,8 @@ function PermissionEditor({
   const validLimit = (value: string) =>
     !value || (/^[1-9]\d*$/u.test(value) && Number.isSafeInteger(Number(value)));
   const unlimited = draft.unlimited ?? grant?.retries === "unlimited";
+  const backup = level === "team" && (draft.backup ?? !!grant?.backupRepositoryId);
+  const backupRepositoryId = (draft.backupRepository ?? grant?.backupRepositoryId ?? "").trim();
   const publish = draft.publish ?? !!grant?.publication;
   const repository = draft.repository ?? grant?.publication?.repositoryId ?? "";
   const branch = draft.branch ?? grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "";
@@ -1735,6 +1800,7 @@ function PermissionEditor({
     totalTaskCap: total ? Number(total) : null,
     workerCeiling: ceiling ? Number(ceiling) : null,
     retries: supervised ? 0 : unlimited ? "unlimited" : count === "" ? "automatic" : Number(count),
+    ...(!supervised && backup && { backupRepositoryId }),
     ...(!supervised && publish && { publication: { repositoryId, mergeRef } }),
   };
   const invalid = supervised
@@ -1749,7 +1815,9 @@ function PermissionEditor({
         (grant.workerCeiling ?? null) === action.workerCeiling &&
         grant.maxParallelism === plan.maxParallelism &&
         Equal.equals(grant.limits, plan.limits) &&
+        grant.backupRepositoryId === action.backupRepositoryId &&
         Equal.equals(grant.publication, action.publication)) ||
+      (backup && !/^file:\/[^\r\n]+$/u.test(backupRepositoryId)) ||
       (!unlimited && !!count && (!/^\d{1,3}$/u.test(count) || Number(count) > 100)) ||
       (publish && (!/^[^\s/:]+\/[^\s/]+\/\S+$/u.test(repositoryId) || !branch.trim()));
   return (
@@ -1833,6 +1901,26 @@ function PermissionEditor({
               {gt`Unlimited`}
             </label>
           </div>
+          {level === "team" && (
+            <>
+              <label className={controls}>
+                <Checkbox checked={backup} onCheckedChange={(value) => edit({ backup: value })} />
+                {gt`Back up committed work to isolated worker branches before review`}
+              </label>
+              {backup && (
+                <label className="block space-y-1">
+                  {gt`Backup repository`}
+                  <Input
+                    size="compact"
+                    placeholder="file:/path/to/origin.git"
+                    value={draft.backupRepository ?? grant?.backupRepositoryId ?? ""}
+                    onChange={(event) => edit({ backupRepository: event.target.value })}
+                  />
+                  <span>{gt`Only a verified local bare origin is supported. Backups do not accept results or open pull requests.`}</span>
+                </label>
+              )}
+            </>
+          )}
           <label className={controls}>
             <Checkbox checked={publish} onCheckedChange={(value) => edit({ publish: value })} />
             {gt`Push reviewed branches and open pull requests`}
@@ -2000,6 +2088,12 @@ function deliveryLabel(
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
+  if (change._tag === "backup")
+    return (
+      <strong>
+        {change.taskId} · {gt`Worker backup`} · {change.sha}
+      </strong>
+    );
   if (change._tag === "delivery")
     return (
       <>
@@ -2114,6 +2208,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
     );
   const { action, actor } = change;
   const title = {
+    retryBackup: gt`Retry backup`,
     answerQuestion: gt`Answer question`,
     setPermissions: gt`TeamLead permissions`,
     propose: gt`Plan`,
@@ -2308,11 +2403,24 @@ function TeamProgress({ team, progress }: { team: Team; progress: string | undef
           const delivery = row.task.deliveryOutcome;
           const verified = row.verification?.status === "verified";
           const pending = row.state?.kind === "retrying";
-          if (!row.rechecking && !row.verification && !pending && !row.task.retryHeld && !delivery)
+          if (
+            !row.task.backup &&
+            !row.rechecking &&
+            !row.verification &&
+            !pending &&
+            !row.task.retryHeld &&
+            !delivery
+          )
             return null;
           return (
             <div key={row.task.taskId} className="break-words">
               {row.spec?.title ?? row.task.taskId} ·{" "}
+              {row.task.backup && (
+                <>
+                  <BackupStatus backup={row.task.backup} />
+                  <BackupRetry row={row} />
+                </>
+              )}
               {pending
                 ? gt`Retry scheduled`
                 : (row.task.retryHeld ??

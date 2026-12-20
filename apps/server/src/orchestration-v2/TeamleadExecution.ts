@@ -1858,6 +1858,14 @@ const make = Effect.gen(function* () {
     const current = yield* store.getSession(scope);
     for (const task of current?.tasks ?? []) {
       const { review } = task;
+      if (
+        current?.permissions?.backupRepositoryId &&
+        !current.halted &&
+        !review &&
+        task.currentAttempt?.child &&
+        !userControlled(task)
+      )
+        yield* verifier.backup(scope, task.taskId);
       if (review?.verdict !== "approved" || current?.halted || userControlled(task)) continue;
       if (reviewChecksSatisfied(task)) {
         if (
@@ -1973,6 +1981,7 @@ const make = Effect.gen(function* () {
         action._tag === "cancel" ||
         action._tag === "attachReviewer" ||
         action._tag === "revokeReviewer" ||
+        action._tag === "retryBackup" ||
         action._tag === "recheckInputs";
       const settles = schedules || action._tag === "resume" || action._tag === "releaseControl";
       const previous = yield* store.getReceipt(input, actor);

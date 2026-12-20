@@ -644,7 +644,55 @@ const DeliveryOutcome = Schema.Struct({
     "pr-opened",
   ]),
 });
+// Record once after the server has finished naming and reserving the isolated worktree.
+export const TeamleadBackupAssignment = Schema.Struct({
+  scope: TeamleadScope,
+  projectId: ProjectId,
+  repositoryId: TrimmedNonEmptyString,
+  attempt: TeamleadAttemptRef,
+  childThreadId: ThreadId,
+  worktree: Schema.NonEmptyString,
+  commonDir: Schema.NonEmptyString,
+  branch: TrimmedNonEmptyString,
+  baseBranch: TrimmedNonEmptyString,
+  // Store the confirmed attempt.actualBaseSha. A correction can start at the rejected result.
+  baseSha: TeamleadSha,
+});
+export type TeamleadBackupAssignment = typeof TeamleadBackupAssignment.Type;
+
+const BackupClaim = Schema.Struct({
+  phase: Schema.Literals(["prepared", "started"]),
+  revision: PositiveInt,
+  grantId: CommandId,
+  assignment: TeamleadBackupAssignment,
+  sha: TeamleadSha,
+  expectedTip: Schema.NullOr(TeamleadSha),
+  ref: TeamleadLandingTarget.members[1].fields.destinationRef,
+});
+
+export const TeamleadBackupRecord = Schema.Struct({
+  assignment: TeamleadBackupAssignment,
+  confirmedSha: Schema.NullOr(TeamleadSha),
+  pending: Schema.NullOr(BackupClaim),
+});
+export type TeamleadBackupRecord = typeof TeamleadBackupRecord.Type;
+
+const BackupStatus = Schema.Struct({
+  state: Schema.Literals([
+    "paused",
+    "pending",
+    "blocked",
+    "error",
+    "offline",
+    "current",
+    "idle",
+    "disabled",
+  ]),
+  localSha: TeamleadSha,
+  record: TeamleadBackupRecord,
+});
 export const TeamleadTask = Schema.Struct({
+  backup: Schema.optionalKey(BackupStatus),
   diagnosis: Schema.optionalKey(diagnosis),
   deliveryOutcome: Schema.optionalKey(DeliveryOutcome),
   verification: Schema.optionalKey(
@@ -707,6 +755,7 @@ const permissionFields = {
   // Missing on legacy grants whose displayed task budget may have been intentional.
   totalTaskCap: Schema.optionalKey(Schema.NullOr(PositiveInt)),
   workerCeiling: Schema.optionalKey(Schema.NullOr(PositiveInt)),
+  backupRepositoryId: Schema.optionalKey(landingFields.repositoryId),
   publication: Schema.optionalKey(
     Schema.Struct({
       repositoryId: landingFields.repositoryId,
@@ -789,6 +838,7 @@ const personOnly = [
   Schema.TaggedStruct("releaseQuestion", questionTarget),
   Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
+  Schema.TaggedStruct("retryBackup", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("recheckInputs", { taskId: TeamleadTaskId }),
 ] as const;
 
@@ -907,6 +957,11 @@ export const TeamleadHistoryEntry = Schema.Struct({
       attempt: TeamleadAttemptRef,
       actor: TeamleadActor,
       reason: Text,
+    }),
+    Schema.TaggedStruct("backup", {
+      taskId: TeamleadTaskId,
+      state: BackupStatus.fields.state,
+      sha: TeamleadSha,
     }),
     Schema.TaggedStruct("delivery", { taskId: TeamleadTaskId, outcome: DeliveryOutcome }),
     Schema.TaggedStruct("verification", {

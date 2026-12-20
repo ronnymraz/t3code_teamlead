@@ -587,6 +587,12 @@ export class TeamleadProjectionStore extends Context.Service<
       proposed?: TeamleadStoredPlan,
       inspectedChatRevision?: number,
     ) => Write<TeamleadReceipt>;
+    readonly recordBackup: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      taskId: TeamleadTaskId,
+      backup: NonNullable<TeamleadTask["backup"]>,
+    ) => Write<number>;
     readonly recordDelivery: (
       scope: TeamleadScope,
       outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
@@ -1319,6 +1325,38 @@ const make = Effect.gen(function* () {
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
+  const recordBackup = Effect.fn("TeamleadProjectionStore.recordBackup")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    taskId: TeamleadTaskId,
+    backup: NonNullable<TeamleadTask["backup"]>,
+  ) {
+    const session = yield* current(scope, expectedRevision);
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    if (
+      !session ||
+      !task ||
+      session.halted ||
+      userControlled(task) ||
+      task.currentAttempt?.attemptId !== backup.record.assignment.attempt.attemptId ||
+      session.permissions?.backupRepositoryId !== backup.record.assignment.repositoryId
+    )
+      return yield* new TeamleadError({
+        code: "invalid-transition",
+        message: "Worker backup no longer authorized.",
+      });
+    if (Equal.equals(task.backup, backup)) return session.revision;
+    return yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === task ? { ...t, backup } : t)),
+      },
+      yield* requirePlan(session),
+      { _tag: "backup", taskId, state: backup.state, sha: backup.localSha },
+    );
+  }, sql.withTransaction);
+
   const recordDelivery = Effect.fn("TeamleadProjectionStore.recordDelivery")(function* (
     scope: TeamleadScope,
     outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
@@ -1752,6 +1790,7 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordBackup,
     recordDelivery,
     recordVerification,
     recordGate,

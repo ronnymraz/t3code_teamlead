@@ -718,5 +718,47 @@ export const make = Effect.gen(function* () {
     }
     return scopes;
   });
-  return { schedule, recover, drain: FiberSet.awaitEmpty(jobs) };
+  const runningBackups = new Map<string, boolean>();
+  const backup = Effect.fn("TeamleadVerifier.backup")(function* (
+    scope: TeamleadScope,
+    taskId: TeamleadTaskId,
+  ) {
+    const key = [scope.environmentId, scope.leadThreadId, taskId].join("\0");
+    if (runningBackups.has(key)) {
+      runningBackups.set(key, true);
+      return;
+    }
+    runningBackups.set(key, false);
+    const check = Effect.fn("TeamleadVerifier.backupCheck")(
+      function* (cwd: string, base: string, sha: string) {
+        if (!(yield* hasVitePlusCheck(cwd, sha))) return true;
+        return (
+          (yield* execute("check:changed", cwd, base, sha)) === "passed" &&
+          !(yield* git.execute({
+            operation: "TeamleadVerifier.backup",
+            cwd,
+            args: ["status", "--porcelain"],
+          })).stdout
+        );
+      },
+      Effect.orElseSucceed(() => false),
+    );
+    yield* FiberSet.run(
+      jobs,
+      Effect.gen(function* () {
+        do {
+          runningBackups.set(key, false);
+          yield* landing
+            .backup(
+              scope,
+              taskId,
+              check,
+              permitted(scope, "delivery").pipe(Effect.orElseSucceed(() => false)),
+            )
+            .pipe(Effect.ignore);
+        } while (runningBackups.get(key));
+      }).pipe(Effect.ensuring(Effect.sync(() => runningBackups.delete(key)))),
+    );
+  });
+  return { backup, schedule, recover, drain: FiberSet.awaitEmpty(jobs) };
 });

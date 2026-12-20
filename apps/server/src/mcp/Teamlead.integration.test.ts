@@ -10765,6 +10765,82 @@ it.live.each(["git:diff", "check:changed"])(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live("backs up two active worker commits before review only with team consent", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam([{ taskId: "b", reviewed: true, delivery: "branch" }], 1);
+    const origin = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-" }));
+    yield* team.git(team.workspaceRoot, "clone", "--bare", team.workspaceRoot, origin);
+    yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+    yield* team.start(execution);
+    const cwd = yield* team.worktree("b");
+    const branch = (yield* team.git(cwd, "branch", "--show-current")).stdout.trim();
+    const tip = team.git(
+      cwd,
+      "--git-dir=" + origin,
+      "rev-parse",
+      "--verify",
+      "refs/heads/" + branch,
+    );
+    const grant = {
+      _tag: "setPermissions",
+      level: "team",
+      projectId: ProjectId.make("project:teamlead"),
+      mode: "autonomous",
+      retries: 0,
+      publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
+    } as const;
+    const human = { kind: "user", id: "person" } as const;
+    yield* team.command(execution, grant, human);
+    const id = (yield* team.task("b")).currentAttempt!.child!.threadId;
+    const run = (yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(id)).runs[0]!;
+    yield* (yield* EventSinkV2).write({
+      events: [
+        {
+          type: "run.updated",
+          threadId: id,
+          runId: run.id,
+          id: EventId.make("backup-started"),
+          occurredAt: run.requestedAt,
+          payload: { ...run, status: "running", startedAt: run.requestedAt },
+        },
+      ],
+    });
+    yield* team.write("a.txt", "first")(cwd);
+    yield* execution.reconcile(team.owner);
+    yield* execution.drainVerification;
+    assert.notEqual((yield* tip).exitCode, 0);
+    yield* team.command(execution, { ...grant, backupRepositoryId: "file:" + origin }, human);
+    for (const body of ["first", "second"]) {
+      if (body === "second") yield* team.write("a.txt", body)(cwd);
+      yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
+      const task = yield* team.task("b");
+      assert.equal(task.backup?.state, "current", task.currentAttempt?.status);
+      assert.isNull(task.review);
+      assert.isNull(task.acceptedResult);
+      assert.equal(
+        (yield* tip).stdout.trim(),
+        (yield* team.git(cwd, "rev-parse", "HEAD")).stdout.trim(),
+      );
+      assert.equal(
+        (yield* team.git(cwd, "--git-dir=" + origin, "rev-parse", "main")).stdout.trim(),
+        team.plan.baseSha,
+      );
+    }
+    yield* execution.recover;
+    yield* execution.drainVerification;
+    const result = yield* team.finish(execution, "b", () => Effect.void);
+    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", null);
+    yield* execution.drainVerification;
+    const accepted = yield* team.task("b");
+    assert.deepEqual(accepted.acceptedResult, result);
+    assert.equal(accepted.deliveryOutcome?.status, "already-present");
+    assert.equal((yield* tip).stdout.trim(), result.resultSha);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 const deliveryCases = [
   "strict-rerun",
   "manual",
