@@ -549,7 +549,7 @@ export class TeamleadProjectionStore extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
       proposed?: TeamleadStoredPlan,
-      inspectedLandingRevision?: number,
+      inspectedChatRevision?: number,
     ) => Write<TeamleadReceipt>;
     readonly recordDelivery: (
       scope: TeamleadScope,
@@ -1082,18 +1082,18 @@ const make = Effect.gen(function* () {
     command: TeamleadCommand,
     actor: TeamleadActor,
     proposed?: TeamleadStoredPlan,
-    inspectedLandingRevision?: number,
+    inspectedChatRevision?: number,
   ) {
     const request = yield* encodeRequest({ command, actor });
     const receipt = yield* getReceipt(command, actor);
     if (receipt) return receipt;
     const { scope, commandId, expectedRevision, action } = command;
     // Bind the receipt to the original request. Compare and write at the exact revision
-    // inspected by the landing service, with the citation checked again below.
+    // inspected by the decision service, with the citation checked again below.
     const previous = yield* current(
       scope,
-      action._tag === "authorizeLanding" && actor.citation
-        ? (inspectedLandingRevision ?? expectedRevision)
+      actor.citation && TeamleadChat.decisionTask(action)
+        ? (inspectedChatRevision ?? expectedRevision)
         : expectedRevision,
     );
     const boundProject =

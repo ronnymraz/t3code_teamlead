@@ -30,6 +30,7 @@ import * as Equal from "effect/Equal";
 import type * as SqlClient from "effect/sql/SqlClient";
 import {
   accepted,
+  matchesAttempt,
   teamleadProgress,
   teamleadWakePrefix,
   userControlled,
@@ -110,16 +111,22 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
       .replace(/[.:]+(?= |$)/gu, "")
       .trim();
   const tokens = " " + normalize(remaining) + " ";
-  // Bare ids and titles can be articles or ordinary words. Only read them in object position.
+  // Bare ids and titles can be articles or ordinary words. Require a target position in the clause.
   const positions = Array.from(
     tokens.matchAll(
-      /\b(?:tasks?|steps?|branch|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|result|review|control of|retry|cancel|question|inputs for|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort) /gu,
+      /\b(?:tasks?|steps?|branch|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|result|review(?: for)?|control of|retry|cancel|question|inputs for|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort) /gu,
     ),
     (match) => match.index + match[0].length,
   );
   const names = (name: string) => {
     const value = normalize(name) + " ";
-    return tokens === " " + value || positions.some((index) => tokens.startsWith(value, index));
+    return (
+      tokens === " " + value ||
+      positions.some((index) => tokens.startsWith(value, index)) ||
+      ["merged", "pushed", "landed", "accepted", "can wait"].some((verb) =>
+        tokens.includes(" " + value + verb + " "),
+      )
+    );
   };
   return plan.tasks
     .filter(({ taskId, title }, i) => {
@@ -193,14 +200,25 @@ function pendingConflict(
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
 ): Conflict | undefined {
-  if (informational(body)) return;
+  if (
+    informational(body) ||
+    /^(?:(?:sounds good|great|perfect|ok(?:ay)?)[, ]+)?(?:thanks|thank you)[!.]*$/u.test(body) ||
+    /^(?:(?:can|could|would) you |please )?summari[sz]e (?:what changed|the changes)[?.!]*$/u.test(
+      body,
+    )
+  )
+    return;
   const text = body.replace(/[.!?]+$/u, "");
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
     ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(text) ? ["push"] : []),
     ...(/\bcherry[- ]pick(?:ing)?\b/u.test(text) ? ["cherry-pick"] : []),
     ...(/\b(?:start(?:ing)?|plan)\b/u.test(text) ? ["plan"] : []),
-    ...(/\baccept(?:ing|ance)?\b/u.test(text) ? ["exact"] : []),
+    ...(/\b(?:accept(?:ing|ance)?|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control)\b/u.test(
+      text,
+    )
+      ? ["exact"]
+      : []),
   ];
   const directive = text.replace(
     /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
@@ -211,23 +229,8 @@ function pendingConflict(
       text,
     ) ||
     (/\binstead\b/u.test(text) && (operations.length > 0 || /#\d+/u.test(text)));
-  const withdrawal =
-    /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never mind|nevermind|wait|hang on|not (?:yet|now|so fast)|let me think|i['’]d rather you didn['’]t|scratch that|belay|stop|cancel|pause|revoke|withdraw|skip|hold|abort|ignore|disregard|rethink|defer|leave .+ unmerged)\b/u.test(
-      directive,
-    ) ||
-    /\b(?:don['’]t|do not|never|not|didn['’]t) (?:do (?:it|that)|go ahead|proceed|start|approve|accept|push|publish|merge|land|cherry[- ]pick|yet)\b/u.test(
-      text,
-    ) ||
-    /^(?:not|don['’]t|do not)$/u.test(directive);
-  const condition =
-    /^(?:only (?:if|after|once|when|with)|unless|if|after|before|until|provided|once)\b/u.test(
-      directive,
-    );
-  const decision =
-    /^(?:merge|push|publish|start|land|accept|retry|take control|release control|recheck inputs|cherry[- ]pick)\b/u.test(
-      directive,
-    );
-  if (!withdrawal && !condition && !replacement && (!decision || body.endsWith("?"))) return;
+  // A later turn must be independently scoped or clearly unrelated. Unknown wording
+  // can amend or withdraw the focused decision, even without a negation or imperative.
   if (
     /^(?:stop|hold|cancel|pause|revoke|withdraw|don['’]t merge) (?:all|everything|the team)\b/u.test(
       directive,
@@ -237,8 +240,21 @@ function pendingConflict(
 
   const tasks = referencedTasks(text, plan, session);
   const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
-  if (named && !tasks.length && !replacement) return;
-  return { operations, tasks, includeFocus: replacement || !named };
+  // A task named in a condition is not necessarily the operation's target.
+  const conditional = /\b(?:before|until|after|unless|only if|provided|once|wait for)\b/u.test(
+    text,
+  );
+  if (named && !tasks.length && !replacement && !conditional) return;
+  if (
+    !named &&
+    !operations.length &&
+    !replacement &&
+    /^also (?:add|build|implement) (?:a|an) [\w -]+ (?:to|on|in) the [\w -]+ (?:page|screen|view)$/u.test(
+      text,
+    )
+  )
+    return;
+  return { operations, tasks, includeFocus: replacement || conditional || !named };
 }
 
 const fingerprint = (body: string) =>
@@ -347,7 +363,9 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           !operations.length || (row.operation && operations.includes(row.operation));
         if (matchesOperation && row.task && context.focus.some((id) => id === row.task))
           focused.add(row.id);
-        const matchesTarget = tasks.length ? row.task && tasks.includes(row.task) : !includeFocus;
+        const matchesTarget = tasks.length
+          ? row.operation === "plan" || (row.task && tasks.includes(row.task))
+          : !includeFocus;
         if (!row.operation || (matchesOperation && matchesTarget)) remove.add(row.id);
       }
       if (includeFocus && pending.length) {
@@ -355,7 +373,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           const related = pending.find(
             (row) => row.operation && operations.includes(row.operation),
           );
-          if (related || !operations.length) focused.add((related ?? pending[0]!).id);
+          focused.add((related ?? pending[0]!).id);
         }
         for (const id of focused) remove.add(id);
       }
@@ -409,6 +427,9 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
   { scope, action, expectedRevision, commandId }: TeamleadCommand,
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
+  const revision = decisionTask(action)
+    ? sql`h.revision<=${expectedRevision}`
+    : sql`h.revision=${expectedRevision}`;
   const [row] = yield* sql<{
     messageId: MessageId;
     sessionId: string;
@@ -433,12 +454,12 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
         SELECT 1 FROM orchestration_v2_projection_messages prior WHERE prior.thread_id=h.lead_id
         AND prior.message_id=json_extract(h.decision_json,'$.prior.id')
         AND prior.updated_at=json_extract(h.decision_json,'$.prior.updated')))
-      AND ${
+      AND ${revision} AND ${
         action._tag === "authorizeLanding"
-          ? sql`h.revision<=${expectedRevision} AND coalesce(json_extract(h.decision_json,'$.operation'),${action.target.operation})=${action.target.operation} AND EXISTS(SELECT 1 FROM json_each(h.decision_json,'$.targets') WHERE value=${action.target.result.taskId})`
+          ? sql`coalesce(json_extract(h.decision_json,'$.operation'),${action.target.operation})=${action.target.operation} AND EXISTS(SELECT 1 FROM json_each(h.decision_json,'$.targets') WHERE value=${action.target.result.taskId})`
           : action._tag === "approveAndStart"
-            ? sql`h.revision=${expectedRevision} AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision AND json_extract(decision_json,'$.plan')=1)`
-            : sql`h.revision=${expectedRevision} AND (trim(json_extract(m.payload_json,'$.text'))=${decisionWords(action) ?? ""} OR trim(json_extract(m.payload_json,'$.text'))=${(decisionWords(action) ?? "") + "."})`
+            ? sql`h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision AND json_extract(decision_json,'$.plan')=1)`
+            : sql`(trim(json_extract(m.payload_json,'$.text'))=${decisionWords(action) ?? ""} OR trim(json_extract(m.payload_json,'$.text'))=${(decisionWords(action) ?? "") + "."})`
       }))
     AND a.revoked_at IS NULL AND a.expires_at>${now}
     AND EXISTS (SELECT 1 FROM json_each(a.scopes) WHERE value=${AuthOrchestrationOperateScope})
@@ -464,37 +485,69 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     };
 });
 
-// Account for every intervening revision so changing a target, permission or control and restoring it cannot
-// revive an old message. The same proof runs again inside the command transaction.
-export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(function* (
+export function decisionTask(action: TeamleadCommand["action"]) {
+  if ("attempt" in action) return action.attempt.taskId;
+  if ("result" in action) return action.result.taskId;
+  if ("target" in action) return action.target.result.taskId;
+  if (action._tag === "recheckInputs") return action.taskId;
+  return undefined;
+}
+
+// Check every member of the original decision at preview and again in the write transaction.
+export const unchangedTask = Effect.fn("TeamleadChat.unchangedTask")(function* (
   sql: SqlClient.SqlClient,
   { scope, action, expectedRevision }: TeamleadCommand,
-  { revision: messageRevision }: { revision: number },
+  message: { revision: number; merge: TeamleadMergeConsent | undefined },
   session: TeamleadSession | null,
 ) {
-  if (action._tag !== "authorizeLanding" || !session || !Equal.equals(session.scope, scope))
-    return false;
-  const { target } = action;
-  const taskId = target.result.taskId;
-  const task = session.tasks.find((t) => t.taskId === taskId);
   if (
-    session.halted ||
-    messageRevision > expectedRevision ||
-    expectedRevision > session.revision ||
-    !task ||
-    userControlled(task) ||
-    !accepted(task) ||
-    task.inputsChanged ||
-    !Equal.equals(task.acceptedResult, target.result) ||
-    task.landingCheck?.status !== "ready" ||
-    task.landingCheck.landing ||
-    !Equal.equals(task.landingCheck.target, target) ||
-    (task.landingAuthorization && !task.standingLanding)
+    !session ||
+    !Equal.equals(session.scope, scope) ||
+    message.revision > expectedRevision ||
+    expectedRevision > session.revision
   )
     return false;
-  return yield* targetUnchangedSince(sql, session, taskId, messageRevision);
+  if (action._tag === "authorizeLanding") {
+    if (session.halted) return false;
+    for (const { target } of message.merge?.bindings ?? [action]) {
+      const task = session.tasks.find((t) => t.taskId === target.result.taskId);
+      if (
+        !task ||
+        userControlled(task) ||
+        !accepted(task) ||
+        task.inputsChanged ||
+        !Equal.equals(task.acceptedResult, target.result) ||
+        task.landingCheck?.status !== "ready" ||
+        task.landingCheck.landing ||
+        !Equal.equals(task.landingCheck.target, target) ||
+        (task.landingAuthorization && !task.standingLanding) ||
+        !(yield* targetUnchangedSince(sql, session, task.taskId, message.revision))
+      )
+        return false;
+    }
+    return true;
+  }
+  const taskId = decisionTask(action);
+  const task = session.tasks.find((t) => t.taskId === taskId);
+  if (!task) return false;
+  if (
+    "attempt" in action &&
+    !matchesAttempt(task.currentAttempt, action.attempt) &&
+    !matchesAttempt(task.reviewGate?.reviewer ?? null, action.attempt)
+  )
+    return false;
+  if (
+    "result" in action &&
+    (!matchesAttempt(task.currentAttempt, action.result) ||
+      task.currentAttempt.resultSha !== action.result.resultSha)
+  )
+    return false;
+  if (action._tag === "revokeLanding" && !Equal.equals(task.landingAuthorization, action.target))
+    return false;
+  return yield* targetUnchangedSince(sql, session, task.taskId, message.revision);
 });
 
+// Account for every revision. Changing a target or authority and restoring it cannot revive consent.
 export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince")(function* (
   sql: SqlClient.SqlClient,
   session: TeamleadSession,
@@ -511,12 +564,14 @@ export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince
       AND (
         (json_extract(entry_json,'$.change._tag')='command'
           AND json_extract(entry_json,'$.change.action._tag') IN ('checkLanding','authorizeLanding','revokeLanding')
-          AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId})
+          AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId}
+          AND NOT EXISTS (SELECT 1 FROM json_each(entry_json,'$.change.actor.citation.merge.bindings') binding
+            WHERE json_extract(binding.value,'$.target.result.taskId')=${taskId}))
         OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification','delivery')
           AND coalesce(json_extract(entry_json,'$.change.taskId'),json_extract(entry_json,'$.change.attempt.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='command'
-          AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','retry','cancel','decide','attachReviewer')
-          AND coalesce(json_extract(entry_json,'$.change.action.result.taskId'),json_extract(entry_json,'$.change.action.review.result.taskId'),json_extract(entry_json,'$.change.action.attempt.taskId'),json_extract(entry_json,'$.change.action.decision.taskId')) != ${taskId})
+          AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','acceptWithoutReview','retry','cancel','decide','attachReviewer','revokeReviewer','answerQuestion','reserveQuestion','releaseQuestion','recheckInputs')
+          AND coalesce(json_extract(entry_json,'$.change.action.taskId'),json_extract(entry_json,'$.change.action.result.taskId'),json_extract(entry_json,'$.change.action.review.result.taskId'),json_extract(entry_json,'$.change.action.attempt.taskId'),json_extract(entry_json,'$.change.action.decision.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='landingCheck'
           AND json_extract(entry_json,'$.change.check.target.result.taskId') != ${taskId})
       )`;
@@ -528,8 +583,7 @@ export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince
   );
 });
 
-// The immutable session revision binds short phrases to the exact live proposal, attempt,
-// question, result and landing check. Never interpret a substring or a model's paraphrase.
+// Never interpret a substring or a model's paraphrase as exact confirmation.
 export function decisionWords(action: TeamleadCommand["action"]) {
   switch (action._tag) {
     case "approveAndStart":
@@ -771,20 +825,10 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
   )
     return yield* invalidCitation();
   if (
-    command.action._tag === "authorizeLanding" &&
-    (actor.grant || !(yield* unchangedLanding(sql, command, message, session)))
+    decisionTask(command.action) &&
+    (actor.grant || !(yield* unchangedTask(sql, command, message, session)))
   )
     return yield* invalidCitation();
-  for (const { target } of message.merge?.bindings ?? [])
-    if (
-      !(yield* unchangedLanding(
-        sql,
-        { ...command, action: { _tag: "authorizeLanding", target } },
-        message,
-        session,
-      ))
-    )
-      return yield* invalidCitation();
   yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId} WHERE message_id=${message.messageId}`;
 });
 

@@ -1814,9 +1814,9 @@ const make = Effect.gen(function* () {
   const command: (
     input: TeamleadCommand,
     actor: TeamleadActor,
-    chatLandingRevision?: number,
+    chatRevision?: number,
   ) => Operation<TeamleadReceipt> = Effect.fn("TeamleadExecution.command")(
-    function* (input: TeamleadCommand, actor: TeamleadActor, chatLandingRevision?: number) {
+    function* (input: TeamleadCommand, actor: TeamleadActor, chatRevision?: number) {
       const { scope, action } = input;
       const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
       if (scope.environmentId !== workers.environmentId || !permits(action, actor, scope))
@@ -1850,8 +1850,8 @@ const make = Effect.gen(function* () {
       }
       const session = yield* store.getSession(scope);
       const expectedRevision =
-        action._tag === "authorizeLanding" && actor.citation
-          ? (chatLandingRevision ?? input.expectedRevision)
+        actor.citation && TeamleadChat.decisionTask(action)
+          ? (chatRevision ?? input.expectedRevision)
           : input.expectedRevision;
       if ((session?.revision ?? 0) !== expectedRevision) {
         const raced = yield* store.getReceipt(input, actor);
@@ -2086,7 +2086,7 @@ const make = Effect.gen(function* () {
             input,
             actor,
             action._tag === "propose" || action._tag === "revise" ? plan : undefined,
-            chatLandingRevision,
+            chatRevision,
           );
           if (changesPermissions && action.level === "project") {
             const locked = new Set(affected.map((a) => a.lead_id));
@@ -2221,22 +2221,12 @@ const make = Effect.gen(function* () {
         const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
         eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
       }
-      let chatLandingRevision: number | undefined;
-      if (action._tag === "authorizeLanding" && evidence && eligible) {
+      let chatRevision: number | undefined;
+      if (evidence && eligible && TeamleadChat.decisionTask(action)) {
+        const session = yield* store.getSession(scope);
+        eligible = yield* TeamleadChat.unchangedTask(sql, input, evidence, session);
         if (merge && !merge.exact && workers.strictMerge && (yield* workers.strictMerge))
           eligible = false;
-        const session = yield* store.getSession(scope);
-        for (const { target } of merge?.bindings ?? [action]) {
-          if (
-            !(yield* TeamleadChat.unchangedLanding(
-              sql,
-              { ...input, action: { ...action, target } },
-              evidence,
-              session,
-            ))
-          )
-            eligible = false;
-        }
         if (eligible && merge && !messageId && session)
           eligible = yield* Effect.isSuccess(
             Effect.gen(function* () {
@@ -2247,7 +2237,7 @@ const make = Effect.gen(function* () {
               yield* landing.confirmMerge(scope, merge);
             }),
           );
-        if (eligible) chatLandingRevision = session?.revision;
+        if (eligible) chatRevision = session?.revision;
       }
       if (!messageId)
         return {
@@ -2267,19 +2257,19 @@ const make = Effect.gen(function* () {
       const previous = yield* store.getReceipt(input, actor);
       if (previous) return { words, messageId, receipt: previous, quote };
       if (!eligible) return yield* TeamleadChat.invalidCitation();
-      if (action._tag === "authorizeLanding" && chatLandingRevision !== undefined) {
-        let revision = chatLandingRevision;
+      if (action._tag !== "answerQuestion" && chatRevision !== undefined) {
+        let revision = chatRevision;
         for (;;) {
           const recorded = yield* command(input, actor, revision).pipe(Effect.result);
           if (recorded._tag === "Success")
             return { words, messageId, quote, receipt: recorded.success };
-          // Another decision can commit during Git verification. Return a duplicate's receipt,
-          // or repeat the full check once if only another task's landing advanced.
+          // Another task can advance during verification. Keep the original receipt key and
+          // repeat admission once, only after proving the target is unchanged.
           const raced = yield* store.getReceipt(input, actor);
           if (raced) return { words, messageId, quote, receipt: raced };
           const error = recorded.failure;
           if (
-            revision !== chatLandingRevision ||
+            revision !== chatRevision ||
             (error.code !== "stale-revision" && error.code !== "landing-blocked")
           )
             return yield* error;
@@ -2287,7 +2277,7 @@ const make = Effect.gen(function* () {
           if (
             !live ||
             live.revision <= revision ||
-            !(yield* TeamleadChat.unchangedLanding(sql, input, evidence, live)) ||
+            !(yield* TeamleadChat.unchangedTask(sql, input, evidence, live)) ||
             !NodeUtil.isDeepStrictEqual(evidence, yield* TeamleadChat.latestMessage(sql, input))
           )
             return yield* error;
@@ -2305,7 +2295,7 @@ const make = Effect.gen(function* () {
       );
       const record = Effect.gen(function* () {
         if (yield* workers.leadStopped(scope)) return yield* denied("The lead was stopped.");
-        yield* store.commitCommand(input, actor);
+        yield* store.commitCommand(input, actor, undefined, chatRevision);
       }).pipe(boundary);
       yield* workers
         .answer({

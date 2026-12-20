@@ -3667,6 +3667,7 @@ const pendingWithdrawals = [
   "I take that back.",
   "Not now.",
   "Only if CI passes.",
+  "Only after task #4 finishes.",
   "If tests pass.",
   "But only after the tests pass.",
 ];
@@ -4411,6 +4412,11 @@ it.live.each([
           }
           for (const correction of [
             ...pendingWithdrawals,
+            "Use opus for the worker instead.",
+            "Actually, let's change the worker model first.",
+            "Drop the second task before you begin.",
+            "Change task #1 before you begin.",
+            "I need to think about it.",
             "Wait, don't start yet",
             "Actually, don't start it.",
             "Hold off for now",
@@ -13285,7 +13291,18 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
+const chatDecisionCases = [
+  "push",
+  "merge",
+  "natural",
+  "batch",
+  "numbered",
+  "PR",
+  "accept",
+  "retry",
+  "cancel",
+] as const;
+it.live.each(chatDecisionCases)(
   "records an explicit %s from chat after another task is authorized",
   (operation) => {
     const date = "2026-07-01T00:00:00Z";
@@ -13553,7 +13570,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         action,
         scope: team.owner,
       }));
-      const decide = ({ commandId, expectedRevision }: TeamleadCommand, id?: MessageId) =>
+      const decide = ({ commandId, expectedRevision, action }: TeamleadCommand, id?: MessageId) =>
         server
           .callTool({
             name: "teamlead_chat_decision",
@@ -13581,6 +13598,57 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.isUndefined((yield* execution.chat(request)).messageId);
         assert.isNull((yield* team.task("a")).landingAuthorization);
       });
+      if (operation === "retry" || operation === "cancel") {
+        if (operation === "retry") yield* team.finish(execution, "b", team.write("b.txt", "b"));
+        const { taskId, planVersion, attemptId } = (yield* team.task("b")).currentAttempt!;
+        const request = {
+          ...(yield* input),
+          action: { _tag: operation, attempt: { taskId, planVersion, attemptId } },
+        } as const;
+        const id = yield* send("attempt-b", TeamleadChat.decisionWords(request.action));
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        const live = { ...(yield* input), action: request.action };
+        assert.deepInclude((yield* decide(live)).structuredContent, { messageId: id });
+        const recorded = yield* decide(request, id);
+        assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+        assert.deepEqual(
+          (yield* decide(request, id)).structuredContent,
+          recorded.structuredContent,
+        );
+        return;
+      }
+      if (operation === "accept") {
+        const result = yield* team.finish(execution, "b", team.write("b.txt", "b"));
+        const review = { _tag: "review", review: { result, verdict: "approved" } } as const;
+        yield* team.command(execution, review, human);
+        const accept = { ...(yield* input), action: { _tag: "accept", result } } as const;
+        const stale = yield* send("stale-b", TeamleadChat.decisionWords(accept.action));
+        yield* team.command(
+          execution,
+          { ...review, review: { ...review.review, summary: "New review" } },
+          human,
+        );
+        assert.isUndefined(
+          (yield* execution.chat({ ...(yield* input), action: accept.action })).messageId,
+        );
+        assert.isTrue((yield* decide(accept, stale)).isError);
+        const current = { ...(yield* input), action: accept.action };
+        const id = yield* send("accept-b", TeamleadChat.decisionWords(accept.action));
+        assert.deepInclude((yield* decide(current)).structuredContent, { messageId: id });
+        yield* team.command(execution, { _tag: "checkLanding", target }, human);
+        const live = { ...(yield* input), action: accept.action };
+        assert.isAbove(live.expectedRevision, current.expectedRevision);
+        assert.deepInclude((yield* decide(live)).structuredContent, { messageId: id });
+        const recorded = yield* decide(current, id);
+        assert.isNotTrue(recorded.isError, JSON.stringify(recorded));
+        assert.deepEqual(
+          (yield* decide(current, id)).structuredContent,
+          recorded.structuredContent,
+        );
+        assert.deepEqual((yield* team.task("b")).acceptedResult, result);
+        assert.isTrue((yield* decide(live, id)).isError);
+        return;
+      }
       if (operation === "push") {
         const controlled = yield* send("controlled");
         const attempt = (yield* team.task("b")).currentAttempt!;
@@ -13638,6 +13706,15 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
       if (operation === "natural") {
         for (const correction of [
           ...pendingWithdrawals,
+          "I'd like to hold off on merging a.",
+          "We shouldn't merge a.",
+          "We can't merge a yet.",
+          "I no longer want a merged.",
+          "Forget it.",
+          "Delay merging a.",
+          "Postpone the merge of a.",
+          "I want to review it myself first.",
+          "That merge can wait.",
           "Don't merge it.",
           "No, do not merge that.",
           "Please don't merge a.",
