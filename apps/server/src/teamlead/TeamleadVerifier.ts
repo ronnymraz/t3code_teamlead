@@ -9,10 +9,16 @@ import {
   type TeamleadSession,
   type ProjectId,
 } from "@t3tools/contracts";
-import { userControlled, verifiedReview } from "@t3tools/shared/teamleadProgress";
+import {
+  userControlled,
+  verifiedReview,
+  reviewChecksSatisfied,
+} from "@t3tools/shared/teamleadProgress";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as FiberSet from "effect/FiberSet";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
@@ -60,7 +66,6 @@ export const make = Effect.gen(function* () {
     base: string,
     sha: string,
   ) {
-    if (id === "model-eval") return false;
     const command =
       id === "git:diff"
         ? {
@@ -194,11 +199,37 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.provideService(beforePush, guarded));
   });
+  const jobs = yield* FiberSet.make();
+  type Request = { result: TeamleadResultRef; expectedRevision: number; commandId: CommandId };
+  type Receipt = Deferred.Deferred<number | undefined, TeamleadError>;
+  const active = new Map<string, { request: Request | undefined; receipt: Receipt }>();
+  const key = (scope: TeamleadScope, taskId: TeamleadTaskId) =>
+    JSON.stringify([scope.leadThreadId, taskId]);
+  const cancel = Effect.fn("TeamleadVerifier.cancel")(
+    function* (run: TeamleadVerificationRun) {
+      const { scope, result } = run.target;
+      const current = yield* store.getSession(scope);
+      const live = current?.tasks.find((t) => t.taskId === result.taskId)?.verification?.run;
+      if (
+        current &&
+        live?.sequence === run.sequence &&
+        (live.status === "running" || live.status === "pending")
+      )
+        yield* store.recordVerification(
+          { ...run, status: "cancelled", covered: [] },
+          current.revision,
+        );
+    },
+    sql.withTransaction,
+    Effect.tapError(Effect.logWarning),
+    (effect) => Effect.ignore(effect),
+  );
   const run = Effect.fn("TeamleadVerifier.run")(
     function* (
       scope: TeamleadScope,
       taskId: TeamleadTaskId,
-      request?: { result: TeamleadResultRef; expectedRevision: number; commandId: CommandId },
+      receiptReady: Receipt,
+      request?: Request,
     ) {
       const encoded = request ? yield* encodeVerification(request) : null;
       if (request) {
@@ -239,8 +270,8 @@ export const make = Effect.gen(function* () {
       const last = task.verification?.run;
       const same = last?.target.reviewRevision === review.revision && !!last;
       if (same && (last.status === "running" || last.status === "pending")) return;
-      const resume = same && !request && verifiedReview(task);
-      if (same && !request && !resume) return;
+      const resume = !request && reviewChecksSatisfied(task);
+      if (same && !request && !resume && last.status !== "cancelled") return;
       if (
         request &&
         (session.revision !== request.expectedRevision ||
@@ -277,7 +308,7 @@ export const make = Effect.gen(function* () {
       });
       if (!target) return;
       if (resume) {
-        if (Equal.equals(target, last.target))
+        if (!same || Equal.equals(target, last.target))
           yield* deliver(session, taskId, row.cwd, row.projectId).pipe(
             Effect.tapError(Effect.logWarning),
             Effect.ignore,
@@ -295,8 +326,9 @@ export const make = Effect.gen(function* () {
       });
       if ((yield* observe)._tag !== "shown") return;
       const outstanding = task.verification?.outstanding;
-      const requested =
-        same && outstanding?.length ? required.filter((c) => outstanding.includes(c.id)) : required;
+      const requested = required.filter(
+        (c) => c.kind === "check" && (!same || !outstanding?.length || outstanding.includes(c.id)),
+      );
       if (!requested.length) return;
       const [epoch] = yield* readEpochs(sql, [scope.leadThreadId]);
       let before = session;
@@ -325,50 +357,55 @@ export const make = Effect.gen(function* () {
           covered: [],
           status: "running",
         };
-        yield* sql.withTransaction(
-          Effect.gen(function* () {
-            yield* store.recordVerification(dispatch, before.revision);
-            if (request && before === session)
-              yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
+        let recorded = false;
+        const latest = yield* Effect.gen(function* () {
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* store.recordVerification(dispatch, before.revision);
+              recorded = true;
+              if (request && before === session)
+                yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
             VALUES(${scope.environmentId},${scope.leadThreadId},${request.commandId},${encoded},${dispatch.sequence})`;
-          }),
-        );
-        const passed = yield* execute(check.id, row.cwd, base, review.result.resultSha);
-        const observed = yield* observe.pipe(
-          Effect.map((o) => o._tag === "shown"),
-          Effect.orElseSucceed(() => false),
-        );
-        const allowed = yield* permitted(scope, !request);
-        const latest = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            const live = yield* store.getSession(scope);
-            const member = live?.tasks.find((t) => t.taskId === taskId);
-            if (
-              !live ||
-              !member ||
-              member.verification?.run.sequence !== dispatch.sequence ||
-              member.verification.run.status !== "running" ||
-              member.review?.revision !== target.reviewRevision
-            )
-              return;
-            const valid =
-              observed &&
-              allowed &&
-              !live.halted &&
-              !userControlled(member) &&
-              Equal.equals(live.permissions, session.permissions) &&
-              Equal.equals(epoch, (yield* readEpochs(sql, [scope.leadThreadId]))[0]);
-            yield* store.recordVerification(
-              {
-                ...dispatch,
-                covered: valid && passed ? [{ id: check.id }] : [],
-                status: !valid ? "cancelled" : passed ? "passed" : "failed",
-              },
-              live.revision,
-            );
-            if (valid) return yield* store.getSession(scope);
-          }),
-        );
+            }),
+          );
+          yield* Deferred.succeed(receiptReady, dispatch.sequence);
+          const passed = yield* execute(check.id, row.cwd, base, review.result.resultSha);
+          const observed = yield* observe.pipe(
+            Effect.map((o) => o._tag === "shown"),
+            Effect.orElseSucceed(() => false),
+          );
+          const allowed = yield* permitted(scope, !request);
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const live = yield* store.getSession(scope);
+              const member = live?.tasks.find((t) => t.taskId === taskId);
+              if (
+                !live ||
+                !member ||
+                member.verification?.run.sequence !== dispatch.sequence ||
+                member.verification.run.status !== "running" ||
+                member.review?.revision !== target.reviewRevision
+              )
+                return;
+              const valid =
+                observed &&
+                allowed &&
+                !live.halted &&
+                !userControlled(member) &&
+                Equal.equals(live.permissions, session.permissions) &&
+                Equal.equals(epoch, (yield* readEpochs(sql, [scope.leadThreadId]))[0]);
+              yield* store.recordVerification(
+                {
+                  ...dispatch,
+                  covered: valid && passed ? [{ id: check.id }] : [],
+                  status: !valid ? "cancelled" : passed ? "passed" : "failed",
+                },
+                live.revision,
+              );
+              if (valid) return yield* store.getSession(scope);
+            }),
+          );
+        }).pipe(Effect.onError(() => (recorded ? cancel(dispatch) : Effect.void)));
         if (!latest) return;
         before = latest;
       }
@@ -384,42 +421,57 @@ export const make = Effect.gen(function* () {
       e._tag === "TeamleadError" ? e : hold("Cannot verify the approved checks."),
     ),
   );
+  // The server owns the check, even if the caller disconnects after dispatch.
+  const schedule = Effect.fn("TeamleadVerifier.schedule")(function* (
+    scope: TeamleadScope,
+    taskId: TeamleadTaskId,
+    settled: Effect.Effect<void, TeamleadError>,
+    request?: Request,
+  ) {
+    const id = key(scope, taskId);
+    const receipt = yield* Deferred.make<number | undefined, TeamleadError>();
+    const existing = active.get(id);
+    if (existing) {
+      if (request && Equal.equals(request, existing.request))
+        return yield* Deferred.await(existing.receipt);
+      return;
+    }
+    active.set(id, { request, receipt });
+    yield* FiberSet.run(
+      jobs,
+      run(scope, taskId, receipt, request).pipe(
+        Effect.onExit((exit) => Deferred.done(receipt, exit)),
+        Effect.flatMap((revision) => (revision ? settled : Effect.void)),
+        Effect.tapError(Effect.logWarning),
+        Effect.ignore,
+        Effect.ensuring(Effect.sync(() => active.delete(id))),
+      ),
+      { startImmediately: false },
+    );
+    if (request) return yield* Deferred.await(receipt);
+  });
   const recover = Effect.fn("TeamleadVerifier.recover")(function* () {
     const rows = yield* sql<{
       leadThreadId: TeamleadScope["leadThreadId"];
-    }>`SELECT DISTINCT lead_id AS leadThreadId FROM teamlead_sessions,json_each(state_json,'$.tasks') task WHERE environment_id=${workers.environmentId} AND json_extract(task.value,'$.verification.run.status') IN ('running','pending')`;
-    for (const { leadThreadId } of rows) {
-      const scope = { environmentId: workers.environmentId, leadThreadId };
+    }>`SELECT DISTINCT lead_id AS leadThreadId FROM teamlead_sessions,json_each(state_json,'$.tasks') task WHERE environment_id=${workers.environmentId}
+      AND json_extract(task.value,'$.review.verdict')='approved' AND json_extract(task.value,'$.review.requiredChecks') IS NOT NULL`;
+    const scopes = rows.map(({ leadThreadId }) => ({
+      environmentId: workers.environmentId,
+      leadThreadId,
+    }));
+    for (const scope of scopes) {
       const current = yield* store.getSession(scope);
       for (const task of current?.tasks ?? []) {
         const run = task.verification?.run;
         if (
           run &&
-          task.review?.revision === run.target.reviewRevision &&
+          !active.has(key(scope, task.taskId)) &&
           (run.status === "running" || run.status === "pending")
         )
-          yield* store
-            .recordVerification(
-              { ...run, status: "cancelled", covered: [] },
-              (yield* store.getSession(scope))!.revision,
-            )
-            .pipe(Effect.tapError(Effect.logWarning), Effect.ignore);
+          yield* cancel(run);
       }
     }
-    const deliveries = yield* sql<{
-      leadThreadId: TeamleadScope["leadThreadId"];
-      taskId: TeamleadTaskId;
-    }>`SELECT lead_id AS leadThreadId,json_extract(task.value,'$.taskId') AS taskId
-      FROM teamlead_sessions,json_each(state_json,'$.tasks') task WHERE environment_id=${workers.environmentId}
-      AND json_extract(task.value,'$.verification.status')='verified'
-      AND json_extract(task.value,'$.review.delivery') IN ('branch','pull-request')
-      AND json_extract(task.value,'$.landingCheck.landing') IS NULL
-      AND json_extract(task.value,'$.verification.run.grantCommandId')=json_extract(state_json,'$.permissions.commandId')`;
-    for (const { leadThreadId, taskId } of deliveries)
-      yield* run({ leadThreadId, environmentId: workers.environmentId }, taskId).pipe(
-        Effect.tapError(Effect.logWarning),
-        Effect.ignore,
-      );
+    return scopes;
   });
-  return { run, recover };
+  return { schedule, recover, drain: FiberSet.awaitEmpty(jobs) };
 });

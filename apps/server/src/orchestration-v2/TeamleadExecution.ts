@@ -206,6 +206,7 @@ export class TeamleadExecution extends Context.Service<
       command: TeamleadCommand,
       actor: TeamleadActor,
     ) => Operation<TeamleadReceipt>;
+    readonly drainVerification: Effect.Effect<void>;
     readonly verifyChecks: (
       scope: TeamleadScope,
       result: TeamleadResultRef,
@@ -1695,6 +1696,10 @@ const make = Effect.gen(function* () {
     (effect) => boundary(effect),
   );
 
+  const afterVerification = (scope: TeamleadScope) =>
+    lock
+      .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)))
+      .pipe(Effect.andThen(scheduleRetries(scope)));
   const verifyOutstanding = Effect.fn("TeamleadExecution.verifyOutstanding")(function* (
     scope: TeamleadScope,
   ) {
@@ -1703,11 +1708,18 @@ const make = Effect.gen(function* () {
       if (
         !task.review?.requiredChecks ||
         task.review.verdict !== "approved" ||
-        task.verification?.run.target.reviewRevision === task.review.revision
+        (task.verification &&
+          task.verification.run.target.reviewRevision === task.review.revision &&
+          task.verification.run.status !== "cancelled" &&
+          !(
+            task.acceptedResult &&
+            task.verification.status === "verified" &&
+            task.review.delivery &&
+            task.review.delivery !== "local"
+          ))
       )
         continue;
-      const revision = yield* verifier.run(scope, task.taskId);
-      if (revision) yield* lock.withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)));
+      yield* verifier.schedule(scope, task.taskId, afterVerification(scope));
     }
   }, boundary);
   const runPass = (scope: TeamleadScope, changedChild?: ThreadId, exhausted = false) =>
@@ -2305,7 +2317,7 @@ const make = Effect.gen(function* () {
 
   const recover = Effect.gen(function* () {
     yield* store.settle(workers.environmentId);
-    yield* verifier.recover();
+    const checks = yield* verifier.recover();
     const claimed = new Map(
       (yield* store.listPendingLandings(workers.environmentId)).map(({ scope }) => [
         scope.leadThreadId,
@@ -2318,6 +2330,7 @@ const make = Effect.gen(function* () {
         resolveLandings(scope, true).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
       { discard: true },
     );
+    for (const scope of checks) yield* verifyOutstanding(scope);
     const rows = yield* store.listActive(workers.environmentId);
     const scopes = new Map(rows.map((row) => [row.scope.leadThreadId, row.scope]));
     const controlled = yield* sql<{
@@ -2348,18 +2361,18 @@ const make = Effect.gen(function* () {
     return yield* boundary(store.getSession(scope));
   });
   return TeamleadExecution.of({
+    drainVerification: verifier.drain,
     verifyChecks: Effect.fn("TeamleadExecution.verifyChecks")(
       function* (scope, result, expectedRevision, commandId) {
         if (scope.environmentId !== workers.environmentId)
           return yield* denied("Wrong environment.");
-        const revision = yield* verifier.run(scope, result.taskId, {
+        const revision = yield* verifier.schedule(scope, result.taskId, afterVerification(scope), {
           result,
           expectedRevision,
           commandId,
         });
         if (!revision)
           return yield* denied("No matching approved check selection or execution authority.");
-        yield* reconcile(scope);
         return revision;
       },
     ),

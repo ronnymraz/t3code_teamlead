@@ -10091,6 +10091,7 @@ it.live.each(["pending", "running"] as const)(
       const rerun = yield* team.git(cwd, "diff", "--check", team.plan.baseSha, result.resultSha);
       assert.equal(rerun.exitCode, 0);
       yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
       const task = yield* team.task("b");
       assert.equal(task.reviewGate?.reviewer?.verdict?.checksNotRun, reason);
       assert.deepEqual(task.acceptedResult, result);
@@ -10106,9 +10107,11 @@ it.live.each(["pending", "running"] as const)(
         revision,
       );
       yield* execution.recover;
-      const interrupted = yield* team.task("b");
-      assert.equal(interrupted.verification?.run.status, "cancelled");
-      assert.deepEqual(interrupted.verification?.outstanding, ["git:diff"]);
+      yield* execution.drainVerification;
+      const recovered = yield* team.task("b");
+      assert.equal(recovered.verification?.run.status, "passed");
+      assert.isAbove(recovered.verification!.run.sequence, revision + 1);
+      assert.deepEqual(recovered.verification?.outstanding, []);
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
@@ -10205,6 +10208,7 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
         "Reviewed.",
         "Sandbox port in use. Package store locked.",
       );
+      yield* execution.drainVerification;
       const held = yield* team.task("b");
       assert.isNull(held.acceptedResult);
       assert.equal(held.verification?.status, "incomplete");
@@ -10265,6 +10269,7 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
       }
       assert.isNotTrue(receipt.isError, JSON.stringify(receipt));
       assert.deepEqual((yield* retry).structuredContent, receipt.structuredContent);
+      yield* execution.drainVerification;
       const verified = yield* team.task("b");
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
@@ -10276,6 +10281,7 @@ it.live.each(["manual", "automatic", "existing", "local", "revoked"])(
       assert.equal((yield* remote).stdout.trim(), result.resultSha, verified.landingCheck?.reason);
       yield* execution.recover;
       yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
       const entries = (yield* (yield* Store.TeamleadProjectionStore).history({
         scope: team.owner,
         limit: 50,
