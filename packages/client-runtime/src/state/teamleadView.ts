@@ -14,11 +14,14 @@ import type {
 import {
   type TeamleadLeadHold,
   type TeamleadLeadThread,
+  accepted as hasAcceptedResult,
+  active,
   correctionLimitReached,
   teamleadLeadHold,
   teamleadOutcome,
   teamleadProgress,
   uncheckedApproval,
+  userControlled,
 } from "@t3tools/shared/teamleadProgress";
 
 export type { TeamleadLeadThread };
@@ -50,12 +53,9 @@ export function sameLandingTarget(a: TeamleadLandingTarget, b: TeamleadLandingTa
   );
 }
 
-function taskView(task: TeamleadTask) {
-  const {
-    currentAttempt: attempt,
-    landingCheck: check,
-    landingAuthorization: authorization,
-  } = task;
+/** Current snapshot evidence only. A policy or a matching SHA alone cannot prove acceptance. */
+function selectTeamleadVerification(task: TeamleadTask) {
+  const { currentAttempt: attempt, reviewGate: gate } = task;
   const result =
     attempt?.resultSha && attempt.taskId === task.taskId
       ? {
@@ -65,18 +65,109 @@ function taskView(task: TeamleadTask) {
           resultSha: attempt.resultSha,
         }
       : null;
-  const settled =
-    attempt?.status === "completed" &&
-    attempt.workState === "result_available" &&
-    !attempt.hasPendingChildRuns &&
-    !attempt.pendingApproval &&
-    !attempt.questions.some((q) => q.status === "pending");
+  const settled = attempt?.status === "completed" && !active(attempt);
+  const reviewer = gate?.reviewer;
+  const verdict = reviewer?.verdict;
+  const target = gate?.target;
+  const identity = attempt?.resultIdentity;
+  const matches = (ref: TeamleadResultRef) => !!result && sameResult(result, ref);
+  function mismatchedEvidence() {
+    if (attempt?.supersededBy) return true;
+    if (task.acceptedResult && !matches(task.acceptedResult)) return true;
+    if (task.review && !matches(task.review.result)) return true;
+    if (gate?.status !== "settled") return false;
+    if (target && !matches(target)) return true;
+    if (
+      target &&
+      identity &&
+      (identity.runId !== target.runId ||
+        identity.branch !== target.branch ||
+        identity.driver !== target.driver ||
+        identity.model !== target.model)
+    )
+      return true;
+    if (
+      reviewer &&
+      (reviewer.taskId !== task.taskId ||
+        reviewer.supersededBy ||
+        reviewer.delegationId === attempt?.delegationId ||
+        reviewer.status !== "completed" ||
+        active(reviewer))
+    )
+      return true;
+    if (
+      reviewer &&
+      task.review?.reviewerDelegationId &&
+      task.review.reviewerDelegationId !== reviewer.delegationId
+    )
+      return true;
+    return (
+      !!verdict &&
+      (verdict.resultSha !== result?.resultSha || verdict.verdict !== task.review?.verdict)
+    );
+  }
+  const mismatch = mismatchedEvidence();
+  const stale = task.inputsChanged || mismatch;
+  // Changed prerequisites invalidate approval, but retry still uses this result's findings.
   const review =
-    result && task.review && sameResult(result, task.review.result) ? task.review : null;
-  const accepted = !!(result && task.acceptedResult && sameResult(result, task.acceptedResult));
+    !mismatch &&
+    settled &&
+    (!gate || gate.status === "settled") &&
+    (!task.inputsChanged || task.review?.verdict === "changes-requested")
+      ? task.review
+      : null;
+  const report =
+    gate?.status === "settled" && reviewer && review?.reviewerDelegationId === reviewer.delegationId
+      ? verdict
+      : undefined;
+  const accepted = !!result && !stale && hasAcceptedResult(task);
+  const check = task.landingCheck;
+  const landing = accepted && check && matches(check.target.result) ? check.landing : undefined;
+  const unchecked = !accepted && report ? uncheckedApproval(task) : undefined;
+  // The server records approval and acceptance together only for this settled gate.
+  const automatic =
+    gate?.policy.autoAccept &&
+    target &&
+    report?.verdict === "approved" &&
+    report.checksNotRun === null;
+  function acceptanceStatus() {
+    if (stale) return "stale";
+    if (accepted) {
+      if (gate?.status === "waived") return "waived";
+      if (automatic) return "automatic";
+      // Without a gate either the lead or a person can accept. The snapshot does not name the actor.
+      if (gate && (!gate.policy.autoAccept || typeof report?.checksNotRun === "string"))
+        return "manual";
+      return "unknown";
+    }
+    if (!task.acceptedResult && review?.verdict === "approved" && !automatic) return "required";
+    return "pending";
+  }
+  return {
+    result,
+    settled,
+    review,
+    accepted,
+    landing,
+    landed: landing?.state === "landed",
+    unchecked,
+    acceptance: acceptanceStatus(),
+    summary: review?.summary ?? report?.summary,
+    checksNotRun: report?.checksNotRun,
+  } as const;
+}
+
+function taskView(task: TeamleadTask) {
+  const {
+    currentAttempt: attempt,
+    landingCheck: check,
+    landingAuthorization: authorization,
+  } = task;
+  const verification = selectTeamleadVerification(task);
+  const { result, settled, accepted } = verification;
   function signoffStatus() {
     if (!check) return authorization ? "stale" : null;
-    // TeamLead's own landing: claimed while its write runs, then done or left with the host.
+    // A claimed write survives a task reset or changed prerequisites until its outcome arrives.
     if (check.landing)
       return ({ claimed: "landing", submitted: "submitted", landed: "landed" } as const)[
         check.landing.state
@@ -93,22 +184,10 @@ function taskView(task: TeamleadTask) {
     check && signoff === "requested"
       ? ({ _tag: "authorizeLanding", target: check.target } as const)
       : null;
-  const unchecked = accepted ? undefined : uncheckedApproval(task);
-  /** TeamLead recorded its landing of this accepted result. */
-  const landed = !!(
-    accepted &&
-    check?.landing?.state === "landed" &&
-    sameResult(result, check.target.result)
-  );
   return {
     task,
     attempt,
-    result,
-    settled,
-    review,
-    accepted,
-    unchecked,
-    landed,
+    ...verification,
     signoff,
     revoke,
     authorize,
@@ -127,6 +206,7 @@ function ownershipAction(attempt: TeamleadAttempt, question: TeamleadQuestion) {
 
 type Attention =
   | { kind: "plan"; planVersion: number }
+  | { kind: "control"; taskId: TeamleadTaskId; controlled: TeamleadTask }
   | {
       kind: "permission";
       reviewer: boolean;
@@ -156,7 +236,18 @@ type Attention =
   | { kind: "lead"; hold: TeamleadLeadHold };
 
 export type TeamleadAttention = Attention &
-  Pick<TeamleadCommand, "scope" | "expectedRevision"> & { readonly key: string };
+  Pick<TeamleadCommand, "scope" | "expectedRevision"> & {
+    readonly key: string;
+    readonly controlled?: TeamleadTask;
+  };
+
+export function attentionTaskId(item: TeamleadAttention) {
+  if ("taskId" in item) return item.taskId;
+  if ("attempt" in item) return item.attempt.taskId;
+  if ("result" in item) return item.result.taskId;
+  if ("target" in item) return item.target.result.taskId;
+  return undefined;
+}
 
 /** A worktree setup action the project's `teamlead.json` declares and its settings lack. */
 export interface TeamleadUnimportedSetup {
@@ -213,7 +304,7 @@ export function selectTeamlead(
   if (unapproved) add({ kind: "plan", planVersion });
   if (proposal && proposed)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
-  for (const { task, attempt, result, unchecked, signoff, spec, state } of tasks) {
+  for (const { task, attempt, result, acceptance, unchecked, signoff, spec, state } of tasks) {
     // Cancelling a task in the plan does not stop its child or dismiss provider approvals.
     for (const member of [attempt, task.reviewGate?.reviewer]) {
       if (!member || member.taskId !== task.taskId) continue;
@@ -266,6 +357,8 @@ export function selectTeamlead(
       const id = [task.taskId, attempt.attemptId];
       if (attempt.setup && !isTerminal(attempt.status)) add({ kind: "setup", attempt }, ...id);
       const outcome = teamleadOutcome(task, spec, current?.limits);
+      if (!outcome && result && state?.kind === "accepted" && acceptance === "stale")
+        add({ kind: "review", result }, ...id, result.resultSha);
       // Until its prerequisites are accepted again, their own items stand for this task.
       if (outcome && state?.kind !== "blocked" && state?.kind !== "retrying") {
         const kind =
@@ -273,10 +366,16 @@ export function selectTeamlead(
           correctionLimitReached(task, session.permissions.retries)
             ? "limit"
             : outcome.kind;
-        if (kind === "accept" && unchecked && result)
-          // Listed for review: the person, not the reviewer's approval alone, accepts it.
-          add({ kind: "review", result, unchecked }, ...id, result.resultSha);
-        else if (kind === "review" || kind === "changes-requested" || kind === "accept") {
+        if (kind === "accept") {
+          if (result && (unchecked || acceptance === "stale"))
+            add(
+              { kind: "review", result, ...(unchecked && { unchecked }) },
+              ...id,
+              result.resultSha,
+            );
+          else if (result && acceptance === "required")
+            add({ kind, result }, ...id, result.resultSha);
+        } else if (kind === "review" || kind === "changes-requested") {
           if (result) add({ kind, result }, ...id, result.resultSha);
         } else add({ kind, attempt }, ...id, result?.resultSha);
       }
@@ -304,10 +403,34 @@ export function selectTeamlead(
       );
     }
   }
+  // Keep release controls with the first request for their task. Distinct requests stay separate.
+  const controlled = new Map(
+    tasks
+      .filter(({ task, spec }) => !spec?.cancelled && userControlled(task))
+      .map(({ task }) => [task.taskId, task]),
+  );
+  for (const item of items.values()) {
+    const id = attentionTaskId(item);
+    const task = id && controlled.get(id);
+    if (task) {
+      items.set(item.key, { ...item, controlled: task });
+      controlled.delete(task.taskId);
+    }
+  }
+  for (const [taskId, task] of controlled) {
+    add(
+      { kind: "control", taskId, controlled: task },
+      taskId,
+      task.currentAttempt?.attemptId,
+      task.reviewGate?.reviewer?.attemptId,
+    );
+  }
   return {
     session,
     plan: current,
     progress,
+    complete:
+      progress?.status === "complete" && tasks.every((row) => row.spec?.cancelled || row.accepted),
     hold,
     proposal,
     limits: current?.limits,
