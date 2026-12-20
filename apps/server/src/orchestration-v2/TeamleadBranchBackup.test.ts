@@ -170,6 +170,41 @@ it("requires a distinct current backup grant, a live implementation attempt and 
     );
 });
 
+it("backs up a correction only from its confirmed checkout base", () => {
+  const input = fixture();
+  const task = input.session.tasks[0]!;
+  const actualBaseSha = "c".repeat(40);
+  const session = decodeSession({
+    ...input.session,
+    tasks: [
+      {
+        ...task,
+        currentAttempt: {
+          ...task.currentAttempt!,
+          actualBaseSha,
+          correction: {
+            from: { ...attempt, attemptId: "rejected" },
+            resultSha: actualBaseSha,
+            branch: "t3/rejected",
+            by: "lead",
+          },
+        },
+      },
+    ],
+  });
+  const correction = {
+    ...input,
+    session,
+    fastForward: { from: actualBaseSha, to: input.checkout.sha },
+  };
+  assert.equal(reconcileBackup(correction, "settled").state, "paused");
+  const assignment = { ...input.record.assignment, baseSha: actualBaseSha };
+  const assigned = { ...correction, record: { ...input.record, assignment } };
+  const ready = reconcileBackup(assigned, "settled");
+  assert.equal(ready.state, "ready");
+  assert.isDefined(planBackupWrite({ ...assigned, record: ready.record }));
+});
+
 it("never adopts a pre-existing branch, alternate origin, unsafe ref or unverified update", () => {
   const input = fixture();
   const { record, remote, checkout } = input;
@@ -309,6 +344,8 @@ it.live(
       const base = yield* run(root, "rev-parse", "HEAD");
       yield* run(root, "clone", "--bare", "-q", root, origin);
       yield* run(root, "remote", "add", "origin", origin);
+      yield* run(root, "config", "push.followTags", "true");
+      yield* run(root, "tag", "-a", "local-only", "-m", "local");
       yield* run(root, "worktree", "add", "-q", "-b", branch, cwd);
       const repositoryId = "file:" + origin;
       const commonDir = yield* run(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -355,11 +392,11 @@ it.live(
         assert.isUndefined(beginBackup(yield* read()));
         yield* run(cwd, "remote", "set-url", "--push", "origin", origin);
         const plan = planBackupWrite(yield* read())!;
-        record = decodeRecord(JSON.stringify(plan.record));
+        record = plan.record;
         const claim = record.pending!;
         assert.include(plan.args, "--force-with-lease=" + ref + ":" + (claim.expectedTip ?? ""));
+        assert.equal(plan.args.at(-2), origin);
         assert.equal(plan.args.at(-1), claim.sha + ":" + ref);
-        yield* run(cwd, "push", "--dry-run", ...plan.args.slice(1));
         assert.equal(claim.ref, ref);
         if (claim.expectedTip) {
           // The branch was absent when the competing creator checked it.
@@ -371,23 +408,18 @@ it.live(
           };
           const prepared = reconcileBackup(stale, "settled").record;
           const race = planBackupWrite({ ...stale, record: prepared })!;
-          const rejected = yield* execute(cwd, "push", "--dry-run", ...race.args.slice(1));
+          assert.equal(race.args.at(-2), origin);
+          const rejected = yield* execute(cwd, ...race.args);
           assert.notEqual(rejected.exitCode, 0);
           assert.include(rejected.stdout, "!\t" + claim.sha + ":" + ref);
           assert.equal(yield* run(origin, "rev-parse", ref), claim.expectedTip);
         }
-        // Transfer objects and exercise the expected-old-value lease entirely inside the fixture.
-        yield* run(origin, "fetch", "--no-tags", "--no-write-fetch-head", cwd, claim.sha);
-        yield* run(
-          origin,
-          "update-ref",
-          claim.ref,
-          claim.sha,
-          claim.expectedTip ?? "0".repeat(base.length),
-        );
+        yield* run(cwd, ...plan.args);
         const lost = reconcileBackup({ ...spec, record, remote: "offline" }, "settled");
-        record = lost.record;
+        assert.equal(lost.state, "offline");
+        record = decodeRecord(JSON.stringify(lost.record));
         const after = yield* read();
+        assert.isUndefined(planBackupWrite(after));
         const workerTask = spec.session.tasks[0]!;
         const worker = workerTask.currentAttempt!;
         for (const stopped of [
@@ -459,6 +491,8 @@ it.live(
       });
       const delivery = { ...(yield* read()), session };
       assert.isTrue(reviewedBackupPresent(delivery));
+      assert.equal(reconcileBackup(delivery, "settled").state, "current");
+      assert.isUndefined(planBackupWrite(delivery));
       assert.isFalse(
         reviewedBackupPresent({ ...delivery, checkout: { ...delivery.checkout, clean: false } }),
       );

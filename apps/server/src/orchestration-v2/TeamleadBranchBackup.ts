@@ -31,6 +31,7 @@ export const BackupAssignment = Schema.Struct({
   commonDir: Schema.NonEmptyString,
   branch: TrimmedNonEmptyString,
   baseBranch: TrimmedNonEmptyString,
+  // Store the confirmed attempt.actualBaseSha. A correction can start at the rejected result.
   baseSha: TeamleadSha,
 });
 export type BackupAssignment = typeof BackupAssignment.Type;
