@@ -3640,6 +3640,15 @@ const teamleadLayer = (
 };
 
 const pendingWithdrawals = [
+  "Ignore that.",
+  "Disregard that.",
+  "Belay that.",
+  "Not so fast.",
+  "Actually, I'd rather you didn't.",
+  "Please disregard my last message.",
+  "Sorry, ignore the last one, wrong chat.",
+  "Let me think about it first.",
+  "Nope.",
   "wait, not yet",
   "Wait a moment.",
   "Not yet.",
@@ -13396,10 +13405,32 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         action,
         scope: team.owner,
       }));
+      const decide = ({ commandId, expectedRevision }: TeamleadCommand, id?: MessageId) =>
+        server
+          .callTool({
+            name: "teamlead_chat_decision",
+            arguments: { commandId, expectedRevision, action, ...(id && { messageId: id }) },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: team.owner.environmentId,
+              requestNamespace: "session:lead",
+              thread: {
+                threadId,
+                providerSessionId: "lead",
+                providerInstanceId: instanceId,
+                teamlead: true,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, stackedClient),
+          );
       const refuse = Effect.fn("Story.refuseLanding")(function* (messageId: MessageId) {
         const request = yield* input;
+        assert.isTrue((yield* decide(request, messageId)).isError, messageId);
         assert.isUndefined((yield* execution.chat(request)).messageId);
-        yield* execution.chat(request, messageId).pipe(Effect.flip);
         assert.isNull((yield* team.task("a")).landingAuthorization);
       });
       if (operation === "push") {
@@ -13493,6 +13524,25 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
       const prTarget = operation === "PR" ? yield* ready("b") : undefined;
       if (prTarget) {
         const otherRequest = { ...(yield* input), action: { ...action, target: prTarget } };
+        for (const correction of [
+          "Merge #21 instead",
+          "No, I meant #21",
+          "Not that one, PR #21.",
+        ]) {
+          const id = yield* send("original-" + correction, "Merge #19");
+          assert.equal((yield* execution.chat(yield* input)).messageId, id);
+          yield* send("redirect-" + correction, correction);
+          yield* refuse(id);
+        }
+        const earlier = yield* send("earlier-pr", "Merge PR #19.");
+        const later = yield* send("later-pr", "Merge PR #21.");
+        yield* send("prior-hold", "Let me think about it first.");
+        assert.equal((yield* execution.chat(yield* input)).messageId, earlier);
+        yield* execution.chat(otherRequest, later).pipe(Effect.flip);
+        const separate = yield* send("separate-pr", "Merge PR #21.");
+        yield* send("named-hold", "Don't merge PR #19.");
+        yield* refuse(earlier);
+        assert.equal((yield* execution.chat(otherRequest)).messageId, separate);
         const first = yield* send("first-pr", "Merge PR #19.");
         const second = yield* send("second-pr", "Merge PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
@@ -13548,6 +13598,13 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           ...(yield* input),
           action: { _tag: "accept", result: other.result },
         } as const;
+        const withdrawn = yield* send(
+          "withdrawn-accept",
+          TeamleadChat.decisionWords(accept.action),
+        );
+        yield* send("forget-accept", "Ignore that.");
+        yield* execution.chat(accept, withdrawn).pipe(Effect.flip);
+        assert.equal((yield* execution.chat(yield* input)).messageId, messageId);
         const source = yield* send("accept-b", TeamleadChat.decisionWords(accept.action));
         assert.equal((yield* execution.chat(accept)).messageId, source);
         yield* send("stop-accept-b", "Please don't accept b.");
@@ -13566,28 +13623,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
       yield* send("docs", "Don't forget to update the docs.");
       const request = yield* input;
       const { commandId, expectedRevision } = request;
-      const decision = (id?: MessageId) =>
-        server
-          .callTool({
-            name: "teamlead_chat_decision",
-            arguments: { commandId, expectedRevision, action, ...(id && { messageId: id }) },
-          })
-          .pipe(
-            Effect.provideService(McpInvocationContext.McpInvocationContext, {
-              environmentId: team.owner.environmentId,
-              requestNamespace: "session:lead",
-              thread: {
-                threadId,
-                providerSessionId: "lead",
-                providerInstanceId: instanceId,
-                teamlead: true,
-              },
-              client: undefined,
-              capabilities: new Set(["orchestration"] as const),
-              issuedAt: 1,
-            }),
-            Effect.provideService(McpSchema.McpServerClient, stackedClient),
-          );
+      const decision = (id?: MessageId) => decide(request, id);
       const preview = yield* decision();
       if (
         operation === "PR" ||

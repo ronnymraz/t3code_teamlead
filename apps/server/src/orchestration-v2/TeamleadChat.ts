@@ -128,71 +128,41 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
     .map((t) => t.taskId);
 }
 
-// An objection or new prerequisite can stand alone, including in a spoken follow-up.
-// Match the directive independently of explanations, politeness and trailing clauses.
-function holdsDecision(text: string) {
+// Only a complete informational clause is safe to set aside. In particular, a question
+// mark alone doesn't distinguish a status request from "Can you hold off on that?".
+function informational(text: string) {
   return (
-    /\b(?:abort|skip|cancel|hold|halt|stop|pause|wait|hang on|revoke|withdraw|retract|postpone|defer|delay|changed my mind|scratch that|forget (?:it|that)|take (?:it|that) back|never ?mind)\b/u.test(
+    /^(?:(?:(?:can|could|would) you (?:please )?)?(?:explain|tell me|check|show me|confirm) (?:why|whether|if|what|when|how|the status)|why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were|any (?:updates?|news))\b[^,;!?]*\?$/u.test(
       text,
     ) ||
-    /^(?:but |and )?(?:if|once|after|when|before|until)\b/u.test(text) ||
-    /\b(?:only (?:if|when|once|after)|unless|provided (?:that|we)|on condition|not (?:yet|now|until|before|anymore))\b/u.test(
+    /^(?:the )?(?:ci|checks|tests|merge|push|plan|(?:pr|task|step) #?[\w.:-]+) (?:is|are|was|has been) (?:not )?(?:ready|open|pending|blocked|complete|running|slow|green|red|passing|failing)(?: yet)?[.!]?$/u.test(
       text,
     ) ||
-    /\b(?:let['’]s not|do not|don['’]t|no)(?=$|[,.!?;]| (?:please|do|go|proceed|thanks|more|longer|just yet|for now|right now)\b)/u.test(
+    /^(?:thanks(?: for the update(?: on (?:the merge of )?(?:pr|task|step) #?[\w.:-]+)?)?|(?:please )?(?:(?:don['’]t|do not) forget to )?update the docs(?: for (?:pr|task|step) #?[\w.:-]+)?|no changes needed in the docs)[.!]?$/u.test(
+      text,
+    ) ||
+    /^(?:(?:status of|tell me about|just mentioning) )?(?:pr|pull request|task|step) #?[\w.:-]+[.?!]?$/u.test(
       text,
     )
   );
 }
 
-function withdrawal(text: string) {
-  return (
-    holdsDecision(text) ||
-    /\b(?:instead|scratch|leave|never|not|no|unmerged|don['’]t)\b/u.test(text)
-  );
-}
-
-// Resolve informational sentences before collecting targets. A status question about one PR
-// and a changed instruction about another can arrive in the same client message.
-function concernsDecision(sentence: string) {
-  if (
-    /^(?:(?:can|could|would) you (?:please )?(?:explain|tell me|check|show me|confirm) |(?:please )?(?:explain|tell me|show me) )(?:why|whether|if|what|when|how|the status)\b/u.test(
-      sentence,
-    ) &&
-    !/[,;] /u.test(sentence)
-  )
-    return false;
-  if (
-    /^(?:why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were)\b/u.test(
-      sentence,
-    ) &&
-    (sentence.endsWith("?") || !withdrawal(sentence))
-  )
-    return false;
-  if (withdrawal(sentence)) return true;
-  if (
-    sentence.endsWith("?") ||
-    /^(?:thanks for|checking on|any (?:updates?|news)|status of|tell me about|i (?:saw|noticed|mentioned)|just mentioning)\b/u.test(
-      sentence,
-    )
-  )
-    return false;
-  return !/^(?:the )?(?:merge|push|plan|(?:pr|task|step) #?[\w.:-]+) (?:is|was|has been) (?:ready|open|pending|blocked|complete|running|slow|green|red)\b/u.test(
-    sentence,
-  );
-}
+type Conflict = {
+  operations: readonly string[];
+  tasks: readonly string[];
+  includeFocus?: boolean;
+};
 
 function pendingConflict(
   body: string,
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
-  focus: readonly string[],
-) {
+): Conflict | undefined {
   const text = body
     .toLowerCase()
     .replace(/\s+/gu, " ")
     .split(/(?<=[.!?;]) /u)
-    .filter(concernsDecision)
+    .filter((sentence) => !informational(sentence))
     .join(" ")
     .replace(/[.!]+$/u, "")
     .trim();
@@ -204,27 +174,33 @@ function pendingConflict(
     ...(/\b(?:start(?:ing)?|plan)\b/u.test(text) ? ["plan"] : []),
     ...(/\baccept(?:ing|ance)?\b/u.test(text) ? ["exact"] : []),
   ];
-  // A short task ID like "a" can also be the article in "wait a moment".
-  const mentioned = referencedTasks(
+  const tasks = referencedTasks(
     text.replace(/\ba (?:moment|minute|second|bit)\b/gu, " "),
     plan,
     session,
   );
-  const named = /(?:\b(?:prs?|pull requests?|tasks?|steps?)\s*#?|#)\s*\d+\b/u.test(text);
-  if (!mentioned.length && named) return;
-  if (!operations.length) {
-    const reminder = /^(?:please )?(?:don['’]t|do not) forget to (.+)$/u.exec(text);
-    if (reminder && !withdrawal(reminder[1]!)) return;
-    if (!mentioned.length) {
-      if (!holdsDecision(text)) return;
-      return { operations, tasks: /\b(?:all|everything|the team)\b/u.test(text) ? [] : focus };
-    }
-    if (/^(?:(?:pr|pull request|task|step) )?#?[\w.:-]+$/u.test(text)) return;
-    if (!named && !withdrawal(text)) return;
-  }
-  const tasks =
-    !mentioned.length && /\b(?:it|that|this|them|those|these)\b/u.test(text) ? focus : mentioned;
-  return { operations, tasks };
+  if (
+    /^(?:please )?(?:stop|hold|cancel|pause|revoke|withdraw|don['’]t merge) (?:all|everything|the team)\b/u.test(
+      text,
+    )
+  )
+    return { operations, tasks: [] };
+
+  // Limit a withdrawal to its named object only when the entire instruction is scoped.
+  // A new reference in an otherwise unclear reply can be a replacement for the last one.
+  const object =
+    /^(?:actually,? )?(?:please )?(?:do not|don['’]t|never|stop|skip|cancel|abort|hold|rethink|revoke|defer|pause|hold off on) (?:the )?(?:(?:merge|merging|push|pushing|accept|accepting)(?: of)? )?(.+?)\??$/u.exec(
+      text,
+    )?.[1];
+  const scoped =
+    tasks.length > 0 &&
+    ((object !== undefined &&
+      (/^(?:(?:pr|pull request|task|step) #?)?[\w.:-]+$|^#\d+$/u.test(object) ||
+        plan.tasks.some((task) => task.title.toLowerCase() === object))) ||
+      /^(?:accept (?:result|without independent review) [\w.:-]+ [0-9a-f]{40,64}|retry [\w.:-]+|(?:take|release) control of [\w.:-]+ (?:worker|reviewer)|recheck inputs for [\w.:-]+)$/u.test(
+        text,
+      ));
+  return { operations, tasks, includeFocus: !scoped };
 }
 
 const fingerprint = (body: string) =>
@@ -309,17 +285,37 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
     merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
-  const conflict =
+  const conflict: Conflict | undefined =
     targets.length || (canApprove && planDecision)
       ? { operations: [operation], tasks: targets }
-      : pendingConflict(body, plan, session, context.focus);
+      : pendingConflict(body, plan, session);
   if (conflict) {
-    const { operations: affected, tasks: conflicts } = conflict;
-    yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
-      AND (json_extract(decision_json,'$.operation') IS NULL OR (
-        (${Number(!affected.length)} OR json_extract(decision_json,'$.operation') IN (SELECT value FROM json_each(${yield* encodeSnapshot(affected)})))
-        AND (${Number(!conflicts.length)} OR (${Number(affected.includes("plan"))} AND json_extract(decision_json,'$.plan')=1)
-          OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))))`;
+    const { operations, tasks, includeFocus } = conflict;
+    // Pending messages are bounded per lead. Resolve focus before deleting anything, so a
+    // correction cannot slide backwards to a second independent decision in the same transaction.
+    const pending = yield* sql<{ id: string; operation: string | null; task: string | null }>`
+      SELECT h.message_id AS id,json_extract(h.decision_json,'$.operation') AS operation,t.value AS task
+      FROM teamlead_human_messages h LEFT JOIN json_each(h.decision_json,'$.targets') t
+      WHERE h.lead_id=${leadId} AND h.used_by IS NULL ORDER BY h.rowid DESC`;
+    const focused = new Set<string>();
+    const remove = new Set<string>();
+    for (const row of pending) {
+      if (row.task && context.focus.some((id) => id === row.task)) focused.add(row.id);
+      const matchesOperation =
+        !operations.length || (row.operation && operations.includes(row.operation));
+      const matchesTarget = tasks.length ? row.task && tasks.includes(row.task) : !includeFocus;
+      if (!row.operation || (matchesOperation && matchesTarget)) remove.add(row.id);
+    }
+    if (includeFocus && pending.length) {
+      if (!focused.size) {
+        const related = pending.find((row) => row.operation && operations.includes(row.operation));
+        focused.add((related ?? pending[0]!).id);
+      }
+      for (const id of focused) remove.add(id);
+    }
+    if (remove.size)
+      yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
+        AND message_id IN (SELECT value FROM json_each(${yield* encodeSnapshot([...remove])}))`;
   }
   if (
     !canApprove ||

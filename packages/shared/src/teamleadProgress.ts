@@ -97,7 +97,7 @@ export function currentReviewEvidence(task: TeamleadTask) {
     Equal.equals(evidence.run.target.result, task.review?.result)
   );
 }
-export function verifiedReview(task: TeamleadTask) {
+function verifiedReview(task: TeamleadTask) {
   return task.verification?.status === "verified" && currentReviewEvidence(task);
 }
 export function reviewChecksSatisfied(task: TeamleadTask) {
