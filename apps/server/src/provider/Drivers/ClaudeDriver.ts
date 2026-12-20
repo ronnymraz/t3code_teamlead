@@ -29,6 +29,7 @@ import {
   ClaudeProviderCapabilities,
   type ClaudeAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import { isProviderAccountHome, withoutAccountOverrides } from "../accountEnvironment.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames, recordClaudeUsageResponse } from "../claudeUsageLimits.ts";
@@ -130,10 +131,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const modelCatalog = catalogService
       .current(DRIVER_KIND)
       .pipe(Effect.map(resolveClaudeModelCatalog));
+    const privateHome = yield* isProviderAccountHome(instanceId, config.homePath);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const launchEnvironment = privateHome
+      ? yield* withoutAccountOverrides("claudeAgent", hostEnvironment)
+      : hostEnvironment;
     const processEnv = yield* mergeClaudeProcessEnvironment(
       { ...config, enabled },
       environment,
-      process.env,
+      launchEnvironment,
     );
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -180,7 +186,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // The SDK's user source is the host's home, not a custom one; same rule as the adapter.
     const customHome =
       effectiveConfig.homePath.trim().length > 0 ||
-      processEnv.CLAUDE_CONFIG_DIR !== (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
+      processEnv.CLAUDE_CONFIG_DIR !== hostEnvironment.CLAUDE_CONFIG_DIR;
     // Only a successful probe records routes, so a failed one never sends turns back to slugs
     // the backend rejects.
     const modelRoutes = yield* makeClaudeCodeModelRoutes(
@@ -221,7 +227,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             modelCatalog,
             routeModelCatalog: modelRoutes.route,
           },
-        ),
+        ).pipe(Effect.provideService(HostProcess.Environment, launchEnvironment)),
     });
     const textGeneration = yield* makeClaudeTextGeneration(
       effectiveConfig,

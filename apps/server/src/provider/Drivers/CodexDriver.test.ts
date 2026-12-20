@@ -10,6 +10,7 @@ import {
   EnvironmentId,
   ProviderInstanceId,
   ProviderSessionId,
+  type ResolvedProviderInstanceEnvironment,
   ThreadId,
 } from "@t3tools/contracts";
 import { codexAccount } from "@t3tools/shared/providerAccount";
@@ -48,7 +49,7 @@ import {
   createProviderVersionAdvisory,
   resolveLatestProviderVersion,
 } from "@t3tools/provider-core/server/maintenanceResolver";
-import { codexAppServerArgs } from "../codexLaunchArgs.ts";
+import { codexAppServerArgs, resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import { CodexDriver, CodexHomeParentWatcher } from "./CodexDriver.ts";
 import * as CodexAdapterSupport from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -481,6 +482,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
     instanceId: ProviderInstanceId,
     config: CodexSettings,
     tempDir: string,
+    environment: ResolvedProviderInstanceEnvironment = [],
   ) {
     const launches: Array<
       Parameters<CodexAdapterSupport.CodexAppServerClientFactoryShape["open"]>[0]
@@ -489,7 +491,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
       instanceId,
       displayName: "Codex test",
       enabled: false,
-      environment: [],
+      environment,
       config,
     }).pipe(
       Effect.provideService(
@@ -517,7 +519,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
       .pipe(Effect.scoped, Effect.exit);
 
     expect(launches).toHaveLength(1);
-    return { instance, settings: launches[0]!.settings };
+    return { instance, settings: launches[0]!.settings, env: launches[0]!.environment };
   });
 
   it.effect(
@@ -527,7 +529,15 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-accounts-" });
-        const environment = { CODEX_HOME: path.join(tempDir, "source") };
+        const environment = {
+          CODEX_HOME: path.join(tempDir, "source"),
+          TEAMLEAD_APP_CODEX_LAUNCH_ARGS: "--profile ambient",
+          OPENAI_API_KEY: "ambient-key",
+          CODEX_API_KEY: "ambient-codex-key",
+          OPENAI_BASE_URL: "https://ambient.example.test",
+          ACCESS_TOKEN: "ambient-token",
+          KEEP: "keep",
+        };
         if (codexUsageReader.kind !== "transcripts")
           return yield* Effect.die("Expected Codex transcripts");
         const accounts = yield* Effect.forEach(["work", "personal"], (name) => {
@@ -538,16 +548,20 @@ it.layer(layerTest)("CodexDriver", (it) => {
           );
         });
         for (const { id, name, home, config } of accounts) {
-          const { settings } = yield* captureLaunch(id, config, tempDir).pipe(
+          const { settings, env } = yield* captureLaunch(id, config, tempDir).pipe(
             Effect.provideService(HostProcess.HomeDirectory, tempDir),
             Effect.provideService(HostProcess.Environment, environment),
             Effect.scoped,
           );
           expect(settings.homePath).toBe(home);
-          expect(codexAppServerArgs(settings.launchArgs).slice(-2)).toEqual([
-            "-c",
-            'cli_auth_credentials_store="file"',
-          ]);
+          expect(
+            codexAppServerArgs(resolveCodexLaunchArgs(settings.launchArgs, env)).slice(-2),
+          ).toEqual(["-c", 'cli_auth_credentials_store="file"']);
+          expect(env.KEEP).toBe("keep");
+          expect(env.OPENAI_API_KEY).toBeUndefined();
+          expect(env.CODEX_API_KEY).toBeUndefined();
+          expect(env.OPENAI_BASE_URL).toBeUndefined();
+          expect(env.ACCESS_TOKEN).toBeUndefined();
           yield* fs.writeFileString(path.join(home, "auth.json"), name);
         }
         // Codex can initialize the default home after a named account has already started.
@@ -559,8 +573,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
           yield* fs.writeFileString(path.join(home, "state_5.sqlite"), name);
         }
         for (const { id, name, home, config } of accounts) {
-          const [{ instance, settings }, dirs] = yield* Effect.all([
-            captureLaunch(id, config, tempDir),
+          const [{ instance, settings, env }, dirs] = yield* Effect.all([
+            captureLaunch(id, { ...config, homePath: home }, tempDir),
             codexUsageReader
               .directories(
                 { instanceId: id, config, environment, configured: true },
@@ -577,6 +591,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
             Effect.scoped,
           );
           expect(settings.homePath).toBe(home);
+          expect(env.OPENAI_API_KEY).toBeUndefined();
+          expect(resolveCodexLaunchArgs(settings.launchArgs, env)).toBe(config.launchArgs);
           expect(instance.auth?.credentialBinding?.key).toBe(`codex:${home}`);
           expect(instance.continuationIdentity.continuationKey).toBe(`codex:home:${home}`);
           expect(dirs).toMatchObject([{ dir: path.join(home, "sessions") }]);
@@ -587,6 +603,35 @@ it.layer(layerTest)("CodexDriver", (it) => {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
         Effect.scoped,
       ),
+  );
+
+  it.effect(
+    "keeps host overrides for default Codex and explicit overrides for a private home",
+    () =>
+      Effect.gen(function* () {
+        const home = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const host = {
+          OPENAI_API_KEY: "host-key",
+          TEAMLEAD_APP_CODEX_LAUNCH_ARGS: "--profile host",
+        };
+        const id = ProviderInstanceId.make("codex_work");
+        const config = yield* decodeCodex(codexAccount.config(id));
+        const [normal, work] = yield* Effect.all([
+          captureLaunch(ProviderInstanceId.make("codex"), CodexDriver.defaultConfig(), home),
+          captureLaunch(id, config, home, [
+            { name: "OPENAI_API_KEY", value: "configured-key", sensitive: true },
+            { name: "TEAMLEAD_APP_CODEX_LAUNCH_ARGS", value: "--profile work", sensitive: false },
+          ]),
+        ]).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Environment, host),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.scoped,
+        );
+        expect(normal.env).toMatchObject(host);
+        expect(work.env.OPENAI_API_KEY).toBe("configured-key");
+        expect(resolveCodexLaunchArgs(work.settings.launchArgs, work.env)).toBe("--profile work");
+      }),
   );
 
   it.effect.skipIf(!symlinksSupported)(

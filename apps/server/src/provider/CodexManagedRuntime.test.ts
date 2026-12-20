@@ -132,6 +132,7 @@ it.live.each([
           ACCESS_TOKEN: "ambient-bearer",
           TEAMLEAD_APP_HOME: path.join(sharedHome, "wrong-server-home"),
           OPENAI_API_KEY: "dummy-global-key",
+          CODEX_API_KEY: "dummy-codex-key",
           OPENAI_BASE_URL: "https://user-proxy.test",
           TEAMLEAD_APP_CODEX_LAUNCH_ARGS: "--config model_provider=global-proxy",
           PATH: hostEnv.PATH,
@@ -166,10 +167,13 @@ it.live.each([
             );
             assert.isFalse(yield* fs.exists(path.join(effective.config.homePath, "auth.json")));
           }
-          assert.isUndefined(effective.environment.ACCESS_TOKEN);
-          assert.isUndefined(effective.environment.OPENAI_API_KEY);
-          assert.isUndefined(effective.environment.OPENAI_BASE_URL);
-          assert.isUndefined(effective.environment.TEAMLEAD_APP_CODEX_LAUNCH_ARGS);
+          // Probe and sign-in spawns extend the server environment.
+          const probeEnv = { ...ambient, ...effective.environment };
+          assert.isUndefined(probeEnv.ACCESS_TOKEN);
+          assert.isUndefined(probeEnv.CODEX_API_KEY);
+          assert.isUndefined(probeEnv.OPENAI_API_KEY);
+          assert.isUndefined(probeEnv.OPENAI_BASE_URL);
+          assert.isUndefined(probeEnv.TEAMLEAD_APP_CODEX_LAUNCH_ARGS);
           const args = codexAppServerArgs(effective.config.launchArgs);
           assert.include(args, 'model_provider="openai_token_sharing"');
           const provider = args.find((arg) =>
