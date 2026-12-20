@@ -96,7 +96,11 @@ it.layer(layerTest)("CursorDriver", (it) => {
                       createdAt: "2026-01-01T00:00:00.000Z",
                       userEmail: "cursor@example.com",
                     }
-                  : { items: [{ id: "auto", displayName: "Auto" }] },
+                  : request.url.endsWith("/auth/exchange_user_api_key")
+                    ? { accessToken: "fixture-usage-token" }
+                    : request.url.endsWith("/GetCurrentPeriodUsage")
+                      ? { planUsage: { totalPercentUsed: 43 } }
+                      : { items: [{ id: "auto", displayName: "Auto" }] },
               ),
             ),
           );
@@ -106,7 +110,9 @@ it.layer(layerTest)("CursorDriver", (it) => {
             login.mockRestore();
           }),
         );
+        let usageAllowed = false;
         const input = {
+          usageAccess: Effect.sync(() => usageAllowed),
           instanceId: ProviderInstanceId.make("cursor-browser-persisted"),
           displayName: "Personal Cursor",
           enabled: true,
@@ -153,6 +159,25 @@ it.layer(layerTest)("CursorDriver", (it) => {
             email: "cursor@example.com",
           },
           setup: { canAuthenticate: true, canInstall: false },
+        });
+        const exchanges = () =>
+          requests.filter(({ url }) => url.endsWith("/auth/exchange_user_api_key"));
+        expect(exchanges()).toHaveLength(0);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.needsUsageAccess).toBe(true);
+        usageAllowed = true;
+        yield* instance.snapshot.refreshUsage!({ fresh: true });
+        expect(exchanges().map(({ authorization }) => authorization)).toEqual([
+          "Bearer instance-browser-key",
+        ]);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+          43,
+        );
+        usageAllowed = false;
+        yield* instance.snapshot.refreshUsage!({ fresh: true });
+        expect(exchanges()).toHaveLength(1);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits).toMatchObject({
+          needsUsageAccess: true,
+          windows: [],
         });
         const threadId = ThreadId.make("cursor-browser-thread");
         const modelSelection = { instanceId: input.instanceId, model: "auto" };
