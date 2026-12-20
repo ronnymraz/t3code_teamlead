@@ -9,9 +9,9 @@ If your project provides a [worktree setup action in `teamlead.json`](./teamlead
 1. Open a Git project with at least one commit in the desktop or web app. Choose **New TeamLead** beside **New thread** in the sidebar, or search for **New TeamLead** in the command palette.
 2. Choose a model that can use orchestration tools. Describe your goal, any constraints and how you want the team to check the result. To switch back to an ordinary thread before sending, choose **Remove the TeamLead role**.
 3. The TeamLead panel opens once when you start a team or first visit a new lead started on another device. Use **TeamLead** in the thread header to close or reopen it. You can keep working in chat with the panel closed.
-4. Review the versioned **Plan** in chat. Check the objective, starting commit, steps, dependencies, parallelism and limits on tasks and corrections. Expand **Details** for long task briefs. Check the allowed workers, reviewers and required review independence. Ask for changes in chat or choose **Approve and start**.
+4. Review the versioned **Plan** in chat. Check the objective, starting commit, steps, dependencies, parallelism and limits on tasks and corrections. Expand **Details** for long task briefs and worker settings. Check the allowed workers, reviewers and required review independence. Ask for changes in chat or choose **Approve and start**.
 
-**Models** lists the lead and each task’s planned worker and reviewer. Effort can come from the lead’s configured choice, inheritance by the same model on the same provider instance, or an advertised model default. Once a worker or reviewer starts, the table uses the effort recorded at launch. Changing the lead’s effort leaves that entry unchanged. If TeamLead cannot identify the effort, it shows **Unavailable**.
+**Models** lists the lead and each task’s planned worker and reviewer. Before work starts, the table estimates effort from the lead’s settings for the same model and provider instance or the model’s advertised default. For the choices in the plan, check the worker’s **Details** and the reviewer settings on each task. Once a worker or reviewer starts, the table uses the settings recorded at launch. Changing the lead’s effort leaves that entry unchanged. If TeamLead cannot identify the effort, it shows **Unavailable**.
 
 Follow progress and **Needs you** at the top of chat. If the lead’s turn ends without resolving a decision, you can pick it up there. Select a task to review a result, retry an attempt or inspect a landing target. **Halt** pauses the team and **Resume** lets it continue.
 
@@ -23,9 +23,11 @@ Each worker gets a separate Git worktree on the lead's machine. A task without d
 
 ## Choose how much the team can do
 
+Open **TeamLead permissions** in the lead chat to manage permissions without opening the panel. The side panel links to the same controls in chat. If you maximize the panel, the controls move there.
+
 **Supervised** is the default. You approve starts, plan changes, restoring a blocked review and each Git operation. The lead can retry within the approved correction limit. In every mode TeamLead assigns eligible reviewers from the plan and keeps results on hold when a review or check needs your decision.
 
-Once a plan with limits is available, open **TeamLead permissions** in chat or the panel. Choose **This team** or **Project default**. A project default applies to this team and new teams in this project. Other existing teams keep their current authority or pause if their grant is withdrawn. Team settings take priority. Check the effective mode and scope before you save. Saving can start the current plan immediately.
+Once a plan with limits is available, open **TeamLead permissions** in the panel. Choose **This team** or **Project default**. A project default applies to this team and new teams in this project. Other existing teams keep their current authority or pause if their grant is withdrawn. Team settings take priority. Check the effective mode and scope in the panel before you save. Saving can start the current plan immediately.
 
 - **Autonomous** can start covered initial plans, revise tasks within the approved scope, restore blocked reviews and retry failed attempts and corrections. You still approve merges.
 - **Full trust** also allows covered replacement plans and merges of reviewed pull requests into the branch you specify. A merge waits for successful checks on the reviewed commit. Missing, pending or failing checks prevent an automatic merge.
@@ -38,7 +40,7 @@ Use **Revoke permissions** to withdraw a grant. Replacing or removing an active 
 
 Ask the lead for the exact words for a decision, then type or dictate them as a message on their own in that lead thread. For example, send `Approve plan 1` after reviewing that proposal. The lead quotes your message and names the action and target once TeamLead records it. You can check the decision in **History**. Each message works once. If the item changes, check it again before confirming.
 
-You can approve or decline plans, assign or revoke reviews, accept held results, retry after a limit, answer or reserve a worker question, release it to the lead, change permissions and control the team. For Git operations, verify the exact commit, repository, branch and destination tip before authorizing or revoking. **Accept without independent review** is a separate decision only you can make when that option is available. Provider permission requests still require you to respond in the worker thread.
+You can approve or decline plans, assign or revoke reviews, accept held results, retry after a limit, answer or reserve a worker question, release it to the lead, change permissions and control the team. For Git operations, verify the exact commit, repository, branch and destination tip before authorizing or revoking. **Accept without independent review** is a separate decision only you can make when that option is available. For provider permission requests, use the approval controls under **Needs you** or choose **Open approval** to respond in the worker or reviewer thread.
 
 ## Answer questions and review changes
 
