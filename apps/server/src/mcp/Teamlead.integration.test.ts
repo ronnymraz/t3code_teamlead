@@ -10286,6 +10286,99 @@ it.live.each(["spawn", "timeout"])(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live.each(["before", "after"])(
+  "publishes both parallel results once with a grant %s acceptance",
+  (when) =>
+    Effect.gen(function* () {
+      const execution = yield* TeamleadExecution;
+      const fs = yield* FileSystem.FileSystem;
+      const ids = ["a", "b"];
+      const team = yield* stackedTeam(
+        ids.map((taskId) => ({ taskId, reviewed: true, delivery: "branch" })),
+        2,
+      );
+      const origin = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-parallel-" }),
+      );
+      yield* team.git(team.workspaceRoot, "init", "--bare", origin);
+      yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+      yield* team.start(execution);
+      const grant = team.command(
+        execution,
+        {
+          _tag: "setPermissions",
+          level: "team",
+          projectId: ProjectId.make("project:teamlead"),
+          mode: "autonomous",
+          retries: 0,
+          publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
+        },
+        { kind: "user", id: "person" },
+      );
+      if (when === "before") yield* grant;
+      for (const id of ids)
+        yield* team.put(yield* team.worktree(id), ".gitignore", "node_modules/\nchecked\n");
+      const results = yield* Effect.forEach(ids, (id) =>
+        team.finish(
+          execution,
+          id,
+          team.write(
+            "package.json",
+            JSON.stringify({
+              name: id,
+              scripts: { "check:changed": "git rev-parse HEAD >> checked && echo" },
+            }),
+          ),
+        ),
+      );
+      for (const result of results)
+        yield* team.settleReview(
+          execution,
+          result.taskId,
+          result.resultSha,
+          "approved",
+          "Reviewed.",
+        );
+      if (when === "after") yield* grant;
+      yield* execution.drainVerification;
+      assert.deepEqual(
+        (yield* team.session).tasks.map((t) => t.deliveryOutcome?.status),
+        ["pushed", "pushed"],
+      );
+      yield* execution.recover;
+      yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
+      assert.deepEqual(
+        (yield* team.session).tasks.map((t) => t.deliveryOutcome?.status),
+        ["pushed", "pushed"],
+      );
+      for (const result of results) {
+        const task = yield* team.task(result.taskId);
+        const ref = "refs/heads/" + task.currentAttempt!.resultIdentity!.branch;
+        const cwd = yield* team.worktree(result.taskId);
+        assert.equal(
+          (yield* team.git(cwd, "--git-dir=" + origin, "rev-parse", ref)).stdout.trim(),
+          result.resultSha,
+        );
+        assert.equal(yield* team.read(cwd, "checked"), result.resultSha + "\n");
+        const opening = { base: "main", crossRepository: false };
+        yield* execution.landing.push(team.threadId)(cwd, "origin", ref, opening).pipe(Effect.flip);
+        yield* execution.landing.push()(cwd, "origin", ref, opening).pipe(Effect.flip);
+        yield* execution.landing.push(undefined, "user-requested-pr")(cwd, "origin", ref, opening);
+      }
+      const { entries } = yield* (yield* Store.TeamleadProjectionStore).history({
+        scope: team.owner,
+        limit: 50,
+      });
+      assert.lengthOf(
+        entries.filter(
+          (e) => e.change._tag === "landingCheck" && e.change.check.landing?.state === "landed",
+        ),
+        2,
+      );
+    }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 const deliveryCases = [
   "manual",
   "automatic",
@@ -10296,6 +10389,9 @@ const deliveryCases = [
   "pr-held",
   "git",
   "wrong-origin",
+  "already-present",
+  "pr-present",
+  "project-check",
   "late-grant",
   "unlisted",
 ];
@@ -10341,7 +10437,9 @@ it.live.each(deliveryCases)(
             taskId: "b",
             reviewed: true,
             requiredChecks:
-              mode === "git" || mode === "unlisted" ? ["git:diff"] : ["git:diff", "check:changed"],
+              mode === "git" || mode === "unlisted" || mode === "project-check"
+                ? ["git:diff"]
+                : ["git:diff", "check:changed"],
             delivery:
               mode === "local" ? "local" : mode.startsWith("pr") ? "pull-request" : "branch",
           },
@@ -10389,12 +10487,22 @@ it.live.each(deliveryCases)(
         "Reviewed.",
         mode === "unlisted"
           ? [{ id: "model-eval", reason: "Live eval missing" }]
-          : mode === "git"
+          : mode === "git" || mode === "project-check"
             ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
             : [{ id: "check:changed", reason: "Package store locked." }],
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
+      if (mode === "project-check") {
+        assert.deepEqual(held.acceptedResult, result);
+        assert.equal(held.deliveryOutcome?.status, "check-held");
+        assert.isNull(held.landingCheck);
+        assert.equal(
+          (yield* team.git(cwd, "--git-dir=" + origin, "for-each-ref", "refs/heads/")).stdout,
+          "",
+        );
+        return;
+      }
       if (mode === "git") {
         assert.equal(held.landingCheck?.landing?.state, "landed");
         return;
@@ -10429,13 +10537,13 @@ it.live.each(deliveryCases)(
         "refs/heads/" + branch,
       );
       assert.notEqual((yield* remote).exitCode, 0);
-      if (mode === "existing") {
+      if (mode === "existing" || mode.endsWith("present")) {
         const seeded = yield* team.git(
           cwd,
           "--git-dir=" + origin,
           "fetch",
           team.workspaceRoot,
-          "main:refs/heads/" + branch,
+          (mode === "existing" ? "main" : result.resultSha) + ":refs/heads/" + branch,
         );
         assert.equal(seeded.exitCode, 0);
       }
@@ -10488,14 +10596,30 @@ it.live.each(deliveryCases)(
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);
+      if (mode === "pr-present") {
+        assert.equal(verified.deliveryOutcome?.status, "pr-opened");
+        assert.isNull(verified.landingCheck);
+        yield* execution.recover;
+        yield* execution.drainVerification;
+        assert.equal(openings, 1);
+        return;
+      }
+      if (mode === "already-present") {
+        assert.equal(verified.deliveryOutcome?.status, "already-present");
+        assert.isNull(verified.landingCheck);
+        assert.equal((yield* remote).stdout.trim(), result.resultSha);
+        return;
+      }
       if (mode === "local" || mode === "wrong-origin") {
         if (mode === "wrong-origin") {
-          assert.equal(verified.deliveryOutcome?.status, "push-held");
+          assert.equal(verified.deliveryOutcome?.status, "push-deferred");
           yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin);
           yield* execution.recover;
           yield* execution.reconcile(team.owner);
           yield* execution.drainVerification;
-          assert.deepEqual((yield* team.task("b")).deliveryOutcome, verified.deliveryOutcome);
+          assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
+          assert.equal((yield* remote).stdout.trim(), result.resultSha);
+          return;
         }
         assert.notEqual((yield* remote).exitCode, 0);
         return;

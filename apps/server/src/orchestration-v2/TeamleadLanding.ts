@@ -58,6 +58,7 @@ import {
 import { standingActor, allowsStanding, canPublish } from "./TeamleadPermissions.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
+import { targetUnchangedSince } from "./TeamleadChat.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
 import type {
   LandingConfirmation,
@@ -67,6 +68,7 @@ import type {
 } from "./TeamleadLandingHooks.ts";
 
 type Target = TeamleadLandingTarget;
+type PublicationIntent = "user-requested-pr" | { readonly grant: CommandId };
 /** How a claimed landing ended: landed, submitted to a host that finishes it later, or not. */
 type Outcome = {
   readonly state: "landed" | "submitted" | "unchanged";
@@ -98,6 +100,10 @@ type AttemptRow = {
 export class TeamleadLanding extends Context.Service<
   TeamleadLanding,
   {
+    readonly preparePublication: (
+      session: TeamleadSession,
+      target: Target,
+    ) => Effect.Effect<void, TeamleadError>;
     readonly publicationTip: (
       cwd: string,
       repositoryId: string,
@@ -146,7 +152,7 @@ export class TeamleadLanding extends Context.Service<
       scope: TeamleadScope,
       restarted?: boolean,
     ) => Effect.Effect<void, TeamleadError>;
-    readonly push: (caller?: ThreadId) => PushGuard;
+    readonly push: (caller?: ThreadId, intent?: PublicationIntent) => PushGuard;
     readonly merge: (caller?: ThreadId) => MergeGuard;
     /**
      * The final observation behind a decision: each required result shown clean on its branch after
@@ -767,6 +773,55 @@ const make = Effect.gen(function* () {
     );
   }, boundary);
 
+  // Observe Git outside the transaction. Rebase only the server's own check over a
+  // complete history of unrelated changes. Client commands keep their supplied revision.
+  const preparePublication = Effect.fn("TeamleadLanding.preparePublication")(function* (
+    session: TeamleadSession,
+    target: Target,
+  ) {
+    const { scope } = session;
+    if (target.operation !== "push" || !canPublish(session, target)) return yield* blocked();
+    const final = yield* inspectTarget(scope, yield* plan(scope, session), target);
+    const outcome = yield* final;
+    if (typeof outcome === "string") return yield* blocked(outcome);
+    const commandId = CommandId.make("verify-push-" + (yield* random.uuidV4().pipe(Effect.orDie)));
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const { session: live, task } = yield* current(scope, target);
+        if (
+          task.landingCheck ||
+          !canPublish(live, target) ||
+          !(yield* targetUnchangedSince(sql, live, task.taskId, session.revision))
+        )
+          return yield* blocked("Publication changed during verification.");
+        yield* record(
+          {
+            scope,
+            commandId,
+            expectedRevision: live.revision,
+            action: { _tag: "checkLanding", target },
+          },
+          { kind: "agent", id: scope.leadThreadId },
+          target,
+          null,
+        );
+      }),
+    );
+  }, boundary);
+  const publicationCurrent = Effect.fn("TeamleadLanding.publicationCurrent")(function* (
+    session: TeamleadSession,
+    live: TeamleadSession,
+    target: Target,
+  ) {
+    if (live.revision === session.revision) return true;
+    const taskId = target.result.taskId;
+    return (
+      target.operation === "push" &&
+      !!session.tasks.find((task) => task.taskId === taskId)?.standingLanding &&
+      canPublish(live, target) &&
+      (yield* targetUnchangedSince(sql, live, taskId, session.revision))
+    );
+  }, boundary);
   const inspect = Effect.fn("TeamleadLanding.inspect")(function* (
     scope: TeamleadScope,
     target: Target,
@@ -788,7 +843,7 @@ const make = Effect.gen(function* () {
     const confirm = Effect.gen(function* () {
       const outcome = yield* final;
       if (typeof outcome === "string") return yield* invalidate(session, target, outcome);
-      if ((yield* current(scope, target)).session.revision !== session.revision)
+      if (!(yield* publicationCurrent(session, (yield* current(scope, target)).session, target)))
         return yield* blocked("TeamLead changed during verification. Check again.");
       return outcome;
     }).pipe(boundary);
@@ -1014,7 +1069,7 @@ const make = Effect.gen(function* () {
       landing: { sha: target.result.resultSha, state: "claimed" },
     };
     const latest = yield* claimable(scope, claim);
-    if (latest.revision !== session.revision)
+    if (!(yield* publicationCurrent(session, latest, target)))
       return yield* blocked("TeamLead changed while checking the landing.");
     const unshown = words.unconfirmed ?? words.failed;
     const settled = (confirmed: LandingConfirmation): Outcome =>
@@ -1040,7 +1095,20 @@ const make = Effect.gen(function* () {
             return yield* blocked(
               "The pull request or its checks changed. Check the current head again.",
             );
-          yield* claimAt(scope, latest.revision, claim);
+          if (
+            target.operation === "push" &&
+            session.tasks.some((t) => t.taskId === target.result.taskId && t.standingLanding)
+          ) {
+            yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const live = yield* claimable(scope, claim);
+                  if (!(yield* publicationCurrent(session, live, target))) return yield* blocked();
+                  yield* claimAt(scope, live.revision, claim);
+                }),
+              )
+              .pipe(boundary);
+          } else yield* claimAt(scope, latest.revision, claim);
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
             ? settled(confirmation?.replied(exit.value) ?? { state: "landed" })
@@ -1337,7 +1405,7 @@ const make = Effect.gen(function* () {
       return yield* blocked("No human landing authorization for this attempt.");
     return { session, target, standing: task.standingLanding };
   });
-  const push = (caller?: ThreadId): PushGuard =>
+  const push = (caller?: ThreadId, intent?: PublicationIntent): PushGuard =>
     Effect.fn("TeamleadLanding.push")(function* (cwd, remote, ref, opening) {
       const candidates = yield* sql<AttemptRow>`${rows}`;
       if (!candidates.length) return;
@@ -1394,13 +1462,21 @@ const make = Effect.gen(function* () {
         }>`SELECT standing_grant FROM teamlead_publications
           WHERE environment_id=${environmentId} AND lead_id=${row.lead} AND attempt_id=${row.attempt}
           AND result_sha=${target.result.resultSha} AND repository_id=${id} AND published_branch=${ref.slice("refs/heads/".length)}`;
-        if (!published)
+        // A matching head can already exist without a TeamLead push receipt. Only the
+        // server delivering an approved PR can rely on the live grant and exact head alone.
+        const deliveryGrant = typeof intent === "object" ? intent.grant : undefined;
+        const standing =
+          published?.standing_grant ??
+          (task.review?.delivery === "pull-request" ? deliveryGrant : undefined);
+        if (!published && !standing)
           return yield* blocked("Push the accepted branch with TeamLead authorization first.");
         if (
-          published.standing_grant &&
-          (task.review?.delivery === "branch" ||
+          standing &&
+          // Only a direct client action can extend branch-only delivery to a PR.
+          ((task.review?.delivery === "branch" && intent !== "user-requested-pr") ||
             task.review?.delivery === "local" ||
-            published.standing_grant !== live.permissions?.commandId ||
+            standing !== live.permissions?.commandId ||
+            (deliveryGrant && deliveryGrant !== standing) ||
             (caller && caller !== row.lead) ||
             live.permissions.publication?.mergeRef !== "refs/heads/" + opening.base ||
             !canPublish(live, target))
@@ -1409,16 +1485,27 @@ const make = Effect.gen(function* () {
         const final = yield* inspectTarget(scope, yield* plan(scope, live), target);
         const outcome = yield* final;
         if (typeof outcome === "string") return yield* blocked(outcome);
+        const latest = yield* store.getSession(scope);
+        if (
+          !latest ||
+          (latest.revision !== live.revision &&
+            (!standing ||
+              !canPublish(latest, target) ||
+              !(yield* targetUnchangedSince(sql, latest, task.taskId, live.revision))))
+        )
+          return yield* blocked("TeamLead changed during the pull request check.");
         const [ready] = yield* sql`SELECT 1 FROM teamlead_sessions s
             JOIN orchestration_v2_projection_threads t ON t.thread_id=s.lead_id
             LEFT JOIN teamlead_delivery_fences f ON f.thread_id=s.lead_id
-            WHERE s.environment_id=${environmentId} AND s.lead_id=${row.lead} AND s.revision=${live.revision}
+            WHERE s.environment_id=${environmentId} AND s.lead_id=${row.lead} AND s.revision=${latest.revision}
             AND (f.stop_epoch IS NULL OR f.stop_epoch=f.lifted_epoch) AND t.archived_at IS NULL
-            AND (${published.standing_grant} IS NULL OR t.project_id=${live.permissions?.projectId ?? null})`;
+            AND (${standing ?? null} IS NULL OR t.project_id=${live.permissions?.projectId ?? null})`;
         if (!ready) return yield* blocked("TeamLead changed during the pull request check.");
         return;
       }
       const { session, target, standing } = yield* authorized(row);
+      if (typeof intent === "object" && standing !== intent.grant)
+        return yield* blocked("The publication grant changed.");
       if (standing && caller && caller !== row.lead)
         return yield* blocked("Only the owning lead can publish under this grant.");
       if (target.operation !== "push")
@@ -1627,6 +1714,7 @@ const make = Effect.gen(function* () {
     }, boundary);
   return TeamleadLanding.of({
     publicationTip,
+    preparePublication,
     confirmMerge,
     request,
     prepareLanding,

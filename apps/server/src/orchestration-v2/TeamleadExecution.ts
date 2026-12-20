@@ -525,12 +525,17 @@ function wakeLine(decision: TeamleadLeadDecision) {
 
 function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete" && milestone.publication)
-    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. Reconcile requested delivery on ${milestone.publication.repositoryId} within that grant. Open PRs against ${milestone.publication.mergeRef} only when requested. Never repeat delivery. Obtain authorization for any other landing.`;
+    return `Plan ${milestone.planVersion} is complete. Check teamlead_status and report server delivery or holds for ${milestone.publication.repositoryId}. Never race or repeat delivery. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")
     return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.`;
   const { taskId, result, review, unchecked } = milestone;
   if (milestone.deliveryOutcome) {
     const detail = {
+      "push-deferred":
+        "Branch check blocked before writing. Report the hold. TeamLead will check again on reconciliation.",
+      "check-held": "Project check:changed did not pass. Report the hold. No push attempted.",
+      "already-present":
+        "Origin already has the reviewed result. No push recorded. Do not repeat the push.",
       "push-held":
         "Branch push held or failed. Report the hold and check the destination before retrying.",
       "pr-held":

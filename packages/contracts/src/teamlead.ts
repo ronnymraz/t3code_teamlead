@@ -547,7 +547,15 @@ export type TeamleadVerificationRun = typeof TeamleadVerificationRun.Type;
 const DeliveryOutcome = Schema.Struct({
   result: TeamleadResultRef,
   grantCommandId: CommandId,
-  status: Schema.Literals(["push-held", "pushed", "pr-held", "pr-opened"]),
+  status: Schema.Literals([
+    "push-deferred",
+    "check-held",
+    "already-present",
+    "push-held",
+    "pushed",
+    "pr-held",
+    "pr-opened",
+  ]),
 });
 export const TeamleadTask = Schema.Struct({
   deliveryOutcome: Schema.optionalKey(DeliveryOutcome),

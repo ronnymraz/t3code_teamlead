@@ -146,7 +146,7 @@ const TeamleadChatTool = Tool.make("teamlead_chat_decision", {
 
 const TeamleadStatusTool = Tool.make("teamlead_status", {
   description:
-    "Lead only. requestedEffort and dispatchedEffort show intent and sent options, never proof of effective effort. Read effective permissions, revision, attempts, questions, verdict independence, acceptance, failureCount and rejectionCount per task. Check halted and each attempt's control before acting. Only the user can resume the team or release a worker under user control. Null before proposal.",
+    "Lead only. Check revision, grants, attempts, questions, independent verdicts, acceptance, failureCount, rejectionCount and deliveryOutcome. Never race server delivery. requestedEffort and dispatchedEffort cannot prove effective effort. Check halted and control first. Only users resume or release control. Null before proposal.",
   parameters: Schema.Struct({ taskId: Schema.optionalKey(TeamleadTaskId) }),
   success: Schema.NullOr(TeamleadSession),
   failure: OrchestratorMcpFailure,

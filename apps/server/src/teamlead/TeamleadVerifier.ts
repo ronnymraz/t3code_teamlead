@@ -1,5 +1,5 @@
 import {
-  CommandId,
+  type CommandId,
   TeamleadError,
   type TeamleadTaskId,
   type TeamleadTask,
@@ -65,7 +65,9 @@ export function deliverySettled(task: TeamleadTask, session: TeamleadSession) {
     Equal.equals(outcome.result, task.acceptedResult) &&
     (outcome.status === "pushed" ||
       outcome.status === "pr-opened" ||
-      outcome.grantCommandId === session.permissions?.commandId)
+      outcome.status === "already-present" ||
+      (outcome.status !== "push-deferred" &&
+        outcome.grantCommandId === session.permissions?.commandId))
   );
 }
 
@@ -151,11 +153,44 @@ export const make = Effect.gen(function* () {
       return "failed" as const;
     return "passed" as const;
   });
+  const manifest = Schema.decodeEffect(
+    Schema.fromJsonString(
+      Schema.Struct({
+        scripts: Schema.optionalKey(
+          Schema.Struct({ "check:changed": Schema.optionalKey(Schema.String) }),
+        ),
+      }),
+    ),
+  );
+  const hasChangedCheck = Effect.fn("TeamleadVerifier.hasChangedCheck")(function* (
+    cwd: string,
+    sha: string,
+  ) {
+    const read = (args: string[]) =>
+      git
+        .execute({
+          operation: "TeamleadVerifier.hasChangedCheck",
+          cwd,
+          args: ["--no-replace-objects", ...args],
+        })
+        .pipe(
+          Effect.flatMap((r) =>
+            r.stdoutTruncated
+              ? Effect.fail(hold("Cannot inspect project checks."))
+              : Effect.succeed(r.stdout),
+          ),
+        );
+    if (!(yield* read(["ls-tree", "--name-only", sha, "--", "package.json"]))) return false;
+    const pkg = yield* manifest(yield* read(["show", sha + ":package.json"]));
+    return pkg.scripts?.["check:changed"] !== undefined;
+  });
   const deliver = Effect.fn("TeamleadVerifier.deliver")(function* (
     session: TeamleadSession,
     taskId: TeamleadTaskId,
     cwd: string,
     projectId: ProjectId,
+    observe: ReturnType<TeamleadLanding["Service"]["observe"]>,
+    base: string,
   ) {
     const { scope, permissions } = session;
     const task = session.tasks.find((t) => t.taskId === taskId);
@@ -185,7 +220,8 @@ export const make = Effect.gen(function* () {
     if (!canPublish(session, target) || !(yield* permitted(scope, "delivery"))) return;
     const published =
       yield* sql`SELECT 1 FROM teamlead_publications WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND attempt_id=${result.attemptId} AND result_sha=${result.resultSha} AND repository_id=${grant.repositoryId} AND published_branch=${branch} AND standing_grant=${permissions.commandId}`;
-    const guard = landing.push(scope.leadThreadId);
+    let writing = false;
+    const guard = landing.push(scope.leadThreadId, { grant: permissions.commandId });
     const guarded: typeof guard = Effect.fn("TeamleadVerifier.guard")(
       function* (dir, remote, destination, opening) {
         const current = yield* store
@@ -204,40 +240,64 @@ export const make = Effect.gen(function* () {
         const pin = yield* guard(dir, remote, destination, opening);
         if (!opening && (!pin?.land || pin.sha !== result.resultSha))
           return yield* hold("No authorized branch write.");
-        return pin;
+        if (!pin?.land) return pin;
+        const land = pin.land;
+        return {
+          ...pin,
+          land: (write, confirmation) =>
+            land(
+              Effect.andThen(
+                Effect.sync(() => {
+                  writing = true;
+                }),
+                write,
+              ),
+              confirmation,
+            ),
+        } satisfies typeof pin;
       },
     );
+    let alreadyPresent = false;
     if (!published.length) {
       const pushed = yield* Effect.gen(function* () {
         const tip = yield* landing.publicationTip(cwd, grant.repositoryId, ref);
+        if (tip === result.resultSha) return "already-present" as const;
         const checked = { ...target, destinationTipSha: tip };
         if (
-          tip === result.resultSha ||
-          (task.landingCheck &&
-            (!task.standingLanding ||
-              task.landingCheck.landing ||
-              task.landingCheck.status !== "ready" ||
-              !Equal.equals(checked, task.landingAuthorization)))
+          task.landingCheck &&
+          (task.standingLanding !== permissions.commandId ||
+            task.landingCheck.landing ||
+            task.landingCheck.status !== "ready" ||
+            !Equal.equals(checked, task.landingAuthorization))
         )
           return yield* hold("Check the current branch and authorization.");
-        if (!task.landingCheck)
-          yield* landing.request(
-            {
-              scope,
-              expectedRevision: session.revision,
-              commandId: CommandId.make("verify-push-" + session.revision),
-              action: { _tag: "checkLanding", target: checked },
-            },
-            { kind: "agent", id: scope.leadThreadId },
-            checked,
-          );
+        if ((yield* observe)._tag !== "shown") return yield* hold("Reviewed result changed.");
+        const evidence = task.verification;
+        const ranChanged =
+          evidence?.status === "verified" &&
+          evidence.run.target.reviewRevision === task.review?.revision &&
+          evidence.run.target.required?.some((check) => check.id === "check:changed");
+        if (!ranChanged && (yield* hasChangedCheck(cwd, result.resultSha))) {
+          if (!(yield* permitted(scope, "delivery"))) return yield* hold("Publication stopped.");
+          if ((yield* execute("check:changed", cwd, base, result.resultSha)) !== "passed")
+            return "check-held" as const;
+        }
+        if (!task.landingCheck) yield* landing.preparePublication(session, checked);
         yield* git
           .pushCurrentBranch(cwd, branch, { remoteName: "origin", expectedBranch: branch })
           .pipe(Effect.provideService(beforePush, guarded));
+        return "pushed" as const;
       }).pipe(Effect.result);
-      if (pushed._tag === "Failure") return yield* record("push-held");
+      if (pushed._tag === "Failure") {
+        const tip = yield* landing.publicationTip(cwd, grant.repositoryId, ref).pipe(Effect.option);
+        if (Option.isNone(tip) || tip.value !== result.resultSha)
+          return yield* record(writing ? "push-held" : "push-deferred");
+        alreadyPresent = true;
+      } else if (pushed.success === "check-held") return yield* record("check-held");
+      else alreadyPresent = pushed.success === "already-present";
     }
-    if (spec.delivery === "branch") return yield* record("pushed");
+    if (spec.delivery === "branch")
+      return yield* record(alreadyPresent ? "already-present" : "pushed");
     if (!manager) return yield* record("pr-held");
     const baseBranch = grant.mergeRef.slice(11);
     const opened = yield* guarded(cwd, "origin", ref, {
@@ -375,11 +435,6 @@ export const make = Effect.gen(function* () {
         reviewInputsDigest: null,
       });
       if (!target) return;
-      if (resume) {
-        if (!same || Equal.equals(target, last.target))
-          yield* deliver(session, taskId, row.cwd, row.projectId);
-        return;
-      }
       const observe = landing.observe(scope, plan, taskId, review.result, {
         branch: worker.resultIdentity.branch,
         reviewer: {
@@ -389,6 +444,11 @@ export const make = Effect.gen(function* () {
           providerInstanceId: reviewer.providerInstanceId,
         },
       });
+      if (resume) {
+        if (!same || Equal.equals(target, last.target))
+          yield* deliver(session, taskId, row.cwd, row.projectId, observe, base);
+        return;
+      }
       if ((yield* observe)._tag !== "shown") return;
       const outstanding = task.verification?.outstanding;
       const requested = required.filter(
@@ -501,7 +561,7 @@ export const make = Effect.gen(function* () {
       }
       const after = yield* store.getSession(scope);
       if (after && after.permissions?.commandId === session.permissions?.commandId)
-        yield* deliver(after, taskId, row.cwd, row.projectId);
+        yield* deliver(after, taskId, row.cwd, row.projectId, observe, base);
       return session.revision + 1;
     },
     Effect.mapError((e) =>

@@ -4834,7 +4834,13 @@ const layerWsRpc = (
               Effect.context<Effect.Services<ReturnType<typeof assertCheckoutIdle>>>().pipe(
                 Effect.map((services) =>
                   runGitStackedActionStream(input, {
-                    pushGuard: execution.landing.push(),
+                    pushGuard: execution.landing.push(
+                      undefined,
+                      (input.action === "create_pr" || input.action === "commit_push_pr") &&
+                        EnvironmentAuth.canApproveTeamlead(currentSession)
+                        ? "user-requested-pr"
+                        : undefined,
+                    ),
                     gitWorkflow,
                     refreshStatus: refreshStatusForCwd,
                     beforeCheckout: assertCheckoutIdle(

@@ -492,7 +492,16 @@ export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(funct
     (task.landingAuthorization && !task.standingLanding)
   )
     return false;
-  const { environmentId, leadThreadId } = scope;
+  return yield* targetUnchangedSince(sql, session, taskId, messageRevision);
+});
+
+export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince")(function* (
+  sql: SqlClient.SqlClient,
+  session: TeamleadSession,
+  taskId: TeamleadSession["tasks"][number]["taskId"],
+  messageRevision: number,
+) {
+  const { environmentId, leadThreadId } = session.scope;
   if (stopped((yield* readEpochs(sql, [leadThreadId]))[0])) return false;
   if (messageRevision === session.revision) return true;
   const [row] = yield* sql<{ preserved: number }>`
