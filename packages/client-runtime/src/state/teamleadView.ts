@@ -129,14 +129,16 @@ type Attention =
   | { kind: "plan"; planVersion: number }
   | {
       kind: "permission";
+      reviewer: boolean;
       attempt: TeamleadAttempt;
       approval: NonNullable<TeamleadAttempt["pendingApproval"]>;
     }
   | {
       kind: "question";
+      reviewer: boolean;
       attempt: TeamleadAttempt;
       question: TeamleadQuestion;
-      ownershipAction: ReturnType<typeof ownershipAction>;
+      ownershipAction: ReturnType<typeof ownershipAction> | null;
     }
   | {
       kind: "failure" | "limit" | "setup" | "review-blocked" | "inputs-changed" | "stopped";
@@ -212,6 +214,46 @@ export function selectTeamlead(
   if (proposal && proposed)
     add({ kind: "plan", planVersion: proposal.planVersion }, proposal.planVersion);
   for (const { task, attempt, result, unchecked, signoff, spec, state } of tasks) {
+    // Cancelling a task in the plan does not stop its child or dismiss provider approvals.
+    for (const member of [attempt, task.reviewGate?.reviewer]) {
+      if (!member || member.taskId !== task.taskId) continue;
+      const reviewer = member !== attempt;
+      const id = [task.taskId, member.attemptId];
+      const approval = member.pendingApproval;
+      if (approval)
+        add(
+          { kind: "permission", attempt: member, approval, reviewer },
+          ...id,
+          approval.runId,
+          approval.requestId,
+        );
+      if (spec?.cancelled) continue;
+      for (const question of member.questions) {
+        // Only a worker's questions can be handed to the lead.
+        if (
+          question.status === "pending" &&
+          (reviewer ||
+            question.blocking ||
+            question.ownership === "human-reserved" ||
+            teamleadAwaitsAnswer(member))
+        ) {
+          add(
+            {
+              kind: "question",
+              reviewer,
+              attempt: member,
+              question,
+              ownershipAction: reviewer ? null : ownershipAction(member, question),
+            },
+            ...id,
+            question.child.environmentId,
+            question.child.threadId,
+            question.runId,
+            question.requestId,
+          );
+        }
+      }
+    }
     if (spec?.cancelled) continue;
     const conflict = task.inputConflict;
     if (conflict)
@@ -237,33 +279,6 @@ export function selectTeamlead(
         else if (kind === "review" || kind === "changes-requested" || kind === "accept") {
           if (result) add({ kind, result }, ...id, result.resultSha);
         } else add({ kind, attempt }, ...id, result?.resultSha);
-      }
-      const approval = attempt.pendingApproval;
-      if (approval)
-        add({ kind: "permission", attempt, approval }, ...id, approval.runId, approval.requestId);
-      for (const question of attempt.questions) {
-        // The lead answers its questions while the worker runs; one still open after the turn
-        // ended needs a person to answer or dismiss it.
-        if (
-          question.status === "pending" &&
-          (question.blocking ||
-            question.ownership === "human-reserved" ||
-            teamleadAwaitsAnswer(attempt))
-        ) {
-          add(
-            {
-              kind: "question",
-              attempt,
-              question,
-              ownershipAction: ownershipAction(attempt, question),
-            },
-            ...id,
-            question.child.environmentId,
-            question.child.threadId,
-            question.runId,
-            question.requestId,
-          );
-        }
       }
     }
     const target = task.landingCheck?.target ?? task.landingAuthorization;

@@ -7,11 +7,19 @@ import {
 import {
   ORCHESTRATION_V2_WS_METHODS,
   ThreadId,
+  TeamleadStoredPlan,
+  NodeId,
+  RuntimeRequestId,
+  ProviderSessionId,
+  TeamleadTask,
+  type TeamleadUpdate,
+  type TeamleadCommand,
   WS_METHODS,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -37,6 +45,8 @@ import {
   installFakeEnvironment,
   rejectPendingCommand,
   threadWithHistory,
+  publishLaunchedThread,
+  turnItemBase,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, render, stubGlobal } from "../../test/render";
@@ -368,6 +378,443 @@ it.each(["new", "existing"] as const)(
     launch.release();
   },
 );
+
+const decodeTeamPlan = Schema.decodeSync(TeamleadStoredPlan);
+
+it("opens a new team once and keeps live plan decisions in chat after closing the panel", async () => {
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+  };
+  await page.viewport(390, 844);
+  const other = threadWithHistory("ordinary", 1);
+  using _environment = installFakeEnvironment([other], { teamleadLeadThreads: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-teamlead-open");
+  const threadId = ThreadId.make("thread-teamlead-open");
+  const ref = scopeThreadRef(ENVIRONMENT_ID, threadId);
+  const scope = { environmentId: ENVIRONMENT_ID, leadThreadId: threadId };
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+      threadId,
+      teamleadRole: "lead",
+    });
+  using _launch = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    (input: OrchestrationV2ThreadLaunchInput) =>
+      Effect.sync(() =>
+        publishLaunchedThread({
+          ...threadWithHistory(threadId, 1),
+          ...(input.teamleadRole && { teamleadRole: input.teamleadRole }),
+        }),
+      ),
+  );
+  const proposal = Promise.withResolvers<TeamleadUpdate>();
+  const approved = Promise.withResolvers<TeamleadUpdate>();
+  const plan = decodeTeamPlan({
+    version: 1,
+    baseSha: "a".repeat(40),
+    brief: "Ship accessible navigation",
+    limits: {
+      workers: [{ providerInstanceId: "codex", model: "gpt-5.4" }],
+      reviewers: [],
+      maxTasks: 4,
+      requireReview: false,
+    },
+    maxParallelism: 1,
+    tasks: [
+      {
+        taskId: "nav",
+        title: "Keyboard support",
+        brief: "Keep focus in chat",
+        dependsOn: [],
+        worker: {
+          environmentId: ENVIRONMENT_ID,
+          providerInstanceId: "codex",
+          model: "gpt-5.4",
+          role: "implementation",
+        },
+      },
+    ],
+  });
+  using _plan = answerRpc(ORCHESTRATION_V2_WS_METHODS.teamleadPlan, () => Effect.succeed(plan));
+  using _subscribe = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeTeamlead, () =>
+    Stream.concat(
+      Stream.fromEffect(Effect.promise(() => proposal.promise)),
+      Stream.concat(Stream.fromEffect(Effect.promise(() => approved.promise)), Stream.never),
+    ),
+  );
+  const calls: TeamleadCommand[] = [];
+  using _command = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.teamleadCommand,
+    (input: TeamleadCommand) => {
+      calls.push(input);
+      return Effect.succeed({ scope, revision: 2, commandId: input.commandId });
+    },
+  );
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  act(() => {
+    useRightPanelStore.getState().open(ref, "files");
+    useRightPanelStore.getState().close(ref);
+  });
+  await insertText("Plan accessible navigation");
+  await userEvent.keyboard("{Enter}");
+  const toggle = (name: string) => page.getByRole("button", { name, exact: true });
+  await expect.element(toggle("Close TeamLead")).toHaveAttribute("aria-expanded", "true");
+  await expect.element(page.getByTestId("thread-subagents-panel")).toBeVisible();
+  await expect.element(editor).toHaveFocus();
+  const session = { scope, revision: 1, planVersion: 1, tasks: [], startApproval: null };
+  proposal.resolve({ _tag: "snapshot", scope, session });
+  const chat = page.getByRole("region", { name: "TeamLead progress" });
+  await expect.element(chat.getByText("Ship accessible navigation")).toBeVisible();
+  await expect.element(toggle("Review plan")).toBeVisible();
+  expect(chat.element().scrollWidth).toBeLessThanOrEqual(chat.element().clientWidth);
+  await expect
+    .element(page.getByRole("dialog", { name: "Workspace panel" }))
+    .not.toBeInTheDocument();
+  expect(toggle("Approve and start").all()).toHaveLength(1);
+  expect(page.getByText("Ship accessible navigation").all()).toHaveLength(1);
+  expect(page.getByRole("table", { name: "Models" }).all()).toHaveLength(1);
+  const panel = page.getByTestId("thread-subagents-panel");
+  await expect.element(panel.getByRole("button", { name: "Review plan · v1" })).toBeVisible();
+  await toggle("Review plan").click();
+  const approve = chat.getByRole("button", { name: "Approve and start" });
+  const bounds = chat.element().getBoundingClientRect();
+  const button = approve.element().getBoundingClientRect();
+  expect(button.top).toBeGreaterThanOrEqual(bounds.top);
+  expect(button.bottom).toBeLessThanOrEqual(bounds.bottom);
+  await toggle("Close TeamLead").click();
+  await expect.element(page.getByTestId("thread-subagents-panel")).not.toBeInTheDocument();
+  await approve.click();
+  await vi.waitFor(() =>
+    expect(calls[0]).toMatchObject({
+      scope,
+      expectedRevision: 1,
+      action: { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha },
+    }),
+  );
+  approved.resolve({
+    _tag: "snapshot",
+    scope,
+    session: {
+      ...session,
+      revision: 2,
+      startApproval: { planVersion: 1, confirmedBaseSha: plan.baseSha },
+    },
+  });
+  await expect.element(chat.getByText("Needs you", { exact: false })).not.toBeInTheDocument();
+  await expect.element(toggle("Open TeamLead")).toHaveAttribute("aria-expanded", "false");
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
+  await expect.element(chat).not.toBeInTheDocument();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${threadId}` });
+  await expect.element(toggle("Open TeamLead")).toBeVisible();
+  await page.viewport(1400, 900);
+  await toggle("Open TeamLead").click();
+  await expect.element(panel).toBeVisible();
+  await expect.element(toggle("Halt")).toBeVisible();
+  expect(page.getByText(/TeamLead permissions · Supervised/).all()).toHaveLength(1);
+  await panel.getByRole("button", { name: "TeamLead permissions" }).click();
+  const mode = page.getByRole("combobox", { name: "TeamLead permissions" });
+  await mode.click();
+  await page.getByRole("option", { name: "Autonomous" }).click();
+  await toggle("Maximize panel").click();
+  await panel.getByText(/TeamLead permissions · Supervised/).click();
+  await expect.element(mode).toHaveTextContent("Autonomous");
+  await toggle("Restore panel size").click();
+  await panel.getByRole("button", { name: "TeamLead permissions" }).click();
+  await expect.element(mode).toHaveTextContent("Autonomous");
+  await toggle("Close TeamLead").click();
+  await expect.element(mode).toHaveTextContent("Autonomous");
+  expect(calls).toHaveLength(1);
+  expect(
+    useRightPanelStore
+      .getState()
+      .byThreadKey[scopedThreadKey(ref)]?.surfaces.filter((s) => s.kind === "subagents"),
+  ).toHaveLength(1);
+});
+
+it("opens a newly received lead once when another client launched it", async () => {
+  const other = threadWithHistory("already-here", 1);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  using _environment = installFakeEnvironment([other], { teamleadLeadThreads: true });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${other.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const panel = page.getByTestId("thread-subagents-panel");
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  const remote = {
+    ...threadWithHistory("remote-lead", 1),
+    teamleadRole: "lead" as const,
+    createdAt: DateTime.nowUnsafe(),
+  };
+  publishLaunchedThread(remote);
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${remote.id}` });
+  await expect.element(panel).toBeVisible();
+  await page.getByRole("button", { name: "Close TeamLead", exact: true }).click();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
+  await expect
+    .element(page.getByRole("region", { name: "TeamLead progress" }))
+    .not.toBeInTheDocument();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${remote.id}` });
+  await expect
+    .element(page.getByRole("button", { name: "Open TeamLead", exact: true }))
+    .toBeVisible();
+  await expect.element(panel).not.toBeInTheDocument();
+});
+
+const decodeTeamTask = Schema.decodeSync(TeamleadTask);
+
+const promptRoles = ["worker", "reviewer", "cancelled-worker"];
+it.each(promptRoles)("answers live %s prompts with the panel closed", async (role) => {
+  const lead = {
+    ...threadWithHistory(`existing-lead-${role}`, 1),
+    teamleadRole: "lead" as const,
+  };
+  const member = threadWithHistory(`nav-${role}`, 1);
+  const requestId = RuntimeRequestId.make("choice");
+  const approvalId = RuntimeRequestId.make("command");
+  const run = member.runs[0]!;
+  const child = { environmentId: ENVIRONMENT_ID, threadId: member.id };
+  const request = {
+    nodeId: NodeId.make("worker-node"),
+    providerTurnId: null,
+    nativeRequestRef: null,
+    status: "pending" as const,
+    responseCapability: {
+      type: "live" as const,
+      providerSessionId: ProviderSessionId.make("provider"),
+    },
+    createdAt: run.requestedAt,
+    resolvedAt: null,
+  };
+  using _env = installFakeEnvironment(
+    [
+      lead,
+      {
+        ...member,
+        items: [
+          {
+            ...turnItemBase(member.id, run.id, "choice", 0),
+            type: "user_input_request",
+            requestId,
+            questions: [
+              {
+                id: "theme",
+                header: "Theme",
+                question: "Choose a palette",
+                options: [
+                  {
+                    label: "Dark",
+                    description: "Dark theme",
+                    value: "dark",
+                    preview: "**Graphite** background",
+                  },
+                ],
+              },
+              {
+                id: "notes",
+                header: "Notes",
+                question: "Any constraints?",
+                options: [],
+              },
+            ],
+          },
+          {
+            ...turnItemBase(member.id, run.id, "command", 1),
+            type: "approval_request",
+            requestId: approvalId,
+            requestKind: "command",
+            prompt: "Run keyboard tests",
+          },
+        ],
+        runtimeRequests: [
+          { ...request, id: requestId, kind: "user_input" },
+          { ...request, id: approvalId, kind: "command" },
+        ],
+      },
+    ],
+    { teamleadLeadThreads: true, acceptCommands: true },
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const scope = { environmentId: ENVIRONMENT_ID, leadThreadId: lead.id };
+  const policy = { providerInstanceId: "codex", model: "gpt-5.4", autoAccept: false };
+  const plan = decodeTeamPlan({
+    version: 1,
+    baseSha: "a".repeat(40),
+    brief: "Ship navigation",
+    maxParallelism: 1,
+    tasks: [
+      {
+        taskId: "nav",
+        title: "Navigation",
+        brief: "Build navigation",
+        dependsOn: [],
+        ...(role === "reviewer" && { reviewer: policy }),
+        ...(role === "cancelled-worker" && { cancelled: true }),
+        worker: {
+          environmentId: ENVIRONMENT_ID,
+          providerInstanceId: "codex",
+          model: "gpt-5.4",
+          role: "implementation",
+        },
+      },
+    ],
+  });
+  const promptAttempt = {
+    planVersion: 1,
+    taskId: "nav",
+    attemptId: role,
+    delegationId: "delegate",
+    child,
+    childRunId: run.id,
+    providerInstanceId: "codex",
+    model: "gpt-5.4",
+    status: "waiting",
+    workState: "working",
+    hasPendingChildRuns: false,
+    pendingApproval: { runId: run.id, requestId: approvalId, kind: "command" },
+    questions: [
+      {
+        child,
+        requestId,
+        runId: run.id,
+        blocking: role === "worker",
+        status: "pending",
+        ownership: role === "worker" ? "human-reserved" : "lead-answerable",
+      },
+    ],
+  } as const;
+  const task = decodeTeamTask({
+    taskId: "nav",
+    review: null,
+    acceptedResult: null,
+    landingCheck: null,
+    landingAuthorization: null,
+    currentAttempt:
+      role !== "reviewer"
+        ? promptAttempt
+        : {
+            ...promptAttempt,
+            attemptId: "implementation",
+            delegationId: "implementation",
+            child: null,
+            childRunId: null,
+            status: "completed",
+            workState: "result_available",
+            resultSha: "b".repeat(40),
+            pendingApproval: null,
+            questions: [],
+          },
+    ...(role === "reviewer" && {
+      reviewGate: { policy, status: "running", reviewer: promptAttempt },
+    }),
+  });
+  using _plan = answerRpc(ORCHESTRATION_V2_WS_METHODS.teamleadPlan, () => Effect.succeed(plan));
+  using _subscribe = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeTeamlead, () =>
+    Stream.concat(
+      Stream.succeed<TeamleadUpdate>({
+        _tag: "snapshot",
+        scope,
+        session: {
+          scope,
+          revision: 2,
+          planVersion: 1,
+          startApproval: { planVersion: 1, confirmedBaseSha: plan.baseSha },
+          tasks: [task],
+        },
+      }),
+      Stream.never,
+    ),
+  );
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${lead.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const chat = page.getByRole("region", { name: "TeamLead progress" });
+  await expect.element(chat.getByText("Run keyboard tests")).toBeVisible();
+  await expect.element(page.getByTestId("thread-subagents-panel")).not.toBeInTheDocument();
+  const responses = () => dispatchedCommands().filter((c) => c.type === "runtime-request.respond");
+  if (role === "cancelled-worker") {
+    await expect.element(chat.getByText("Navigation · Needs approval")).toBeVisible();
+    expect(responses()).toHaveLength(0);
+    await chat.getByRole("button", { name: "Approve", exact: true }).click();
+    await vi.waitFor(() =>
+      expect(responses()).toMatchObject([
+        { threadId: member.id, requestId: approvalId, decision: "accept" },
+      ]),
+    );
+    return;
+  }
+  await expect.element(chat.getByText("Theme", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("Graphite", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("Needs you · 2")).toBeVisible();
+  if (role === "reviewer") {
+    await expect.element(chat.getByText("Navigation · Reviewer · Question")).toBeVisible();
+    await expect.element(chat.getByText("Reserve for me")).not.toBeInTheDocument();
+  }
+  const send = chat.getByRole("button", { name: "Answer question" });
+  await expect.element(send).toBeDisabled();
+  await chat.getByRole("button", { name: /Dark theme/ }).click();
+  const notes = chat.getByRole("textbox", { name: "Any constraints?" });
+  await notes.fill("Maintain contrast");
+  if (role === "worker") {
+    await page.getByRole("button", { name: "Open TeamLead", exact: true }).click();
+    const panel = page.getByTestId("thread-subagents-panel");
+    await panel.getByRole("button", { name: "Question · Navigation" }).click();
+    await expect
+      .element(chat.getByRole("listitem").filter({ hasText: "Navigation · Question" }))
+      .toHaveFocus();
+    await expect
+      .element(page.getByRole("textbox", { name: "Any constraints?" }))
+      .toHaveValue("Maintain contrast");
+    expect(page.getByRole("button", { name: "Approve", exact: true }).all()).toHaveLength(1);
+    expect(page.getByRole("button", { name: "Halt", exact: true }).all()).toHaveLength(1);
+    await chat.getByRole("button", { name: "Navigation · Question" }).click();
+    await expect.element(panel.getByRole("button", { name: "Open worker" })).toBeVisible();
+    await page.getByRole("button", { name: "Close TeamLead", exact: true }).click();
+    await expect.element(panel).not.toBeInTheDocument();
+  }
+  await chat.getByRole("button", { name: "Answer in thread" }).click();
+  await expect.element(chat).not.toBeInTheDocument();
+  await router.navigate({ to: `/${ENVIRONMENT_ID}/${lead.id}` });
+  await expect.element(notes).toHaveValue("Maintain contrast");
+  await expect
+    .element(chat.getByRole("button", { name: /Dark theme/ }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(responses()).toHaveLength(0);
+  await send.click();
+  await vi.waitFor(() =>
+    expect(responses()).toMatchObject([
+      { threadId: member.id, requestId, answers: { theme: "dark", notes: "Maintain contrast" } },
+    ]),
+  );
+  await chat.getByRole("button", { name: "Approve", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(responses()[1]).toMatchObject({
+      threadId: member.id,
+      requestId: approvalId,
+      decision: "accept",
+    }),
+  );
+});
 
 it("a lead draft launches as a lead, keeps its role when refused, and sends as ordinary once removed while held", async () => {
   using _environment = installFakeEnvironment([], { teamleadLeadThreads: true });

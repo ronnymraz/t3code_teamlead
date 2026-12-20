@@ -18,7 +18,13 @@ import { ApprovalText } from "./ApprovalText";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 
-function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
+export function ChildApproval({
+  entry,
+  disabled = false,
+}: {
+  entry: ChildThreadApproval;
+  disabled?: boolean;
+}) {
   const canRespond = useEnvironmentScope(entry.thread.environmentId, AuthOrchestrationOperateScope);
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
   const gt = useGT();
@@ -62,10 +68,10 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
           requestId={approval.requestId}
           isResponding={responding}
           canRespond={approval.responseCapability === "live"}
-          disabled={!canRespond}
+          disabled={disabled || !canRespond}
           options={approval.options}
           onRespondToApproval={async (requestId, decision) => {
-            if (!canRespond || responding) return;
+            if (disabled || !canRespond || responding) return;
             setResponding(true);
             setError(null);
             const result = await respond({
@@ -94,8 +100,15 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   );
 }
 
-export function ChildThreadApprovals({ threadRef }: { threadRef: ScopedThreadRef | null }) {
-  const approvals = useAtomValue(childThreadApprovalsAtom(threadRef));
+export function ChildThreadApprovals({
+  threadRef,
+  exclude,
+}: {
+  threadRef: ScopedThreadRef | null;
+  exclude?: (entry: ChildThreadApproval) => boolean;
+}) {
+  const all = useAtomValue(childThreadApprovalsAtom(threadRef));
+  const approvals = exclude ? all.filter((entry) => !exclude(entry)) : all;
   if (approvals.length === 0) return null;
   return (
     <div className="mb-2 flex max-h-80 flex-col gap-2 overflow-auto">

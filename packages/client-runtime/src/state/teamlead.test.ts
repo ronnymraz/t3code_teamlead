@@ -249,7 +249,7 @@ describe("Teamlead projection", () => {
       yield* SubscriptionRef.set(b.session, replacement.transport);
       yield* b.wait("live", 4);
       expect(b.queue()).toEqual(a.queue());
-      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
         "releaseQuestion",
       );
       expect(planReads).toBe(0);
@@ -262,7 +262,7 @@ describe("Teamlead projection", () => {
       yield* SubscriptionRef.set(b.session, (yield* connect()).transport);
       yield* b.wait("live", 5);
       expect(b.queue()).toEqual(a.queue());
-      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+      expect(b.queue().find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
         "reserveQuestion",
       );
       expect(planReads).toBe(1);
@@ -999,10 +999,10 @@ describe("Teamlead attention", () => {
       },
       3,
     );
-    expect(first.needsYou.find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+    expect(first.needsYou.find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
       "reserveQuestion",
     );
-    expect(reserved.needsYou.find((item) => item.kind === "question")?.ownershipAction._tag).toBe(
+    expect(reserved.needsYou.find((item) => item.kind === "question")?.ownershipAction?._tag).toBe(
       "releaseQuestion",
     );
     expect(reserved.needsYou.find((item) => item.kind === "question")?.key).toBe(
