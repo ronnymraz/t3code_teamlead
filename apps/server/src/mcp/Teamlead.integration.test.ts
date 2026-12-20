@@ -7212,6 +7212,18 @@ it.live.each([
           );
           const verdict = {
             verdict: scenario === "review correction" ? "changes-requested" : "approved",
+            observations:
+              scenario === "review correction"
+                ? [
+                    {
+                      area: "parser",
+                      invariant: "coverage",
+                      reproduction: "parse",
+                      outcome: "failed",
+                    },
+                  ]
+                : [],
+            analysis: null,
             summary:
               scenario === "review correction" ? "Fix the missing test." : "Checked the diff.",
             resultSha: result.resultSha,
@@ -7412,6 +7424,26 @@ it.live.each([
                 JSON.stringify({
                   verdict: "changes-requested",
                   summary: "One more case.",
+                  observations: [
+                    {
+                      area: "parser",
+                      invariant: "coverage",
+                      reproduction: "parse-empty",
+                      outcome: "failed",
+                    },
+                  ],
+                  analysis: {
+                    cause: "Parser skips the empty input branch",
+                    reproduce: "Run parse-empty",
+                    previous: "Only covered the happy path",
+                    evidence: "parse-empty returned undefined",
+                    strategy: {
+                      id: "guard-empty",
+                      change: "Guard the empty input",
+                      why: "No tokens are emitted",
+                      expected: "Empty input parses correctly",
+                    },
+                  },
                   resultSha: yield* head(worktree),
                   checksNotRun: null,
                 }),
@@ -7421,6 +7453,8 @@ it.live.each([
             yield* finishReview(reviewerId);
             const second = yield* correct(correctedRef, "Add an edge case.", "user");
             assert.include(second.messages[0]!.text, "Cover both cases.");
+            assert.include(second.messages[0]!.text, "guard-empty");
+            assert.include(second.messages[0]!.text, "parse-empty returned undefined");
             assert.include(second.messages[0]!.text, ref.attemptId + " · Fix the missing test.");
             assert.lengthOf(second.messages[0]!.text.match(/Fix the missing test\./g) ?? [], 1);
             assert.include(second.messages[0]!.text, "One more case.");
@@ -9590,7 +9624,26 @@ const stackedTeam = Effect.fn("Story.stackedTeam")(function* (
     const submittedVerdict = yield* server
       .callTool({
         name: "t3_submit_output",
-        arguments: { json: JSON.stringify({ verdict, summary, resultSha, checksNotRun }) },
+        arguments: {
+          json: JSON.stringify({
+            verdict,
+            summary,
+            resultSha,
+            checksNotRun,
+            analysis: null,
+            observations:
+              verdict === "approved"
+                ? []
+                : [
+                    {
+                      area: "parser",
+                      invariant: "coverage",
+                      reproduction: "empty",
+                      outcome: "failed",
+                    },
+                  ],
+          }),
+        },
       })
       .pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, {

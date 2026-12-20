@@ -970,7 +970,7 @@ const make = Effect.gen(function* () {
       const { taskId } =
         change.action._tag === "review" ? change.action.review.result : change.action.result;
       const known = [
-        ...progress.decisions,
+        ...progress.decisions.filter((d) => d.kind !== "correct" || d.correction === "retry"),
         ...progress.milestones.filter((m) => m.kind === "accepted"),
       ];
       for (const d of known)

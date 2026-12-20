@@ -32,6 +32,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { serverEnvironment } from "~/state/server";
 import { render } from "../../../test/render";
+import { TeamleadCorrectionStatus } from "./TeamleadLabel";
 import { TeamleadPanel } from "./TeamleadPanel";
 
 const wakeId = `${teamleadWakePrefix}lead:1`;
@@ -1245,8 +1246,60 @@ it("opens a correction limit from Needs you, sends retry notes and keeps the sup
       child: null,
       correction: { from, resultSha: baseSha, by: "lead" },
     },
-    review: { result, verdict: "changes-requested", summary: "Missing coverage." },
-    reviewGate: { policy, status: "settled", independence: "same-model" },
+    review: {
+      result,
+      revision: 13,
+      reviewerDelegationId: "reviewer",
+      verdict: "changes-requested",
+      summary: "Missing coverage.",
+    },
+    diagnosis: {
+      reviewRevision: 13,
+      attemptId: result.attemptId,
+      occurrences: 2,
+      open: [
+        {
+          area: "keyboard",
+          invariant: "focus",
+          count: 2,
+          original: "Focus lost",
+          lastFailure: 13,
+          reproductions: ["tab"],
+          tried: [],
+        },
+      ],
+      recent: [],
+    },
+    reviewGate: {
+      policy,
+      status: "settled",
+      independence: "same-model",
+      reviewer: {
+        ...worker,
+        ...result,
+        attemptId: "review",
+        delegationId: "reviewer",
+        child: null,
+        verdict: {
+          resultSha: result.resultSha,
+          verdict: "changes-requested",
+          summary: "Missing coverage.",
+          checksNotRun: null,
+          analysis: {
+            cause: "Focus reset",
+            reproduce: "Press Tab",
+            previous: "Tab skipped",
+            evidence: "Tab test failed",
+            strategy: {
+              id: "tab",
+              change: "Restore focus",
+              why: "Keep keyboard access",
+              expected: "Tab advances",
+            },
+          },
+        },
+      },
+    },
     acceptedResult: null,
     landingCheck: null,
     landingAuthorization: null,
@@ -1298,13 +1351,20 @@ it("opens a correction limit from Needs you, sends retry notes and keeps the sup
   const openChild = vi.fn();
   const surface = (chat: boolean) => (
     <RegistryContext value={registry}>
+      <TeamleadCorrectionStatus leads={atoms} scope={scope} />
       <TeamleadPanel chat={chat} leads={atoms} scope={scope} openChild={openChild} />
     </RegistryContext>
   );
   await using screen = await render(surface(true), { container });
   registry.set(permission, true);
   const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  await expect
+    .element(screen.getByRole("status").filter({ hasText: "Correction limit reached" }))
+    .toBeVisible();
   await button("Build UI · Correction limit reached").click();
+  await screen.getByText("Correction history").click();
+  await expect.element(screen.getByText("keyboard · focus × 2")).toBeVisible();
+  await expect.element(screen.getByText(/Restore focus/)).toBeVisible();
   await expect.element(button("Build UI · Changes requested")).not.toBeInTheDocument();
   for (const label of ["Correction of attempt original", "Failures 1 of 1", "Rejections 2 of 1"])
     await expect.element(screen.getByText(label)).toBeVisible();

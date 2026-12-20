@@ -52,7 +52,8 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
-import { TeamleadLabel } from "./TeamleadLabel";
+import { teamleadEnvironment } from "~/state/teamlead";
+import { TeamleadCorrectionStatus, TeamleadLabel } from "./TeamleadLabel";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 interface ChatHeaderProps {
@@ -465,6 +466,15 @@ export const ChatHeader = memo(function ChatHeader({
                 onClick={onOpenTeam}
               >
                 <TeamleadLabel />
+                {isServerThread && (
+                  <TeamleadCorrectionStatus
+                    leads={teamleadEnvironment}
+                    scope={{
+                      environmentId: activeThreadEnvironmentId,
+                      leadThreadId: activeThreadId,
+                    }}
+                  />
+                )}
                 {teamOpen ? (
                   <PanelRightCloseIcon aria-hidden className="size-3.5" />
                 ) : (

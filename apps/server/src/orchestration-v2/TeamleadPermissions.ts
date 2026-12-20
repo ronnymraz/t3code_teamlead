@@ -13,7 +13,7 @@ import {
   coversPlan,
   grantCoversModel,
   userControlled,
-  canRetry,
+  automaticRetry,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
@@ -86,15 +86,11 @@ export function allowsStanding(
         plan.tasks.every((t) => t.cancelled || t.worker.role === "review" || !!t.reviewer)
       );
     case "retry":
-      return session.tasks.some((t) => t.taskId === action.attempt.taskId && canRetry(t, p));
-    case "attachReviewer":
-      return session.tasks.some(
-        (t) =>
-          t.taskId === action.result.taskId &&
-          !userControlled(t) &&
-          t.reviewGate?.status === "blocked" &&
-          (p.retries === "unlimited" || (t.reviewRetries ?? 0) < p.retries),
-      );
+    case "attachReviewer": {
+      const id = action._tag === "retry" ? action.attempt.taskId : action.result.taskId;
+      const task = session.tasks.find((t) => t.taskId === id);
+      return !!task && Equal.equals(automaticRetry(session, plan, task)?.action, action);
+    }
     case "authorizeLanding":
       return canPublish(session, action.target);
     default:

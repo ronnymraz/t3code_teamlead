@@ -42,6 +42,7 @@ import {
   teamleadProgress,
   uncheckedApproval,
 } from "@t3tools/shared/teamleadProgress";
+import { decideTeamleadRetry } from "./TeamleadRetry.ts";
 import { accepted, requiredBy } from "./TeamleadProjection.ts";
 import * as Execution from "./TeamleadExecution.ts";
 import * as Landing from "./TeamleadLanding.ts";
@@ -1959,6 +1960,29 @@ it.effect(
           const retry = { _tag: "retry", attempt: ref(attempt) } as const;
           if (round === 2)
             assert.include((yield* send(retry).pipe(Effect.flip)).message, "limit reached");
+          if (round === 2) {
+            assert.include((yield* send(retry, human).pipe(Effect.flip)).message, "reproduction");
+            yield* send({
+              _tag: "review",
+              review: {
+                result: resultOf(attempt),
+                verdict: "changes-requested",
+                summary: "Defect.",
+                analysis: {
+                  previous: "Changed caller",
+                  cause: "Empty value",
+                  reproduce: "Run parser test",
+                  evidence: "Empty input fails",
+                  strategy: {
+                    id: "parser",
+                    change: "Guard input",
+                    why: "Handle empty value",
+                    expected: "Test passes",
+                  },
+                },
+              },
+            });
+          }
           yield* send(retry, round === 1 ? lead : human);
         }
         assert.equal((yield* read).failureCount, 2);
@@ -2264,6 +2288,11 @@ const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
 const completeLine =
   "The team is complete: every task in plan version 1 that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.";
 const wakeScenarios = [
+  "recurring defect",
+  "missing diagnosis",
+  "unverified diagnosis",
+  "disabled corrections",
+  "missing checks",
   "restart",
   "duplicate observations",
   "occupied reviewer slot",
@@ -2276,6 +2305,13 @@ const wakeScenarios = [
 it.effect.each(wakeScenarios)(
   "wakes the lead once per decision, never to poll, and launches each attempt once across %s",
   (scenario) => {
+    const recurrence = [
+      "recurring defect",
+      "missing diagnosis",
+      "unverified diagnosis",
+      "disabled corrections",
+      "missing checks",
+    ].includes(scenario);
     const id = (taskId: string) => TeamleadTaskId.make(taskId);
     const worker = { ...plan.tasks[0]!.worker, providerInstanceId: "astra" };
     const reviewer = { providerInstanceId: "opus", model: "claude-opus-5-5" };
@@ -2288,7 +2324,7 @@ it.effect.each(wakeScenarios)(
         ? ["first", "second", "dependent"]
         : scenario === "changed dependency"
           ? ["first", "dependent"]
-          : scenario === "restart" || scenario === "second gated rejection"
+          : recurrence || scenario === "restart" || scenario === "second gated rejection"
             ? ["first"]
             : ["first", "second"];
     const gated = decodePlan({
@@ -2331,6 +2367,41 @@ it.effect.each(wakeScenarios)(
     ]);
     const launches: string[] = [];
     const { wakes, lead: leadThread, accept } = recordingLead();
+    let round = 1;
+    const changes = [
+      "Serialize writes",
+      "Fence snapshot imports",
+      "Compare server revisions",
+      "Keep withdrawal tombstones",
+      "Deduplicate event ids",
+      "Replay from acknowledged offset",
+      "Queue concurrent edits",
+      "Persist the high-water mark",
+      "Reject stale snapshots",
+      "Rehydrate before subscribing",
+      "Merge by target",
+      "Capture immutable revisions",
+      "Apply the batch atomically",
+      "Retain unresolved dependencies",
+      "Rebuild derived state",
+      "Filter old session events",
+      "Reset the cursor on rebase",
+      "Validate writer ownership",
+      "Track pending writes",
+      "Invalidate stale caches",
+      "Pin server identity",
+      "Protect the reducer against rollbacks",
+      "Keep the original author",
+      "Partition the replay stream",
+    ];
+    const strategy = (n: number) => ({
+      id: "strategy-" + n,
+      change: changes[n - 1]!,
+      why: "Arrival order changed after reconnect",
+      expected: "Replay retains the latest decision",
+    });
+    const dispatched: string[] = [];
+    let diagnoses = 0;
     let checks = 0;
     const workers = Execution.WorkerRuntime.of({
       environmentId: scope.environmentId,
@@ -2355,9 +2426,14 @@ it.effect.each(wakeScenarios)(
       resumeQueue: () => Effect.void,
       validate: () => Effect.void,
       ...leadThread,
-      reconcile: (_, __, task, attempt, canLaunch, cancel, target) =>
+      reconcile: (_, __, task, attempt, canLaunch, cancel, target, _history, _release, diagnosis) =>
         Effect.gen(function* () {
           checks++;
+          const diagnostic = !!target && diagnosis?.attemptId === target.attemptId;
+          if (recurrence && !attempt.child && (yield* canLaunch)) {
+            if (diagnostic) diagnoses++;
+            if (!target) dispatched.push(diagnosis?.recent.at(-1)?.strategy?.id ?? "initial");
+          }
           if (!attempt.child && (yield* canLaunch)) launches.push(attempt.attemptId);
           const runId = RunId.make("run:" + attempt.attemptId);
           const current = {
@@ -2380,6 +2456,7 @@ it.effect.each(wakeScenarios)(
           if (outcome === "failed")
             return { ...current, status: "failed", workState: "result_available" };
           const sha = target?.resultSha ?? shas.get(task.taskId)!;
+          const reviewNumber = Number.parseInt(sha, 16);
           return {
             ...current,
             status: "completed",
@@ -2396,7 +2473,32 @@ it.effect.each(wakeScenarios)(
                 verdict: {
                   resultSha: sha,
                   verdict: outcome,
-                  summary: "Checked this commit.",
+                  summary: recurrence
+                    ? (reviewNumber % 2 ? "Decision lost " : "Withdrawal ignored ") + reviewNumber
+                    : "Checked this commit.",
+                  ...(recurrence && {
+                    analysis:
+                      scenario === "missing diagnosis" || (reviewNumber === 3 && !diagnostic)
+                        ? null
+                        : {
+                            cause: "State applied in arrival order",
+                            reproduce: "Replay approval and withdrawal after reconnect",
+                            previous: "Only changed the writer",
+                            evidence: "Replay failed at revision " + reviewNumber,
+                            strategy: strategy(reviewNumber === 3 ? 2 : reviewNumber),
+                          },
+                    observations:
+                      outcome === "approved"
+                        ? []
+                        : [
+                            {
+                              area: "sync",
+                              invariant: reviewNumber === 23 ? "author" : "latest-wins",
+                              reproduction: reviewNumber % 2 ? "approve" : "withdraw",
+                              outcome: "failed" as const,
+                            },
+                          ],
+                  }),
                   ...(unrun.get(task.taskId) !== "unreported" && {
                     checksNotRun: unrun.get(task.taskId) ?? null,
                   }),
@@ -2477,6 +2579,15 @@ it.effect.each(wakeScenarios)(
             return `- ${taskId}: ${at} (review approved: Checked this commit.).${checks} Tell the user what changed, the result commit, the verdict and any gaps the reviewer reported.`;
           }),
         );
+      if (recurrence) {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('lead','project','Lead','codex','full-access','default','2026-01-01','2026-01-01','{"teamleadRole":"lead"}')`;
+        shas.set("first", "1".padStart(40, "0"));
+        work.set("first", "running");
+        verdicts.set("first", "changes-requested");
+      }
       yield* send({ _tag: "propose", plan: gated }, lead);
       if (scenario === "restart") work.set("first", "running");
       if (scenario === "duplicate observations") verdicts.set("first", "running");
@@ -2485,6 +2596,145 @@ it.effect.each(wakeScenarios)(
       if (scenario === "human-only decisions") work.set("second", "running");
       yield* send({ ...start.action, confirmReviewers: true });
 
+      if (recurrence) {
+        yield* send({
+          _tag: "setPermissions",
+          level: "team",
+          projectId: ProjectId.make("project"),
+          mode: "autonomous",
+          retries: scenario === "disabled corrections" ? 0 : "unlimited",
+        });
+        if (scenario === "missing checks") unrun.set("first", "Runner unavailable");
+        work.set("first", "completed");
+        yield* followed(execution.reconcile(scope));
+        if (scenario === "disabled corrections" || scenario === "missing checks") {
+          yield* replay;
+          yield* TestClock.adjust("1 day");
+          assert.lengthOf(dispatched, 1);
+          if (scenario === "missing checks") {
+            assert.isEmpty((yield* task("first")).diagnosis!.open);
+            assert.include(wakes[0]!.text, "checks");
+          }
+          return;
+        }
+        const current = task("first");
+        const advance = Effect.gen(function* () {
+          const before = launches.length;
+          yield* TestClock.adjust(Math.min(60000, 1000 * 2 ** (round - 1)) - 1);
+          assert.lengthOf(launches, before);
+          yield* TestClock.adjust(1);
+          yield* execution.keepWakeLive(scope);
+        });
+        for (; round <= 24; round++) {
+          let row = yield* current;
+          assert.equal(row.rejectionCount, round);
+          assert.equal(row.diagnosis?.occurrences, round === 23 ? 1 : round === 24 ? 23 : round);
+          const adaptive = () =>
+            decideTeamleadRetry({
+              task: row,
+              adaptiveLimit: "unlimited",
+              outcomeAtMs: 0,
+              stopped: false,
+            }).action;
+          if (round === 3) assert.equal(adaptive(), "attachReviewer");
+          if (round === 3 && scenario === "unverified diagnosis") {
+            verdicts.set("first", "approved");
+            yield* advance;
+            yield* replay;
+            yield* TestClock.adjust("1 day");
+            assert.isNull((yield* current).acceptedResult);
+            assert.equal((yield* current).reviewGate?.status, "blocked");
+            assert.include(wakes.at(-1)!.text, "every reported reproduction");
+            assert.lengthOf(dispatched, 3);
+            assert.equal(diagnoses, 1);
+            return;
+          }
+          if (round === 2 && scenario === "missing diagnosis") {
+            yield* advance;
+            yield* replay;
+            yield* TestClock.adjust("1 day");
+            assert.lengthOf(dispatched, 2);
+            assert.equal(diagnoses, 1);
+            assert.lengthOf(wakes, 1);
+            return;
+          }
+          if (round === 3) {
+            yield* send({ _tag: "halt", planVersion: 1 });
+            yield* TestClock.adjust("1 day");
+            assert.lengthOf(dispatched, 3);
+            assert.equal(diagnoses, 0);
+            yield* send({ _tag: "resume", planVersion: 1 });
+            yield* replay;
+            const retry = { _tag: "retry", attempt: ref(row.currentAttempt!) } as const;
+            assert.include((yield* send(retry).pipe(Effect.flip)).message, "reproduction");
+            yield* advance;
+            row = yield* current;
+            assert.equal(diagnoses, 1);
+            assert.lengthOf(dispatched, 3);
+            assert.equal(row.diagnosis?.occurrences, 3);
+            assert.include((yield* send(retry).pipe(Effect.flip)).message, "reassessment");
+            yield* replay;
+          }
+          if (round >= 3 && round !== 23) {
+            assert.equal(adaptive(), "reassess");
+            assert.include(wakes.at(-1)!.text, "reassessment");
+            const decide = (n: number) =>
+              send(
+                {
+                  _tag: "decide",
+                  decision: {
+                    taskId: id("first"),
+                    summary: "Review replay",
+                    rationale:
+                      n === 24
+                        ? "No further ordering change within scope"
+                        : "Replay still loses updates when reconnecting.",
+                    reassessment: {
+                      reviewRevision: row.diagnosis!.reviewRevision,
+                      architecture: "Centralize ordering",
+                      taskSplit: "Keep one writer",
+                      dependencies: "No new inputs",
+                      modelOrEffort: "Keep approved model",
+                      strategy: n === 24 ? null : strategy(n),
+                    },
+                  },
+                },
+                lead,
+              );
+            if (round === 3) {
+              assert.include((yield* decide(2).pipe(Effect.flip)).message, "different");
+              yield* send(
+                {
+                  _tag: "revise",
+                  edits: [
+                    { _tag: "update", taskId: id("first"), brief: "Fix replay across reconnect" },
+                  ],
+                },
+                lead,
+              );
+              assert.deepEqual((yield* current).diagnosis, row.diagnosis);
+            }
+            yield* decide(round);
+            row = yield* current;
+            assert.equal(adaptive(), round === 24 ? "hold" : "retry");
+          }
+          if (round === 24) break;
+          shas.set("first", (round + 1).toString(16).padStart(40, "0"));
+          yield* advance;
+          if (scenario === "recurring defect") assert.equal(dispatched.at(-1), "strategy-" + round);
+        }
+        yield* replay;
+        yield* TestClock.adjust("1 day");
+        assert.lengthOf(dispatched, 24);
+        assert.lengthOf(launches, 49);
+        assert.lengthOf(new Set(launches), 49);
+        assert.lengthOf(wakes, 21);
+        const last = (yield* current).diagnosis!;
+        assert.include(last.blocker!, "No further");
+        assert.equal(last.open[0]!.original, "Decision lost 1");
+        assert.lengthOf(last.recent, 3);
+        assert.include(last.open[0]!.tried, "strategy-2");
+      }
       if (scenario === "restart") {
         assert.lengthOf(launches, 1);
         yield* idle;
@@ -2651,7 +2901,12 @@ it.effect.each(wakeScenarios)(
         yield* replay;
         yield* idle;
       }
-      const history = (yield* store.history({ scope, limit: 50 })).entries;
+      let page = yield* store.history({ scope, limit: 50 });
+      const history = [...page.entries];
+      while (page.nextBeforeRevision !== null) {
+        page = yield* store.history({ scope, limit: 50, beforeRevision: page.nextBeforeRevision });
+        history.push(...page.entries);
+      }
       for (const launched of launches)
         assert.isTrue(
           history.some(

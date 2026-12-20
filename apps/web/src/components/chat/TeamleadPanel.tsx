@@ -40,7 +40,7 @@ import {
   type TeamleadScope,
   type ThreadId,
 } from "@t3tools/contracts";
-import { coversPlan } from "@t3tools/shared/teamleadProgress";
+import { coversPlan, correctionStep } from "@t3tools/shared/teamleadProgress";
 import { groupBy } from "effect/Array";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
@@ -883,12 +883,16 @@ function Reviewer({ row }: { row: Task }) {
   if (!attempt || (!gate && (spec?.worker.role !== "implementation" || accepted || !result)))
     return null;
   const { taskId, attemptId, planVersion } = attempt;
+  const step = correctionStep(task);
   const canAssign =
     result &&
     row.settled &&
     !accepted &&
     !task.inputsChanged &&
-    (!gate || gate.status === "blocked" || gate.status === "revoked") &&
+    (!gate ||
+      gate.status === "blocked" ||
+      gate.status === "revoked" ||
+      (gate.status === "settled" && step && step !== "retry" && step !== "reassess")) &&
     !reviewActive(gate);
   return (
     <div className="space-y-1.5">
@@ -914,7 +918,7 @@ function Reviewer({ row }: { row: Task }) {
           )}
         </>
       )}
-      {canAssign && gate && (
+      {canAssign && gate && gate.status !== "settled" && (
         <Command
           action={{ _tag: "acceptWithoutReview", result }}
         >{gt`Accept without independent review`}</Command>
@@ -1156,6 +1160,65 @@ function useAcceptanceLabels() {
   };
 }
 
+function Diagnosis({ task }: { task: Task["task"] }) {
+  const gt = useGT();
+  const d = task.diagnosis!;
+  const analysis = task.reviewGate?.reviewer?.verdict?.analysis ?? task.review?.analysis;
+  const plan = d.reassessment;
+  const next = plan ? plan.strategy : analysis?.strategy;
+  return (
+    <div className="space-y-1 wrap-anywhere">
+      {d.blocker && <p className="text-warning-foreground">{d.blocker}</p>}
+      <details>
+        <summary className="cursor-pointer">{gt`Correction history`}</summary>
+        <div className="space-y-2 py-1">
+          {d.open.map((item) => (
+            <p key={item.area + "#" + item.invariant}>
+              <strong>
+                {item.area} · {item.invariant} × {item.count}
+              </strong>
+              <br />
+              {item.original}
+              <br />
+              {item.reproductions.join(", ")}
+            </p>
+          ))}
+          {d.recent.map((r) => (
+            <p key={r.reviewRevision}>
+              <code>{r.sha.slice(0, 8)}</code> · {r.finding}
+              <br />
+              {r.cause && (
+                <>
+                  {r.cause} · {r.reproduce} ·{" "}
+                </>
+              )}
+              {r.checks}
+              {r.strategy && <> · {r.strategy.change}</>}
+            </p>
+          ))}
+          {analysis && (
+            <p>
+              {analysis.previous} · {analysis.cause} · {analysis.reproduce} · {analysis.evidence}
+            </p>
+          )}
+          {plan && (
+            <Field label={gt`Lead reassessment`}>
+              {[plan.architecture, plan.taskSplit, plan.dependencies, plan.modelOrEffort].join(
+                " · ",
+              )}
+            </Field>
+          )}
+          {next && (
+            <Field label={gt`Proposed change`}>
+              {next.change} · {next.why} · {next.expected}
+            </Field>
+          )}
+        </div>
+      </details>
+    </div>
+  );
+}
+
 function useTaskVerdict(row: Task | undefined) {
   const gt = useGT();
   const attempt = row?.attempt ?? null;
@@ -1164,6 +1227,16 @@ function useTaskVerdict(row: Task | undefined) {
   if (!row) return status;
   const { task, review, accepted, state } = row;
   if (task.retryHeld) return gt`Automatic retry blocked`;
+  const step = correctionStep(task);
+  if (step === "reassess") return gt`Lead reassessment`;
+  if (
+    step === "diagnose" ||
+    (task.diagnosis?.requested &&
+      task.diagnosis.attemptId === attempt?.attemptId &&
+      task.reviewGate?.status === "running")
+  )
+    return gt`Independent diagnosis`;
+  if (step === "checks" || step === "blocked") return gt`Automatic retry blocked`;
   if (state?.kind === "retrying") return gt`Retry scheduled`;
   if (task.inputConflict) return gt({ context: "task status" })`Prerequisites conflict`;
   if (task.inputsChanged) return gt({ context: "task status" })`Prerequisites changed`;
@@ -1203,6 +1276,7 @@ function TeamTask({
   const { task, attempt, spec, review, accepted, state, leadHeld } = row;
   const [expanded, setExpanded] = useState(false);
   const verdict = useTaskVerdict(row);
+  const step = correctionStep(task);
   const active =
     attempt &&
     (!terminal(attempt.status) ||
@@ -1266,6 +1340,7 @@ function TeamTask({
               )}
             </>
           )}
+          {task.diagnosis && <Diagnosis task={task} />}
           {task.retryHeld && <p className="text-warning-foreground">{task.retryHeld}</p>}
           {task.inputsChanged && (
             <p className="text-warning-foreground">{gt`Its prerequisite results changed after this attempt started. Retry it to start from the current results.`}</p>
@@ -1340,6 +1415,7 @@ function TeamTask({
                         rejected={review?.verdict === "changes-requested"}
                         disabled={
                           halted ||
+                          (!!step && step !== "retry") ||
                           attempt.control === "user" ||
                           task.reviewGate?.reviewer?.control === "user"
                         }
