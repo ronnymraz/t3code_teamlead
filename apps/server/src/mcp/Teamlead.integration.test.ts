@@ -3641,6 +3641,23 @@ const teamleadLayer = (
 };
 
 const pendingWithdrawals = [
+  "No, keep it open.",
+  "Leave it.",
+  "Nah.",
+  "Wait, I need to check something first.",
+  "Put that on hold.",
+  "Not that PR.",
+  "Changed my mind.",
+  "Make sure CI passes first.",
+  "But run the tests again first.",
+  "Actually, not today.",
+  "Can we hold off?",
+  "No wait.",
+  "Give me a minute.",
+  "I need another look.",
+  "Are we sure about this?",
+  "What if we wait?",
+  "How about we pause?",
   "Will you please ignore that?",
   "Why don’t we hold off?",
   "Ignore that.",
@@ -14079,6 +14096,11 @@ it.live.each(chatDecisionCases)(
           const id = yield* send("retracted-" + correction, "Please merge a.");
           assert.equal((yield* execution.chat(yield* input)).messageId, id);
           yield* send("stop-" + correction, correction);
+          assert.notProperty(
+            (yield* decide(yield* input)).structuredContent,
+            "messageId",
+            correction,
+          );
           yield* refuse(id);
         }
         for (const extra of ["image", "invalid", "multiple", "long"] as const) {
