@@ -13558,6 +13558,17 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         const second = yield* send("second-pr", "Merge PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
+        for (const followup of [
+          "For task #4, use the new API.",
+          "Sounds good, thanks!",
+          "Great, thanks.",
+          "Can you summarize what changed?",
+          "Also add a dark mode toggle to the settings page.",
+        ]) {
+          yield* send("ordinary-" + followup, followup);
+          assert.equal((yield* execution.chat(yield* input)).messageId, first, followup);
+          assert.equal((yield* execution.chat(otherRequest)).messageId, second, followup);
+        }
         yield* send("question", "Why isn't PR #19 merged yet?");
         yield* send("status", "PR #21 is pending.");
         yield* send("dictated-status", "How is PR #21 going");

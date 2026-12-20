@@ -110,7 +110,17 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
       .replace(/[.:]+(?= |$)/gu, "")
       .trim();
   const tokens = " " + normalize(remaining) + " ";
-  const names = (name: string) => tokens.includes(" " + normalize(name) + " ");
+  // Bare ids and titles can be articles or ordinary words. Only read them in object position.
+  const positions = Array.from(
+    tokens.matchAll(
+      /\b(?:tasks?|steps?|branch|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|result|review|control of|retry|cancel|question|inputs for|ignore|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort) /gu,
+    ),
+    (match) => match.index + match[0].length,
+  );
+  const names = (name: string) => {
+    const value = normalize(name) + " ";
+    return tokens === " " + value || positions.some((index) => tokens.startsWith(value, index));
+  };
   return plan.tasks
     .filter(({ taskId, title }, i) => {
       const task = session.tasks.find((t) => t.taskId === taskId);
@@ -183,15 +193,8 @@ function pendingConflict(
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
 ): Conflict | undefined {
-  const text = body
-    .toLowerCase()
-    .replace(/\s+/gu, " ")
-    .split(/(?<=[.!?;]) /u)
-    .filter((sentence) => !informational(sentence))
-    .join(" ")
-    .replace(/[.!]+$/u, "")
-    .trim();
-  if (!text) return;
+  if (informational(body)) return;
+  const text = body.replace(/[.!?]+$/u, "");
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
     ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(text) ? ["push"] : []),
@@ -199,33 +202,43 @@ function pendingConflict(
     ...(/\b(?:start(?:ing)?|plan)\b/u.test(text) ? ["plan"] : []),
     ...(/\baccept(?:ing|ance)?\b/u.test(text) ? ["exact"] : []),
   ];
-  const tasks = referencedTasks(
-    text.replace(/\ba (?:moment|minute|second|bit)\b/gu, " "),
-    plan,
-    session,
+  const directive = text.replace(
+    /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
+    "",
   );
-  if (
-    /^(?:please )?(?:stop|hold|cancel|pause|revoke|withdraw|don['’]t merge) (?:all|everything|the team)\b/u.test(
+  const replacement =
+    /\b(?:i meant|not that one|wrong (?:one|chat|target)|i changed my mind|i take that back)\b/u.test(
       text,
+    ) ||
+    (/\binstead\b/u.test(text) && (operations.length > 0 || /#\d+/u.test(text)));
+  const withdrawal =
+    /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never mind|nevermind|wait|hang on|not (?:yet|now|so fast)|let me think|i['’]d rather you didn['’]t|scratch that|belay|stop|cancel|pause|revoke|withdraw|skip|hold|abort|ignore|disregard|rethink|defer|leave .+ unmerged)\b/u.test(
+      directive,
+    ) ||
+    /\b(?:don['’]t|do not|never|not|didn['’]t) (?:do (?:it|that)|go ahead|proceed|start|approve|accept|push|publish|merge|land|cherry[- ]pick|yet)\b/u.test(
+      text,
+    ) ||
+    /^(?:not|don['’]t|do not)$/u.test(directive);
+  const condition =
+    /^(?:only (?:if|after|once|when|with)|unless|if|after|before|until|provided|once)\b/u.test(
+      directive,
+    );
+  const decision =
+    /^(?:merge|push|publish|start|land|accept|retry|take control|release control|recheck inputs|cherry[- ]pick)\b/u.test(
+      directive,
+    );
+  if (!withdrawal && !condition && !replacement && (!decision || body.endsWith("?"))) return;
+  if (
+    /^(?:stop|hold|cancel|pause|revoke|withdraw|don['’]t merge) (?:all|everything|the team)\b/u.test(
+      directive,
     )
   )
     return { operations, tasks: [] };
 
-  // Limit a withdrawal to its named object only when the entire instruction is scoped.
-  // A new reference in an otherwise unclear reply can be a replacement for the last one.
-  const object =
-    /^(?:(?:actually|wait|sorry),? )?(?:please )?(?:ignore|disregard|withdraw|do not|don['’]t|never|stop|skip|cancel|abort|hold|rethink|revoke|defer|pause|hold off on) (?:the )?(?:(?:merge|merging|push|pushing|accept|accepting)(?: of)? )?(.+?)\??$/u.exec(
-      text,
-    )?.[1];
-  const scoped =
-    tasks.length > 0 &&
-    ((object !== undefined &&
-      (/^(?:(?:pr|pull request|task|step) #?)?[\w.:-]+$|^#\d+$/u.test(object) ||
-        plan.tasks.some((task) => task.title.toLowerCase() === object))) ||
-      /^(?:accept (?:result|without independent review) [\w.:-]+ [0-9a-f]{40,64}|retry [\w.:-]+|(?:take|release) control of [\w.:-]+ (?:worker|reviewer)|recheck inputs for [\w.:-]+)$/u.test(
-        text,
-      ));
-  return { operations, tasks, includeFocus: !scoped };
+  const tasks = referencedTasks(text, plan, session);
+  const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
+  if (named && !tasks.length && !replacement) return;
+  return { operations, tasks, includeFocus: replacement || !named };
 }
 
 const fingerprint = (body: string) =>
@@ -310,33 +323,42 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
     merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
-  const conflict: Conflict | undefined =
+  const conflicts: Conflict[] =
     targets.length || (canApprove && planDecision)
-      ? { operations: [operation], tasks: targets }
-      : pendingConflict(body, plan, session);
-  if (conflict) {
-    const { operations, tasks, includeFocus } = conflict;
+      ? [{ operations: [operation], tasks: targets }]
+      : body
+          .toLowerCase()
+          .replace(/\s+/gu, " ")
+          .split(/(?<=[.!?;]) /u)
+          .map((sentence) => pendingConflict(sentence, plan, session))
+          .filter((conflict) => conflict !== undefined);
+  if (conflicts.length) {
     // Pending messages are bounded per lead. Resolve focus before deleting anything, so a
     // correction cannot slide backwards to a second independent decision in the same transaction.
     const pending = yield* sql<{ id: string; operation: string | null; task: string | null }>`
       SELECT h.message_id AS id,json_extract(h.decision_json,'$.operation') AS operation,t.value AS task
       FROM teamlead_human_messages h LEFT JOIN json_each(h.decision_json,'$.targets') t
       WHERE h.lead_id=${leadId} AND h.used_by IS NULL ORDER BY h.rowid DESC`;
-    const focused = new Set<string>();
     const remove = new Set<string>();
-    for (const row of pending) {
-      if (row.task && context.focus.some((id) => id === row.task)) focused.add(row.id);
-      const matchesOperation =
-        !operations.length || (row.operation && operations.includes(row.operation));
-      const matchesTarget = tasks.length ? row.task && tasks.includes(row.task) : !includeFocus;
-      if (!row.operation || (matchesOperation && matchesTarget)) remove.add(row.id);
-    }
-    if (includeFocus && pending.length) {
-      if (!focused.size) {
-        const related = pending.find((row) => row.operation && operations.includes(row.operation));
-        focused.add((related ?? pending[0]!).id);
+    for (const { operations, tasks, includeFocus } of conflicts) {
+      const focused = new Set<string>();
+      for (const row of pending) {
+        const matchesOperation =
+          !operations.length || (row.operation && operations.includes(row.operation));
+        if (matchesOperation && row.task && context.focus.some((id) => id === row.task))
+          focused.add(row.id);
+        const matchesTarget = tasks.length ? row.task && tasks.includes(row.task) : !includeFocus;
+        if (!row.operation || (matchesOperation && matchesTarget)) remove.add(row.id);
       }
-      for (const id of focused) remove.add(id);
+      if (includeFocus && pending.length) {
+        if (!focused.size) {
+          const related = pending.find(
+            (row) => row.operation && operations.includes(row.operation),
+          );
+          if (related || !operations.length) focused.add((related ?? pending[0]!).id);
+        }
+        for (const id of focused) remove.add(id);
+      }
     }
     if (remove.size)
       yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
