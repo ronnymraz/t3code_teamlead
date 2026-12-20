@@ -3657,6 +3657,8 @@ const pendingWithdrawals = [
   "I need another look.",
   "Are we sure about this?",
   "What if we wait?",
+  "Why don't you wait?",
+  "Wait for task #4 first.",
   "How about we pause?",
   "Will you please ignore that?",
   "Why don’t we hold off?",
@@ -14094,6 +14096,8 @@ it.live.each(chatDecisionCases)(
       if (operation === "natural") {
         const pendingId = yield* send("pending-status", "Please merge a.");
         for (const question of [
+          "Any progress?",
+          "Can you give me an update?",
           "Did the merge go through?",
           "Is it merged yet?",
           "What's blocking task #1?",

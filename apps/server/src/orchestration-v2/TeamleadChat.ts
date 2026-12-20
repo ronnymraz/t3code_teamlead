@@ -183,7 +183,10 @@ function independentFollowup(
   )
     return false;
   if (
-    /^(?:what(?! if| about)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?)|status)\b/u.test(
+    /^(?:what(?! if| about)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?|progress)|status)\b/u.test(
+      directive,
+    ) ||
+    /^(?:give|send) (?:me|us) (?:an? )?(?:status |progress )?(?:update|report)(?: on [^,]+)?$/u.test(
       directive,
     ) ||
     /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
@@ -243,7 +246,7 @@ function pendingConflict(
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
-      /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
+      /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
       "",
     );
   const planEdit =
@@ -269,7 +272,7 @@ function pendingConflict(
   ];
   const standaloneCondition =
     /^(?:only (?:if|when|with|after|once)|unless|provided that) [^,]+$/u.test(directive) ||
-    /^(?:if|when|once|after|until|wait for) [^,]+ (?:pass(?:es)?|succeed(?:s)?|finish(?:es)?|complete(?:s)?|is green|are green)$/u.test(
+    /^(?:if|when|once|after|until|wait for) [^,]+ (?:first|pass(?:es)?|succeed(?:s)?|finish(?:es)?|complete(?:s)?|is green|are green)$/u.test(
       directive,
     ) ||
     /^wait for (?:(?:the|my) )?(?:ci|tests|checks|review|approval|confirmation)$/u.test(directive);
