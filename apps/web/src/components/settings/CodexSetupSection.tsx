@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
-import { AuthProvidersManageScope } from "@t3tools/contracts";
+import { AuthProvidersManageScope, ProviderDriverKind } from "@t3tools/contracts";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import {
   isAtomCommandInterrupted,
@@ -93,7 +93,8 @@ export function AddManagedCodexAccountDialog({
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   return (
     <AddProviderAccountDialog
-      driver="codex"
+      driver={ProviderDriverKind.make("codex")}
+      account={{ product: "ChatGPT", config: () => ({ setupMode: "managed" }) }}
       environmentId={environmentId}
       onClose={onClose}
       onAccountCreated={onAccountCreated}

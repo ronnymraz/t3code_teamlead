@@ -22,6 +22,7 @@ import {
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   isManagedDriverAllowed,
+  resolveProviderInstanceEnabled,
 } from "@t3tools/contracts";
 
 import {
@@ -61,7 +62,7 @@ import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearch
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
 import { resolveOfficialAcpRegistryIconUrl } from "./AcpRegistryIcon";
 import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
-import { AddProviderAccountDialog, isAccountDriver } from "./AddProviderAccountDialog";
+import { AddProviderAccountDialog, canAddSeparateAccount } from "./AddProviderAccountDialog";
 import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 
@@ -202,15 +203,21 @@ export function AddProviderInstanceDialog({
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
 
-  // Reserve Codex/Claude default ids because they run before configuration; other unconfigured slots are
-  // available.
+  // Enabled default instances already run before the user has configured them.
   const existingIds = new Set([
-    "codex",
-    "claudeAgent",
+    ...providerClients.definitions
+      .filter(
+        (option) =>
+          option.hasDefaultInstance !== false &&
+          resolveProviderInstanceEnabled({ driver: option.driverKind }),
+      )
+      .map((option) => option.driverKind),
     ...Object.keys(settings.providerInstances ?? {}),
   ]);
 
   const driverOption = providerClients.get(driver) ?? DEFAULT_DRIVER_OPTION;
+  const account = driverOption.separateAccount;
+  const offerAccount = account && canAddSeparateAccount(managedPolicy, driver, account);
   const isAcpRegistry = driver === ACP_REGISTRY_DRIVER_KIND;
   const showRegistrySearch =
     !createdInstanceId &&
@@ -446,9 +453,10 @@ export function AddProviderInstanceDialog({
     else navigateToStep(wizardStep + 1);
   };
 
-  if (accountSetup === "cli" && isAccountDriver(driver)) {
+  if (accountSetup === "cli" && account) {
     return (
       <AddProviderAccountDialog
+        account={account}
         driver={driver}
         environmentId={environmentId}
         environmentLabel={environmentLabel}
@@ -792,7 +800,7 @@ export function AddProviderInstanceDialog({
               >
                 {wizardStep === 0 ? gt`Cancel` : gt`Back`}
               </Button>
-              {wizardStep === 0 && isAccountDriver(driver) ? (
+              {wizardStep === 0 && offerAccount ? (
                 <>
                   <Button variant="outline" size="sm" onClick={() => navigateToStep(1)}>
                     <T>Configure manually</T>
@@ -802,9 +810,7 @@ export function AddProviderInstanceDialog({
                     disabled={isSaving || !canManageProviders}
                     onClick={() => setAccountSetup("cli")}
                   >
-                    {driver === "codex"
-                      ? gt`Sign in to Codex`
-                      : gt`Sign in to ${{ agent: driverOption.label }}`}
+                    {gt`Sign in to ${{ agent: driverOption.label }}`}
                   </Button>
                 </>
               ) : wizardStep < (isAcpRegistry ? 1 : 2) ? (

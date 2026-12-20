@@ -4,7 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { providerAccountConfig } from "@t3tools/shared/providerAccount";
+import { claudeAccount } from "@t3tools/shared/providerAccount";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -49,7 +49,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           return yield* Effect.die("Expected Claude transcripts");
         for (const name of ["work", "personal"]) {
           const instanceId = ProviderInstanceId.make(`claudeAgent_${name}`);
-          const config = yield* decodeClaude(providerAccountConfig("claudeAgent", instanceId));
+          const config = yield* decodeClaude(claudeAccount.config(instanceId));
           const home = path.join(root, ".t3-provider-accounts", instanceId);
           const [env, key, dirs] = yield* Effect.all([
             makeClaudeEnvironment(config, environment),

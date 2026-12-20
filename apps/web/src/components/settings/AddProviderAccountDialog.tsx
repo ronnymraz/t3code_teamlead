@@ -5,14 +5,15 @@ import {
   defaultInstanceIdForDriver,
   isProviderAvailable,
   isManagedDriverAllowed,
-  ProviderDriverKind,
+  type ProviderDriverKind,
+  type ManagedPolicySummary,
   ProviderInstanceId,
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useState, type ReactNode } from "react";
-import { providerAccountConfig } from "@t3tools/shared/providerAccount";
+import type { SeparateProviderAccount } from "@t3tools/shared/providerAccount";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 
 import {
@@ -29,26 +30,37 @@ import { WizardFooter, WizardHeader, WizardPanel, WizardPopup } from "../ui/wiza
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
 import { SettingsRow } from "./settingsLayout";
 
-export type AccountDriver = "codex" | "claudeAgent";
-
-export function isAccountDriver(driver: string): driver is AccountDriver {
-  return driver === "codex" || driver === "claudeAgent";
+export function canAddSeparateAccount(
+  policy: ManagedPolicySummary | undefined,
+  driver: ProviderDriverKind,
+  account: SeparateProviderAccount,
+) {
+  if (!isManagedDriverAllowed(policy, driver)) return false;
+  const locks = managedInstanceLocks(policy, driver);
+  if (!locks) return true;
+  const keys = Object.keys(account.config(defaultInstanceIdForDriver(driver)));
+  return (
+    !keys.some((key) => locks.configKeys.has(key)) &&
+    !account.conflictingConfigKeys?.some((key) => locks.configKeys.has(key)) &&
+    !account.environment?.some(
+      ({ name }) => locks.wholeEnvironment || locks.environmentNames.has(name),
+    )
+  );
 }
 
 type AccountSetup =
   | {
-      readonly driver: AccountDriver;
       readonly environmentLabel: string;
       readonly renderSetup?: never;
     }
   | {
-      readonly driver: "codex";
       readonly environmentLabel?: never;
       readonly renderSetup: (instanceId: ProviderInstanceId, provider: ServerProvider) => ReactNode;
     };
 
 export function AddProviderAccountDialog({
   driver,
+  account,
   sourceId,
   environmentLabel,
   environmentId,
@@ -56,6 +68,8 @@ export function AddProviderAccountDialog({
   renderSetup,
   onAccountCreated,
 }: AccountSetup & {
+  readonly driver: ProviderDriverKind;
+  readonly account: SeparateProviderAccount;
   readonly environmentId: EnvironmentId;
   readonly sourceId?: ProviderInstanceId;
   readonly onClose: () => void;
@@ -70,20 +84,10 @@ export function AddProviderAccountDialog({
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
   const mutate = usePersistEnvironmentProviderInstanceMutation(environmentId);
   const policy = useManagedPolicy(environmentId);
-  const kind = ProviderDriverKind.make(driver);
-  const locks = managedInstanceLocks(policy, kind);
-  const source = settings.providerInstances[sourceId ?? defaultInstanceIdForDriver(kind)];
+  const source = settings.providerInstances[sourceId ?? defaultInstanceIdForDriver(driver)];
   const managed = renderSetup !== undefined;
-  const allowed =
-    canManageProviders &&
-    isManagedDriverAllowed(policy, kind) &&
-    !locks?.configKeys.has(driver === "claudeAgent" ? "homePath" : "setupMode") &&
-    (managed ||
-      driver !== "codex" ||
-      (!locks?.configKeys.has("shadowHomePath") &&
-        !locks?.configKeys.has("launchArgs") &&
-        !locks?.configKeys.has("homePath")));
-  const product = managed ? "ChatGPT" : driver === "codex" ? "Codex" : "Claude Code";
+  const allowed = canManageProviders && canAddSeparateAccount(policy, driver, account);
+  const product = account.product;
   const [error, setError] = useState<string | null>(null);
   const accountLabel = (name: string) => `${product} - ${name.trim()}`;
   const isTaken = (label: string) =>
@@ -128,21 +132,30 @@ export function AddProviderAccountDialog({
     setPending(true);
     setError(null);
     // Never reuse a removed login's files, even if the user reuses its name.
-    const id = ProviderInstanceId.make(`${driver}_${randomUUID()}`);
-    const config = managed ? { setupMode: "managed" } : providerAccountConfig(driver, id, source);
+    const id = ProviderInstanceId.make(`${driver.slice(0, 27)}_${randomUUID()}`);
+    const config = account.config(id, source?.driver === driver ? source : undefined);
     const result = await mutate({
       operation: "create",
       instanceId: id,
-      instance: { driver: kind, displayName, enabled: true, config },
+      instance: {
+        driver,
+        displayName,
+        enabled: true,
+        config,
+        ...(account.environment ? { environment: account.environment } : {}),
+      },
     });
     const saved = result._tag === "Success" ? result.value.providerInstances?.[id] : undefined;
-    // Never open sign-in if an older server or a policy dropped the isolated home.
-    const stored = saved?.config;
+    // Never open sign-in if an older server or a policy dropped isolation settings.
+    const stored = saved?.config ?? {};
     if (
       saved?.driver === driver &&
-      stored &&
       typeof stored === "object" &&
-      (driver !== "codex" || managed || !Reflect.get(stored, "shadowHomePath")) &&
+      !account.conflictingConfigKeys?.some((key) => Reflect.get(stored, key)) &&
+      (account.environment ?? []).every(({ name }) => {
+        const variable = saved.environment?.findLast((entry) => entry.name === name);
+        return variable?.value === "" && !variable.valueRedacted;
+      }) &&
       Object.entries(config).every(([key, value]) => Reflect.get(stored, key) === value)
     ) {
       onAccountCreated?.(id, displayName);
@@ -244,7 +257,8 @@ export function AddProviderAccountDialog({
                       {error ??
                         (duplicate
                           ? gt`Choose a different account name.`
-                          : (locks?.reason ?? gt`Limited permissions`))}
+                          : (managedInstanceLocks(policy, driver)?.reason ??
+                            gt`Limited permissions`))}
                     </p>
                   ) : null}
                 </form>

@@ -267,7 +267,7 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
-  it.each(["codex", "claudeAgent"])(
+  it.each(["codex", "claudeAgent", "cursor"])(
     "keeps %s usage and new-thread defaults scoped to the selected account",
     async (kind) => {
       await setup();
@@ -388,6 +388,110 @@ describe("EnvironmentProviderSettings routing", () => {
       expect(document.body.textContent).not.toContain("33% left");
     },
   );
+
+  it("keeps model limits and changes on the selected Antigravity instance and hides unsupported actions", async () => {
+    await setup();
+    const driver = ProviderDriverKind.make("antigravity");
+    const personal = ProviderInstanceId.make("antigravity_personal");
+    const work = ProviderInstanceId.make("antigravity_work");
+    const other = ProviderInstanceId.make("pi_other");
+    const pi = ProviderDriverKind.make("pi");
+    const account = (instanceId: ProviderInstanceId, usedPercent: number): ServerProvider => ({
+      ...provider(),
+      driver,
+      instanceId,
+      setup: { canAuthenticate: true, canInstall: false },
+      auth: { status: "authenticated", canLogout: false },
+      usageLimits: {
+        checkedAt: "2026-01-01T12:03:00.000Z",
+        windows: [
+          {
+            id: "gemini-session",
+            kind: "session",
+            label: "Gemini session",
+            modelIds: ["gemini-test"],
+            usedPercent,
+            resetsAt: "2099-01-02T12:00:00.000Z",
+          },
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude/GPT weekly",
+            modelIds: ["claude-test", "gpt-test"],
+            usedPercent: usedPercent + 5,
+          },
+          {
+            id: "expired",
+            kind: "other",
+            label: "Earlier",
+            usedPercent: 0,
+            resetsAt: "2025-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+    });
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [personal]: { driver, enabled: true, displayName: "Personal" },
+        [work]: { driver, enabled: true, displayName: "Work" },
+        [other]: { driver: pi, enabled: true, displayName: "Other" },
+      },
+    };
+    state.providerAuth = {
+      instanceId: work,
+      phase: "idle",
+      flowId: null,
+      authorizationUrl: null,
+      expiresAt: null,
+      message: null,
+    };
+    await setProviders([
+      account(personal, 10),
+      account(work, 70),
+      { ...provider(), driver: pi, instanceId: other },
+    ]);
+    await using screen = await render(panel({ targetInstanceId: personal }));
+    await expect.element(screen.getByText("90% left")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Select Work" }));
+    await expect.element(screen.getByText("30% left")).toBeVisible();
+    expect(document.body.textContent).not.toContain("90% left");
+    expect(document.body.textContent).not.toContain("100% left");
+    await expect.element(screen.getByText("25% left")).toBeVisible();
+    await expect.element(screen.getByText("gemini-test")).toBeVisible();
+    await expect.element(screen.getByText("claude-test, gpt-test")).toBeVisible();
+    await expect.element(screen.getByText("Reset passed")).toBeVisible();
+    await expect.element(screen.getByText("Reset time unavailable")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(state.refresh).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId: work, limitsOnly: true, fresh: true },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Set as default" }));
+    expect(state.updateSettings).toHaveBeenCalledWith({
+      defaultModelSelection: { instanceId: work, model: "chosen" },
+    });
+    expect(screen.getByRole("button", { name: "Sign out" }).elements()).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "Change account" }));
+    await vi.waitFor(() =>
+      expect(state.startAuth).toHaveBeenCalledWith({
+        environmentId,
+        input: { instanceId: work, callbackMode: "client" },
+      }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Select Other" }));
+    for (const name of [
+      "Add account",
+      "Change account",
+      "Reconnect account",
+      "Sign out",
+      "Check again",
+      "Sign in",
+    ]) {
+      expect(screen.getByRole("button", { name, exact: true }).elements()).toHaveLength(0);
+    }
+    expect(document.body.textContent).not.toContain("% left");
+  });
 
   it("reuses only the selected CLI when the source Codex home is redacted", async () => {
     await setup();

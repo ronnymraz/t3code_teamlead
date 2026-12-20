@@ -1,4 +1,5 @@
 import type { ProviderDriverKind } from "@t3tools/contracts";
+import type { SeparateProviderAccount } from "@t3tools/shared/providerAccount";
 import type * as Schema from "effect/Schema";
 
 export type ProviderSettingsSchema = {
@@ -38,6 +39,15 @@ export interface ProviderClientDefinition {
   readonly icon?: ProviderIcon;
   /** Model-name family prefixes the provider's own icon already shows, e.g. "Claude ". */
   readonly modelFamilies?: ReadonlyArray<string>;
+  /** Opt in only when a new instance can sign in without sharing credentials or sessions. */
+  readonly separateAccount?: SeparateProviderAccount;
+  readonly authentication?: {
+    readonly discoverMethods?: boolean;
+    readonly callbackCode?: boolean;
+    readonly credentialTypes?: readonly string[];
+  };
+  /** A limits-only probe works even before the first report. */
+  readonly canRefreshUsageLimits?: boolean;
   readonly settingsSchema: ProviderSettingsSchema;
   readonly environmentFields?: ReadonlyArray<ProviderEnvironmentField>;
   readonly hasDefaultInstance?: boolean;

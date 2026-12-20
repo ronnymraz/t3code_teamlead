@@ -30,6 +30,7 @@ import {
 } from "@t3tools/provider-core/server/handoffBudget";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { cursorClient } from "../client.ts";
 import { CursorDriver } from "./driver.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorSdk from "./CursorSdk.ts";
@@ -109,7 +110,7 @@ it.layer(layerTest)("CursorDriver", (it) => {
           instanceId: ProviderInstanceId.make("cursor-browser-persisted"),
           displayName: "Personal Cursor",
           enabled: true,
-          environment: [{ name: "CURSOR_API_KEY", value: "", sensitive: true }],
+          environment: cursorClient.separateAccount.environment,
           config: CursorDriver.defaultConfig(),
         };
         const openedKeys: Array<string | undefined> = [];
@@ -173,6 +174,12 @@ it.layer(layerTest)("CursorDriver", (it) => {
           Effect.provideService(HttpClient.HttpClient, client),
         );
         expect((yield* recreated.snapshot.refresh).auth.status).toBe("authenticated");
+        const other = yield* CursorDriver.create({
+          ...input,
+          instanceId: ProviderInstanceId.make("cursor-browser-other"),
+        }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+        expect((yield* other.snapshot.refresh).auth.status).toBe("unauthenticated");
+        expect(other.continuationIdentity).not.toEqual(instance.continuationIdentity);
         yield* instance.auth!.logout(Effect.void);
         expect(closed).toBe(1);
         expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
