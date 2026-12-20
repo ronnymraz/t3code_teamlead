@@ -14288,6 +14288,27 @@ it.live.each(chatDecisionCases)(
             messageId: independent,
           });
         }
+        for (const withdrawal of [
+          "On reflection, no.",
+          "I'd prefer you didn't.",
+          "Hmm, I'm not so sure anymore.",
+          "I spoke too soon.",
+          "Cancel all of them.",
+          "They both need more work.",
+        ]) {
+          const one = yield* send("one-" + withdrawal, "Merge PR #19.");
+          const two = yield* send("two-" + withdrawal, "Merge PR #21.");
+          assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: one });
+          assert.deepInclude((yield* decide(otherRequest)).structuredContent, { messageId: two });
+          yield* send("withdraw-" + withdrawal, withdrawal);
+          yield* refuse(one);
+          assert.notProperty(
+            (yield* decide(otherRequest)).structuredContent,
+            "messageId",
+            withdrawal,
+          );
+          assert.isTrue((yield* decide(otherRequest, two)).isError, withdrawal);
+        }
         const earlier = yield* send("earlier-pr", "Merge PR #19.");
         const later = yield* send("later-pr", "Merge PR #21.");
         yield* send("prior-hold", "Let me think about it first.");
@@ -14302,6 +14323,14 @@ it.live.each(chatDecisionCases)(
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         for (const followup of [
+          "Also the dark mode toggle is broken, can you look at it?",
+          "Fix the typo in the README, it says teh.",
+          "Can you also add a dark mode? It would be nice to have.",
+          "Great. Now refactor the settings page and make it faster.",
+          "Add tests for the parser and run all of them.",
+          "The button doesn't work. Can you fix it?",
+          "The parser has two bugs, please fix both.",
+          "Check the screenshots and resize them.",
           "No, the button is still broken.",
           "Ignore a lint warning for now.",
           "PR #21 ready yet?",

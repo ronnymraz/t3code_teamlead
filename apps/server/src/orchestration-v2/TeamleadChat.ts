@@ -188,6 +188,9 @@ function progressReportOrInquiry(directive: string) {
   );
 }
 
+const withdrawalVerb =
+  /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
+
 function withdrawsConsent(action: string, scoped: boolean) {
   const reply = action
     .replaceAll("’", "'")
@@ -216,7 +219,10 @@ function withdrawsConsent(action: string, scoped: boolean) {
     /^(?:nvm|never ?mind|wait|hang on|hold up|give me (?:a|one) (?:minute|moment|second)|i need another look|are we sure about this)\b/u.test(
       reply,
     ) ||
-    /\b(?:rather (?:not|you didn'?t)|don't think so|can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
+    /\b(?:rather|prefer) (?:not|you (?:did|would)n'?t)(?:,? (?:please|thanks|for now))?$/u.test(
+      reply,
+    ) ||
+    /\b(?:don't think so|can wait|hold off|on hold|take (?:it|that|this) back|think about it|reconsider)\b/u.test(
       reply,
     ) ||
     /^(?:wrong (?:branch|target)|(?:maybe )?later|tomorrow|next (?:week|month|time))\b/u.test(
@@ -229,7 +235,10 @@ function withdrawsConsent(action: string, scoped: boolean) {
     /^(?:hold(?: on)?|stop|cancel|pause|abort|revoke|withdraw|forget|delay|postpone|drop|call off)(?:,? please| (?:right )?now| immediately| for now| (?:for )?(?:a|one) (?:minute|moment|bit|second|while))?$/u.test(
       reply,
     ) ||
-    /^i(?:'m| am) (?:not sure|unsure|having second thoughts)$/u.test(reply)
+    /^(?:i|we) (?:spoke too soon|jumped the gun)\b/u.test(reply) ||
+    /^(?:i(?:'m| am) )?(?:not (?:so |too )?(?:sure|certain)|unsure|having second thoughts)(?: anymore| now| about (?:it|that|this))?$/u.test(
+      reply,
+    )
   )
     return true;
 
@@ -240,10 +249,47 @@ function withdrawsConsent(action: string, scoped: boolean) {
       reply,
     ) &&
       !/^don't forget to /u.test(reply)) ||
-    /\b(?:scratch|belay|undo|scrap|stop|cancel|pause|revoke|withdraw|hold|skip|abort|ignore|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|call (?:it |this |that |them )?off|unmerge|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
+    withdrawalVerb.test(reply) ||
+    /\b(?:call (?:it |this |that |them )?off|needs? (?:more )?work|keep .+ (?:open|out of))\b/u.test(
       reply,
     )
   );
+}
+
+// A pronoun can be the subject of an objection or the object of a decision.
+// In "fix it" and "run all of them" the verb instead points to separate work.
+function decisionReference(action: string) {
+  if (
+    /^(?:they|both|these|those)(?: both| all)? (?:are|aren['’]t|should|shouldn['’]t|can|can['’]t|must|need|have|look|seem)\b/u.test(
+      action,
+    ) ||
+    /\b(?:the team|approvals|requests|decisions|(?:both|all) (?:tasks|work))$/u.test(action)
+  )
+    return "group";
+  if (
+    /^(?:it|this|that)(?:['’]s| (?:has|had|looks|seems|is|was|needs|still|should|can|must|will|would break|fails?|failed|breaks|broke|(?:is|was|ca|does|should|would|did|wo)n['’]?t))\b/u.test(
+      action,
+    ) ||
+    /\b(?:that|this) (?:has|had|looks|seems|is|was|branch|pr|merge|push|one|thought)\b/u.test(
+      action,
+    ) ||
+    /\b(?:think|thought|sure|believe|noticed|realized) it\b/u.test(action) ||
+    /\b(?:my|the) (?:last|previous) (?:message|request|one|approval)\b/u.test(action)
+  )
+    return "singular";
+
+  for (const [, negative, verb, object] of action.matchAll(
+    /\b(?:(don['’]?t|do not|never) )?([\w-]+) (it|them|anything|everything|(?:all|both|any) of (?:them|these|those)|(?:this|that|these|those|both|all|any)(?=$|,| (?:back|off|again|myself|first|please|for now|now|until|yet|anymore|can wait|over|open|on hold|thanks|later|tomorrow|next)\b))\b/gu,
+  )) {
+    if (
+      negative ||
+      withdrawalVerb.test(verb!) ||
+      /^(?:merge|merging|land|push|pushing|publish|start|accept|approve|ship|cherry-pick|do|handle|reject|close|revert|reconsider|take|put|keep|call|off|want|about|not|never|nvm|mind|nevermind)$/u.test(
+        verb!,
+      )
+    )
+      return /^(?:it|this|that)$/u.test(object!) ? "singular" : "group";
+  }
 }
 
 function neutralFollowup(directive: string) {
@@ -276,7 +322,7 @@ function pendingConflict(
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
-      /^(?:(?:sorry|hmm|whoa|actually|on second thought|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
+      /^(?:(?:sorry|hmm|whoa|actually|on (?:second thoughts?|(?:further )?reflection)|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
       "",
     );
   if (progressReportOrInquiry(directive)) return;
@@ -335,24 +381,11 @@ function pendingConflict(
   )
     return;
 
-  const refersBack =
-    /^(?:this|that)\b|\bit\b|\b(?:that|this) (?:has|had|looks|seems|is|was|branch|pr|merge|push|one|thought)\b/u.test(
-      action,
-    ) ||
-    /\b(?:that|this|(?:my|the) (?:last|previous) (?:message|request|one|approval))(?=$|,| (?:back|off|again|myself|first|please|for now|until|yet|anymore|can wait|over|open|on hold)\b)/u.test(
-      action,
-    );
-  const group =
-    /^(?:they|both|these|those) (?:are|aren['’]t|should|shouldn['’]t|can|can['’]t|must)\b/u.test(
-      action,
-    ) ||
-    /\b(?:both|all|any|anything|everything|them|these|those|the team|approvals|requests|decisions|(?:both|all) (?:tasks|work))(?:,? (?:please|for now|now|yet|anymore|thanks))?$/u.test(
-      action,
-    );
+  const reference = decisionReference(action);
 
   // A follow-up about the decision can change intent without a withdrawal verb.
   // Keep neutral updates and separate work, hold other references by default.
-  const targeted = tasks.length > 0 || refersBack || group;
+  const targeted = tasks.length > 0 || reference !== undefined;
   const scoped =
     targeted ||
     operations.length > 0 ||
@@ -376,8 +409,9 @@ function pendingConflict(
   if (tasks.length) {
     return { operations, tasks, ...(replacement && { reference: "context" }) };
   }
-  if (group || (operations.length && !refersBack && !replacement)) return { operations, tasks: [] };
-  return { operations, tasks: [], reference: refersBack ? "singular" : "context" };
+  if (reference === "group" || (operations.length && !reference && !replacement))
+    return { operations, tasks: [] };
+  return { operations, tasks: [], reference: reference ?? "context" };
 }
 
 const fingerprint = (body: string) =>
