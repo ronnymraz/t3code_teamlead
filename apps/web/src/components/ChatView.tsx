@@ -74,6 +74,8 @@ import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
+import { TeamleadWorkspace } from "./chat/TeamleadWorkspace";
+import { TeamleadDocked } from "./chat/TeamleadPanel";
 import { teamleadDraftBannerItem } from "./chat/ComposerTeamleadDraft";
 import { serverAcceptsTeamleadRole } from "./chat/composerSend.logic";
 import { heldComposerSendBannerItem } from "./chat/ComposerHeldSendBanner";
@@ -2471,8 +2473,14 @@ export default function ChatView(props: ChatViewProps) {
       : hasActiveSubagents
         ? ("running" as const)
         : null;
+  const isLead = isServerThread && !embedded && activeThreadShell?.teamleadRole === "lead";
+  const teamPanelOpen = isLead && activeRightPanelSurface?.kind === "subagents";
+  const teamPanelVisible =
+    isLead && rightPanelPresent && renderedRightPanelSurface?.kind === "subagents";
+  const teamDocked = teamPanelVisible && !rightPanelMaximized;
+  const dockTeam = teamDocked && shouldUsePlanSidebarSheet;
   const proactiveSubagents =
-    isServerThread && !embedded
+    isServerThread && !embedded && !isLead
       ? deriveProactiveSubagentsKey({
           subagents: projectedSubagents,
           childSubagentShells,
@@ -4091,7 +4099,10 @@ export default function ChatView(props: ChatViewProps) {
   const content = (
     <div
       ref={setWorkspaceLayoutElement}
-      className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
+      className={cn(
+        "relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background",
+        dockTeam && "flex-col",
+      )}
     >
       {embedded ? null : (
         <DeviceSetupDialogHost threadKey={activeThreadKey} threadRef={activeThreadRef} />
@@ -4147,7 +4158,14 @@ export default function ChatView(props: ChatViewProps) {
                   ? null
                   : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
               }
-              onOpenTeam={isServerThread ? addSubagentsSurfaceStable : undefined}
+              teamOpen={teamPanelOpen}
+              onOpenTeam={
+                isLead
+                  ? teamPanelOpen
+                    ? closePreviewPanelStable
+                    : addSubagentsSurfaceStable
+                  : undefined
+              }
               isTeamleadLead={isTeamleadDraft || activeThreadShell?.teamleadRole === "lead"}
               activeProject={activeProject ?? null}
               parentThreadLink={headerParentThreadLink}
@@ -4163,6 +4181,11 @@ export default function ChatView(props: ChatViewProps) {
           </header>
         )}
 
+        {isLead && activeThreadRef && !(teamPanelVisible && rightPanelMaximized) && (
+          <TeamleadDocked value={teamDocked}>
+            <TeamleadWorkspace key={activeThreadKey} threadRef={activeThreadRef} chat />
+          </TeamleadDocked>
+        )}
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas
             findOptions={{
@@ -4391,7 +4414,7 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {!isLead && <ChildThreadApprovals threadRef={activeThreadRef} />}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
@@ -4818,6 +4841,7 @@ export default function ChatView(props: ChatViewProps) {
       {rightPanelPresent && activeThreadRef && !embedded ? (
         <ChatRightPanel
           ref={rightPanelTabsRef}
+          dockTeam={dockTeam}
           sheet={shouldUsePlanSidebarSheet}
           workspaceLayoutElement={workspaceLayoutElement}
           widthStorageKey={`t3code:preview-panel-width:${activeThreadKey}`}
@@ -4892,7 +4916,7 @@ export default function ChatView(props: ChatViewProps) {
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
         >
-          {rightPanelContent}
+          <TeamleadDocked value={teamDocked}>{rightPanelContent}</TeamleadDocked>
         </ChatRightPanel>
       ) : null}
 

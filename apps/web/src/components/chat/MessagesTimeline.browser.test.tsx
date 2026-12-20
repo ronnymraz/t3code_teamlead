@@ -1617,6 +1617,33 @@ const SENDER_THREAD_ID = ThreadId.make("thread-sender");
 const AGENT_MESSAGE = "Review finished\n\nThe migration drops the index before backfilling it.";
 
 describe("MessagesTimeline agent messages", () => {
+  it("folds only server-authored TeamLead wakes and preserves their text", async () => {
+    setup();
+    const wake = "message:teamlead-wake:lead:";
+    await using screen = await renderTimeline([
+      message(
+        "Inspect the latest results",
+        { createdBy: "agent", creationSource: "server" },
+        wake + "1",
+      ),
+      message(
+        "TeamLead progress from me",
+        { createdBy: "user", creationSource: "web" },
+        wake + "2",
+      ),
+      message(
+        "Another system notice",
+        { createdBy: "agent", creationSource: "server" },
+        "message:unrelated",
+      ),
+    ]);
+    expect(screen.text()).not.toContain("Inspect the latest results");
+    expect(screen.text()).toContain("TeamLead progress from me");
+    expect(screen.text()).toContain("Another system notice");
+    await click(screen.button(/^TeamLead/));
+    expect(screen.text()).toContain("Inspect the latest results");
+  });
+
   it("folds a message from another agent into a one-line preview", async () => {
     setup();
     const onOpenThread = vi.fn();
