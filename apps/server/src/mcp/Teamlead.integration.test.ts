@@ -3659,6 +3659,9 @@ const pendingWithdrawals = [
   "no, don't",
   "cancel that please",
   "Don't do it yet.",
+  "Please don't do this.",
+  "I don't want that anymore.",
+  "Go ahead only when CI passes.",
   "Can you hold off on that?",
   "Scratch that, I want changes first.",
   "hold on",
@@ -13880,6 +13883,8 @@ it.live.each(chatDecisionCases)(
           "What's next?",
           "How are the other workers doing?",
           "I'm going to lunch.",
+          "I'll be back after lunch.",
+          "What should I look at first?",
         ]) {
           yield* send("ordinary-" + followup, followup);
           assert.deepInclude(

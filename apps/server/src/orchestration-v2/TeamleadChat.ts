@@ -233,8 +233,12 @@ function pendingConflict(
   const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
   // A task named in a condition is not necessarily the operation's target.
   const conditional =
-    /^(?:if|only (?:when|with))\b/u.test(directive) ||
-    /\b(?:before|until|after|unless|only if|provided|once|wait for|first$)\b/u.test(text);
+    /^(?:if|before|until|after|unless|provided|once)\b/u.test(directive) ||
+    /\b(?:only (?:if|when|with|after|once)|before (?:you|we)|wait for|unless|provided that)\b/u.test(
+      text,
+    ) ||
+    /\b(?:do (?:it|this|that)|go ahead|proceed) (?:if|when|after|once|until)\b/u.test(text) ||
+    (text.endsWith(" first") && !/^(?:what|who|where|when|why|how|which)\b/u.test(directive));
   if (named && !tasks.length && !replacement && !conditional) return;
   if (named || operations.length || replacement || conditional)
     return { operations, tasks, includeFocus: replacement || conditional || !named };
@@ -245,7 +249,8 @@ function pendingConflict(
     /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never ?mind|wait|hang on|not (?:yet|now|so fast)|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|hold|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b/u.test(
       directive,
     ) ||
-    /\b(?:hold off|think (?:about|it over)|rather you didn['’]t|can wait|(?:don['’]t|do not|never|not) (?:do (?:it|that)|go ahead|proceed|yet))\b/u.test(
+    /\b(?:hold off|think (?:about|it over)|rather you didn['’]t|can wait)\b/u.test(text) ||
+    /\b(?:\w+n['’]t|no longer|never|not) (?:(?:want|do|allow|approve) (?:it|this|that|them|these|those)|go ahead|proceed|yet)\b/u.test(
       text,
     ) ||
     /^(?:not|don['’]t|do not)$/u.test(directive);
