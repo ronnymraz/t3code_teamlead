@@ -1,3 +1,4 @@
+import { ServerSettingsService } from "../serverSettings.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import {
   mergeEvidenceStillMatches,
@@ -58,7 +59,7 @@ import {
 import { standingActor, allowsStanding, canPublish } from "./TeamleadPermissions.ts";
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
-import { targetUnchangedSince } from "./TeamleadChat.ts";
+import { landingConsent, targetUnchangedSince } from "./TeamleadChat.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
 import type {
   LandingConfirmation,
@@ -214,6 +215,21 @@ const failureDetail = (cause: Cause.Cause<unknown>) => {
 
 const make = Effect.gen(function* () {
   const pulls = Option.getOrUndefined(yield* Effect.serviceOption(PullRequestService));
+  const settings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const checkPolicy = Effect.fn("TeamleadLanding.checkPolicy")(function* (
+    consent?: TeamleadMergeConsent,
+  ) {
+    if (
+      consent &&
+      !consent.exact &&
+      settings &&
+      (yield* settings.getSettings.pipe(
+        Effect.map((s) => s.teamleadStrictMerge),
+        Effect.orElseSucceed(() => true),
+      ))
+    )
+      return yield* blocked("Strict mode requires exact merge authorization.");
+  });
   const store = yield* Store.TeamleadProjectionStore;
   const dependencyInputs = yield* DependencyInputs.TeamleadDependencyInputs;
   const driver = yield* GitVcsDriver;
@@ -845,6 +861,11 @@ const make = Effect.gen(function* () {
       if (typeof outcome === "string") return yield* invalidate(session, target, outcome);
       if (!(yield* publicationCurrent(session, (yield* current(scope, target)).session, target)))
         return yield* blocked("TeamLead changed during verification. Check again.");
+      if (authorizeAtRevision === undefined && task.landingCheck?.chatMessageId) {
+        const consent = yield* landingConsent(sql, session, task);
+        yield* checkPolicy(consent);
+        if (consent) yield* confirmMerge(scope, consent);
+      }
       return outcome;
     }).pipe(boundary);
     return { confirm };
@@ -1017,20 +1038,23 @@ const make = Effect.gen(function* () {
   // One revision-checked step at the revision the final observation was taken at. It uses the
   // authorization, and refuses a stopped team, a worker the user controls, a revoked authorization
   // and a result that is no longer accepted on current prerequisites.
-  const claimAt = (scope: TeamleadScope, revision: number, claim: TeamleadLandingCheck) =>
-    store
-      .claimLanding(scope, revision, claim)
-      .pipe(
-        Effect.mapError((error) =>
-          !isTeamleadError(error)
-            ? blocked("TeamLead could not record its claim on this landing, so nothing was landed.")
-            : error.code === "stale-revision"
-              ? blocked(
-                  "TeamLead changed while it checked this landing, so nothing was landed. Land again.",
-                )
-              : error,
-        ),
-      );
+  const claimAt = (
+    scope: TeamleadScope,
+    revision: number,
+    claim: TeamleadLandingCheck,
+    consent?: TeamleadMergeConsent,
+  ) =>
+    Effect.andThen(checkPolicy(consent), store.claimLanding(scope, revision, claim, consent)).pipe(
+      Effect.mapError((error) =>
+        !isTeamleadError(error)
+          ? blocked("TeamLead could not record its claim on this landing, so nothing was landed.")
+          : error.code === "stale-revision"
+            ? blocked(
+                "TeamLead changed while it checked this landing, so nothing was landed. Land again.",
+              )
+            : error,
+      ),
+    );
   // Checks a claim against the session as it stands, before any write is attempted.
   const claimable = Effect.fn("TeamleadLanding.claimable")(function* (
     scope: TeamleadScope,
@@ -1059,6 +1083,7 @@ const make = Effect.gen(function* () {
     },
     landed: Effect.Effect<void, TeamleadError> = Effect.void,
     confirmPassing?: Effect.Effect<boolean, TeamleadError>,
+    consent?: TeamleadMergeConsent,
   ) {
     const { scope } = session;
     const claim: TeamleadLandingCheck = {
@@ -1108,7 +1133,7 @@ const make = Effect.gen(function* () {
                 }),
               )
               .pipe(boundary);
-          } else yield* claimAt(scope, latest.revision, claim);
+          } else yield* claimAt(scope, latest.revision, claim, consent);
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
             ? settled(confirmation?.replied(exit.value) ?? { state: "landed" })
@@ -1253,7 +1278,7 @@ const make = Effect.gen(function* () {
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
       yield* unheld(repository, target.destinationRef);
       const member = latest.tasks.find((t) => t.taskId === target.result.taskId)!;
-      const consent = member.landingCheck?.consent;
+      const consent = yield* landingConsent(sql, latest, member).pipe(boundary);
       const proof = localProof(member);
       if (
         target.operation === "merge" &&
@@ -1287,7 +1312,7 @@ const make = Effect.gen(function* () {
         return yield* blocked(
           `${target.destinationRef} is already at ${landed}, so this result is already landed. TeamLead wrote nothing.`,
         );
-      yield* claimAt(scope, latest.revision, claim);
+      yield* claimAt(scope, latest.revision, claim, consent);
       // From here on Git may change, so a failure is never reported as a refusal.
       const unread = blocked(
         `TeamLead claimed this landing as ${landed} but could not read what Git did. Check ${target.destinationRef} before you continue; TeamLead reads it again when this landing is checked again or the server restarts.`,
@@ -1658,7 +1683,7 @@ const make = Effect.gen(function* () {
           "Merge a pull request from branch " + sourceBranch + ".",
         );
       const member = session.tasks.find((t) => t.taskId === target.result.taskId)!;
-      const consent = member.landingCheck?.consent;
+      const consent = yield* landingConsent(sql, session, member).pipe(boundary);
       const proof = localProof(member);
       const hold = localCheckHold(target, proof.localChecks);
       if (hold) return yield* blocked(hold);
@@ -1709,6 +1734,7 @@ const make = Effect.gen(function* () {
           ? pr.confirmPassing
           : (confirmExplicit ??
               (consent ? confirmMerge(session.scope, consent).pipe(Effect.as(true)) : undefined)),
+        consent,
       );
       return { sha, land };
     }, boundary);

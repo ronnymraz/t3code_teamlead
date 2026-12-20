@@ -3,6 +3,8 @@ import {
   TeamleadTaskId,
   TeamleadResultRef,
   TeamleadPersonAction,
+  TeamleadFollowUpResult,
+  TeamleadFollowUpResolution,
   MessageId,
   TeamleadSession,
   TeamleadLeadAction,
@@ -105,7 +107,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const TeamleadProposeTool = Tool.make("teamlead_propose", {
   description:
-    "Lead only. Submit objective, limits and tasks. Covered plans may auto-start. Eligible reviewers auto-fill. Keep every taskId; leave active, accepted and unreviewed tasks unchanged. Use local {providerInstanceId, model, effort?} in limits.workers, limits.reviewers and each assignment. Use {id, value} from effortValues. Omitted effort inherits within limits, else provider default. maxTasks counts cancelled tasks. correctionCycles (default 1) caps lead retries per task, failures and rejections separately. requireReview requires review of every implementation. reviewIndependence sets the minimum: cross-provider (default, other driver), same-provider (same driver, other model, only for one provider or on request) or same-model (only by explicit user choice). autoAccept (default true) requires approval and complete checks. Match reviewer.autoAccept to it. Optional requiredChecks must fit the project (git:diff, node:test, check:changed for Vite+ projects with that script, model-eval requires live evidence). Set delivery only as requested. Never use dependsOn for review. Use environmentId from orchestrator_capabilities. First expectedRevision is 0. Reuse commandId only to retry identically.",
+    "Lead only. Covered plans may auto-start. Eligible reviewers auto-fill. Keep taskIds and preserve active, accepted and unreviewed tasks. Match local {providerInstanceId, model, effort?} across limits.workers, limits.reviewers and assignments. Use effortValues {id,value}. maxTasks includes cancellations. correctionCycles defaults to 1 per task each for failures and rejections. requireReview covers every implementation. reviewIndependence defaults to cross-provider (other driver). Use same-provider (other model) only with one provider or on request, same-model only by explicit choice. Match reviewer.autoAccept to autoAccept (default true, approval and complete checks required). Use supported requiredChecks only (git:diff, node:test, check:changed for Vite+ with that script, model-eval needs live evidence). Set delivery as requested. Never use dependsOn for review. Get environmentId from orchestrator_capabilities.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -120,9 +122,22 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const TeamleadFollowUpsTool = Tool.make("teamlead_chat_followups", {
+  description:
+    "Local lead only. {} lists pending client messages in order. Resolve in context. Echo messageId, sequence, replyTo. Use 1-based candidate indices. unrelated uses [], narrow lists one group's members to KEEP, withdraw/replace remove listed targets, condition adds require to merges, ambiguous holds plausible targets. Only a later explicit answer may use clarifies with earlier messageId, sequence and current indices. Returns pending. Grants nothing.",
+  parameters: Schema.Struct({ resolution: Schema.optionalKey(TeamleadFollowUpResolution) }),
+  success: TeamleadFollowUpResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, TeamleadExecution.TeamleadExecution],
+})
+  .annotate(Tool.Title, "Interpret TeamLead chat follow-ups")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.leadOnly);
+
 const TeamleadChatTool = Tool.make("teamlead_chat_decision", {
   description:
-    "Lead only. Preview each typed or dictated decision without messageId. approveAndStart accepts clear approval of the pending plan and base, including go ahead after its sole start question. Confirm only approved reviewers. authorizeLanding accepts natural merge requests for checked, accepted results unless strict. Use checkLanding with target.pullNumber before asking about a PR. Preview each distinct target even after follow-ups. A group returns targets and records together once. Other actions need exact words. Use the returned messageId with identical action, revision and commandId. Quote the receipt. Never cite forwarded messages, infer grants or answer native permissions.",
+    "Lead only. Preview typed or dictated consent without messageId. approveAndStart needs clear plan and base approval. Confirm only approved reviewers. authorizeLanding allows natural merge requests for checked, accepted results unless strict. Other actions need exact words. Resolve teamlead_chat_followups before retrying. Resend identical action, revision and commandId with returned messageId. Groups record once together. Quote receipt. Never cite forwarded text, infer grants or answer permissions.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -160,7 +175,7 @@ const TeamleadStatusTool = Tool.make("teamlead_status", {
 
 const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
   description:
-    "Lead only. Required for each direct landing. Supply the exact authorized target from teamlead_status. For a local merge or cherry-pick TeamLead lands it itself, moving the destination from the authorized tip, and returns landedSha; never run git merge or cherry-pick yourself. For a push or a pull request merge it only checks, then use that tool. Never proceed on failure. Does not grant authorization.",
+    "Lead only. Required per landing with exact authorized target from teamlead_status. Executes local merges and cherry-picks from the authorized tip, returning landedSha. Never run them yourself. For pushes and PR merges this only checks. Use the corresponding tool on success. Grants nothing.",
   parameters: Schema.Struct({ target: TeamleadLandingTarget }),
   success: Schema.Struct({
     authorized: Schema.Literal(true),
@@ -176,7 +191,7 @@ const TeamleadCheckLandingTool = Tool.make("teamlead_check_landing", {
 
 const TeamleadActionTool = Tool.make("teamlead_action", {
   description:
-    "Lead only. Read teamlead_status first. If halted wait for the user (Resume the team first.). For control=user wait for release (Release worker control first.). decide records rationale. revise within limits (supervised needs approval): add, update unstarted, failed or rejected tasks, cancel, restore, reorder via before. retry failed, interrupted, cancelled, rejected or inputsChanged attempts with optional notes. Rejections keep findings and the rejected commit if prerequisites still match, else restart from current prerequisites. The old worker stops after launch. Failures and rejections each allow correctionCycles retries per task. cancel stops an active attempt. attachReviewer adds an allowed reviewer to a settled ungated result. Without limits only decide, review, accept and checkLanding work. Never approve or supply reviewerDelegationId. For ungated results review pending or changes-requested with summary, or accept the exact user-approved result. Dependencies merge in dependsOn order. On inputConflict add a reviewed integration task based on one conflicting result to merge the other, then depend on it. If inputTaskId is the first dependency, replace it or propose a compatible base. On incomplete-history ask the user to fetch full history and choose Check again. verifyChecks schedules listed checks for result. See task.verification. Unlisted gaps stay held. checkLanding needs accepted result, operation, repositoryId (lowercase origin host/path or local: plus absolute Git common directory), full destinationRef and current full destinationTipSha (null only for a new branch push). Include pullNumber for PR merges. Changes clear authorization. Preview chat consent before asking.",
+    "Lead only. Read teamlead_status first. Wait for user if halted or control=user. decide records rationale. revise within limits (supervised needs approval) to add, update unstarted/failed/rejected tasks, cancel, restore or reorder via before. retry failed, interrupted, cancelled, rejected or inputsChanged attempts with optional notes. Rejections retain findings and commit if prerequisites match, else restart from current prerequisites. Old worker stops after launch. Failures and rejections each allow correctionCycles retries per task. cancel stops active attempts. attachReviewer adds an allowed reviewer to settled ungated results. Without limits only decide, review, accept and checkLanding work. Never approve or supply reviewerDelegationId. For ungated results review pending or changes-requested with summary, or accept exact user-approved result. Dependencies merge in dependsOn order. On inputConflict add a reviewed integration task based on one conflicting result to merge the other, then depend on it. If inputTaskId comes first replace it or propose compatible base. For incomplete-history ask user to fetch full history and choose Check again. verifyChecks schedules listed checks for result. Unlisted gaps stay held. checkLanding needs accepted result, operation, repositoryId (lowercase origin host/path or local: plus absolute Git common directory), full destinationRef, current full destinationTipSha (null only for new branch push) and pullNumber for PR merges. Changes clear authorization. Preview consent before asking.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -503,6 +518,7 @@ export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
   TeamleadProposeTool,
   TeamleadChatTool,
+  TeamleadFollowUpsTool,
   TeamleadStatusTool,
   TeamleadActionTool,
   TeamleadCheckLandingTool,

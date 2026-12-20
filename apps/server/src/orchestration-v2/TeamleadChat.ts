@@ -1,10 +1,7 @@
-import * as Digest from "effect/crypto/Digest";
-import * as Hex from "effect/encoding/Hex";
+import { stage, restrictions, fingerprint } from "./TeamleadChatFollowUps.ts";
 import * as Schema from "effect/Schema";
 import {
   decideMerge,
-  namedMergeTasks,
-  type MergeContext,
   submissionContext,
   decisionRevisionMatches,
 } from "./TeamleadMergeDecision.ts";
@@ -15,9 +12,11 @@ import {
   type AssistantCitation,
   type MessageId,
   type OrchestrationV2Command,
+  type OrchestrationV2ConversationMessage,
   TeamleadMergeConsent,
   type EnvironmentId,
   type TeamleadActor,
+  type TeamleadTask,
   type TeamleadCommand,
   TeamleadError,
   type TeamleadSession,
@@ -51,9 +50,20 @@ type Submission = {
 
 // A user role is also used for forwarded and generated prompts. Only authenticated client
 // dispatch supplies this capability, for one exact message in the command's own transaction.
-export const submission = Context.Reference<Submission | undefined>("t3/teamlead/submission", {
-  defaultValue: () => undefined,
-});
+type Edit = Pick<
+  Extract<OrchestrationV2Command, { type: "queued-run.edit" }>,
+  "commandId" | "threadId" | "runId" | "text"
+> & { sessionId: string };
+export function clientInput(command: OrchestrationV2Command, sessionId: string) {
+  if (command.type === "queued-run.edit") return { ...command, sessionId };
+  return clientSubmission(command, sessionId);
+}
+export const submission = Context.Reference<Submission | Edit | undefined>(
+  "t3/teamlead/submission",
+  {
+    defaultValue: () => undefined,
+  },
+);
 export function clientSubmission(command: OrchestrationV2Command, sessionId: string) {
   if (
     command.type !== "message.dispatch" ||
@@ -92,430 +102,6 @@ export function clientSubmission(command: OrchestrationV2Command, sessionId: str
   };
 }
 
-function referencedTasks(body: string, plan: TeamleadStoredPlan, session: TeamleadSession) {
-  const pulls = new Set<number>();
-  const steps = new Set<number>();
-  // A bare number can withdraw both a PR and a plan item. An explicit label
-  // scopes the whole list. This lookup never grants merge consent.
-  const remaining = body
-    .toLowerCase()
-    .replace(/\b(?:a|another) new (?:task|step|item|branch|pr|pull request)\b/gu, " ")
-    .replace(
-      /(?:\b(prs?|pull requests?|tasks?|steps?|items?)\s*#?|#)\s*\d+\b(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|or)\s+)#?\d+\b)*/gu,
-      (list, label: string | undefined) => {
-        for (const [value] of list.matchAll(/\d+/gu)) {
-          if (!label || label.startsWith("p")) pulls.add(Number(value));
-          if (!label?.startsWith("p")) steps.add(Number(value));
-        }
-        return " ";
-      },
-    );
-  const normalize = (value: string) =>
-    value
-      .toLowerCase()
-      .replace(/[\s,!?;()`"“”]+/gu, " ")
-      .replace(/[.:]+(?= |$)/gu, "")
-      .trim();
-  const tokens = " " + normalize(remaining) + " ";
-  // An id like "a" is also an article. Require a target position in the clause for articles.
-  const objects = Array.from(
-    tokens.matchAll(
-      /\b(?:(tasks?|steps?|branch|result|review(?: for)?|control of|retry|question|inputs for)|merge(?: of)?|merging|push(?: of)?|pushing|accept(?:ing)?|cancel|drop|kill|call off|ignore|reject|close|revert|send|request changes on|withdraw|disregard|revoke|leave|skip|defer|hold|pause|stop|abort|ship|keep|not) /gu,
-    ),
-    (match) => ({ start: match.index + match[0].length, explicit: !!match[1] }),
-  );
-  const predicates = Array.from(
-    tokens.matchAll(
-      /\b(?:has|had|looks|seems|is|isn['’]t|was|wasn['’]t|needs|must|should|shouldn['’]t|could|would|can|can['’]t|still|out of|merged|pushed|landed|accepted) /gu,
-    ),
-    (match) => match.index,
-  );
-  const names = (name: string) => {
-    const value = normalize(name) + " ";
-    if (!/^(?:a|an|the) $/u.test(value)) return tokens.includes(" " + value);
-    return (
-      remaining
-        .split(/[,;:]/u)
-        .some((clause) => (" " + normalize(clause) + " ").endsWith(" " + value)) ||
-      predicates.some((end) => tokens.endsWith(" " + value, end)) ||
-      objects.some(
-        ({ start, explicit }) =>
-          tokens.startsWith(value, start) &&
-          (explicit ||
-            /^(?:back|tomorrow|next|later|not|yet|now|into|to|from|please|until|without|unmerged|[a-f0-9]{40,64})\b/u.test(
-              tokens.slice(start + value.length),
-            )),
-      )
-    );
-  };
-  const direct = plan.tasks
-    .filter(({ taskId, title }, i) => {
-      const task = session.tasks.find((t) => t.taskId === taskId);
-      const target = task?.landingCheck?.target;
-      const number = target?.operation === "merge" && target.pullNumber;
-      const branch = task?.currentAttempt?.resultIdentity?.branch;
-      return (
-        steps.has(i + 1) ||
-        (number && pulls.has(number)) ||
-        (branch && (names(branch) || names("refs/heads/" + branch))) ||
-        names(taskId) ||
-        names(title)
-      );
-    })
-    .map((t) => t.taskId);
-  // A destination alone can refer to several pending landings. An explicit
-  // PR or task on that branch narrows the instruction to that result.
-  if (direct.length || pulls.size || steps.size) return direct;
-  return session.tasks.flatMap(({ taskId, landingCheck }) => {
-    const ref = landingCheck?.target.destinationRef;
-    return ref && (names(ref) || names(ref.replace(/^refs\/heads\//u, ""))) ? [taskId] : [];
-  });
-}
-
-type Conflict = {
-  operations: readonly string[];
-  tasks: readonly string[];
-  reference?: "singular" | "context";
-  keep?: readonly string[];
-};
-
-// Recognize a complete status request. Question words and punctuation alone
-// also introduce objections like "Who said this could be merged?".
-function progressReportOrInquiry(directive: string) {
-  const report = directive
-    .replaceAll("’", "'")
-    .replace(/^(?:do you know (?:if |whether )?|explain |tell me |show me )/u, "")
-    .replace(/^how's /u, "how is ")
-    .replace(
-      /\b(?:(?:pr|pull request) #?\d+|(?:task|step) #?(?:\d+|[a-z]\d*))\b|#\d+\b/gu,
-      "target",
-    )
-    .replace(/(?:both )?target and target/gu, "target");
-
-  const status = report.replace(
-    /\b(?:the )?(?:merge|push|build|review|ci|tests?|checks|(?:other )?workers?|it|they)\b/gu,
-    "target",
-  );
-  if (
-    /^(?:(?:give me |get )?(?:an? )?(?:status|update|progress)(?: report)?(?: (?:on |of |for )?(?:target|\d+))?|(?:target|\d+) (?:status|update|progress))$/u.test(
-      status,
-    ) ||
-    /^(?:any (?:news|updates?|progress)(?: on target)?|what about (?:the (?:checks|status|progress) (?:on|of|for) )?(?:target|\d+|ci|tests|checks))$/u.test(
-      report,
-    ) ||
-    /^(?:what(?:'s| is) (?:next|blocking target|the (?:status|progress) of target)|how (?:is|are) target|how long is the wait for target|what happens(?: to target)? after target(?: passes)?)$/u.test(
-      status,
-    ) ||
-    /^(?:check on target|check (?:the )?status of target|thanks? for the update(?: on (?:target of )?target)?|target passed)$/u.test(
-      status,
-    ) ||
-    /^(?:has|have) target (?:been )?(?:merged|pushed|passed|finished|failed|started|landed|completed|accepted|run)(?: target)?(?: yet)?$/u.test(
-      status,
-    ) ||
-    /^(?:(?:(?:why|how) )?(?:is|are)(?:n't)? target|why target (?:is|are)(?:n't)?) (?:not (?:yet )?)?(?:merged|pushed|accepted|started|ready|done|running|going|doing|blocked|finished|passing|failing|green|pending|cancell?ed|revoked|withdrawn|paused|on hold)(?: yet| now)?$/u.test(
-      status,
-    )
-  )
-    return true;
-  return (
-    /^target is (?:merged|pushed)$/u.test(report) ||
-    /^target (?:is not|isn't|hasn't been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
-      report,
-    ) ||
-    /^(?:what did (?:the )?(?:reviewer|worker|lead) say|what should i look at first|(?:which|what) branch are (?:we|you) (?:merging into|pushing to))$/u.test(
-      report,
-    ) ||
-    /^(?:when (?:will|can) (?:you|we)|did (?:you|we)) (?:merge|push|start|accept) (?:it|target)(?: yet)?$/u.test(
-      report,
-    ) ||
-    /^(?:did the (?:merge|push) go through|did you (?:call off the (?:merge|push)|wait for ci before (?:merging|pushing))|have you (?:merged|pushed) (?:it|target)(?: yet)?)$/u.test(
-      report,
-    ) ||
-    (/^summarize (?:what changed|it(?: for me)?|(?:the )?(?:[\w-]+ ){0,3}changes)$/u.test(report) &&
-      !/\b(?:not|don't|never|without|before|first|but|instead)\b/u.test(report) &&
-      !withdrawalVerb.test(report))
-  );
-}
-
-const withdrawalVerb =
-  /\b(?:scratch|belay|undo|scrap|revert|stop(?:s|ped|ping)?|cancel(?:s|l?(?:ed|ing))?|paus(?:e[ds]?|ing)|revok(?:e[ds]?|ing)|unapprov(?:e[ds]?|ing)|withdraw(?:s|n|ing)?|withdrew|hold(?:s|ing)?|held|skip(?:s|ped|ping)?|park(?:s|ed|ing)?|shelv(?:e[ds]?|ing)|exclude|abort|ignore|retract(?:s|ed|ing)?|rescind(?:s|ed|ing)?|disregard|forget(?! to )|rethink|defer|delay|postpone|leave|drop|kill|unmerge)\b/u;
-
-// An instruction with its own object ("stop the server") is not a bare stop.
-function withdrawsDecision(text: string, scoped: boolean) {
-  const verb = withdrawalVerb.exec(text);
-  if (!verb) return false;
-  if (scoped) return true;
-  const rest = text.slice(verb.index + verb[0].length).trimStart();
-  return (
-    !rest ||
-    withdrawalVerb.exec(rest)?.index === 0 ||
-    /^[,:-]|^(?:please|now|right|immediately|off|up|on(?!, (?:i|we) also )|your horses|for|until|because|while|before|as|i|we|there|something|what|(?:a|one) (?:minute|moment|bit|second|while))\b/u.test(
-      rest,
-    )
-  );
-}
-
-const objection =
-  /\b(?:wrong|broken|crash(?:es|ed)?|bugs?|regressions?|problems?|issues?|errors?|security hole|unsafe|risky|fail(?:s|ed|ing|ure)?|premature|mistake|frozen|freeze|needs? (?:more |another )?(?:work|changes?|fixes|review|pass|look)|can wait|postponing)\b/u;
-
-// A mention identifies where an objection would apply. On its own it changes nothing.
-function changesDecision(directive: string, scoped: boolean) {
-  const text = directive
-    .replaceAll("’", "'")
-    .replace(/\bdont\b/gu, "don't")
-    .replace(/^(?:can|could|should) we /u, "");
-  if (withdrawsDecision(text, scoped)) return true;
-
-  // A direct refusal or pause can stand alone without repeating the target.
-  if (
-    /^(?:no(?:pe)?|nah)(?:$|,? (?:no|stop|cancel|wait|i|we|please|don't|keep|not)\b)/u.test(text) ||
-    /^(?:(?:maybe|probably|definitely|absolutely) )?not\b(?! (?:a problem|an issue|bad)\b)/u.test(
-      text,
-    ) ||
-    /^(?:don't|do not)(?:$| (?:proceed|continue|ship|deploy|go ahead|thanks|yet|now|today|please)\b)/u.test(
-      text,
-    ) ||
-    /^(?:nvm|never ?mind|wait(?! time)|hang on|freeze|(?:give me )?(?:a|one) (?:minute|moment|sec|second)|are we sure about this)\b/u.test(
-      text,
-    ) ||
-    /\b(?:halt|stand down|do nothing|sleep on it|spoke too soon|second thoughts|don't think so|rather not|(?:rather|prefer) you (?:did|would)n't|take (?:it|that|this) back|call (?:it |this |that |them )?off)\b/u.test(
-      text,
-    ) ||
-    /\b(?:no (?:more )?(?:deploys?|releases?|merges?|merging|push(?:es|ing)?)|(?:code|release|deployment|merge) freeze|release window (?:is )?closed|nothing should (?:land|ship))\b/u.test(
-      text,
-    ) ||
-    /^(?:(?:i|we)(?:'m|'re| am| are) )?(?:not (?:so |too )?(?:ready|sure|certain)|unsure)(?: anymore| now| yet)?$/u.test(
-      text,
-    )
-  )
-    return true;
-
-  // A new prerequisite or a problem with the work can also suspend consent.
-  if (
-    /^(?:go ahead (?:only )?(?:if|when|after|once|unless)|(?:if|once|when|after) .+, go ahead|make sure (?:the )?(?:ci|checks|tests)|check with (?:me|us)|(?:let me )?(?:double-check|check something|think about it)|(?:(?:i|we) need )?(?:another look|a second opinion))\b/u.test(
-      text,
-    ) ||
-    /\b(?:first|before (?:starting|merging|pushing|landing|you (?:start|begin|merge|push)))$/u.test(
-      text,
-    ) ||
-    (objection.test(text) &&
-      /^(?:(?:i|we)(?:'ve| have)? (?:just )?(?:found|noticed|spotted|see|saw|made)|there(?:'s| is| are)|something|(?:the )?(?:build|checks?|tests?|ci|review|pr|pull request))\b/u.test(
-        text,
-      )) ||
-    /\b(?:does not|doesn't) (?:look|seem|feel) right\b/u.test(text)
-  )
-    return true;
-
-  if (!scoped) return false;
-  return (
-    /\b(?:\w+n't|cannot|no longer|never|not|no more|against|abandon|reject|close|request changes|send .+ back|keep .+ (?:open|out of))\b/u.test(
-      text,
-    ) ||
-    objection.test(text) ||
-    /\b(?:remove|back out|off the table|except|(?:everything|all|both) but)\b/u.test(text) ||
-    /\b(?:before|first|until|unless|only|later|tomorrow|next (?:week|month|time)|another day|manually|myself|without (?:asking|approval)|instead)\b/u.test(
-      text,
-    ) ||
-    /\b(?:who (?:said|authorized|approved)|did i (?:say|authorize|approve)|how (?:can|could) you|(?:i(?:'ll| will)|let me|i(?:'m| am) going to) (?:handle|do|merge|push|publish|start|accept|land|cherry[- ]pick))\b/u.test(
-      text,
-    )
-  );
-}
-
-// A pronoun can be the subject of an objection or the object of a decision.
-// In "fix it" and "run all of them" the verb instead points to separate work.
-function decisionReference(action: string) {
-  if (
-    /^(?:they|both|these|those)(?: both| all)? (?:are|aren['’]t|should|shouldn['’]t|can|can['’]t|must|need|have|look|seem)\b/u.test(
-      action,
-    ) ||
-    /\b(?:the team|approvals|requests|decisions|(?:both|all) (?:tasks|work))$/u.test(action)
-  )
-    return "group";
-  if (
-    /^(?:it|this|that)(?:['’]s| (?:has|had|looks|seems|is|was|needs|still|should|can|must|will|would break|fails?|failed|breaks|broke|(?:is|was|ca|does|should|would|did|wo)n['’]?t))\b/u.test(
-      action,
-    ) ||
-    /\b(?:that|this) (?:has|had|looks|seems|is|was|branch|pr|merge|push|one|thought)\b/u.test(
-      action,
-    ) ||
-    /\b(?:think|thought|sure|believe|noticed|realized) it\b/u.test(action) ||
-    /\b(?:my|the) (?:last|previous) (?:message|request|one|approval)\b/u.test(action)
-  )
-    return "singular";
-
-  for (const [, negative, verb, object] of action.matchAll(
-    /\b(?:(don['’]?t|do not|never) )?([\w-]+) (it|them|anything|everything|(?:all|both|any) of (?:them|these|those)|(?:this|that|these|those|both|all|any)(?=$|,| (?:back|off|again|myself|first|please|for now|now|until|yet|anymore|can wait|over|open|on hold|thanks|later|tomorrow|next)\b))\b/gu,
-  )) {
-    if (
-      negative ||
-      withdrawalVerb.test(verb!) ||
-      /^(?:merge|merging|land|push|pushing|publish|start|accept|approve|ship|cherry-pick|do|handle|reject|close|revert|reconsider|take|put|keep|call|off|want|mean|about|not|never|nvm|mind|nevermind)$/u.test(
-        verb!,
-      )
-    )
-      return /^(?:it|this|that)$/u.test(object!) ? "singular" : "group";
-  }
-}
-
-function neutralFollowup(directive: string) {
-  const report = directive.replace(/^(?:thanks|great|nice work), /u, "");
-  if (/,|\b(?:but|instead|unless|except|first|before|after|only|until)\b/u.test(report)) {
-    // A task can be the scope of a separate implementation instruction.
-    return /^for (?:task|step) #?\S+, (?:use|cache|add|update|write|fix|implement) [^,]+$/u.test(
-      report,
-    );
-  }
-  return (
-    /^(?:(?:the )?(?:checks|tests) for )?(?:(?:task|step|pr|pull request) )?#?\S+ (?:looks (?:good|great)|is (?:ready|pending|merged|pushed|running|passing|green)|passed(?: with no issues)?|ready yet)$/u.test(
-      report,
-    ) ||
-    /^(?:(?:is|are) there (?:any |a |an )?|(?:(?:(?:i|we) found|there (?:are|is)) )?no )(?:issues?|problems?|errors?|bugs?|regressions?|failures?)(?: (?:with|in|on|for) (?:pr|task|step|pull request) #?\S+)?$/u.test(
-      report,
-    ) ||
-    /^(?:remove|fix|update|add|write) (?:the |an? )?(?:unused )?(?:imports?|typos?|tests?|docs|comments?) (?:from|in|on|for) (?:task|step|pr|pull request) #?\d+$/u.test(
-      report,
-    ) ||
-    /^(?:nice|great|good) work on (?:task|step|pr|pull request) #?\S+$/u.test(report) ||
-    /^don['’]?t forget to (?:update|write|add|fix) .+ for (?:task|step|pr|pull request) #?\S+$/u.test(
-      report,
-    )
-  );
-}
-
-function pendingConflict(
-  body: string,
-  plan: TeamleadStoredPlan,
-  session: TeamleadSession,
-  context: MergeContext,
-): Conflict | undefined {
-  const text = body.replace(/[.!?]+$/u, "");
-  const directive = text
-    .replace(/^status\s*:\s*/u, "")
-    .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
-    .replace(
-      /^(?:(?:sorry|hmm|whoa|actually|on (?:second thoughts?|(?:further )?reflection)|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]?t (?:we|you)|not))[, ]+)+/u,
-      "",
-    );
-  if (
-    progressReportOrInquiry(directive) ||
-    /^status\s*:\s*(?:(?:pr|task|step|pull request) )?#?\d+$/u.test(text)
-  )
-    return;
-  const planEdit =
-    /^(?:the )?(?:reviewer|worker) should /u.test(directive) ||
-    (/^(?:also )?(?:change|replace|use|switch|drop|remove|add|include|revise|make|set|have|give|let)\b/u.test(
-      directive,
-    ) &&
-      /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism|objective|scope|brief)\b/u.test(
-        text,
-      ));
-
-  // Scope a conditional instruction to the action, not the prerequisite.
-  // "Merge #19 only after #21 passes CI" must leave approval for #21 alone.
-  const action = directive
-    .replace(/^(?:only )?(?:if|when|once|after|unless|provided that) [^,]+, /u, "")
-    .replace(/ (?:only with|(?:only )?(?:if|when|after|once|until|unless|provided that)) .+$/u, "");
-  if (
-    action !== directive &&
-    /^(?:summarize|explain|show me|tell me) /u.test(action) &&
-    progressReportOrInquiry(action)
-  )
-    return;
-  const operations = [
-    ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?(?! page\b))\b/u.test(action) ? ["merge"] : []),
-    ...(/\b(?:push(?:es|ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(action) ? ["push"] : []),
-    ...(/\bcherry[- ]pick(?:ing)?\b/u.test(action) ? ["cherry-pick"] : []),
-    ...(/\b(?:start(?:ing)?|plan)\b/u.test(action) ? ["plan"] : []),
-    ...(/\b(?:accept(?:ing|ance)?|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control)\b/u.test(
-      action,
-    )
-      ? ["exact"]
-      : []),
-  ];
-  const standaloneCondition =
-    /^(?:only (?:if|when|with|after|once)|unless|provided that) [^,]+$/u.test(directive) ||
-    /^(?:if|when|once|after|until|wait for) [^,]+ (?:first|pass(?:es)?|succeed(?:s)?|finish(?:es)?|complete(?:s)?|is green|are green)$/u.test(
-      directive,
-    ) ||
-    /^wait for (?:(?:the|my) )?(?:ci|tests|checks|review|approval|confirmation)$/u.test(directive);
-  if (standaloneCondition && !operations.length)
-    return { operations, tasks: [], reference: "context" };
-
-  const replacement =
-    /\b(?:i meant|not that one|wrong (?:one|chat|target)|changed my mind)\b/u.test(text) ||
-    (/\binstead\b/u.test(text) && (operations.length > 0 || /#\d+/u.test(text)));
-
-  // Restrict an existing group without minting an approval or changing its conditions.
-  const restriction =
-    /^(?:(?:only|just) (?:merge |land )?|(?:merge|land) (?:only|just) )(.+?)(?:,? not (.+))?$/u.exec(
-      directive,
-    );
-  if (restriction && !replacement) {
-    const keep = namedMergeTasks(restriction[1]!, context);
-    const exclude = restriction[2] ? referencedTasks(restriction[2], plan, session) : [];
-    if (keep) return { operations: ["merge"], tasks: exclude, keep };
-  }
-
-  const tasks = referencedTasks(action, plan, session);
-  if (planEdit && !tasks.length) return { operations: ["plan"], tasks: [] };
-  if (
-    !tasks.length &&
-    !replacement &&
-    /(?:\b(?:task|step|item|pr|pull request)\s*#?|#)\d+\b/u.test(action)
-  )
-    return;
-
-  if (/^(?:halt|stop|stand down|freeze|do nothing|don['’]?t ship|do not ship)$/u.test(action))
-    return { operations: [], tasks: [] };
-  if (
-    !replacement &&
-    !planEdit &&
-    !operations.length &&
-    !withdrawalVerb.test(directive) &&
-    neutralFollowup(directive)
-  )
-    return;
-
-  const reference = decisionReference(action);
-  const scoped =
-    !!tasks.length ||
-    !!operations.length ||
-    !!reference ||
-    /\b(?:approvals?|approve|permission|consent|authorization|(?:my|the|that|this) (?:request|decision|change|patch|diff))\b/u.test(
-      action,
-    );
-  const revisedAction =
-    operations.length > 0 &&
-    (tasks.length > 0 ||
-      !!reference ||
-      /^(?:merge|land|push|publish|start|accept)$/u.test(action)) &&
-    (action !== directive || /\b(?:into|to) (?:refs\/heads\/)?[\w/-]+$/u.test(action));
-  const control =
-    operations.includes("exact") &&
-    /^(?:accept|retry|assign|recheck inputs|(?:reserve|release|answer) question|(?:take|release) control)\b/u.test(
-      action,
-    );
-  if (
-    !replacement &&
-    !planEdit &&
-    !revisedAction &&
-    !control &&
-    !changesDecision(directive, scoped)
-  )
-    return;
-
-  if (tasks.length) return { operations, tasks, ...(replacement && { reference: "context" }) };
-  if (reference === "group" || (operations.length && !reference && !replacement))
-    return { operations, tasks: [] };
-  return { operations, tasks: [], reference: reference ?? "context" };
-}
-
-const fingerprint = (body: string) =>
-  Digest.Digest.use((digest) => digest.digest(Digest.sha256, new TextEncoder().encode(body))).pipe(
-    Effect.map(Hex.encode),
-    Effect.provide(Digest.layerWebCrypto),
-  );
 const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeTargets = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeConsent = Schema.decodeEffect(Schema.fromJsonString(TeamleadMergeConsent));
@@ -524,18 +110,51 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   leadId: ThreadId,
   commandId: CommandId,
   read: typeof readTeam,
+  edited?: OrchestrationV2ConversationMessage,
 ) {
-  const input = yield* submission;
-  if (!input || input.threadId !== leadId || input.commandId !== commandId) return;
+  const client = yield* submission;
+  if (!client || client.threadId !== leadId || client.commandId !== commandId) return;
+  const input =
+    "runId" in client
+      ? edited &&
+        edited.runId === client.runId &&
+        edited.role === "user" &&
+        edited.text === client.text &&
+        !edited.workflowScript
+        ? clientSubmission(
+            {
+              ...edited,
+              type: "message.dispatch",
+              commandId,
+              messageId: edited.id,
+              dispatchMode: { type: "queue_after_active" },
+            },
+            client.sessionId,
+          )
+        : undefined
+      : client;
+  if (!input || input.threadId !== leadId) return;
   const body = input.text.trim();
   if (!body) return;
+  const [row] = yield* sql<{ environmentId: EnvironmentId; updated: string }>`
+    SELECT s.environment_id AS environmentId,m.updated_at AS updated
+    FROM teamlead_sessions s JOIN orchestration_v2_projection_messages m ON m.thread_id=s.lead_id
+    WHERE s.lead_id=${leadId} AND m.message_id=${input.messageId} AND m.role='user'
+      AND json_extract(m.payload_json,'$.text')=${input.text}
+      AND json_extract(m.payload_json,'$.createdBy')='user'
+      AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile')
+      AND json_extract(m.payload_json,'$.context.guest') IS NULL
+      AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
+      AND json_extract(m.payload_json,'$.notification') IS NULL
+      AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL`;
+  if (!row) return;
+  if (edited) {
+    yield* sql`UPDATE teamlead_chat_followups SET superseded=1 WHERE message_id=${input.messageId} AND lead_id=${leadId}`;
+    yield* sql`DELETE FROM teamlead_human_messages WHERE message_id=${input.messageId} AND lead_id=${leadId} AND used_by IS NULL`;
+  }
   const duplicate =
     yield* sql`SELECT 1 FROM teamlead_human_messages WHERE message_id=${input.messageId}`;
   if (duplicate.length) return;
-  const [row] = yield* sql<{
-    environmentId: EnvironmentId;
-  }>`SELECT environment_id AS environmentId FROM teamlead_sessions WHERE lead_id=${leadId}`;
-  if (!row) return;
   const scope = { environmentId: row.environmentId, leadThreadId: leadId };
   const team = yield* read(sql, scope);
   if (!team?.plan) return;
@@ -589,86 +208,52 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
       )?.landingCheck?.target
     : undefined;
-  const planResponse =
-    !merge && planReply(body, session.proposedPlanVersion ?? session.planVersion);
+  const version = session.proposedPlanVersion ?? session.planVersion;
+  const planResponse = !merge && planReply(body, version);
   const planDecision = !!planResponse || /^decline plan /iu.test(body);
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
     merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
-  const conflicts: Conflict[] =
-    targets.length || (canApprove && planDecision)
-      ? [{ operations: [operation], tasks: targets }]
-      : body
-          .toLowerCase()
-          .replace(/\s+/gu, " ")
-          .split(/(?<=[.!?;]) /u)
-          .map((sentence) => pendingConflict(sentence, plan, session, context))
-          .filter((conflict) => conflict !== undefined);
-  if (conflicts.length) {
-    // Pending messages are bounded per lead. Resolve focus before deleting anything, so a
-    // correction cannot slide backwards to a second independent decision in the same transaction.
-    const rows = yield* sql<{ id: string; operation: string | null; targets: string }>`
-      SELECT message_id AS id,json_extract(decision_json,'$.operation') AS operation,
-        coalesce(json_extract(decision_json,'$.targets'),'[]') AS targets
-      FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL`;
-    const pending = [];
-    for (const row of rows) {
-      const tasks = yield* decodeTargets(row.targets);
-      pending.push({ ...row, tasks, remaining: new Set(tasks) });
-    }
-    const remove = new Set<string>();
-    const focus = new Set<string>(context.focus);
-    for (const { operations, tasks, reference, keep } of conflicts) {
-      const related = pending.filter(
-        ({ operation }) => !operations.length || (operation && operations.includes(operation)),
+  const explicitPlan =
+    planResponse === "named" ||
+    (planResponse === "short" &&
+      prior &&
+      !competingPlanDecision(session, plan) &&
+      asksToStart(prior.text, version)) ||
+    confirmsExact(body, "Decline plan " + version);
+  const exact =
+    !targets.length &&
+    !explicitPlan &&
+    session.tasks.some((task) => {
+      const attempt = task.currentAttempt;
+      if (!attempt) return false;
+      return (
+        (["cancel", "retry", "takeControl", "releaseControl"] as const).some(
+          (_tag) => body === decisionWords({ _tag, attempt }),
+        ) ||
+        (!!attempt.resultSha &&
+          (["accept", "acceptWithoutReview"] as const).some(
+            (_tag) =>
+              body ===
+              decisionWords({ _tag, result: { ...attempt, resultSha: attempt.resultSha! } }),
+          ))
       );
-      // Only a singular reference can point to the immediately preceding human
-      // decision. Without that or a specific prompt, hold all plausible matches.
-      const preceding =
-        reference === "singular" && !reply && previous?.role === "user"
-          ? related.find((row) => row.id === previous.id)
-          : undefined;
-      const unresolved = reference && !focus.size && !preceding;
-      for (const row of related) {
-        if (
-          (!tasks.length && !reference && !keep) ||
-          unresolved ||
-          row === preceding ||
-          (tasks.length && row.operation === "plan")
-        ) {
-          remove.add(row.id);
-          continue;
-        }
-        const narrow = keep && row.tasks.some((id) => keep.includes(id));
-        for (const id of row.tasks) {
-          if (
-            tasks.includes(id) ||
-            (reference && focus.has(id)) ||
-            (narrow && !keep.includes(id))
-          ) {
-            if (row.operation === "merge") row.remaining.delete(id);
-            else remove.add(row.id);
-          }
-        }
-      }
-    }
-    // Keep the original bindings immutable. Only shrink the eligible subset, including
-    // when a later message supersedes one member of a still-pending batch.
-    for (const row of pending) {
-      if (row.remaining.size === row.tasks.length || remove.has(row.id)) continue;
-      if (!row.remaining.size) remove.add(row.id);
-      else
-        yield* sql`UPDATE teamlead_human_messages
-        SET decision_json=json_set(decision_json,'$.targets',json(${yield* encodeSnapshot([...row.remaining])}))
-        WHERE lead_id=${leadId} AND message_id=${row.id} AND used_by IS NULL`;
-    }
-    if (remove.size)
-      yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
-        AND message_id IN (SELECT value FROM json_each(${yield* encodeSnapshot([...remove])}))`;
-  }
+    });
+  const control = body.toLowerCase().replace(/[.!]$/u, "");
+  const stop =
+    control === "stop merging"
+      ? "merge"
+      : control === "stop" ||
+          control === "halt" ||
+          control === "halt team" ||
+          control === "cancel all"
+        ? "all"
+        : undefined;
+  if (stop || !canApprove || (!targets.length && !explicitPlan && !exact))
+    yield* stage(sql, session, input, row.updated, prior, validReply, stop);
   if (
     !canApprove ||
-    (planResponse === "short" && (!prior || competingPlanDecision(session, plan))) ||
+    (planDecision && !explicitPlan) ||
     (!targets.length &&
       !planDecision &&
       !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck)\b/iu.test(
@@ -676,32 +261,40 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
       ))
   )
     return;
+  // A new, independently supported decision supersedes only the overlapping members.
+  // Never fall back to an older grant after the replacement is consumed or withdrawn.
+  const digest = yield* fingerprint(input.text);
+  if (targets.length) {
+    // SQLite can drop the JSON subtype across a subquery, making json_set quote the array.
+    yield* sql`UPDATE teamlead_human_messages AS h SET decision_json=json_set(decision_json,'$.targets',
+      json((SELECT json_group_array(value) FROM json_each(h.decision_json,'$.targets')
+        WHERE value NOT IN (SELECT value FROM json_each(${yield* encodeSnapshot(targets)})))))
+      WHERE lead_id=${leadId} AND used_by IS NULL AND json_extract(decision_json,'$.operation')=${operation}
+        AND json_array_length(decision_json,'$.targets')>0`;
+  } else {
+    yield* sql`UPDATE teamlead_human_messages SET decision_json=json_set(decision_json,'$.retired',1)
+      WHERE lead_id=${leadId} AND used_by IS NULL AND
+      ${planDecision ? sql`json_extract(decision_json,'$.plan')=1` : sql`body=${digest}`}`;
+  }
   const epoch = (yield* readEpochs(sql, [leadId]))[0]!;
   const snapshot = yield* encodeSnapshot({
     operation,
-    targets: operation === "exact" ? referencedTasks(body, plan, session) : targets,
+    targets,
+    landing,
+    planVersion: version,
+    updated: row.updated,
+    commandId,
     merge,
     plan: planDecision,
     ...(prior &&
-      (planResponse === "short" || (decision && decision.usesPrompt)) && {
+      (reply || planResponse === "short" || (decision && decision.usesPrompt)) && {
         prior: { id: prior.id, updated: prior.updated },
       }),
   });
   yield* sql`INSERT INTO teamlead_human_messages(message_id,lead_id,session_id,project_id,revision,body,decision_json,stop_epoch)
-    SELECT m.message_id,m.thread_id,${input.sessionId},t.project_id,s.revision,${yield* fingerprint(input.text)},${snapshot},${epoch.stop}
-    FROM orchestration_v2_projection_messages m JOIN teamlead_sessions s ON s.lead_id=m.thread_id
-    JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id
-    WHERE m.thread_id=${leadId} AND m.message_id=${input.messageId} AND m.role='user'
-    AND json_extract(m.payload_json,'$.text')=${input.text}
-    AND json_extract(m.payload_json,'$.createdBy')='user'
-    AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile')
-    AND json_extract(m.payload_json,'$.context.guest') IS NULL
-    AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
-    AND json_extract(m.payload_json,'$.notification') IS NULL
-    AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL
+    SELECT ${input.messageId},t.thread_id,${input.sessionId},t.project_id,${session.revision},${digest},${snapshot},${epoch.stop}
+    FROM orchestration_v2_projection_threads t WHERE t.thread_id=${leadId}
     ON CONFLICT(message_id) DO NOTHING`;
-  yield* sql`DELETE FROM teamlead_human_messages WHERE rowid IN (
-    SELECT rowid FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL ORDER BY rowid DESC LIMIT -1 OFFSET 64)`;
 });
 
 // A landing retry needs its original citation to match the receipt. A consumed message
@@ -724,8 +317,13 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     consent: string | null;
     targets: string;
     fingerprint: string;
+    sourceId: string | null;
   }>`
-    SELECT json_extract(h.decision_json,'$.targets') AS targets,json_extract(h.decision_json,'$.merge') AS consent,a.subject,h.message_id AS messageId,h.session_id AS sessionId,json_extract(m.payload_json,'$.text') AS body,h.body AS fingerprint,h.revision,h.used_by AS usedBy
+    SELECT json_extract(h.decision_json,'$.targets') AS targets,
+      coalesce(json_extract(h.decision_json,'$.recorded'),json_extract(h.decision_json,'$.merge')) AS consent,
+      json_extract(h.decision_json,'$.commandId') AS sourceId,
+      a.subject,h.message_id AS messageId,h.session_id AS sessionId,json_extract(m.payload_json,'$.text') AS body,
+      h.body AS fingerprint,h.revision,h.used_by AS usedBy
     FROM teamlead_human_messages h
     JOIN orchestration_v2_projection_messages m ON m.thread_id=h.lead_id AND m.message_id=h.message_id
     JOIN orchestration_v2_projection_threads t ON t.thread_id=h.lead_id AND t.project_id=h.project_id
@@ -733,12 +331,14 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     AND r.status IN ('preparing','starting','running','waiting','completed')
     JOIN auth_sessions a ON a.session_id=h.session_id
     WHERE h.lead_id=${scope.leadThreadId}
+    AND coalesce(json_extract(h.decision_json,'$.updated'),m.updated_at)=m.updated_at
     AND (h.used_by=${commandId} OR (h.used_by IS NULL
       AND h.stop_epoch=coalesce((SELECT stop_epoch FROM teamlead_delivery_fences WHERE thread_id=h.lead_id),0)
+      AND coalesce(json_extract(h.decision_json,'$.retired'),0)=0
       AND (json_extract(h.decision_json,'$.prior') IS NULL OR EXISTS(
         SELECT 1 FROM orchestration_v2_projection_messages prior WHERE prior.thread_id=h.lead_id
         AND prior.message_id=json_extract(h.decision_json,'$.prior.id')
-        AND prior.updated_at=json_extract(h.decision_json,'$.prior.updated')))
+        AND prior.role='assistant' AND NOT prior.streaming AND prior.rowid<m.rowid AND prior.updated_at=json_extract(h.decision_json,'$.prior.updated')))
       AND ${revision} AND ${
         action._tag === "authorizeLanding"
           ? sql`coalesce(json_extract(h.decision_json,'$.operation'),${action.target.operation})=${action.target.operation} AND EXISTS(SELECT 1 FROM json_each(h.decision_json,'$.targets') WHERE value=${action.target.result.taskId})`
@@ -764,13 +364,77 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
       (row.usedBy !== null && row.fingerprint === row.body)) &&
     canApproveTeamlead({ subject: row.subject, scopes: [AuthOrchestrationOperateScope] })
   ) {
-    if (!row.consent) return { ...row, merge: undefined };
+    const check =
+      row.usedBy === null
+        ? yield* restrictions(sql, scope, row.messageId, row.sourceId)
+        : undefined;
+    if (!row.consent) {
+      if (
+        check &&
+        check(action._tag === "authorizeLanding" ? action.target : undefined).kind !== "preserve"
+      )
+        return;
+      return { ...row, merge: undefined };
+    }
     const consent = yield* decodeConsent(row.consent);
+    if (row.usedBy !== null && row.sourceId) return { ...row, merge: consent };
     const targets = yield* decodeTargets(row.targets);
-    const bindings = consent.bindings.filter((b) => targets.includes(b.target.result.taskId));
-    if (bindings.length && bindings.length === targets.length)
-      return { ...row, merge: { ...consent, bindings } };
+    const bindings = [];
+    for (const b of consent.bindings) {
+      if (!targets.includes(b.target.result.taskId)) continue;
+      const state = check?.(b.target);
+      if (state?.kind === "withdraw") continue;
+      if (state?.kind === "hold") return;
+      bindings.push(state?.kind === "condition" ? { ...b, require: state.require } : b);
+    }
+    if (bindings.length) return { ...row, merge: { ...consent, bindings } };
   }
+});
+
+// The receipt stays immutable. An authorized landing remains subject to follow-ups
+// until the write claim, including conditions that arrived after recording.
+export const landingConsent = Effect.fn("TeamleadChat.landingConsent")(function* (
+  sql: SqlClient.SqlClient,
+  session: TeamleadSession,
+  task: TeamleadTask,
+) {
+  const { scope } = session;
+  const id = task.landingCheck?.chatMessageId;
+  const consent = task.landingCheck?.consent;
+  if (!id) return consent;
+  const target = task.landingAuthorization;
+  const [row] = yield* sql<{
+    commandId: CommandId;
+  }>`SELECT h.used_by AS commandId FROM teamlead_human_messages h
+    WHERE h.lead_id=${scope.leadThreadId} AND h.message_id=${id} AND h.used_by IS NOT NULL
+    AND h.stop_epoch=coalesce((SELECT stop_epoch FROM teamlead_delivery_fences WHERE thread_id=h.lead_id),0)
+    AND (json_extract(h.decision_json,'$.prior') IS NULL OR EXISTS(
+      SELECT 1 FROM orchestration_v2_projection_messages p WHERE p.thread_id=h.lead_id
+        AND p.message_id=json_extract(h.decision_json,'$.prior.id') AND p.role='assistant' AND NOT p.streaming
+        AND p.updated_at=json_extract(h.decision_json,'$.prior.updated')))`;
+  if (!row || !target) return yield* invalidCitation();
+  const source = yield* latestMessage(sql, {
+    scope,
+    expectedRevision: session.revision,
+    commandId: row.commandId,
+    action: { _tag: "authorizeLanding", target },
+  });
+  if (
+    source?.messageId !== id ||
+    source.usedBy !== row.commandId ||
+    (source.merge
+      ? !source.merge.bindings.some((b) => Equal.equals(b.target, target))
+      : source.body.trim() !== decisionWords({ _tag: "authorizeLanding", target }))
+  )
+    return yield* invalidCitation();
+  const state = (yield* restrictions(sql, scope, id, source.sourceId))(target);
+  if (state.kind === "preserve") return consent;
+  if (state.kind === "condition" && consent)
+    return {
+      ...consent,
+      bindings: consent.bindings.map((b) => ({ ...b, require: state.require })),
+    };
+  return yield* invalidCitation();
 });
 
 export function revalidates(action: TeamleadCommand["action"]) {
@@ -1077,9 +741,12 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
       AND m.updated_at=json_extract(h.decision_json,'$.prior.updated')
     WHERE h.message_id=${message.messageId} AND m.role='assistant' AND NOT m.streaming`;
   if (!prior) return false;
-  if (prior.text.indexOf("?") !== prior.text.lastIndexOf("?")) return false;
+  return asksToStart(prior.text, action.planVersion);
+});
+
+function asksToStart(text: string, version: number) {
   // A blank line ends a paragraph. A single line break can wrap a choice or negation.
-  const question = prior.text
+  const question = text
     .trim()
     .split(/\n[ \t\r]*\n|[.!]\s/u)
     .at(-1)!
@@ -1091,8 +758,8 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
     /^(?:(?:shall|should) i |(?:do you want|would you like) me to )?(?:approve and start|start|go ahead with) plan (\d+)\?$/u.exec(
       question,
     );
-  return match?.[1] === String(action.planVersion);
-});
+  return text.indexOf("?") === text.lastIndexOf("?") && match?.[1] === String(version);
+}
 
 export function confirmsExact(quote: string, words: string) {
   return (
@@ -1144,7 +811,8 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
     (actor.grant || !(yield* unchangedDecision(sql, command, message, session)))
   )
     return yield* invalidCitation();
-  yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId} WHERE message_id=${message.messageId}`;
+  yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId},
+    decision_json=json_set(decision_json,'$.recorded',json(${yield* encodeSnapshot(message.merge ?? null)})) WHERE message_id=${message.messageId}`;
 });
 
 // The orchestrator stages a person's answer and records the citation in the same commit.

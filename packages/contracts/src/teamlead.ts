@@ -484,6 +484,7 @@ export const TeamleadLandingTarget = Schema.Union([
 ]);
 export type TeamleadLandingTarget = typeof TeamleadLandingTarget.Type;
 
+const MergeCondition = Schema.Literals(["ci", "local", "checks"]);
 export const TeamleadMergeConsent = Schema.Struct({
   exact: Schema.Boolean,
   revision: PositiveInt,
@@ -492,9 +493,10 @@ export const TeamleadMergeConsent = Schema.Struct({
       target: TeamleadLandingTarget,
       sourceBranch: Text,
       pullNumber: Schema.NullOr(PositiveInt),
+      require: Schema.optionalKey(Schema.Array(MergeCondition)),
     }),
   ).check(Schema.isMinLength(1), Schema.isMaxLength(maxTasks)),
-  condition: Schema.optional(Schema.Literals(["ci", "local", "checks"])),
+  condition: Schema.optional(MergeCondition),
   deferCi: Schema.Boolean,
 });
 export type TeamleadMergeConsent = typeof TeamleadMergeConsent.Type;
@@ -502,6 +504,7 @@ export type TeamleadMergeConsent = typeof TeamleadMergeConsent.Type;
 export const TeamleadLandingCheck = Schema.Struct({
   mergeCi: Schema.optionalKey(Schema.Literals(["absent", "passing", "blocked", "pending"])),
   consent: Schema.optionalKey(TeamleadMergeConsent),
+  chatMessageId: Schema.optionalKey(MessageId),
   target: TeamleadLandingTarget,
   status: Schema.Literals(["ready", "blocked", "stale"]),
   reason: Schema.optionalKey(Text),
@@ -702,6 +705,47 @@ export const TeamleadCommand = Schema.Struct({
 export type TeamleadCommand = typeof TeamleadCommand.Type;
 
 export const TeamleadPersonAction = Schema.Union([...chatAndLead, ...personOnly]);
+const targetIndices = Schema.Array(PositiveInt);
+function followUpResolution(targets: typeof targetIndices) {
+  const ref = { messageId: MessageId, sequence: PositiveInt, targets };
+  return Schema.Struct({
+    ...ref,
+    replyTo: Schema.NullOr(MessageId),
+    kind: Schema.Literals(["unrelated", "withdraw", "replace", "ambiguous", "condition", "narrow"]),
+    require: Schema.optionalKey(MergeCondition),
+    clarifies: Schema.optionalKey(Schema.Struct(ref)),
+  });
+}
+// A task can have several pending actions. Server-generated stops must still cover
+// every candidate, and persisted decisions must remain readable across upgrades.
+export const TeamleadStoredFollowUpResolution = followUpResolution(targetIndices);
+export const TeamleadFollowUpResolution = followUpResolution(
+  targetIndices.check(Schema.isMaxLength(1024)),
+);
+export type TeamleadFollowUpResolution = typeof TeamleadFollowUpResolution.Type;
+export const TeamleadFollowUpResult = Schema.Struct({
+  pending: Schema.Array(
+    Schema.Struct({
+      messageId: MessageId,
+      sequence: PositiveInt,
+      replyTo: Schema.NullOr(MessageId),
+      text: Schema.String,
+      ambiguous: Schema.optionalKey(Schema.Array(PositiveInt)),
+      candidates: Schema.Array(
+        Schema.Struct({
+          index: PositiveInt,
+          approvalId: MessageId,
+          quote: Schema.String,
+          replyTo: Schema.NullOr(MessageId),
+          planVersion: PositiveInt,
+          landing: Schema.optionalKey(TeamleadLandingTarget),
+        }),
+      ),
+    }),
+  ),
+});
+export type TeamleadFollowUpResult = typeof TeamleadFollowUpResult.Type;
+
 export const TeamleadReceipt = Schema.Struct({
   scope: TeamleadScope,
   commandId: CommandId,

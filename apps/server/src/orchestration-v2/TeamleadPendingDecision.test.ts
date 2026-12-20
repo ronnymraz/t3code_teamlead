@@ -104,7 +104,7 @@ function approval(id: string, text: string) {
     session,
     observations: choices,
     context: { scope, revision, messageId, choices, focus: [], competingDecision: false },
-    message: { messageId, sessionId, body, revision, subject: "desktop-bootstrap", usedBy: null },
+    message: { messageId, sessionId, body, usedBy: null },
   });
   assert.isDefined(decision);
   const { actor, bindings } = decision;

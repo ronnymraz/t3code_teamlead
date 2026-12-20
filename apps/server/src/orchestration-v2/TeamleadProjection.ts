@@ -710,7 +710,8 @@ export function projectCommand(
           ...Struct.omit(task, ["standingLanding"]),
           landingAuthorization: null,
           landingRevoked: true,
-          landingCheck: task.landingCheck && Struct.omit(task.landingCheck, ["consent"]),
+          landingCheck:
+            task.landingCheck && Struct.omit(task.landingCheck, ["consent", "chatMessageId"]),
         });
       }
       if (
@@ -739,7 +740,11 @@ export function projectCommand(
           next = replace(next, {
             ...Struct.omit(member, ["standingLanding", "landingRevoked"]),
             landingAuthorization: binding.target,
-            landingCheck: { ...member.landingCheck, consent: { ...consent, bindings: [binding] } },
+            landingCheck: {
+              ...member.landingCheck,
+              chatMessageId: actor.citation!.messageId,
+              consent: { ...consent, bindings: [binding] },
+            },
           });
         }
         return next;
@@ -747,6 +752,10 @@ export function projectCommand(
       return replace(session, {
         ...Struct.omit(task, ["standingLanding", "landingRevoked"]),
         ...(actor.grant && { standingLanding: actor.grant.commandId }),
+        landingCheck: {
+          ...Struct.omit(task.landingCheck, ["consent", "chatMessageId"]),
+          ...(actor.citation && { chatMessageId: actor.citation.messageId }),
+        },
         landingAuthorization: action.target,
       });
     }
@@ -762,7 +771,16 @@ export function projectCheck(session: TeamleadSession, check: TeamleadLandingChe
       ...(check.status === "ready" && Equal.equals(task.landingAuthorization, check.target)
         ? task
         : Struct.omit(task, ["standingLanding"])),
-      landingCheck: check,
+      landingCheck:
+        check.status === "ready" &&
+        Equal.equals(task.landingAuthorization, check.target) &&
+        task.landingCheck?.chatMessageId
+          ? {
+              ...check,
+              chatMessageId: task.landingCheck.chatMessageId,
+              ...(task.landingCheck.consent && { consent: task.landingCheck.consent }),
+            }
+          : check,
       landingAuthorization:
         check.status === "ready" && Equal.equals(task.landingAuthorization, check.target)
           ? task.landingAuthorization

@@ -38,6 +38,8 @@ Check that the case builds with `--dry-run --case <id>`. Then run it on the text
 
 `cases/teamlead.ndjson` follows the two-worker demo in section 5 of the TeamLead design. Set `setup.role` to `lead` to use the lead instructions from the Claude or Codex adapter. The ordinary edit control uses `top`. The lead submits the revised plan at the confirmed commit and waits for approval. Consent before submission cannot start workers. After submission, the chat cases check that the lead previews and records clear typed or dictated approval, quotes the receipt, and leaves conditional or unrelated replies alone. The lead asks about a blocked worker in chat without answering for the user. If the user reserves the question, the lead directs them to the worker thread without asking again.
 
+The follow-up cases start with two separate approvals among 24 reviews. They check that the lead identifies unrelated work, withdraws only the named approval, adds a CI condition or asks which approval to hold.
+
 Approved teams exercise corrections within the rejection limit, stopping at the limit, splitting a task in one revision, proposing a parallelism increase and assigning a reviewer. The prior conversation contains the approved plan, as the status tool returns session state only. A single-provider case requires a different model and disclosure of the review level. The older team without limits still needs a person to assign a reviewer.
 
 From `evals/`, run `node mcp-tool-use/run.ts --cases mcp-tool-use/cases/teamlead.ndjson --dry-run` to inspect all requests. Use `--context` to compare ordinary and lead instruction sizes. These checks do not measure model behavior.

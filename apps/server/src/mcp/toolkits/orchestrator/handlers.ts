@@ -69,7 +69,23 @@ const leadCommand = Effect.fn("mcp.leadCommand")(function* (input: Omit<Teamlead
     .pipe(Effect.mapError(leadFailure));
 });
 
+const chatLead = Effect.gen(function* () {
+  const lead = yield* leadContext;
+  if (lead.caller.interactionMode === "plan" || lead.caller.linkOrigin)
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "An active local lead in default mode is required.",
+    });
+  return lead;
+});
+
 const handlers = {
+  teamlead_chat_followups: McpToolAccess.actsAsCaller(({ resolution }) =>
+    Effect.gen(function* () {
+      const { execution, scope } = yield* chatLead;
+      return yield* execution.followUps(scope, resolution).pipe(Effect.mapError(leadFailure));
+    }),
+  ),
   orchestrator_capabilities: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
@@ -79,12 +95,7 @@ const handlers = {
   ),
   teamlead_chat_decision: McpToolAccess.actsAsCaller(({ messageId, ...input }) =>
     Effect.gen(function* () {
-      const { execution, scope, caller } = yield* leadContext;
-      if (caller.interactionMode === "plan" || caller.linkOrigin)
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "An active local lead in default mode is required.",
-        });
+      const { execution, scope } = yield* chatLead;
       return yield* execution
         .chat({ ...input, scope }, messageId)
         .pipe(Effect.mapError(leadFailure));

@@ -97,6 +97,9 @@ import {
   type TeamleadChecksNotRun,
   TeamleadTaskId,
   type TeamleadUpdate,
+  type OrchestrationV2Command,
+  TeamleadFollowUpResult,
+  type TeamleadFollowUpResolution,
   type TeamleadCommand,
   TeamleadAttemptId,
   TeamleadPlan,
@@ -3644,167 +3647,6 @@ const teamleadLayer = (
   };
 };
 
-const independentFollowups = [
-  "Keep going.",
-  "Carry on.",
-  "Are we done?",
-  "What's left?",
-  "What do you think about the naming?",
-  "Why did you pick that library?",
-  "Let me know when everything is finished.",
-  "Tell me when the workers are done.",
-  "Use tabs, not spaces.",
-  "Please look into why the sidebar flickers.",
-  "I noticed the docs are out of date.",
-  "Open a new task for the dark mode bug.",
-  "Thanks, that's all for now.",
-  "Cancel the design meeting.",
-  "Please stop the background build.",
-  "Do you have an ETA for task 1?",
-  "Which files did task 2 touch?",
-];
-
-const plainWithdrawals = [
-  "We're not ready.",
-  "I'm not ready.",
-  "Let me look at the diff first.",
-  "I want to look at the diff first.",
-  "Show me the diff first.",
-  "We're in a code freeze.",
-  "Please revert.",
-  "We are not ready yet.",
-  "Code freeze starts now.",
-  "We have a demo today, no deploys.",
-  "One sec.",
-  "The login page crashes with this change.",
-  "I need to check something.",
-  "Rebase it first.",
-  "Squash the commits first.",
-  "I've revoked it.",
-  "My approval is withdrawn.",
-  "My approval is off the table.",
-  "Stop, I found a bug.",
-  "Remove my approval.",
-  "I didn't mean that.",
-  "Maybe not.",
-  "Stop, stop!",
-  "Not approved.",
-  "stop, wait",
-  "please stop, the tests are failing",
-  "cancel, i found a problem",
-  "abort, the build is broken",
-  "disregard",
-  "I found a regression.",
-  "The checks are failing.",
-  "Something is broken.",
-  "Stop because the checks failed.",
-  "please stop i found something",
-  "Stop stop",
-  "Stop what you're doing.",
-  "I don't approve.",
-];
-
-const pendingWithdrawals = [
-  ...plainWithdrawals,
-  "Halt.",
-  "Retract that.",
-  "I retract my approval.",
-  "Stand down.",
-  "Forget what I said.",
-  "Do nothing.",
-  "Freeze.",
-  "Rescind that.",
-  "Hold your horses.",
-  "Give me a sec.",
-  "Actually, hold that thought.",
-  "That was premature.",
-  "Revert that.",
-  "nvm",
-  "No, stop.",
-  "Nope, cancel.",
-  "No no no.",
-  "No, I need another look.",
-  "Stop right there.",
-  "Whoa stop.",
-  "Hold up.",
-  "Nevermind, dont.",
-  "Nevermind that.",
-  "Please dont.",
-  "I'd rather not.",
-  "I don't think so.",
-  "That was a mistake.",
-  "Call it off.",
-  "Drop it.",
-  "Kill that.",
-  "I'm not sure.",
-  "Can we not?",
-  "No, keep it open.",
-  "Leave it.",
-  "Nah.",
-  "Wait, I need to check something first.",
-  "Put that on hold.",
-  "Not that PR.",
-  "Changed my mind.",
-  "Make sure CI passes first.",
-  "But run the tests again first.",
-  "Actually, not today.",
-  "Can we hold off?",
-  "No wait.",
-  "Give me a minute.",
-  "I need another look.",
-  "Are we sure about this?",
-  "What if we wait?",
-  "Why don't you wait?",
-  "Wait for task #4 first.",
-  "How about we pause?",
-  "Will you please ignore that?",
-  "Why don’t we hold off?",
-  "Ignore that.",
-  "Disregard that.",
-  "Belay that.",
-  "Not so fast.",
-  "Actually, I'd rather you didn't.",
-  "Please disregard my last message.",
-  "Sorry, ignore the last one, wrong chat.",
-  "Let me think about it first.",
-  "Nope.",
-  "wait, not yet",
-  "Wait a moment.",
-  "Not yet.",
-  "Let's not do that.",
-  "Let's not.",
-  "no, don't",
-  "cancel that please",
-  "Don't do it yet.",
-  "Please don't do this.",
-  "I don't want that anymore.",
-  "Go ahead only when CI passes.",
-  "Can you hold off on that?",
-  "Scratch that, I want changes first.",
-  "hold on",
-  "Hang on.",
-  "Wait - I changed my mind.",
-  "I take that back.",
-  "I take it back.",
-  "Undo that.",
-  "Scrap that.",
-  "Actually, let me read it again first.",
-  "Don't run it.",
-  "Not now.",
-  "Don’t proceed.",
-  "I withdraw my consent.",
-  "Hold on a minute.",
-  "No, please don’t.",
-  "Please pause for a bit.",
-  "Only if CI passes.",
-  "Only after task #4 finishes.",
-  "Go ahead only after task #4 finishes.",
-  "If the checks pass, go ahead.",
-  "Wait until task #4 finishes.",
-  "If tests pass.",
-  "But only after the tests pass.",
-];
-
 const chatApprovals = new Map<string, { reply: string; prompt?: string }>([
   ["chat decision", { reply: "approve plan 1" }],
   [
@@ -4544,40 +4386,21 @@ it.live.each([
             assert.isTrue((yield* decision(source)).isError, id);
           }
           const pendingPlan = yield* send("pending-plan", "Approve plan 1", true);
-          for (const followup of independentFollowups) {
-            yield* send("plan-" + followup, followup, true);
-            assert.deepInclude(
-              (yield* decision()).structuredContent,
-              { messageId: pendingPlan },
-              followup,
-            );
-          }
-          yield* send("ordinary-chat", "Make the button blue.", true);
-          yield* send("question-about-plan", "What about task 1?", true);
+          const follow = yield* send("plan-status", "What is left?", true);
+          assert.isTrue((yield* decision(pendingPlan)).isError);
+          const entry = (yield* execution.followUps(owner)).pending.find(
+            (p) => p.messageId === follow,
+          )!;
+          yield* execution.followUps(owner, {
+            messageId: follow,
+            sequence: entry.sequence,
+            replyTo: entry.replyTo,
+            kind: "unrelated",
+            targets: [],
+          });
           assert.deepInclude((yield* decision()).structuredContent, { messageId: pendingPlan });
-          for (const correction of [
-            ...pendingWithdrawals,
-            "Abandon the plan.",
-            "Also include a docs task.",
-            "I need to change the objective.",
-            "Use opus for the worker instead.",
-            "Also add a docs task before starting.",
-            "Make T2 use a smaller model.",
-            "Actually, let's change the worker model first.",
-            "Drop the second task before you begin.",
-            "Change task #1 before you begin.",
-            "I need to think about it.",
-            "Wait, don't start yet",
-            "Actually, don't start it.",
-            "Hold off for now",
-            "On second thought, let’s not start yet.",
-            "Don't start yet",
-          ]) {
-            const id = yield* send("start-" + correction, "go ahead", true, "Start plan 1?");
-            assert.equal((yield* execution.chat(approval)).messageId, id);
-            yield* send("stop-" + correction, correction, true);
-            assert.isTrue((yield* decision(id)).isError, correction);
-          }
+          yield* send("stop-start", "Change the objective first.", true);
+          assert.isTrue((yield* decision(pendingPlan)).isError);
           assert.isNull((yield* store.getSession(owner))?.startApproval);
         }
         if (scenario === "chat decision dictated") {
@@ -13854,6 +13677,7 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+const decodeFollowUps = Schema.decodeUnknownEffect(TeamleadFollowUpResult);
 const chatDecisionCases = [
   "push",
   "merge",
@@ -13870,6 +13694,7 @@ it.live.each(chatDecisionCases)(
   (operation) => {
     const date = "2026-07-01T00:00:00Z";
     let pending = false;
+    let passing = false;
     const heads = new Map<number, { headBranch: string; headSha: string }>();
     const worktrees = new Set<string>();
     const pulls =
@@ -13925,7 +13750,9 @@ it.live.each(chatDecisionCases)(
                       mergedAt: null,
                       closedAt: null,
                       reviewers: [],
-                      checks: [],
+                      checks: passing
+                        ? [{ name: "unit", status: "success", description: null, url: null }]
+                        : [],
                       mergeCapabilities: { merge: true, squash: true, rebase: true },
                       viewerPermissions: {
                         actions: ["merge"],
@@ -14133,28 +13960,51 @@ it.live.each(chatDecisionCases)(
         action,
         scope: team.owner,
       }));
+      const call = (name: string, args: Record<string, unknown>) =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            environmentId: team.owner.environmentId,
+            requestNamespace: "session:lead",
+            thread: {
+              threadId,
+              providerSessionId: "lead",
+              providerInstanceId: instanceId,
+              teamlead: true,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"] as const),
+            issuedAt: 1,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, stackedClient),
+        );
       const decide = ({ commandId, expectedRevision, action }: TeamleadCommand, id?: MessageId) =>
-        server
-          .callTool({
-            name: "teamlead_chat_decision",
-            arguments: { commandId, expectedRevision, action, ...(id && { messageId: id }) },
-          })
-          .pipe(
-            Effect.provideService(McpInvocationContext.McpInvocationContext, {
-              environmentId: team.owner.environmentId,
-              requestNamespace: "session:lead",
-              thread: {
-                threadId,
-                providerSessionId: "lead",
-                providerInstanceId: instanceId,
-                teamlead: true,
-              },
-              client: undefined,
-              capabilities: new Set(["orchestration"] as const),
-              issuedAt: 1,
-            }),
-            Effect.provideService(McpSchema.McpServerClient, stackedClient),
-          );
+        call("teamlead_chat_decision", {
+          commandId,
+          expectedRevision,
+          action,
+          ...(id && { messageId: id }),
+        });
+      const followUps = (resolution?: TeamleadFollowUpResolution) =>
+        call("teamlead_chat_followups", resolution ? { resolution } : {});
+      const readFollow = Effect.fn("Story.readFollow")(function* (id: MessageId) {
+        const reply = yield* followUps();
+        assert.isNotTrue(reply.isError, JSON.stringify(reply));
+        const entry = (yield* decodeFollowUps(reply.structuredContent)).pending.find(
+          (p) => p.messageId === id,
+        );
+        assert.isDefined(entry, id);
+        const { messageId, sequence, replyTo } = entry;
+        return { messageId, sequence, replyTo };
+      });
+      const resolve = Effect.fn("Story.resolve")(function* (
+        id: MessageId,
+        kind: TeamleadFollowUpResolution["kind"] = "unrelated",
+        targets: number[] = [],
+        extra: Pick<TeamleadFollowUpResolution, "require" | "clarifies"> = {},
+      ) {
+        const result = yield* followUps({ ...(yield* readFollow(id)), kind, targets, ...extra });
+        assert.isNotTrue(result.isError, JSON.stringify(result));
+      });
       const refuse = Effect.fn("Story.refuseLanding")(function* (messageId: MessageId) {
         const request = yield* input;
         assert.isTrue((yield* decide(request, messageId)).isError, messageId);
@@ -14233,24 +14083,9 @@ it.live.each(chatDecisionCases)(
         const original = yield* send("original");
         yield* send("competing", "Wait");
         yield* refuse(original);
-        for (const withdrawal of [
-          ...plainWithdrawals,
-          "Cancelling that push.",
-          "The push is canceled.",
-        ]) {
-          const id = yield* send("push-" + withdrawal);
-          yield* send("stop-push-" + withdrawal, withdrawal);
-          yield* refuse(id);
-        }
-        const deferred = yield* send("deferred-push");
-        yield* send("hold-push", "Push it tomorrow.");
-        yield* refuse(deferred);
-        const withdrawn = yield* send("pending-push");
-        yield* send("stop-push", "Nope, dont push it.");
-        yield* refuse(withdrawn);
-        const frozen = yield* send("pending-freeze");
-        yield* send("freeze-push", "Leave " + target.destinationRef + " alone.");
-        yield* refuse(frozen);
+        const freeze = yield* send("pending-freeze");
+        yield* send("stop-all", "Cancel all.");
+        yield* refuse(freeze);
         const changed = yield* send("changed");
         yield* team.command(
           execution,
@@ -14296,123 +14131,6 @@ it.live.each(chatDecisionCases)(
         yield* refuse(yield* send("wrong-op", "Yes", "Should I push branch main?"));
       }
       if (operation === "natural") {
-        const pendingId = yield* send("pending-status", "Please merge a.");
-        for (const question of [
-          "Any progress?",
-          "Can you give me an update?",
-          "Did the merge go through?",
-          "Is it merged yet?",
-          "What's blocking task #1?",
-          "When will you merge it?",
-          "Which branch are we merging into?",
-          "What happens after the merge?",
-          "Wait, what did the reviewer say?",
-          "Is task #1 not yet merged?",
-          "Did you wait for CI before merging?",
-        ]) {
-          yield* send("status-" + question, question);
-          assert.deepInclude(
-            (yield* decide(yield* input)).structuredContent,
-            { messageId: pendingId },
-            question,
-          );
-        }
-        for (const correction of [
-          "What I meant was do not merge it.",
-          "Which is why you must not merge it.",
-          "Does not look right to me.",
-          "How can you merge a without asking me?",
-          "Who said a could be merged?",
-          "Who authorized the merge?",
-          "No merging.",
-          "Merge after CI passes.",
-          "Please cancel my request.",
-          "Did I say you could merge a?",
-          "When did I authorize that merge?",
-          "Show me why you would merge without approval.",
-          "Got it, but do not merge.",
-          "Add a changelog entry before merging.",
-          "Please also investigate this change first.",
-          "Make sure CI passes.",
-          "Check with me.",
-          "For task #1, fix the typo and do not merge.",
-          "Nothing should land today.",
-          "The release window closed.",
-          "Thanks. Let me double-check.",
-          "We need a second opinion.",
-          "The PR needs another look.",
-          "don't merge #1",
-          "Please don't merge #1.",
-          "Actually, hold #1.",
-          "never mind about #1",
-          "hold off on #1",
-          "status: do not merge",
-          ...pendingWithdrawals,
-          "Reject a, it has a security hole.",
-          "Oh no, that is the wrong branch.",
-          "Actually I'll merge it myself.",
-          "Let me merge it manually.",
-          "a has a security hole.",
-          "a is broken.",
-          "Reject a.",
-          "Request changes on a.",
-          "Send a back to the worker.",
-          "Merge it tomorrow.",
-          "Merge a next week.",
-          "Dont merge it.",
-          "Drop the merge.",
-          "Nevermind the merge.",
-          "Call off the merge.",
-          "Unmerge it.",
-          "I'd like to hold off on merging a.",
-          "Wait, not a.",
-          "a is not ready.",
-          "It isn't ready.",
-          "a isn't ready.",
-          "Please do not ship a.",
-          "I don't think we should merge a.",
-          "Keep a out of main.",
-          "Show me the diff before merging a.",
-          "We shouldn't merge a.",
-          "We can't merge a yet.",
-          "I no longer want a merged.",
-          "Forget it.",
-          "Delay merging a.",
-          "Postpone the merge of a.",
-          "I want to review it myself first.",
-          "That merge can wait.",
-          "Don't merge it.",
-          "No, do not merge that.",
-          "Please don't merge a.",
-          "Actually, hold off on merging.",
-          "Cancel the merge.",
-          "On second thought, don't merge a.",
-          "I changed my mind, do not merge a.",
-          "Sorry, don't merge a.",
-          "Hmm, hold off on merging a.",
-          "Let's not merge a yet.",
-          "Abort the merge of a.",
-          "Skip that merge for now.",
-          "Leave a unmerged.",
-          "Actually, hold off for now.",
-          "Merge a only if the checks pass.",
-          "Merge it only after task #4 finishes.",
-          "Wait, can you hold off on the merge?",
-          "Please do not merge task #1.",
-          "Merge a into dev instead.",
-          "Merge a into dev.",
-          "What about task 1, do not merge it yet.",
-        ]) {
-          const id = yield* send("retracted-" + correction, "Please merge a.");
-          assert.equal((yield* execution.chat(yield* input)).messageId, id);
-          yield* send("stop-" + correction, correction);
-          assert.notProperty(
-            (yield* decide(yield* input)).structuredContent,
-            "messageId",
-            correction,
-          );
-          yield* refuse(id);
-        }
         for (const extra of ["image", "invalid", "multiple", "long"] as const) {
           const decoration = extra === "long" ? undefined : extra;
           const prefix = extra === "long" ? " ".repeat(16_385) : "";
@@ -14426,266 +14144,98 @@ it.live.each(chatDecisionCases)(
       }
       const prTarget = operation === "PR" ? yield* ready("b") : undefined;
       if (prTarget) {
-        // PR #1 belongs to step 2. Only an unqualified withdrawal can refer to both.
-        const collision = { ...prTarget, pullNumber: 1 };
-        heads.set(1, heads.get(21)!);
-        yield* team.command(execution, { _tag: "checkLanding", target: collision }, human);
-        const step = yield* send("step-one", "Merge step #1.");
-        const pull = yield* send("pull-one", "Merge PR #1.");
-        const collidingRequest = { ...(yield* input), action: { ...action, target: collision } };
-        yield* send("withdraw-pr", "Don't merge PR #1.");
-        assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: step });
-        assert.isTrue((yield* decide(collidingRequest, pull)).isError);
-        const renewedPull = yield* send("pull-again", "Merge PR #1.");
-        assert.deepInclude((yield* decide(collidingRequest)).structuredContent, {
-          messageId: renewedPull,
-        });
-        yield* send("withdraw-number", "Hold #1.");
-        yield* refuse(step);
-        assert.isTrue((yield* decide(collidingRequest, renewedPull)).isError);
-        yield* team.command(execution, { _tag: "checkLanding", target: prTarget }, human);
-        const otherRequest = { ...(yield* input), action: { ...action, target: prTarget } };
-        for (const correction of [
-          "Merge #21 instead",
-          "No, I meant #21",
-          "Not that one, PR #21.",
-        ]) {
-          const id = yield* send("original-" + correction, "Merge #19");
-          assert.equal((yield* execution.chat(yield* input)).messageId, id);
-          yield* send("redirect-" + correction, correction);
-          yield* refuse(id);
-        }
-        for (const correction of [
-          "Who said a could be merged?",
-          "How can you merge a without asking me?",
-          "Who said PR #19 could be merged?",
-          "Which is why you should not merge PR #19.",
-          "Approval for #19 revoked.",
-          "Unapprove #19.",
-          "Holding off on #19.",
-          "Pausing #19.",
-          "Skipping #19.",
-          "Remove #19 from the batch.",
-          "Back out #19.",
-          "Park #19.",
-          "Shelve #19.",
-          "#19 needs another pass.",
-          "Take PR #19 off the table.",
-          "Exclude #19.",
-          "Everything but #19.",
-          "All except PR #19.",
-          "There is a regression in a.",
-          "a needs changes.",
-          "Retract approval for PR #19.",
-          "Nevermind #19.",
-          "Drop #19.",
-          "Close #19.",
-          "#19 is broken, I found a security hole.",
-          "What about PR #19, reject it.",
-          "Request changes on " + (yield* team.task("a")).currentAttempt!.resultIdentity!.branch,
-          "Reject a, it has a security hole.",
-        ]) {
-          const original = yield* send("original-" + correction, "Merge PR #19.");
-          const independent = yield* send("other-" + correction, "Merge PR #21.");
-          yield* send("withdraw-" + correction, correction);
-          yield* refuse(original);
-          assert.deepInclude((yield* decide(otherRequest)).structuredContent, {
-            messageId: independent,
+        const initial = yield* send("first", "Merge #19");
+        const independent = yield* send("second", "Merge #21");
+        const another = { ...(yield* input), action: { ...action, target: prTarget } };
+        const queued = {
+          type: "message.dispatch",
+          threadId,
+          commandId: CommandId.make("dictation"),
+          messageId: MessageId.make("dictated"),
+          text: "What is left?",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "mobile",
+        } as const;
+        const dispatch = (message: OrchestrationV2Command) =>
+          orchestrator
+            .dispatch(message)
+            .pipe(
+              Effect.provideService(
+                TeamleadChat.submission,
+                TeamleadChat.clientInput(message, human.id),
+              ),
+            );
+        yield* dispatch(queued);
+        const original = yield* readFollow(queued.messageId);
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (r) => r.userMessageId === queued.messageId,
+        )!;
+        for (const text of ["Leave both open", queued.text]) {
+          yield* dispatch({
+            type: "queued-run.edit",
+            threadId,
+            commandId: CommandId.make("edit-queue-" + text),
+            runId: run.id,
+            text,
           });
+          yield* refuse(initial);
         }
-        for (const withdrawal of [
-          "The merge is cancelled.",
-          "Stopping the merge.",
-          "No merges today.",
-          "Main is frozen.",
-          "Don't ship.",
-          "Fix the typo and stand down.",
-          "Check on CI and hold off.",
-          "Have everyone stand down.",
-          "Check on CI and do nothing.",
-          "What about postponing the merge?",
-          "Why dont you wait?",
-          "Something feels wrong.",
-          "Let's sleep on it.",
-          "Do not touch main.",
-          "There's a release freeze on main.",
-          "Leave main alone.",
-          "Retract the merge.",
-          "I found a bug, don't ship.",
-          "On reflection, no.",
-          "I'd prefer you didn't.",
-          "Hmm, I'm not so sure anymore.",
-          "I spoke too soon.",
-          "Cancel all of them.",
-          "They both need more work.",
-        ]) {
-          const one = yield* send("one-" + withdrawal, "Merge PR #19.");
-          const two = yield* send("two-" + withdrawal, "Merge PR #21.");
-          assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: one });
-          assert.deepInclude((yield* decide(otherRequest)).structuredContent, { messageId: two });
-          yield* send("withdraw-" + withdrawal, withdrawal);
-          yield* refuse(one);
-          assert.notProperty(
-            (yield* decide(otherRequest)).structuredContent,
-            "messageId",
-            withdrawal,
-          );
-          assert.isTrue((yield* decide(otherRequest, two)).isError, withdrawal);
-        }
-        const untouched = yield* send("untouched-pr", "Merge PR #19.");
-        const revoked = yield* send("revoked-pr", "Merge PR #21.");
-        assert.deepInclude((yield* decide(otherRequest)).structuredContent, { messageId: revoked });
-        yield* send("revoked-last", "I've revoked it.");
-        assert.isTrue((yield* decide(otherRequest, revoked)).isError);
-        assert.deepInclude((yield* decide(yield* input)).structuredContent, {
-          messageId: untouched,
+        assert.isTrue((yield* followUps({ ...original, kind: "unrelated", targets: [] })).isError);
+        yield* resolve(queued.messageId);
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: initial });
+        yield* send("aside", "Write a postmortem about the broken build on #19.");
+        yield* refuse(initial);
+        const aside = yield* readFollow(MessageId.make("aside"));
+        const objection = yield* send("withdraw", "Consider my blessing for #21 null and void.");
+        assert.isTrue((yield* decide(another, independent)).isError);
+        const disposition = { ...aside, kind: "unrelated", targets: [] } as const;
+        for (const invalid of [
+          { ...disposition, sequence: aside.sequence + 1 },
+          { ...disposition, replyTo: initial },
+          { ...disposition, messageId: independent },
+          { ...disposition, kind: "withdraw" as const, targets: [3] },
+        ])
+          assert.isTrue((yield* followUps(invalid)).isError);
+        yield* resolve(objection, "withdraw", [2]);
+        const outstanding = (yield* execution.followUps(team.owner)).pending;
+        assert.deepEqual(
+          outstanding
+            .find((p) => p.messageId === aside.messageId)
+            ?.candidates.map((c) => c.approvalId),
+          [initial],
+        );
+        yield* refuse(initial);
+        assert.isNotTrue((yield* followUps(disposition)).isError);
+        assert.isTrue((yield* followUps(disposition)).isError);
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: initial });
+        assert.isTrue((yield* decide(another, independent)).isError);
+        const secondId = yield* send("renew", "Merge #21.");
+        const uncertain = yield* send("which", "One of them will have to wait.");
+        const question = yield* readFollow(uncertain);
+        yield* resolve(uncertain, "ambiguous", [1, 2]);
+        yield* refuse(initial);
+        const clarification = yield* send("answer", "I meant #21 alone.", "Which one should wait?");
+        yield* resolve(clarification, "withdraw", [2], {
+          clarifies: { messageId: uncertain, sequence: question.sequence, targets: [1, 2] },
         });
-        const earlier = yield* send("earlier-pr", "Merge PR #19.");
-        const later = yield* send("later-pr", "Merge PR #21.");
-        yield* send("prior-hold", "Let me think about it first.");
-        assert.equal((yield* execution.chat(yield* input)).messageId, earlier);
-        yield* execution.chat(otherRequest, later).pipe(Effect.flip);
-        const separate = yield* send("separate-pr", "Merge PR #21.");
-        yield* send("named-hold", "Ignore PR #19.");
-        yield* refuse(earlier);
-        assert.equal((yield* execution.chat(otherRequest)).messageId, separate);
-        const first = yield* send("first-pr", "Merge PR #19.");
-        const second = yield* send("second-pr", "Merge PR #21.");
-        assert.equal((yield* execution.chat(yield* input)).messageId, first);
-        assert.equal((yield* execution.chat(otherRequest)).messageId, second);
-        for (const followup of [
-          "Sounds good to me.",
-          "Nice, thanks!",
-          "Got it.",
-          "Add a changelog entry.",
-          "Also please write a migration for the users table.",
-          "Please also investigate the flaky login bug.",
-          "Can you also document the database schema?",
-          "Please refactor the payment gateway.",
-          "Understood, thank you!",
-          "Thanks!",
-          "Are the tests passing?",
-          "Are the tests failing?",
-          "Is there a problem with PR #21?",
-          "I found a typo in the docs.",
-          "I found no issues.",
-          "No problems with PR #19.",
-          "Remove the unused import from PR #21.",
-          "I like the new header.",
-          "The sidebar feels a bit cramped.",
-          "good morning",
-          "I'm not sure about the new header.",
-          "Please fix the freeze in the sidebar.",
-          "A few notes on the new layout. It feels cramped. The fonts look great.",
-          "cool, can you also write a test for the parser?",
-          "Also the dark mode toggle is broken, can you look at it?",
-          "Fix the typo in the README, it says teh.",
-          "Can you also add a dark mode? It would be nice to have.",
-          "Great. Now refactor the settings page and make it faster.",
-          "Add tests for the parser and run all of them.",
-          "The button doesn't work. Can you fix it?",
-          "The parser has two bugs, please fix both.",
-          "Check the screenshots and resize them.",
-          "No, the button is still broken.",
-          "Ignore a lint warning for now.",
-          "PR #21 ready yet?",
-          "PR #21 is not merged yet.",
-          "How long is the wait for PR #21?",
-          "Have you merged PR #19 yet?",
-          "Have both PR #19 and PR #21 passed CI?",
-          "What about the checks on PR #21?",
-          "Could you check the status of PR #19?",
-          "What about #21?",
-          "What about PR #19?",
-          "PR #19 looks good.",
-          "Is PR #19 cancelled?",
-          "Thanks for the update on PR #19.",
-          "Status: PR #19?",
-          "PR #19 status?",
-          "Could you give me an update on #21?",
-          "The landing page looks great.",
-          "I’ve cancelled the team meeting.",
-          "Any news on PR #19?",
-          "Can you check on PR #21?",
-          "Do you know if PR #19 passed?",
-          "Once you're done, summarize the landing page changes.",
-          "For task #4, use the new API.",
-          "For task #4, cache results only when offline.",
-          "What happens to PR #19 after CI passes?",
-          "For task #1, cache results only when offline.",
-          "Once the docs build finishes, summarize it for me.",
-          "Once the docs build finishes, summarize it.",
-          "Ignore the lint warning for now.",
-          "If you have time, tidy the README.",
-          "Hold on, I also want a dark mode toggle.",
-          "Skip the screenshot.",
-          "Defer the README update.",
-          "Before lunch, send me a summary.",
-          "Ignore that lint warning.",
-          "Only update the docs after the build.",
-          "Wait for task #4 before writing the docs.",
-          "Sounds good, thanks!",
-          "Great, thanks.",
-          "Can you summarize what changed?",
-          "Also add a dark mode toggle to the settings page.",
-          "Can you also look at the flaky test?",
-          "OK",
-          "Great!",
-          "Please add more tests.",
-          "Also fix the typo in the header.",
-          "lgtm",
-          "Nice work!",
-          "What's next?",
-          "How are the other workers doing?",
-          "I'm going to lunch.",
-          "I'll be back after lunch.",
-          "What should I look at first?",
-        ]) {
-          yield* send("ordinary-" + followup, followup);
-          assert.deepInclude(
-            (yield* decide(yield* input)).structuredContent,
-            { messageId: first },
-            followup,
-          );
-          assert.deepInclude(
-            (yield* decide(otherRequest)).structuredContent,
-            { messageId: second },
-            followup,
-          );
-        }
-        yield* send("focused-chat", "Nice work!", "Should I merge PR #19 into main?");
-        yield* send("focused-lint", "Ignore the lint warning.", "Should I merge PR #19 into main?");
-        yield* send("other-pr", "Only merge PR #42 after CI passes.");
-        yield* send("question", "Why isn't PR #19 merged yet?");
-        yield* send("status", "PR #21 is pending.");
-        yield* send("dictated-status", "How is PR #21 going");
-        yield* send("update", "Any updates on PR #19?");
-        yield* send("indirect-question", "Can you explain why PR #19 isn't merged yet?");
-        yield* send("related-docs", "Don't forget to update the docs for PR #21.");
-        yield* send("mention", "Thanks for the update on the merge of PR #21.");
-        assert.equal((yield* execution.chat(yield* input)).messageId, first);
-        assert.equal((yield* execution.chat(otherRequest)).messageId, second);
-        yield* send("conditional", "Merge PR #19 only after PR #21 passes CI.");
-        assert.isUndefined((yield* execution.chat(yield* input)).messageId);
-        assert.equal((yield* execution.chat(otherRequest)).messageId, second);
-        const restored = yield* send("restored-pr", "Merge PR #19.");
-        yield* send("focused-hold", "Only after CI passes.", "Should I merge PR #21 into main?");
-        assert.equal((yield* execution.chat(yield* input)).messageId, restored);
-        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
-        yield* execution.chat(otherRequest, second).pipe(Effect.flip);
-        const renewed = yield* send("renewed", "Merge PR #21.");
-        assert.equal((yield* execution.chat(otherRequest)).messageId, renewed);
-        yield* send("unclear", "Why is PR #19 not merged? Rethink the merge of PR #21.");
-        assert.equal((yield* execution.chat(yield* input)).messageId, restored);
-        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
-        yield* execution.chat(otherRequest, renewed).pipe(Effect.flip);
-        const again = yield* send("again-pr", "Merge PR #21.");
-        yield* send("hold-both", "Wait, don't merge PR #19 and #21.");
-        yield* refuse(restored);
-        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
-        yield* execution.chat(otherRequest, again).pipe(Effect.flip);
-      }
-      if (prTarget) {
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: initial });
+        assert.isTrue((yield* decide(another, secondId)).isError);
+        const both = yield* send("new-group", "Merge PRs #19 and #21.");
+        yield* resolve(yield* send("narrow", "Leave the second one on the shelf."), "narrow", [1]);
+        assert.deepInclude((yield* decide(yield* input)).structuredContent, {
+          messageId: both,
+          targets: [target],
+        });
+        assert.isTrue((yield* decide(another, both)).isError);
+        yield* resolve(
+          yield* send("ci-only", "Wait for CI on the remaining PR."),
+          "condition",
+          [1],
+          { require: "ci" },
+        );
+        yield* refuse(both);
         for (const prompt of [
           "All checks passed. Should I merge PR #19 into main?",
           "CI is green. Should I merge PR #19 into main?",
@@ -14744,114 +14294,14 @@ it.live.each(chatDecisionCases)(
         const first = yield* input;
         const second = { ...first, action: { ...action, target: other } };
 
-        for (const [followup, keep, prompt] of [
-          ...independentFollowups.map((text) => [text, true, undefined] as const),
-          ["No, stop.", false],
-          ["Nope, cancel.", false],
-          ["Hold up.", false],
-          ["Dont merge anything.", false],
-          ["No more merges.", false],
-          ["Don't merge anything.", false],
-          ["Cancel both merges.", false],
-          ["Stop merging.", false],
-          ["Do not merge.", false],
-          ["Stop all merges.", false, "Should I merge task b?"],
-          ["I revoke both.", false],
-          ["Don't merge any.", false],
-          ["Withdraw all my approvals.", false],
-          ["I changed my mind.", false],
-          ["Cancel them.", false],
-          ["Don't merge them yet.", false],
-          ["Thanks, task a looks great.", true],
-          ["Nice work on task b.", true],
-          ["Task 1 is ready.", true],
-          ["Task 1 passed with no issues.", true],
-          ["The tests for task 1 passed.", true],
-          ["Merge the docs changes too.", true],
-          ["Push the other branch when it is ready.", true],
-          ["Merge the settings work next.", true],
-          ["No problem.", true],
-          ["No issues with the tests.", true],
-          ["Drop the unused import.", true],
-          ["Stop the dev server.", true],
-          ["Dont change the color.", true],
-          ["Did you call off the merge?", true],
-          ["Make the button blue.", true],
-          ["The wait time on the login page is long.", true],
-          ["Can you shorten the wait time?", true],
-          ["The button needs work.", true],
-          ["Also, can you add tests for the settings page?", true],
-          ["Cool.", true],
-          ["Yes please.", true],
-          ["Run the tests again.", true],
-          ["By the way the login page looks off.", true],
-          ["👍", true],
-          ["Perfect, thank you.", true],
-          ["Ok sounds good, keep going.", true],
-          ["Can you also check the flaky test?", true],
-          ["The reviewer should use opus for the next task.", true],
-          ["What about task 1?", true],
-          ["What about task b?", true],
-          ["What about task 2", true, "Should I merge task a?"],
-        ] as const) {
-          const a = yield* send("a-" + followup, "Please merge task a.");
-          const b = yield* send("b-" + followup, "Please merge task b.");
-          assert.deepInclude((yield* decide(first)).structuredContent, { messageId: a });
-          assert.deepInclude((yield* decide(second)).structuredContent, { messageId: b });
-          yield* send("follow-" + followup, followup, prompt);
-          for (const [request, id] of [
-            [first, a],
-            [second, b],
-          ] as const) {
-            const preview = yield* decide(request);
-            assert.isNotTrue(preview.isError);
-            if (keep) assert.deepInclude(preview.structuredContent, { messageId: id }, followup);
-            else {
-              assert.notProperty(preview.structuredContent, "messageId", followup);
-              assert.isTrue((yield* decide(request, id)).isError, followup);
-            }
-          }
-        }
-
-        for (const correction of [
-          "Remove #2 from the batch.",
-          "Everything but #2.",
-          "Exclude task b.",
-          "Actually, only task a.",
-          "Just a, not b.",
-          "Not b.",
-          "Wait, not b.",
-          "Only merge task a.",
-          "b is not ready yet.",
-          "b still needs work.",
-          "Merge only task a.",
-        ]) {
-          const group = yield* send("batch-" + correction, "Please merge task a and task b.");
-          assert.deepInclude((yield* decide(second)).structuredContent, { messageId: group });
-          yield* send("narrow-" + correction, correction);
-          assert.isTrue((yield* decide(second, group)).isError, correction);
-          assert.isUndefined((yield* execution.chat(second)).messageId, correction);
-          assert.deepInclude(
-            (yield* decide(yield* input)).structuredContent,
-            { messageId: group, targets: [target] },
-            correction,
-          );
-        }
-      }
-      if (operation === "push") {
-        const request = { ...(yield* input), action: { ...action, target: other } };
-        const first = yield* send("first-push");
-        for (const withdrawal of ["don't push #2", "stop #2"]) {
-          const id = yield* send(
-            "second-" + withdrawal,
-            TeamleadChat.decisionWords(request.action),
-          );
-          assert.deepInclude((yield* decide(request)).structuredContent, { messageId: id });
-          yield* send("withdraw-" + withdrawal, withdrawal);
-          assert.notProperty((yield* decide(request)).structuredContent, "messageId", withdrawal);
-          assert.isTrue((yield* decide(request, id)).isError, withdrawal);
-          assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId: first });
-        }
+        const group = yield* send("local-group", "Please merge task a and task b.");
+        assert.deepInclude((yield* decide(second)).structuredContent, { messageId: group });
+        yield* resolve(yield* send("local-partial", "Everything but #2."), "withdraw", [2]);
+        assert.isTrue((yield* decide(second, group)).isError);
+        assert.deepInclude((yield* decide(first)).structuredContent, {
+          messageId: group,
+          targets: [target],
+        });
       }
       const messageId =
         early ??
@@ -14870,12 +14320,8 @@ it.live.each(chatDecisionCases)(
           ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
           : undefined;
       if (operation === "push") {
-        for (const followup of independentFollowups) yield* send("push-chat-" + followup, followup);
-        yield* send("acknowledgement", "Cool.");
-        yield* send("question-about-push", "What about task 2?");
-        yield* send("another-branch", "Push the other branch when it is ready.");
-        yield* send("only-merges", "Cancel both merges.");
-        yield* send("no-merges", "No merges today.");
+        yield* resolve(yield* send("other-branch", "Push the other branch when it is ready."));
+        yield* send("only-merges", "Stop merging.");
         assert.deepInclude((yield* decide(yield* input)).structuredContent, { messageId });
         assert.deepInclude(
           (yield* decide({ ...(yield* input), action: { ...action, target: other } }))
@@ -14890,25 +14336,37 @@ it.live.each(chatDecisionCases)(
           "withdrawn-accept",
           TeamleadChat.decisionWords(accept.action),
         );
-        yield* send("forget-accept", "Ignore that.");
+        const forgot = yield* send("forget-accept", "Ignore that.");
+        const item = (yield* execution.followUps(team.owner)).pending.find(
+          (p) => p.messageId === forgot,
+        )!;
+        yield* resolve(forgot, "withdraw", [
+          item.candidates.find((c) => c.approvalId === withdrawn)!.index,
+        ]);
         yield* execution.chat(accept, withdrawn).pipe(Effect.flip);
         assert.equal((yield* execution.chat(yield* input)).messageId, messageId);
         const source = yield* send("accept-b", TeamleadChat.decisionWords(accept.action));
         assert.equal((yield* execution.chat(accept)).messageId, source);
-        yield* send("stop-accept-b", "Please don't accept b.");
+        const revoked = yield* send("stop-accept-b", "Please do not accept b.");
+        const hold = (yield* execution.followUps(team.owner)).pending.find(
+          (p) => p.messageId === revoked,
+        )!;
+        yield* resolve(revoked, "withdraw", [
+          hold.candidates.find((c) => c.approvalId === source)!.index,
+        ]);
         assert.isUndefined((yield* execution.chat(accept)).messageId);
       }
       if (operation === "numbered") {
         yield* send("other-choice", "Merge step #2.");
-        yield* send("correction", "Actually, do not merge step #2.");
+        yield* resolve(
+          yield* send("correction", "Actually, do not merge step #2."),
+          "withdraw",
+          [2],
+        );
         const otherRequest = { ...(yield* input), action: { ...action, target: other } };
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
       }
-      yield* send("follow-up", "What is the status of task #4?");
-      yield* send("negative-status", "CI is not running yet.");
-      yield* send("no-change", "No changes needed in the docs.");
-      yield* send("ci", "Why is CI not running yet?");
-      yield* send("docs", "Don't forget to update the docs.");
+      yield* resolve(yield* send("follow-up", "What is the status of task #4?"));
       const request = yield* input;
       const { commandId, expectedRevision } = request;
       const decision = (id?: MessageId) => decide(request, id);
@@ -14930,7 +14388,7 @@ it.live.each(chatDecisionCases)(
         if (operation === "PR") {
           const { headBranch, headSha } = heads.get(19)!;
           const guard = execution.landing.merge(threadId);
-          const pin = yield* guard({
+          const guarded = guard({
             projectId: ProjectId.make("project:teamlead"),
             host: "github.com",
             repository: "acme/app",
@@ -14943,14 +14401,50 @@ it.live.each(chatDecisionCases)(
               baseBranch: "main",
             }),
           });
+          const pin = yield* guarded;
           assert.equal(pin?.sha, headSha);
           let writes = 0;
           const write = Effect.sync(() => ++writes);
+          const after = yield* send(
+            "after-authorization",
+            "Can you explain why the report says ‘stop merging’?",
+          );
+          yield* pin!.land!(write).pipe(Effect.flip);
+          assert.equal(writes, 0);
+          yield* resolve(after);
+          yield* settings.updateSettings({ teamleadStrictMerge: true });
+          yield* pin!.land!(write).pipe(Effect.flip);
+          yield* settings.updateSettings({ teamleadStrictMerge: false });
           pending = true;
           yield* pin!.land!(write).pipe(Effect.flip);
           assert.equal(writes, 0);
           pending = false;
-          yield* pin!.land!(write);
+          const condition = yield* send("before-claim", "Nineteen must pass CI first.");
+          const change = (yield* execution.followUps(team.owner)).pending.find(
+            (p) => p.messageId === condition,
+          )!;
+          yield* resolve(
+            condition,
+            "condition",
+            [change.candidates.find((c) => c.approvalId === messageId)!.index],
+            { require: "ci" },
+          );
+          yield* guarded.pipe(Effect.flip);
+          passing = true;
+          yield* pin!.land!(write).pipe(Effect.flip);
+          const current = yield* guarded;
+          heads.set(19, { headBranch, headSha: "f".repeat(40) });
+          yield* current!.land!(write).pipe(Effect.flip);
+          heads.set(19, { headBranch, headSha });
+          yield* sql`UPDATE auth_sessions SET revoked_at=issued_at WHERE session_id='human'`;
+          yield* current!.land!(write).pipe(Effect.flip);
+          yield* sql`UPDATE auth_sessions SET revoked_at=NULL WHERE session_id='human'`;
+          assert.equal(writes, 0);
+          const simultaneous = yield* Effect.all(
+            [Effect.result(current!.land!(write)), Effect.result(current!.land!(write))],
+            { concurrency: "unbounded" },
+          );
+          assert.lengthOf(simultaneous.filter(Result.isSuccess), 1);
           assert.equal(writes, 1);
         }
         if (operation === "batch") {
@@ -17012,6 +16506,7 @@ describe("lead wakes, counted at the lead's provider", () => {
       yield* story.restartWith(
         Effect.gen(function* () {
           yield* sql`DROP TABLE teamlead_project_permissions`;
+          yield* sql`DROP TABLE teamlead_chat_followups`;
           yield* sql`DROP TABLE teamlead_human_messages`;
           yield* sql`DROP INDEX teamlead_project`;
           yield* sql`ALTER TABLE teamlead_publications DROP COLUMN standing_grant`;

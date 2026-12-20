@@ -1293,6 +1293,16 @@ const layerBase: Layer.Layer<
           if (input.liftsStop !== undefined) {
             yield* liftStop(sql, input.liftsStop);
             yield* TeamleadChat.recordSubmission(sql, input.liftsStop, input.commandId, readTeam);
+          } else if (input.commandType === "queued-run.edit") {
+            for (const event of input.events)
+              if (event.type === "message.updated")
+                yield* TeamleadChat.recordSubmission(
+                  sql,
+                  event.threadId,
+                  input.commandId,
+                  readTeam,
+                  event.payload,
+                );
           }
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {

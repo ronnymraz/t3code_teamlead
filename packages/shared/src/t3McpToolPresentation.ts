@@ -235,6 +235,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Check", "Checking", "Checked", "landing authorization"],
     "delegate",
   ),
+  teamlead_chat_followups: tool(
+    ["Review", "Reviewing", "Reviewed", "a TeamLead chat decision"],
+    "delegate",
+  ),
   teamlead_chat_decision: tool(
     ["Record", "Recording", "Recorded", "a TeamLead chat decision"],
     "delegate",
