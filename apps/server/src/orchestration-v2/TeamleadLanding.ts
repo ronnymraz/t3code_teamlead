@@ -495,7 +495,11 @@ const make = Effect.gen(function* () {
         ? null
         : target.destinationTipSha === null
           ? "Destination already exists. Request approval for its current tip."
-          : "Destination tip changed or disappeared.";
+          : target.operation === "merge" && target.repositoryId.startsWith("local:")
+            ? "Destination tip changed. Check " +
+              target.result.taskId +
+              " again and obtain fresh merge consent."
+            : "Destination tip changed or disappeared.";
     const local = target.operation !== "push" && target.repositoryId.startsWith("local:");
     const changedRepository =
       "Destination repository changed. TeamLead requires the worker origin.";

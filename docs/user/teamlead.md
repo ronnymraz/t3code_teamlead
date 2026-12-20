@@ -35,7 +35,7 @@ After reviewing a proposed plan, type or dictate a reply in the lead thread. For
 
 After a merge target has been checked, you can say "Merge PR #19 into main" or "Merge PRs #19 and #21". A direct "yes" works for one clear merge question. Each result stays tied to its reviewed commit and destination. If a local merge changes the next destination tip, confirm the remaining result against the new tip. Set `teamleadStrictMerge` to true in server settings for exact merge phrases only.
 
-You can send separate decisions back to back and keep chatting. The lead can act on each accepted result as it arrives. Ask for branch-only delivery to push reviewed results without opening pull requests or merging. Local-only work stays local.
+You can send separate decisions back to back and keep chatting. For example, “Merge step #2” refers to the plan order when you sent it. “Merge PR #2” refers to the pull request. Reply to a specific merge question to say “yes”. To withdraw an unused request, name it, for example “Do not merge step #2”. The lead can act on each accepted result as it arrives. Ask for branch-only delivery to push reviewed results without opening pull requests or merging. Local-only work stays local.
 
 For other decisions, ask the lead for the exact words and send them in a message on their own. The lead quotes your message and names the action and target once TeamLead records it. You can check the decision in **History**. Each message works once. If the item changes, check it again before confirming.
 

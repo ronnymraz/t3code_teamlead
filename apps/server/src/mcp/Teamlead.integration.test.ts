@@ -12803,7 +12803,7 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live.each(["push", "merge", "natural", "batch"] as const)(
+it.live.each(["push", "merge", "natural", "batch", "numbered"] as const)(
   "records an explicit %s from chat after another task is authorized",
   (operation) => {
     const { tap, layer } = tappedTeamlead();
@@ -12832,7 +12832,9 @@ it.live.each(["push", "merge", "natural", "batch"] as const)(
         const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
         yield* team.accept(execution, result);
         const target: TeamleadLandingTarget =
-          operation === "batch" || (operation !== "push" && taskId === "a")
+          operation === "numbered" ||
+          operation === "batch" ||
+          (operation !== "push" && taskId === "a")
             ? {
                 result,
                 operation: "merge",
@@ -12865,11 +12867,12 @@ it.live.each(["push", "merge", "natural", "batch"] as const)(
       yield* sql`INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at)
       VALUES('human','desktop-bootstrap','["orchestration:operate"]','browser-session-cookie','2025-01-01T00:00:00Z','2099-01-01T00:00:00Z')`;
       const threadId = team.threadId;
+      const projection = yield* ProjectionStore.ProjectionStoreV2;
       const send = Effect.fn("Story.sendLanding")(function* (id: string, body = text) {
         const messageId = MessageId.make(id);
         for (const current of (yield* orchestrator.getThreadProjection(threadId)).runs) {
           if (current.status === "completed") continue;
-          yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+          yield* projection.apply({
             type: "run.updated",
             threadId,
             runId: current.id,
@@ -12967,14 +12970,22 @@ it.live.each(["push", "merge", "natural", "batch"] as const)(
           "authorize-a",
           operation === "batch"
             ? "Please merge task a and task b."
-            : operation === "natural"
-              ? "Please merge a."
-              : text,
+            : operation === "numbered"
+              ? "Merge step #1."
+              : operation === "natural"
+                ? "Please merge a."
+                : text,
         ));
       const second =
         operation === "push"
           ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
           : undefined;
+      if (operation === "numbered") {
+        yield* send("other-choice", "Merge step #2.");
+        yield* send("correction", "Actually, do not merge step #2.");
+        const otherRequest = { ...(yield* input), action: { ...action, target: other } };
+        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
+      }
       yield* send("follow-up", "What is the status of task #4?");
       const request = yield* input;
       const { commandId, expectedRevision } = request;
@@ -13001,7 +13012,7 @@ it.live.each(["push", "merge", "natural", "batch"] as const)(
             Effect.provideService(McpSchema.McpServerClient, stackedClient),
           );
       const preview = yield* decision();
-      if (operation === "natural" || operation === "batch") {
+      if (operation === "natural" || operation === "batch" || operation === "numbered") {
         assert.deepInclude(preview.structuredContent, { messageId });
         tap.strict = true;
         assert.isUndefined((yield* execution.chat(request)).messageId);
@@ -13091,7 +13102,7 @@ it.live.each(["push", "merge", "natural", "batch"] as const)(
       assert.isNull((yield* team.task("a")).landingAuthorization);
 
       if (operation === "merge") {
-        // B commits while A is reading the checkout, before A takes the lead's lock.
+        // B arrives and commits while A is reading the checkout, before A takes the lead's lock.
         yield* team.command(execution, { _tag: "revokeLanding", target: other }, human);
         const pending = yield* send("simultaneous");
         const before = yield* input;
@@ -13099,15 +13110,25 @@ it.live.each(["push", "merge", "natural", "batch"] as const)(
         tap.execute = (read) => {
           if (!read.args.includes("--show-toplevel")) return git.execute(read);
           tap.execute = undefined;
-          return git
-            .execute(read)
-            .pipe(
-              Effect.tap(() =>
-                team
-                  .command(execution, { _tag: "authorizeLanding", target: other }, human)
-                  .pipe(Effect.orDie),
-              ),
-            );
+          return git.execute(read).pipe(
+            Effect.tap(() =>
+              Effect.gen(function* () {
+                const secondAction = { ...action, target: other };
+                const secondId = yield* send(
+                  "during-first",
+                  TeamleadChat.decisionWords(secondAction),
+                );
+                const requestB = {
+                  ...before,
+                  commandId: CommandId.make("concurrent-b"),
+                  action: secondAction,
+                };
+                assert.equal((yield* execution.chat(requestB)).messageId, secondId);
+                const reply = yield* execution.chat(requestB, secondId);
+                assert.equal(reply.receipt?.revision, before.expectedRevision + 1);
+              }).pipe(Effect.orDie),
+            ),
+          );
         };
         const simultaneous = yield* execution.chat(before, pending);
         assert.equal(simultaneous.receipt?.revision, before.expectedRevision + 2);

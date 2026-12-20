@@ -282,6 +282,32 @@ it("rejects unauthenticated, superseded or consumed messages and cross-thread or
     assert.isUndefined(decideMerge({ ...request, session: { ...session, ...change } }));
 });
 
+it("keeps original task numbers distinct from PRs and needs history proof for each binding", () => {
+  const taskOrder = choices.map((c) => c.target.result.taskId);
+  const request = { ...input("merge step #2"), context: { ...context, taskOrder } };
+  const later = { ...request, session: { ...session, revision: 72 } };
+  const preserved = [{ from: 70, to: 72, taskId: taskOrder[1]!, preserved: 2 }];
+  assert.isUndefined(decideMerge(later));
+  const decision = decideMerge({ ...later, preserved });
+  assert.equal(decision?.revision, 70);
+  assert.equal(decision?.bindings[0]?.pullNumber, 17);
+  assert.isUndefined(decideMerge({ ...later, preserved, message: input("merge PR #2").message }));
+  assert.isUndefined(
+    decideMerge({ ...later, preserved, message: input("merge step 2 and task 1").message }),
+  );
+  assert.isUndefined(decideMerge({ ...later, preserved: [{ ...preserved[0]!, preserved: 1 }] }));
+  assert.isUndefined(
+    decideMerge({
+      ...later,
+      preserved,
+      session: {
+        ...later.session,
+        tasks: session.tasks.map((t) => ({ ...t, inputsChanged: true })),
+      },
+    }),
+  );
+});
+
 it("requires all members exactly once and never narrows ambiguous choices to the ready subset", () => {
   const pair = { ...context, focus: choices.map((c) => c.target.result.taskId) };
   const request = { ...input("merge #17 and #19"), context: pair };
@@ -559,7 +585,15 @@ it("allows CI deferral on local merges while enforcing explicit check conditions
     context: { ...context, choices: locals },
     observations: locals,
   };
-  assert.equal(assessMerge(request).status, "authorized");
+  assert.equal(assessMerge(request).status, "unmet");
+  assert.equal(
+    assessMerge({
+      ...request,
+      context: { ...request.context, choices: passing },
+      observations: passing,
+    }).status,
+    "authorized",
+  );
   assert.equal(
     assessMerge({ ...request, message: { ...request.message, body: "merge it if CI passes" } })
       .status,

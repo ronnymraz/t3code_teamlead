@@ -1,11 +1,16 @@
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as Schema from "effect/Schema";
-import { decideMerge, submissionContext } from "./TeamleadMergeDecision.ts";
+import {
+  decideMerge,
+  submissionContext,
+  decisionRevisionMatches,
+} from "./TeamleadMergeDecision.ts";
 import type { readTeam } from "./TeamleadProjectionStore.ts";
 import {
   AuthOrchestrationOperateScope,
   type CommandId,
+  type AssistantCitation,
   type MessageId,
   type OrchestrationV2Command,
   TeamleadMergeConsent,
@@ -37,6 +42,7 @@ type Submission = {
   threadId: ThreadId;
   messageId: MessageId;
   text: string;
+  replies?: readonly AssistantCitation[];
 };
 
 // A user role is also used for forwarded and generated prompts. Only authenticated client
@@ -66,12 +72,17 @@ export function clientSubmission(command: OrchestrationV2Command, sessionId: str
     command.context?.guest
   )
     return;
+  const replies =
+    command.context?.records.flatMap((record) =>
+      "citation" in record && record.kind === "response" ? [record.citation] : [],
+    ) ?? [];
   const { commandId, threadId, messageId, text } = command;
   return {
     commandId,
     threadId,
     messageId,
     sessionId,
+    replies,
     text: !command.attachments.length && text.length <= 16_384 ? text : "",
   };
 }
@@ -92,6 +103,10 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const input = yield* submission;
   if (!input || input.threadId !== leadId || input.commandId !== commandId) return;
   const body = input.text.trim();
+  if (!body) return;
+  const duplicate =
+    yield* sql`SELECT 1 FROM teamlead_human_messages WHERE message_id=${input.messageId}`;
+  if (duplicate.length) return;
   const [row] = yield* sql<{
     environmentId: EnvironmentId;
   }>`SELECT environment_id AS environmentId FROM teamlead_sessions WHERE lead_id=${leadId}`;
@@ -100,12 +115,22 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const team = yield* read(sql, scope);
   if (!team?.plan) return;
   const { session, plan } = team;
+  const reply = input.replies?.[0];
+  if (
+    reply &&
+    (input.replies?.length !== 1 ||
+      reply.threadId !== leadId ||
+      reply.environmentId !== scope.environmentId)
+  )
+    return;
   const [prior] = yield* sql<{ text: string; id: string; updated: string }>`
     SELECT json_extract(m.payload_json,'$.text') AS text,m.message_id AS id,m.updated_at AS updated
     FROM orchestration_v2_projection_messages m
-    WHERE m.thread_id=${leadId} AND m.rowid=(SELECT max(rowid) FROM orchestration_v2_projection_messages WHERE thread_id=${leadId}
-      AND rowid < (SELECT rowid FROM orchestration_v2_projection_messages WHERE thread_id=${leadId} AND message_id=${input.messageId}))
+    JOIN orchestration_v2_projection_messages own ON own.thread_id=m.thread_id AND own.message_id=${input.messageId}
+    WHERE m.thread_id=${leadId} AND m.rowid<own.rowid AND m.updated_at<=own.created_at
+      AND ${reply ? sql`m.message_id=${reply.messageId}` : sql`m.rowid=(SELECT max(rowid) FROM orchestration_v2_projection_messages WHERE thread_id=${leadId} AND rowid<own.rowid)`}
       AND m.role='assistant' AND NOT m.streaming`;
+  if (reply && (!prior || prior.text.slice(reply.start, reply.end) !== reply.text)) return;
   const context = submissionContext(
     session,
     input.messageId,
@@ -131,7 +156,11 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
       .filter(
         (t) =>
           t.landingCheck &&
-          (t.landingCheck.target.operation !== "merge" || !t.landingCheck.target.pullNumber) &&
+          (t.landingCheck.target.operation !== "merge" ||
+            (!t.landingCheck.target.pullNumber &&
+              !t.landingCheck.target.repositoryId.startsWith("local:") &&
+              t.review?.verdict === "approved" &&
+              t.reviewGate?.status !== "waived")) &&
           body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
       )
       .map((t) => t.taskId);
@@ -151,16 +180,20 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
       ),
   );
   const conflicts = correction ? mentioned.map((t) => t.taskId) : targets;
+  const globalStop =
+    correction &&
+    /^(?:wait|stop|hold|never mind|cancel|halt)(?: (?:all|everything|the team|team))?[.!]?$/iu.test(
+      body,
+    );
   if (correction || targets.length) {
     yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL AND
-    (${Number(correction && !conflicts.length)} OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))`;
+    (${Number(globalStop)} OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))`;
   }
   if (
-    !body ||
-    (!targets.length &&
-      !/^(?:approve|decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck|yes|ok|okay|go|start|looks|sounds|please|proceed|i)\b/iu.test(
-        body,
-      ))
+    !targets.length &&
+    !/^(?:approve|decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck|yes|ok|okay|go|start|looks|sounds|please|proceed|i)\b/iu.test(
+      body,
+    )
   )
     return;
   const epoch = (yield* readEpochs(sql, [leadId]))[0]!;
@@ -292,7 +325,7 @@ export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(funct
       AND revision > ${messageRevision} AND revision <= ${session.revision}
       AND (
         (json_extract(entry_json,'$.change._tag')='command'
-          AND json_extract(entry_json,'$.change.action._tag') IN ('checkLanding','authorizeLanding')
+          AND json_extract(entry_json,'$.change.action._tag') IN ('checkLanding','authorizeLanding','revokeLanding')
           AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId})
         OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification')
           AND coalesce(json_extract(entry_json,'$.change.taskId'),json_extract(entry_json,'$.change.attempt.taskId')) != ${taskId})
@@ -302,7 +335,12 @@ export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(funct
         OR (json_extract(entry_json,'$.change._tag')='landingCheck'
           AND json_extract(entry_json,'$.change.check.target.result.taskId') != ${taskId})
       )`;
-  return row?.preserved === session.revision - messageRevision;
+  return decisionRevisionMatches(
+    messageRevision,
+    session.revision,
+    taskId,
+    row ? [{ from: messageRevision, to: session.revision, taskId, preserved: row.preserved }] : [],
+  );
 });
 
 // The immutable session revision binds short phrases to the exact live proposal, attempt,

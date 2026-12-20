@@ -710,6 +710,7 @@ export function projectCommand(
           ...Struct.omit(task, ["standingLanding"]),
           landingAuthorization: null,
           landingRevoked: true,
+          landingCheck: task.landingCheck && Struct.omit(task.landingCheck, ["consent"]),
         });
       }
       if (

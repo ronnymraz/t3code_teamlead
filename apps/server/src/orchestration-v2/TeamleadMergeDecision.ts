@@ -34,6 +34,7 @@ export type MergeContext = {
   readonly choices: readonly (MergeObservation & { readonly title: string })[];
   // Complete set in the last unambiguous lead presentation or client selection, empty if unknown.
   readonly focus: readonly TeamleadTaskId[];
+  readonly taskOrder?: readonly TeamleadTaskId[];
   // Another outstanding question or action could be the referent of an answer or pronoun.
   readonly competingDecision: boolean;
   // Full immediately preceding lead message when it asks a question, never an extracted sentence.
@@ -103,6 +104,9 @@ function verified(
     target.operation !== "merge" ||
     !task ||
     !accepted(task) ||
+    task.review?.verdict !== "approved" ||
+    !Equal.equals(task.review.result, result) ||
+    task.reviewGate?.status === "waived" ||
     task.inputsChanged ||
     userControlled(task) ||
     task.currentAttempt?.supersededBy ||
@@ -158,7 +162,10 @@ function checksAllow(observation: MergeObservation, condition: Condition, deferC
   )
     return false;
   if (condition === "local" && !localChecks) return false;
-  if (!pull) return condition !== "ci" && (condition !== "checks" || !!localChecks);
+  if (!pull)
+    return (
+      condition !== "ci" && (condition !== "checks" || !!localChecks) && (!deferCi || !!localChecks)
+    );
   if (
     pull.mergeability === "conflicting" ||
     (pull.reviewDecision && pull.reviewDecision !== "approved")
@@ -212,10 +219,23 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
     .split(/, (?:and )?| and /u)
     .map((part) => /^(?:task|step) #?([a-z0-9_.:-]+)$/u.exec(part)?.[1]);
   if (taskIds.every((id) => id !== undefined)) {
-    const matches = taskIds.map((id) =>
-      choices.filter((c) => c.target.result.taskId.toLowerCase() === id),
-    );
+    const matches = taskIds.map((id) => {
+      const numbered = /^[1-9][0-9]*$/u.test(id) ? context.taskOrder?.[Number(id) - 1] : undefined;
+      const named = context.taskOrder?.filter((t) => t.toLowerCase() === id);
+      if (named && (named.length > 1 || (numbered && named.length && named[0] !== numbered)))
+        return [];
+      return choices.filter((c) =>
+        numbered
+          ? c.target.result.taskId === numbered
+          : c.target.result.taskId.toLowerCase() === id,
+      );
+    });
     return matches.every((group) => group.length === 1) ? matches.flat() : "ambiguous";
+  }
+  const branch = /^branch ([a-z0-9._/-]+)$/u.exec(text);
+  if (branch) {
+    const matches = choices.filter((c) => c.sourceBranch === branch[1]);
+    return matches.length === 1 ? matches : "ambiguous";
   }
   const single = singular.test(text);
   if (single || plural.test(text)) {
@@ -267,7 +287,7 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
 export function submissionContext(
   session: TeamleadSession,
   messageId: MessageId,
-  titles: ReadonlyMap<string, string>,
+  titles: ReadonlyMap<TeamleadTaskId, string>,
   prior?: string,
 ): MergeContext {
   const choices = session.tasks.flatMap((task) => {
@@ -307,6 +327,7 @@ export function submissionContext(
     messageId,
     choices,
     focus: [],
+    taskOrder: Array.from(titles.keys()),
     competingDecision:
       !!session.proposedPlanVersion ||
       session.tasks.some(
@@ -413,9 +434,26 @@ type MergeInput = {
   readonly context: MergeContext;
   readonly observations: readonly MergeObservation[];
   readonly strict?: boolean;
+  readonly preserved?: readonly RevisionProof[];
 };
 
-// Consume the message once and apply all bindings atomically at the original revision.
+type RevisionProof = { from: number; to: number; taskId: TeamleadTaskId; preserved: number };
+export function decisionRevisionMatches(
+  from: number,
+  to: number,
+  taskId: TeamleadTaskId,
+  proof?: readonly RevisionProof[],
+) {
+  return (
+    from === to ||
+    (from < to &&
+      !!proof?.some(
+        (p) => p.from === from && p.to === to && p.taskId === taskId && p.preserved === to - from,
+      ))
+  );
+}
+
+// Later revisions require a complete history proof for each original binding.
 // Each authorization then owns only its binding and shares the decision's check conditions.
 export function assessMerge(input: MergeInput) {
   const { session, message, context, observations } = input;
@@ -425,7 +463,7 @@ export function assessMerge(input: MergeInput) {
     message.messageId.startsWith(teamleadWakePrefix) ||
     context.messageId !== message.messageId ||
     !Equal.equals(context.scope, session.scope) ||
-    context.revision !== session.revision ||
+    context.revision > session.revision ||
     session.halted
   )
     return { status: "stale" } as const;
@@ -458,6 +496,15 @@ export function assessMerge(input: MergeInput) {
       )
     )
       return { status: "ambiguous" } as const;
+    if (
+      !decisionRevisionMatches(
+        context.revision,
+        session.revision,
+        target.result.taskId,
+        input.preserved,
+      )
+    )
+      return { status: "stale" } as const;
     const live = verified(session, choice, observations);
     if (!live) return { status: "stale" } as const;
     if (
@@ -472,7 +519,7 @@ export function assessMerge(input: MergeInput) {
     decision: {
       exact: exact.length === 1,
       scope: session.scope,
-      revision: session.revision,
+      revision: context.revision,
       actor: {
         kind: "user",
         id: message.sessionId,

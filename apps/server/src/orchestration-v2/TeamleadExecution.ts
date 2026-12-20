@@ -2207,8 +2207,16 @@ const make = Effect.gen(function* () {
           )
             eligible = false;
         }
-        if (eligible && merge && !messageId)
-          eligible = yield* Effect.isSuccess(landing.confirmMerge(scope, merge));
+        if (eligible && merge && !messageId && session)
+          eligible = yield* Effect.isSuccess(
+            Effect.gen(function* () {
+              for (const { target } of merge.bindings) {
+                const read = yield* landing.inspect(scope, target, session.revision);
+                yield* read.confirm;
+              }
+              yield* landing.confirmMerge(scope, merge);
+            }),
+          );
         if (eligible) chatLandingRevision = session?.revision;
       }
       if (!messageId)
