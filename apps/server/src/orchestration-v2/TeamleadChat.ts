@@ -43,6 +43,7 @@ type Submission = {
   messageId: MessageId;
   text: string;
   replies?: readonly AssistantCitation[];
+  canApprove: boolean;
 };
 
 // A user role is also used for forwarded and generated prompts. Only authenticated client
@@ -83,8 +84,129 @@ export function clientSubmission(command: OrchestrationV2Command, sessionId: str
     messageId,
     sessionId,
     replies,
-    text: !command.attachments.length && text.length <= 16_384 ? text : "",
+    text,
+    canApprove: !command.attachments.length && text.length <= 16_384,
   };
+}
+
+function referencedTasks(body: string, plan: TeamleadStoredPlan, session: TeamleadSession) {
+  const pulls = new Set<number>();
+  const steps = new Set<number>();
+  // A continued "#21" inherits the namespace of the preceding PR or step.
+  const remaining = body
+    .toLowerCase()
+    .replace(
+      /(?:\b(prs?|pull requests?|tasks?|steps?)\s*#?|#)\s*\d+\b(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|or)\s+)#?\d+\b)*/gu,
+      (list, label: string | undefined) => {
+        const numbers = label?.startsWith("t") || label?.startsWith("s") ? steps : pulls;
+        for (const [value] of list.matchAll(/\d+/gu)) numbers.add(Number(value));
+        return " ";
+      },
+    );
+  const normalize = (value: string) =>
+    value
+      .toLowerCase()
+      .replace(/[\s,!?;()`"“”]+/gu, " ")
+      .replace(/[.:]+(?= |$)/gu, "")
+      .trim();
+  const tokens = " " + normalize(remaining) + " ";
+  const names = (name: string) => tokens.includes(" " + normalize(name) + " ");
+  return plan.tasks
+    .filter(({ taskId, title }, i) => {
+      const task = session.tasks.find((t) => t.taskId === taskId);
+      const target = task?.landingCheck?.target;
+      const number = target?.operation === "merge" && target.pullNumber;
+      const branch = task?.currentAttempt?.resultIdentity?.branch;
+      return (
+        steps.has(i + 1) ||
+        (number && pulls.has(number)) ||
+        (branch && (names(branch) || names("refs/heads/" + branch))) ||
+        names(taskId) ||
+        names(title)
+      );
+    })
+    .map((t) => t.taskId);
+}
+
+// Resolve informational sentences before collecting targets. A status question about one PR
+// and a changed instruction about another can arrive in the same client message.
+function pendingConflict(
+  body: string,
+  plan: TeamleadStoredPlan,
+  session: TeamleadSession,
+  focus: readonly string[],
+) {
+  const text = body
+    .toLowerCase()
+    .replace(/\s+/gu, " ")
+    .split(/(?<=[.!?;]) /u)
+    .filter((sentence) => {
+      if (
+        /\b(?:abort|skip|cancel|hold off|stop|pause|revoke|withdraw|retract|postpone|defer|delay|don['’]t|do not|unmerged)\b/u.test(
+          sentence,
+        ) &&
+        !sentence.endsWith("?")
+      )
+        return true;
+      if (
+        /^(?:why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were)\b/u.test(
+          sentence,
+        )
+      )
+        return false;
+      if (
+        /^(?:thanks for|checking on|any (?:updates?|news)|status of|tell me about|i (?:saw|noticed|mentioned)|just mentioning)\b/u.test(
+          sentence,
+        )
+      )
+        return false;
+      if (
+        /^(?:the )?(?:merge|push|plan|(?:pr|task|step) #?[\w.:-]+) (?:is|was|has been) (?:ready|open|pending|blocked|complete|running|slow|green|red)\b/u.test(
+          sentence,
+        )
+      )
+        return false;
+      return (
+        !sentence.endsWith("?") ||
+        /\b(?:stop|wait|hold|skip|abort|cancel|not|\w+n['’]t)\b/u.test(sentence)
+      );
+    })
+    .join(" ")
+    .replace(/[.!]+$/u, "")
+    .trim();
+  if (!text) return;
+  if (
+    /^(?:please[ ,]+)?(?:wait|hold(?: off)?|stop|pause|halt|cancel|abort|never ?mind|forget it|scratch that|no|i changed my mind)(?: (?:that|it|everything|all|the team|for now|please|a moment))?$/u.test(
+      text,
+    )
+  )
+    return { operations: [], tasks: /\b(?:that|it)\b/u.test(text) ? focus : [] };
+
+  // A change concerning an operation holds its pending decisions by default, regardless
+  // of how the person phrases a withdrawal. Bare negatives never imply a global stop.
+  const operations = [
+    ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
+    ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(text) ? ["push"] : []),
+    ...(/\bcherry[- ]pick(?:ing)?\b/u.test(text) ? ["cherry-pick"] : []),
+    ...(/\b(?:start(?:ing)?|plan)\b/u.test(text) ? ["plan"] : []),
+    ...(/\baccept(?:ing|ance)?\b/u.test(text) ? ["exact"] : []),
+  ];
+  const mentioned = referencedTasks(text, plan, session);
+  const named = /(?:\b(?:prs?|pull requests?|tasks?|steps?)\s*#?|#)\s*\d+\b/u.test(text);
+  if (!mentioned.length && named) return;
+  if (!operations.length) {
+    if (!mentioned.length || /^(?:(?:pr|pull request|task|step) )?#?[\w.:-]+$/u.test(text)) return;
+    if (
+      !named &&
+      !/\b(?:abort|skip|cancel|hold|stop|pause|wait|revoke|withdraw|retract|postpone|defer|delay|instead|changed my mind|scratch|leave|never|not|no|\w+n['’]t)\b/u.test(
+        text,
+      )
+    )
+      return;
+  }
+  const tasks =
+    !mentioned.length && /\b(?:it|that|this|them|those|these)\b/u.test(text) ? focus : mentioned;
+  return { operations, tasks };
 }
 
 const fingerprint = (body: string) =>
@@ -116,13 +238,6 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   if (!team?.plan) return;
   const { session, plan } = team;
   const reply = input.replies?.[0];
-  if (
-    reply &&
-    (input.replies?.length !== 1 ||
-      reply.threadId !== leadId ||
-      reply.environmentId !== scope.environmentId)
-  )
-    return;
   const [prior] = yield* sql<{ text: string; id: string; updated: string }>`
     SELECT json_extract(m.payload_json,'$.text') AS text,m.message_id AS id,m.updated_at AS updated
     FROM orchestration_v2_projection_messages m
@@ -130,82 +245,58 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     WHERE m.thread_id=${leadId} AND m.rowid<own.rowid AND m.updated_at<=own.created_at
       AND ${reply ? sql`m.message_id=${reply.messageId}` : sql`m.rowid=(SELECT max(rowid) FROM orchestration_v2_projection_messages WHERE thread_id=${leadId} AND rowid<own.rowid)`}
       AND m.role='assistant' AND NOT m.streaming`;
-  if (reply && (!prior || prior.text.slice(reply.start, reply.end) !== reply.text)) return;
+  const validReply =
+    !reply ||
+    (input.replies?.length === 1 &&
+      reply.threadId === leadId &&
+      reply.environmentId === scope.environmentId &&
+      prior?.text.slice(reply.start, reply.end) === reply.text);
+  const canApprove = input.canApprove && validReply;
   const context = submissionContext(
     session,
     input.messageId,
     new Map(plan.tasks.map((t) => [t.taskId, t.title])),
-    prior?.text,
+    validReply ? prior?.text : undefined,
   );
-  const decision = decideMerge({
-    context,
-    session,
-    message: { ...input, body: input.text, usedBy: null },
-    observations: context.choices,
-  });
-  const merge = decision && {
-    bindings: decision.bindings,
-    revision: decision.revision,
-    condition: decision.condition,
-    exact: decision.exact,
-    deferCi: decision.deferCi,
-  };
-  const landing = session.tasks.find(
-    (t) =>
-      t.landingCheck &&
-      (t.landingCheck.target.operation !== "merge" ||
-        (!t.landingCheck.target.pullNumber &&
-          !t.landingCheck.target.repositoryId.startsWith("local:"))) &&
-      body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
-  )?.landingCheck?.target;
+  const decision =
+    canApprove &&
+    decideMerge({
+      context,
+      session,
+      message: { ...input, body: input.text, usedBy: null },
+      observations: context.choices,
+    });
+  const merge = decision
+    ? {
+        bindings: decision.bindings,
+        revision: decision.revision,
+        condition: decision.condition,
+        exact: decision.exact,
+        deferCi: decision.deferCi,
+      }
+    : undefined;
+  const landing = canApprove
+    ? session.tasks.find(
+        (t) =>
+          t.landingCheck &&
+          (t.landingCheck.target.operation !== "merge" ||
+            (!t.landingCheck.target.pullNumber &&
+              !t.landingCheck.target.repositoryId.startsWith("local:"))) &&
+          body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
+      )?.landingCheck?.target
+    : undefined;
   const planDecision =
     !!planReply(body, session.proposedPlanVersion ?? session.planVersion) ||
     /^decline plan /iu.test(body);
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
     merge?.bindings.map((b) => b.target.result.taskId) ?? (landing ? [landing.result.taskId] : []);
-  const correction =
-    !merge &&
-    !landing &&
-    (/^(?:please[ ,]+)?(?:actually|no|instead)\b/iu.test(body) ||
-      /\b(?:wait|hold|stop|cancel|revoke|halt|(?:do|should|must|would|ca|wo)n['’]?t|no (?=more|merge|push|start|landing|publication)|not|never|nevermind|pause|withdraw|scratch|forget|defer|postpone|delay|retract|changed my mind)\b/iu.test(
-        body,
-      ));
-  // A continued "#21" inherits the namespace of the preceding PR or step.
-  const pulls = new Set<number>();
-  const steps = new Set<number>();
-  for (const [list, label] of body.matchAll(
-    /\b(prs?|pull requests?|tasks?|steps?)\s*#?\d+\b(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|or)\s+)#?\d+\b)*/giu,
-  )) {
-    const numbers = /^p/iu.test(label!) ? pulls : steps;
-    for (const [value] of list.matchAll(/\d+/gu)) numbers.add(Number(value));
-  }
-  const words = new Set(
-    body
-      .toLowerCase()
-      .split(/[\s,!?]+/u)
-      .map((w) => w.replace(/[.:]+$/u, "")),
-  );
-  const mentioned = plan.tasks
-    .filter(
-      (task, i) =>
-        words.has(task.taskId.toLowerCase()) ||
-        steps.has(i + 1) ||
-        context.choices.some(
-          (c) => c.target.result.taskId === task.taskId && c.pull && pulls.has(c.pull.number),
-        ),
-    )
-    .map((t) => t.taskId);
-  if (correction || targets.length || planDecision) {
-    const scopes = [
-      ...(/\b(?:merg(?:e|ing)|land(?:ing)?)\b/iu.test(body) ? ["merge"] : []),
-      ...(/\b(?:push(?:ing)?|publish(?:ing)?)\b/iu.test(body) ? ["push"] : []),
-      ...(/\b(?:start(?:ing)?|plan)\b/iu.test(body) ? ["plan"] : []),
-      ...(/\baccept(?:ing|ance)?\b/iu.test(body) ? ["exact"] : []),
-    ];
-    const conflicts = correction ? mentioned : targets;
-    // Unscoped withdrawals hold every plausible decision, including legacy rows without metadata.
-    const affected = correction ? scopes : [operation];
+  const conflict =
+    targets.length || (canApprove && planDecision)
+      ? { operations: [operation], tasks: targets }
+      : pendingConflict(body, plan, session, context.focus);
+  if (conflict) {
+    const { operations: affected, tasks: conflicts } = conflict;
     yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL
       AND (json_extract(decision_json,'$.operation') IS NULL OR (
         (${Number(!affected.length)} OR json_extract(decision_json,'$.operation') IN (SELECT value FROM json_each(${yield* encodeSnapshot(affected)})))
@@ -213,16 +304,18 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))))`;
   }
   if (
-    !targets.length &&
-    !/^(?:approve|decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck|yes|ok|okay|go|start|looks|sounds|please|proceed|i)\b/iu.test(
-      body,
-    )
+    !canApprove ||
+    (!targets.length &&
+      !planDecision &&
+      !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck)\b/iu.test(
+        body,
+      ))
   )
     return;
   const epoch = (yield* readEpochs(sql, [leadId]))[0]!;
   const snapshot = yield* encodeSnapshot({
     operation,
-    targets: operation === "exact" ? mentioned : targets,
+    targets: operation === "exact" ? referencedTasks(body, plan, session) : targets,
     merge,
     plan: planDecision,
     ...(merge &&

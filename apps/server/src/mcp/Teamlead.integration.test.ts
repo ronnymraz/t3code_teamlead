@@ -78,6 +78,7 @@ import { workerCommandId } from "../orchestration-v2/TeamleadExecution.ts";
 
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ComposerContextId,
   CommandId,
   RunId,
   ScheduledTaskId,
@@ -13209,6 +13210,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         id: string,
         body = text,
         prompt?: string,
+        extra?: "image" | "invalid" | "multiple",
       ) {
         const messageId = MessageId.make(id);
         for (const current of (yield* orchestrator.getThreadProjection(threadId)).runs) {
@@ -13252,7 +13254,41 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           messageId,
           threadId,
           text: body,
-          attachments: [],
+          attachments:
+            extra === "image"
+              ? [
+                  {
+                    type: "image" as const,
+                    id: "shot",
+                    name: "shot.png",
+                    mimeType: "image/png",
+                    sizeBytes: 1,
+                  },
+                ]
+              : [],
+          ...((extra === "invalid" || extra === "multiple") && {
+            context: {
+              version: 1 as const,
+              records: (extra === "multiple" ? ["first", "second"] : ["first"]).map((name) => ({
+                version: 1 as const,
+                kind: "response" as const,
+                label: name,
+                contextId: ComposerContextId.make(name),
+                itemId: TurnItemId.make(name),
+                citation: {
+                  version: 1 as const,
+                  threadId,
+                  environmentId: team.owner.environmentId,
+                  messageId: MessageId.make("missing-" + name),
+                  start: 0,
+                  end: 1,
+                  text: "x",
+                  prefix: "",
+                  suffix: "",
+                },
+              })),
+            },
+          }),
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
@@ -13345,10 +13381,23 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
           "Sorry, don't merge a.",
           "Hmm, hold off on merging a.",
           "Let's not merge a yet.",
+          "Abort the merge of a.",
+          "Skip that merge for now.",
+          "Leave a unmerged.",
         ]) {
           const id = yield* send("retracted-" + correction, "Please merge a.");
           assert.equal((yield* execution.chat(yield* input)).messageId, id);
           yield* send("stop-" + correction, correction);
+          yield* refuse(id);
+        }
+        for (const extra of ["image", "invalid", "multiple", "long"] as const) {
+          const decoration = extra === "long" ? undefined : extra;
+          const prefix = extra === "long" ? " ".repeat(16_385) : "";
+          yield* refuse(
+            yield* send("ineligible-" + extra, prefix + "Please merge a.", undefined, decoration),
+          );
+          const id = yield* send("pending-" + extra, "Please merge a.");
+          yield* send("withdraw-" + extra, prefix + "Stop, don't merge.", undefined, decoration);
           yield* refuse(id);
         }
       }
@@ -13359,10 +13408,20 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         const second = yield* send("second-pr", "Merge PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
+        yield* send("question", "Why isn't PR #19 merged yet?");
+        yield* send("status", "PR #21 is pending.");
+        yield* send("mention", "Thanks for the update on the merge of PR #21.");
+        assert.equal((yield* execution.chat(yield* input)).messageId, first);
+        assert.equal((yield* execution.chat(otherRequest)).messageId, second);
+        yield* send("unclear", "Why is PR #19 not merged? Rethink the merge of PR #21.");
+        assert.equal((yield* execution.chat(yield* input)).messageId, first);
+        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
+        yield* execution.chat(otherRequest, second).pipe(Effect.flip);
+        const again = yield* send("again-pr", "Merge PR #21.");
         yield* send("hold-both", "Wait, don't merge PR #19 and #21.");
         yield* refuse(first);
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
-        yield* execution.chat(otherRequest, second).pipe(Effect.flip);
+        yield* execution.chat(otherRequest, again).pipe(Effect.flip);
       }
       const early =
         operation === "PR"
@@ -13404,6 +13463,8 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
       }
       yield* send("follow-up", "What is the status of task #4?");
+      yield* send("ci", "Why is CI not running yet?");
+      yield* send("docs", "Don't forget to update the docs.");
       const request = yield* input;
       const { commandId, expectedRevision } = request;
       const decision = (id?: MessageId) =>
