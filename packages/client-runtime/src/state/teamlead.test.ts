@@ -894,6 +894,7 @@ describe("Teamlead attention", () => {
     expect(next.proposal).toEqual({ planVersion: 4, stale: false });
     expect(next.tasks[0]).toMatchObject({
       accepted: true,
+      acceptance: "unknown",
       result,
       independence: "same-provider",
       signoff: "requested",
@@ -941,6 +942,30 @@ describe("Teamlead attention", () => {
     const ran = approved({ checksNotRun: null });
     expect(ran.tasks[0]?.unchecked).toBeUndefined();
     expect(ran.needsYou.map(({ kind }) => kind)).toEqual(["accept"]);
+    const task = ran.session.tasks[0]!;
+    const gate = task.reviewGate!;
+    const target = { ...result, runId: "run", branch: "feature", driver: "codex" };
+    const settled = { ...task, reviewGate: { ...gate, target } };
+    expect(view(settled).tasks[0]?.acceptance).toBe("pending");
+    expect(view(settled).needsYou).toEqual([]);
+    const accepted = { ...settled, acceptedResult: result };
+    expect(view(accepted).tasks[0]?.acceptance).toBe("automatic");
+    for (const change of [
+      { review: { ...task.review, reviewerDelegationId: "other" } },
+      { currentAttempt: { ...attempt, resultIdentity: { ...target, runId: "other" } } },
+      { reviewGate: { ...gate, target: { ...target, planVersion: 2 } } },
+      { acceptedResult: { ...result, attemptId: "previous" } },
+    ]) {
+      const stale = view({ ...accepted, ...change });
+      expect(stale.complete).toBe(false);
+      expect(stale.needsYou.map(({ kind }) => kind)).toEqual(["review"]);
+      expect(stale.tasks[0]).toMatchObject({
+        acceptance: "stale",
+        accepted: false,
+        review: null,
+        checksNotRun: undefined,
+      });
+    }
   });
   it("warns about an unimported worktree setup action only while a plan waits for approval", () => {
     const setup = { actionName: "Setup Worktree", fileName: "teamlead.json" } as const;

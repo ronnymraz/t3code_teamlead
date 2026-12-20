@@ -17,12 +17,13 @@ import {
   TeamleadTask,
   type TeamleadCommand,
   type TeamleadSession,
+  type TeamleadSnapshot,
   type TeamleadUpdate,
 } from "@t3tools/contracts";
 import { teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -389,7 +390,9 @@ it("gates a versioned start and exact landing target on live owner state", async
   receive();
   await expect.element(saving).not.toBeInTheDocument();
   publish(5, [{ ...finished, review: task.review }]);
-  const acceptRow = row("Build UI · Accept result");
+  const acceptRow = row("Build UI · Review");
+  const openReview = acceptRow.getByRole("button", { name: "Build UI · Review" });
+  await acceptRow.getByText(result.resultSha.slice(0, 10), { exact: true }).click();
   await expect.element(acceptRow.getByText(result.resultSha, { exact: false })).toBeVisible();
   const accept = acceptRow.getByRole("button", { name: "Accept result", exact: true });
   expect(button("Accept result").all()).toHaveLength(1);
@@ -400,7 +403,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   // Unsaved notes and their hold outlive a switch to another panel surface.
   await remount();
   await expect.element(accept).toBeDisabled();
-  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  await openReview.click();
   await expect.element(notes).toHaveValue("Also check the tab order.");
   await expect.element(accept).toBeDisabled();
   // Another lead's panel keeps its own notes.
@@ -409,11 +412,11 @@ it("gates a versioned start and exact landing target on live owner state", async
       <TeamleadPanel leads={atoms} scope={otherLead} openChild={openChild} />
     </RegistryContext>,
   );
-  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  await openReview.click();
   await expect.element(notes).toHaveValue("");
   await expect.element(accept).toBeEnabled();
   await remount();
-  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  await openReview.click();
   await expect.element(notes).toHaveValue("Also check the tab order.");
   await notes.fill("");
   await expect.element(accept).toBeEnabled();
@@ -422,12 +425,12 @@ it("gates a versioned start and exact landing target on live owner state", async
     await notes.fill(draft);
     await expect.element(accept).toBeDisabled();
     (accept.element() as HTMLButtonElement).click();
-    await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+    await openReview.click();
     await expect.element(notes).toHaveValue(draft);
-    await screen.getByText("Build UI · Reviewed").click();
+    await screen.getByText("Build UI · Manual acceptance required").click();
     await expect.element(notes).not.toBeInTheDocument();
     await expect.element(accept).toBeDisabled();
-    await screen.getByText("Build UI · Reviewed").click();
+    await screen.getByText("Build UI · Manual acceptance required").click();
     await expect.element(notes).toHaveValue(draft);
     expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   }
@@ -453,7 +456,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   // A sent acceptance keeps its notes locked across a surface switch until its outcome.
   const reopen = async () => {
     await remount();
-    await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+    await openReview.click();
   };
   const refuseAfterSwitch = deferReceipt();
   await accept.click();
@@ -465,7 +468,7 @@ it("gates a versioned start and exact landing target on live owner state", async
   await expect.element(notes).toBeEnabled();
   await expect.element(accept).toBeEnabled();
   await screen.rerender(panel(undefined, true));
-  await acceptRow.getByRole("button", { name: "Build UI · Accept result" }).click();
+  await openReview.click();
   const receiveAccept = deferReceipt();
   await accept.click();
   expect(calls[6]).toMatchObject({ expectedRevision: 5, action: { _tag: "accept", result } });
@@ -677,7 +680,7 @@ it("keeps the current plan available while reviewing revisions and team controls
   const first = plan.tasks[0]!;
   const revision = decodePlan({
     ...plan,
-    brief: "Update keyboard support",
+    brief: "Update keyboard support. " + "Keep focus in the dialog. ".repeat(14),
     version: 4,
     tasks: [
       { ...first, reviewer: { providerInstanceId: "codex", model: "other", autoAccept: false } },
@@ -774,7 +777,10 @@ it("keeps the current plan available while reviewing revisions and team controls
   );
   await using screen = await render(panel("high"), { container });
   const button = (name: string) => screen.getByRole("button", { name, exact: true });
-  await expect.element(screen.getByText("Update keyboard support")).toBeVisible();
+  const preview = screen.getByText(/^Update keyboard support.+…$/);
+  await preview.click();
+  await expect.element(screen.getByText(revision.brief.trim(), { exact: true })).toBeVisible();
+  await expect.element(preview).not.toBeVisible();
   await expect.element(screen.getByText("Plan · v3")).toBeVisible();
   const models = screen.getByRole("table", { name: "Models" });
   for (const text of ["High · Configured", "High · Inherited", "Low · Default", "Unavailable"])
@@ -790,7 +796,7 @@ it("keeps the current plan available while reviewing revisions and team controls
   publish(4, 7);
   await expect.element(button("Review proposal")).not.toBeInTheDocument();
   await screen.getByText("Plan · v4").click();
-  await expect.element(screen.getByText("Update keyboard support")).toBeVisible();
+  await expect.element(preview).toBeVisible();
   await screen.rerender(panel("low"));
   await expect.element(models.getByText("Low · Configured")).toBeVisible();
   await expect.element(models.getByText("High · Inherited")).toBeVisible();
@@ -801,6 +807,168 @@ it("keeps the current plan available while reviewing revisions and team controls
   expect(calls[2]).toMatchObject({
     expectedRevision: 8,
     action: { _tag: "resume", planVersion: 4 },
+  });
+});
+
+it("tracks the current acceptance in narrow chat with the panel closed across refresh and replay", async () => {
+  const { atoms, calls } = setup();
+  const registry = AtomRegistry.make();
+  const updates = Promise.withResolvers<(update: TeamleadUpdate) => void>();
+  const refreshed = Promise.withResolvers<TeamleadSnapshot>();
+  registry.set(readerAtom, {
+    snapshot: () => Effect.promise(() => refreshed.promise),
+    plan: () => Effect.succeed(plan),
+    history: () => Effect.never,
+    subscribe: () =>
+      Stream.callback<TeamleadUpdate>((queue) =>
+        Effect.sync(() => updates.resolve((update) => Queue.offerUnsafe(queue, update))),
+      ),
+  });
+  registry.set(permission, true);
+  const container = document.createElement("div");
+  container.style.width = "260px";
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <TeamleadPanel chat leads={atoms} scope={scope} openChild={vi.fn()} />
+    </RegistryContext>,
+    { container },
+  );
+  const region = () => container.querySelector('[aria-live="polite"]');
+  const initial = region();
+  expect(initial).not.toBeNull();
+  const result = { planVersion: 3, taskId: "web", attemptId: "worker", resultSha: "b".repeat(40) };
+  const identity = { runId: "run", branch: "feature", driver: "codex", model: "model" };
+  const attempt = {
+    ...result,
+    resultIdentity: identity,
+    delegationId: "worker",
+    child: { environmentId: "owner", threadId: "worker" },
+    childRunId: "run",
+    providerInstanceId: "codex",
+    model: "model",
+    status: "completed",
+    workState: "result_available",
+    hasPendingChildRuns: false,
+    pendingApproval: null,
+    questions: [],
+  } as const;
+  const summary = "Added keyboard navigation. Risk: focus may escape the menu.";
+  const gate = {
+    status: "settled",
+    policy: { providerInstanceId: "other", model: "review", autoAccept: true },
+    target: { ...result, ...identity },
+    reviewer: {
+      ...attempt,
+      providerInstanceId: "other",
+      model: "review",
+      attemptId: "review",
+      delegationId: "reviewer",
+      child: { environmentId: "owner", threadId: "review" },
+      verdict: { verdict: "approved", resultSha: result.resultSha, summary, checksNotRun: null },
+    },
+  } as const;
+  const reviewed = {
+    taskId: "web",
+    currentAttempt: attempt,
+    review: { result, verdict: "approved", reviewerDelegationId: "reviewer", summary },
+    acceptedResult: null,
+    landingAuthorization: null,
+    landingCheck: null,
+    reviewGate: gate,
+  } as const;
+  const snapshot = (revision: number, task: unknown): TeamleadSnapshot => ({
+    _tag: "snapshot",
+    scope,
+    session: {
+      scope,
+      revision,
+      planVersion: 3,
+      startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+      tasks: [decodeUnknownTask(task)],
+    },
+  });
+  const publish = await updates.promise;
+  const accept = screen.getByRole("button", { name: "Accept result", exact: true });
+  const missing = "Safari tests could not run.";
+  const hold = {
+    ...reviewed,
+    currentAttempt: { ...attempt, control: "user" },
+    reviewGate: {
+      ...gate,
+      reviewer: { ...gate.reviewer, verdict: { ...gate.reviewer.verdict, checksNotRun: missing } },
+    },
+  };
+  publish(snapshot(1, hold));
+  await expect.element(screen.getByText(missing).first()).toBeVisible();
+  await expect.element(accept).toBeEnabled();
+  expect(region()).toBe(initial);
+  expect(region()?.textContent).toContain("Needs you · 1");
+  expect(container.innerText).toContain(summary);
+  expect(container.innerText).toContain("Approved");
+  expect(container.innerText).toContain("Landing is separate.");
+  expect(container.innerText).not.toContain("Automatically accepted");
+  await expect.element(screen.getByRole("button", { name: /Release control/ })).toBeVisible();
+  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  await accept.click();
+  expect(calls).toMatchObject([{ expectedRevision: 1, action: { _tag: "accept", result } }]);
+  await expect.element(accept).toBeDisabled();
+  refreshed.resolve(snapshot(2, { ...hold, currentAttempt: attempt, acceptedResult: result }));
+  await expect.element(accept).not.toBeInTheDocument();
+  expect(container.innerText).toContain("Manually accepted");
+  expect(region()).toBe(initial);
+  expect(region()?.textContent).toBe("");
+  publish(snapshot(3, { ...reviewed, reviewGate: { ...gate, status: "running" }, review: null }));
+  await expect.element(screen.getByText(/Reviewing/).first()).toBeVisible();
+  publish(snapshot(4, { ...reviewed, acceptedResult: result }));
+  await expect.element(screen.getByText(/Team complete/)).toBeVisible();
+  expect(container.innerText).toContain("Automatically accepted");
+  expect(container.innerText).not.toContain("Needs you");
+  expect(accept.all()).toHaveLength(0);
+  await screen.getByText("Team · 1").click();
+  await screen.getByText(/Build UI\s+· Automatically accepted/).click();
+  expect(accept.all()).toHaveLength(0);
+  const revisions: number[] = [];
+  const unsubscribe = registry.subscribe(atoms.stateAtom(scope), (state) => {
+    if (state.snapshot?.session) revisions.push(state.snapshot.session.revision);
+  });
+  publish(snapshot(1, hold));
+  publish(
+    snapshot(5, {
+      ...reviewed,
+      currentAttempt: { ...attempt, attemptId: "replacement" },
+      review: { ...reviewed.review, result: { ...result, attemptId: "replacement" } },
+    }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Build UI · Review out of date" }))
+    .toBeVisible();
+  unsubscribe();
+  expect(revisions).toContain(5);
+  expect(revisions).not.toContain(1);
+  expect(accept.all()).toHaveLength(0);
+  expect(container.innerText).not.toContain(summary);
+  expect(container.innerText).not.toContain("Automatically accepted");
+  expect(region()).toBe(initial);
+  const replacement = { ...result, attemptId: "replacement" };
+  publish(
+    snapshot(6, {
+      ...reviewed,
+      currentAttempt: { ...attempt, ...replacement },
+      review: { ...reviewed.review, result: replacement },
+      reviewGate: {
+        ...gate,
+        target: { ...gate.target, ...replacement },
+        policy: { ...gate.policy, autoAccept: false },
+      },
+    }),
+  );
+  await expect.element(accept).toBeEnabled();
+  expect(container.innerText).toContain("All required checks ran.");
+  expect(accept.all()).toHaveLength(1);
+  await accept.click();
+  expect(calls[1]).toMatchObject({
+    expectedRevision: 6,
+    action: { _tag: "accept", result: replacement },
   });
 });
 
@@ -997,6 +1165,7 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   });
   const held = row("Build UI · Review");
   await expect.element(held.getByText(unrun)).toBeVisible();
+  await held.getByText(result.resultSha.slice(0, 10), { exact: true }).click();
   await expect.element(held.getByText(result.resultSha, { exact: false })).toBeVisible();
   await held.getByRole("button", { name: "Accept result", exact: true }).click();
   expect(calls[2]).toMatchObject({ expectedRevision: 13, action: { _tag: "accept", result } });
