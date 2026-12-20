@@ -2779,8 +2779,8 @@ const matches = (expected: unknown, actual: unknown): boolean => {
         actual,
       );
   return Object.entries(expected).every(([path, value]) =>
-    // One field or edit cannot satisfy two separate requirements.
-    (path === "fields" || path === "action.edits") && Array.isArray(value)
+    // One field, edit or task cannot satisfy two separate requirements.
+    (path === "fields" || path === "action.edits" || path === "plan.tasks") && Array.isArray(value)
       ? matchesEach(value, at(path))
       : matches(value, at(path)),
   );

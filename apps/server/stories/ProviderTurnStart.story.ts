@@ -2,7 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId, type ThreadId } from "@t3tools/contracts";
 import {
-  T3_TEAMLEAD_INSTRUCTIONS,
+  T3_TEAMLEAD_SECTIONS,
   t3CodeOrchestrationSections,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -29,7 +29,7 @@ describe("Spec: Provider turn startup", () => {
           text,
           orchestration:
             threadId === parent
-              ? [T3_TEAMLEAD_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)]
+              ? [...T3_TEAMLEAD_SECTIONS, ...t3CodeOrchestrationSections().slice(1)]
               : t3CodeOrchestrationSections(),
         }),
         Story.succeed(Provider.startTurn),
@@ -62,7 +62,7 @@ describe("Spec: Provider turn startup", () => {
         Story.when(Thread.continue(parent)),
         Story.call(Provider.resumeTurn, {
           threadId: parent,
-          orchestration: [T3_TEAMLEAD_INSTRUCTIONS, ...t3CodeOrchestrationSections().slice(1)],
+          orchestration: [...T3_TEAMLEAD_SECTIONS, ...t3CodeOrchestrationSections().slice(1)],
         }),
         Story.succeed(Provider.resumeTurn),
         Story.emit(Provider.turnRunning(parent)),
