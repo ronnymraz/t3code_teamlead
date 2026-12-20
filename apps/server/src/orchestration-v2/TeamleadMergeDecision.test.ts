@@ -98,7 +98,14 @@ const input = (body: string) => ({
   context,
   session,
   observations: choices,
-  message: { body, messageId, sessionId: "human", subject: "desktop-bootstrap", usedBy: null },
+  message: {
+    body,
+    messageId,
+    revision: session.revision,
+    sessionId: "human",
+    subject: "desktop-bootstrap",
+    usedBy: null,
+  },
 });
 
 it("resolves an entire typed or dictated request against the original choices, including polite and spoken forms", () => {
