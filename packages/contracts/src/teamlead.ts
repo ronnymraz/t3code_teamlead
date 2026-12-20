@@ -522,6 +522,7 @@ const CheckRequirement = Schema.Struct({
   kind: Schema.Literals(["check", "model-eval"]),
 });
 export const TeamleadVerificationRun = Schema.Struct({
+  automaticRetryOf: Schema.optionalKey(PositiveInt),
   grantCommandId: Schema.optionalKey(CommandId),
   sequence: PositiveInt,
   status: Schema.Literals(["pending", "running", "failed", "cancelled", "passed", "partial"]),

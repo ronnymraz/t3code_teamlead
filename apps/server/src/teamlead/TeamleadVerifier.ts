@@ -42,6 +42,19 @@ const encodeVerification = Schema.encodeEffect(
     Schema.Struct({ result: TeamleadResultRef, expectedRevision: Schema.Number }),
   ),
 );
+
+// Persist the retry link on dispatch so even a restart during recovery spends the one retry.
+// A fresh explicit check request starts a new selection.
+export function canScheduleChecks(task: TeamleadTask) {
+  const last = task.verification?.run;
+  return (
+    !!task.review?.requiredChecks?.length &&
+    (!last ||
+      last.target.reviewRevision !== task.review.revision ||
+      (last.status === "cancelled" && last.automaticRetryOf === undefined))
+  );
+}
+
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const store = yield* TeamleadProjectionStore;
@@ -299,7 +312,7 @@ export const make = Effect.gen(function* () {
       const same = last?.target.reviewRevision === review.revision && !!last;
       if (same && (last.status === "running" || last.status === "pending")) return;
       const resume = !request && reviewChecksSatisfied(task);
-      if (same && !request && !resume && last.status !== "cancelled") return;
+      if (!request && !resume && !canScheduleChecks(task)) return;
       if (
         request &&
         (session.revision !== request.expectedRevision ||
@@ -373,6 +386,11 @@ export const make = Effect.gen(function* () {
           return;
         let dispatch: TeamleadVerificationRun = {
           ...(session.permissions && { grantCommandId: session.permissions.commandId }),
+          ...(!request &&
+            same &&
+            last.status === "cancelled" && {
+              automaticRetryOf: last.sequence,
+            }),
           sequence: before.revision + 1,
           target,
           requested: [check],
@@ -441,11 +459,14 @@ export const make = Effect.gen(function* () {
                 },
                 live.revision,
               );
-              if (valid && outcome !== "cancelled") return yield* store.getSession(scope);
+              if (!valid) return;
+              if (outcome === "cancelled") return "cancelled" as const;
+              return yield* store.getSession(scope);
             }),
           );
         }).pipe(Effect.onError(() => (recorded ? cancel(dispatch) : Effect.void)));
         if (!latest) return;
+        if (latest === "cancelled") return dispatch.sequence;
         before = latest;
       }
       const after = yield* store.getSession(scope);

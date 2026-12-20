@@ -10188,7 +10188,7 @@ it.live.each(["reported", "missing"])(
 );
 
 it.live.each(["spawn", "timeout"])(
-  "retries a %s interruption without recording a test failure",
+  "bounds automatic retries after a %s interruption across recovery and allows an explicit rerun",
   (mode) =>
     Effect.gen(function* () {
       const team = yield* stackedTeam(
@@ -10236,8 +10236,21 @@ it.live.each(["spawn", "timeout"])(
       const held = yield* team.task("b");
       assert.isNull(held.acceptedResult);
       assert.equal(held.verification?.run.status, "cancelled");
-      unavailable = false;
       yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
+      const retry = (yield* team.task("b")).verification!;
+      assert.equal(retry.run.automaticRetryOf, held.verification!.run.sequence);
+      assert.equal(retry.run.status, "cancelled");
+      assert.deepEqual(retry.outstanding, ["git:diff"]);
+      const revision = (yield* team.session).revision;
+      yield* execution.recover;
+      yield* execution.drainVerification;
+      yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
+      assert.equal((yield* team.session).revision, revision);
+      assert.isNull((yield* team.task("b")).acceptedResult);
+      unavailable = false;
+      yield* execution.verifyChecks(team.owner, result, revision, CommandId.make("manual-rerun"));
       yield* execution.drainVerification;
       assert.deepEqual((yield* team.task("b")).acceptedResult, result);
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),

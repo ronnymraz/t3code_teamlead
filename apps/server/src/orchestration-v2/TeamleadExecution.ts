@@ -1718,7 +1718,7 @@ const make = Effect.gen(function* () {
   ) {
     const current = yield* store.getSession(scope);
     for (const task of current?.tasks ?? []) {
-      const { review, verification, deliveryOutcome } = task;
+      const { review, deliveryOutcome } = task;
       if (review?.verdict !== "approved" || current?.halted || userControlled(task)) continue;
       if (reviewChecksSatisfied(task)) {
         if (
@@ -1730,13 +1730,7 @@ const make = Effect.gen(function* () {
           deliveryOutcome?.status === "pr-opened"
         )
           continue;
-      } else if (
-        !review.requiredChecks ||
-        (verification &&
-          verification.run.target.reviewRevision === review.revision &&
-          verification.run.status !== "cancelled")
-      )
-        continue;
+      } else if (!TeamleadVerifier.canScheduleChecks(task)) continue;
       yield* verifier.schedule(scope, task.taskId, afterVerification(scope));
     }
   }, boundary);
