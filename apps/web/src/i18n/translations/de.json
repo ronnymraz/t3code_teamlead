@@ -15938,12 +15938,19 @@
   "ab5a2a5731282a75": "Deaktivieren",
   "6a2ffa44596f88ca": "Privat",
   "ec1861cb511607a6": "ChatGPT-Konto hinzufügen",
+  "23ec79921fa6875c": ["Konto für ", ["product"], " hinzufügen"],
+  "65c605a62f331cf3": [
+    "Dieses Konto hat auf ",
+    ["environment"],
+    " eigene Anmeldedaten und einen eigenen Sitzungsverlauf. Starte einen neuen Thread, um es zu verwenden."
+  ],
   "2586a4f199e1b2ab": "Jedes Konto hat eine eigene Codex-Instanz und Anmeldung. Wähle auf der Anmeldeseite das andere Konto.",
   "0708395b968a9c69": "Codex-Laufzeit",
   "67aa733858141cde": "Verwaltete Einrichtung wird vorbereitet.",
   "9c239cd8bbce4799": "Kontoname",
   "e15b371d6fbeeadd": "Wird in der Anbieterliste und der Modellauswahl angezeigt.",
   "47ccc853f0820a36": "z. B. Privat oder Arbeit",
+  "de712effded903e7": "Wähle einen anderen Kontonamen.",
   "512373bedfc9726f": "Konto wird hinzugefügt…",
   "dcd0fc3afe1b15d5": "Später abschließen",
   "05c20e07375e8110": "Route hinzugefügt",
@@ -16628,7 +16635,6 @@
   "971ac9e4c3a1fbad": "Verwaltet von T3 Code.",
   "76b43259ce12e1d7": "T3 Code lädt Codex für dich herunter und verwaltet es.",
   "66f98835467ce801": "Anmeldung wird abgeschlossen...",
-  "222f13f4adfb81ed": ["Fahre bei OpenAI als ", ["email"], " fort."],
   "ba40572040ee5f0f": "Schließe die Anmeldung in deinem Browser ab.",
   "ed66a38561f3551f": "Sichtbarkeit der Konto-E-Mail umschalten",
   "b7dfcbdfda54b4e4": "Klicken, um die E-Mail anzuzeigen",
@@ -16660,12 +16666,20 @@
   "d384ffb94a5cd878": "Codex-Schatten-Home-Pfad",
   "9f8126f4ba0d14c7": "Nicht verwendet",
   "cf752b8679a723c4": "Schließe die Anmeldung in deinem Browser ab.",
-  "2c2643bd8741ad26": [
+  "bb349f32e78112c9": [
+    "Fahre bei OpenAI als ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " fort."
+  ],
+  "cfd56a651e99b9a4": [
     "Angemeldet als",
     " ",
     {
-      "t": "RedactedSensitiveText",
-      "i": 1
+      "i": 1,
+      "v": "v"
     },
     "."
   ],
@@ -18087,20 +18101,6 @@
   "9c44d877725e13a7": "Verbinde dich von deinem Smartphone oder Tablet mit deinem Server.",
   "a70037f5ab490816": [["store"], "-Link"],
   "cdcdc54a444a3636": "Mit der Kamera deines Smartphones scannen.",
-  "3f2d35c74165d3fb": [
-    "Wir raten davon ab, mehrere ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    "-Konten in T3 Code zu verwalten.",
-    " ",
-    {
-      "t": "a",
-      "i": 2,
-      "c": "Mehr Infos"
-    }
-  ],
   "b98758fde5f1896b": "Systembenachrichtigungen, wenn ein Thread fertig ist, fehlschlägt oder auf Eingabe oder Genehmigung wartet. Gilt für dieses Gerät, solange T3 Code geöffnet ist.",
   "8f3543ce0f2efc8f": "Benachrichtigungen erfordern einen unterstützten Browser über HTTPS oder die Desktop-App. Nur Ton ist weiterhin verfügbar.",
   "ef17f1556922239b": "Benachrichtigungen sind in diesem Browser nicht verfügbar. Nur Ton ist weiterhin verfügbar.",
@@ -18353,6 +18353,10 @@
   "b6475c221b0fa725": "Akzentfarbe ändern",
   "68f5659ea150ca22": "Farbe entfernen",
   "09455633d6d8eb3a": "Akzentfarbe",
+  "41949d479c4f52d3": "Projekte können den Standard überschreiben. Bestehende Threads behalten ihr Konto. Starte einen neuen Thread, wenn dieses Konto in der Modellauswahl fehlt.",
+  "cdf96d5bbc3c5a85": "Diese Anmeldung ist möglicherweise schon aufgeführt. Die Limits gelten dann eventuell gemeinsam.",
+  "2a43caa760b07756": "Als Standard festlegen",
+  "783bc75769839629": "Konto hinzufügen",
   "87a02e918f260b79": "Der Anbieter-Link konnte nicht geöffnet werden.",
   "1dc7d71048455fa8": "Das Anmeldeterminal konnte nicht geladen werden. Brich ab und versuche die Anmeldung erneut.",
   "1ee0928d28ec4af2": "Anmeldeterminal des Anbieters",
@@ -18376,6 +18380,7 @@
   "21ed11c81a6d836a": "Anmeldelink kopieren",
   "d1ed830af3585884": "Der Anmeldelink konnte nicht kopiert werden.",
   "e3149348ae6d1a75": "Anmeldung abbrechen",
+  "63e436f84402775a": "Konto erneut verbinden? Die Anmeldung wird ersetzt und Threads, die sie verwenden, werden gestoppt. Füge ein Konto hinzu, um beide Anmeldungen zu behalten.",
   "dee7577532a78229": "Konto wechseln",
   "8be9d7f3874364ef": "Anmeldung wiederholen",
   "54696ff0d5fe1b8e": "Verbinden",
@@ -18388,12 +18393,12 @@
   ],
   "16eb9cfd35dd38cd": "Das Anmeldeterminal des Anbieters ist nicht mehr verfügbar.",
   "918e0fc512a9f13b": "Eingabe konnte nicht an das Anmeldeterminal des Anbieters gesendet werden.",
-  "3dc5298b137a9434": [
+  "bdfb936297111ef5": [
     "Angemeldet als",
     " ",
     {
-      "t": "RedactedSensitiveText",
-      "i": 1
+      "i": 1,
+      "v": "v"
     }
   ],
   "f507d41f66760d83": "Anbieterstandard",
@@ -18654,6 +18659,7 @@
   "16cd2351d95d9dbc": "Diese Einstellung gibt es in der T3 Code-Version dieser Umgebung nicht mehr.",
   "1e152e52e1854268": "Diese Umgebung unterstützt diese Einstellung nicht. Aktualisiere T3 Code dort.",
   "169deb753849aaea": ["Die Anbieterinstanz ", ["provider"], " entfernen?"],
+  "28255cd7f5371198": "Melde dich zuerst ab, wenn du auch das Konto trennen möchtest.",
   "c7cbf68c5346e288": "Anbieterinstanz konnte nicht gelöscht werden",
   "e2b388715f77b641": "Anbieter gelöscht, aber verwaltete Dateien sind noch vorhanden",
   "07d441d36e89e44a": "Bereinigung der verwalteten Binärdatei fehlgeschlagen.",
@@ -22520,6 +22526,8 @@
   "b7d2b3e87fd73e81": [["remaining"], " % übrig"],
   "8916271b7399914a": ["Zurückgesetzt ", ["resetsAt"], " · ", ["resetsIn"]],
   "655e5ff47f47156c": ["Zurückgesetzt ", ["resetsAt"]],
+  "d4111b58decfa721": "Zeitpunkt der Zurücksetzung unbekannt",
+  "8a2962dac59463c1": "Zurücksetzungszeitpunkt verstrichen",
   "c517732cc9303a51": "Wird verwendet…",
   "59e6cdf357f52c19": "Die Linie zeigt, wo gleichmäßiger Verbrauch läge.",
   "82f94ffdb2c10992": "Ein Reset-Guthaben verwenden?",

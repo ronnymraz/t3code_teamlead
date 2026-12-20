@@ -1,10 +1,26 @@
-import { EnvironmentId, ProviderDriverKind, type AcpRegistrySearchAgent } from "@t3tools/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import type { Atom } from "effect/reactivity";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  type ProviderInstanceMutation,
+  type AcpRegistrySearchAgent,
+} from "@t3tools/contracts";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
 
+type InstanceStatus = {
+  instanceId: string;
+  availability: "available" | "unavailable";
+  unavailableReason?: string;
+};
+
 const actions = vi.hoisted(() => ({
+  os: "linux",
+  providers: null as unknown as Atom.Writable<readonly InstanceStatus[]>,
   toast: vi.fn(),
   onOpenChange: vi.fn(),
   canManageProviders: true,
@@ -32,6 +48,20 @@ vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
   ...(await original()),
   squashAtomCommandFailure: () => new Error("The settings update failed."),
 }));
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  const { Atom } = await import("effect/reactivity");
+  actions.providers = Atom.make<readonly InstanceStatus[]>([]).pipe(Atom.keepAlive);
+  const config = Atom.make(() => ({ environment: { platform: { os: actions.os } } }));
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      configValueAtom: (() => config) as never,
+      providersValueAtom: (() => actions.providers) as never,
+    },
+  };
+});
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
   useEnvironmentSettings: settingsHooks.read as never,
@@ -99,12 +129,14 @@ function deferred<T>() {
 }
 
 const dialog = () => (
-  <AddProviderInstanceDialog
-    open
-    environmentId={remoteEnvironmentId}
-    environmentLabel="Remote device"
-    onOpenChange={actions.onOpenChange}
-  />
+  <RegistryContext.Provider value={appAtomRegistry}>
+    <AddProviderInstanceDialog
+      open
+      environmentId={remoteEnvironmentId}
+      environmentLabel="Remote device"
+      onOpenChange={actions.onOpenChange}
+    />
+  </RegistryContext.Provider>
 );
 function button(label: string) {
   const found = [...document.querySelectorAll("button")].find(
@@ -126,6 +158,8 @@ async function type(selector: string, value: string) {
 const signInStep = () => document.querySelector('[aria-label="Sign-in step"]');
 
 function setup() {
+  actions.os = "linux";
+  appAtomRegistry.set(actions.providers, []);
   actions.canManageProviders = true;
   actions.toast.mockReset();
   actions.onOpenChange.mockReset();
@@ -135,6 +169,149 @@ function setup() {
 }
 
 describe("AddProviderInstanceDialog environment routing", () => {
+  it.each([
+    ["codex", "Codex", "windows"],
+    ["claudeAgent", "Claude", "darwin"],
+  ])("creates a private %s login for %s on %s", async (driver, label, os) => {
+    setup();
+    actions.os = os;
+    settingsHooks.read.mockReturnValue({
+      providerInstances: {
+        [driver]: {
+          driver,
+          enabled: true,
+          config: {
+            binaryPath: "/custom/cli",
+            homePath: "/custom/home",
+            launchArgs: "--profile work",
+          },
+          displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Work`,
+        },
+      },
+    });
+    settingsHooks.mutate.mockImplementation((mutation: ProviderInstanceMutation) => {
+      if (mutation.operation !== "create") throw new Error("Expected a new instance");
+      return Promise.resolve({
+        _tag: "Success",
+        value: {
+          providerInstances: {
+            [mutation.instanceId]: mutation.instance,
+          },
+        },
+      });
+    });
+    await using screen = await render(dialog());
+    if (driver === "claudeAgent") await userEvent.click(screen.getByRole("radio", { name: label }));
+    await click(`Sign in to ${label}`);
+    await type('[aria-label="Account name"]', "work");
+    expect(button("Continue").disabled).toBe(true);
+    await type('[aria-label="Account name"]', "Home");
+    await click("Continue");
+    expect(settingsHooks.mutate).toHaveBeenCalledOnce();
+    const mutation = settingsHooks.mutate.mock.calls[0]![0] as ProviderInstanceMutation;
+    expect(mutation.instanceId).toMatch(new RegExp(`^${driver}_[a-f0-9-]{36}$`));
+    expect(mutation).toMatchObject({
+      operation: "create",
+      instance: {
+        driver,
+        displayName: `${driver === "codex" ? "Codex" : "Claude Code"} - Home`,
+        config: {
+          binaryPath: "/custom/cli",
+          homePath: `~/.t3-provider-accounts/${mutation.instanceId}`,
+          ...(driver === "codex"
+            ? { setupMode: "existing", launchArgs: `-c 'cli_auth_credentials_store="file"'` }
+            : {}),
+        },
+      },
+    });
+    expect(mutation).not.toHaveProperty("instance.config.shadowHomePath");
+    expect(signInStep()).toBeNull();
+    await act(async () =>
+      appAtomRegistry.set(actions.providers, [
+        { instanceId: mutation.instanceId, availability: "available" },
+      ]),
+    );
+    expect(signInStep()?.textContent).toContain(`remote-device/${mutation.instanceId}`);
+  });
+
+  it("asks for a fresh name when a managed ChatGPT account already uses Personal", async () => {
+    setup();
+    settingsHooks.read.mockReturnValue({
+      providerInstances: {
+        codex_personal: {
+          driver: "codex",
+          enabled: true,
+          displayName: "ChatGPT - Personal",
+          config: { setupMode: "managed" },
+        },
+      },
+    });
+    await using _screen = await render(dialog());
+    await click("Connect a ChatGPT account instead");
+    const name = '[aria-label="Account name"]';
+    expect(document.querySelector('#add-provider-account [role="alert"]')).toBeNull();
+    expect(input(name).value).toBe("");
+    await type(name, " personal ");
+    expect(button("Continue").disabled).toBe(true);
+    await type(name, "Work");
+    expect(button("Continue").disabled).toBe(false);
+  });
+
+  it("offers to remove a saved account when the driver fails before sign-in", async () => {
+    setup();
+    settingsHooks.mutate.mockImplementationOnce((mutation: ProviderInstanceMutation) => {
+      if (mutation.operation !== "create") throw new Error("Expected a new instance");
+      return Promise.resolve({
+        _tag: "Success",
+        value: { providerInstances: { [mutation.instanceId]: mutation.instance } },
+      });
+    });
+    await using _screen = await render(dialog());
+    await click("Sign in to Codex");
+    await type('[aria-label="Account name"]', "Home");
+    await click("Continue");
+    const { instanceId } = settingsHooks.mutate.mock.calls[0]![0];
+    await act(async () =>
+      appAtomRegistry.set(actions.providers, [
+        {
+          instanceId,
+          availability: "unavailable",
+          unavailableReason: "Cannot create private home",
+        },
+      ]),
+    );
+    expect(signInStep()).toBeNull();
+    expect(document.body.textContent).toContain("Cannot create private home");
+    await click("Remove");
+    expect(settingsHooks.mutate).toHaveBeenNthCalledWith(2, { operation: "remove", instanceId });
+    expect(actions.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("removes the new instance without signing in if the server dropped the private home", async () => {
+    setup();
+    settingsHooks.mutate.mockImplementationOnce((mutation: ProviderInstanceMutation) => {
+      if (mutation.operation !== "create") throw new Error("Expected a new instance");
+      return Promise.resolve({
+        _tag: "Success",
+        value: {
+          providerInstances: {
+            [mutation.instanceId]: { ...mutation.instance, config: {} },
+          },
+        },
+      });
+    });
+    await using _screen = await render(dialog());
+    await click("Sign in to Codex");
+    await type('[aria-label="Account name"]', "Home");
+    await click("Continue");
+    expect(signInStep()).toBeNull();
+    expect(document.body.textContent).toContain("This environment does not support this setting.");
+    expect(settingsHooks.mutate).toHaveBeenNthCalledWith(2, {
+      operation: "remove",
+      instanceId: settingsHooks.mutate.mock.calls[0]![0].instanceId,
+    });
+  });
+
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();
     settingsHooks.read.mockReturnValue({

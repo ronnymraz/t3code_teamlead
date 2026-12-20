@@ -66,7 +66,7 @@ import {
 import { ProviderModelsSection } from "./ProviderModelsSection";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
-import { RedactedSensitiveText } from "./RedactedSensitiveText";
+import { ProviderAuthEmail } from "./RedactedSensitiveText";
 import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
 import { UsageAccessReads } from "../usage/UsageAccessReads";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
@@ -230,22 +230,6 @@ function deriveProviderModelsForDisplay(input: {
         ],
   );
   return [...serverModels, ...customModels];
-}
-
-function ProviderAuthEmail(props: { readonly email: string | undefined }) {
-  const gt = useGT();
-  const email = props.email?.trim();
-  if (!email) return null;
-
-  return (
-    <RedactedSensitiveText
-      value={email}
-      ariaLabel={gt`Toggle account email visibility`}
-      revealTooltip={gt`Click to reveal email`}
-      hideTooltip={gt`Click to hide email`}
-      className="max-w-full truncate"
-    />
-  );
 }
 
 type ProviderVersionAdvisory = NonNullable<
@@ -764,6 +748,8 @@ interface ProjectOverrideControl {
 }
 
 interface ProviderInstanceCardProps {
+  readonly defaultForNewThreads?: boolean;
+  readonly accountSettings?: ReactNode;
   readonly instanceId: ProviderInstanceId;
   readonly instance: ProviderInstanceConfig;
   readonly driverOption: ProviderClientDefinition | undefined;
@@ -838,6 +824,8 @@ function useCustomModelSaves(
 /** Unknown drivers stay read-only to preserve fork config. projectOverride switches affect only the
  * project, not instance.enabled. */
 export function ProviderInstanceCard({
+  defaultForNewThreads,
+  accountSettings,
   instanceId,
   instance,
   driverOption,
@@ -1264,6 +1252,7 @@ export function ProviderInstanceCard({
               {versionAdvisoryNode}
             </span>
             <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
+              {defaultForNewThreads ? <Badge size="sm">{gt`Default`}</Badge> : null}
               {statusDotNode && !updateProgress ? (
                 <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
               ) : null}
@@ -1296,7 +1285,7 @@ export function ProviderInstanceCard({
               <SettingResetButton
                 ariaLabel={gt`Reset ${{ provider: displayName }} enablement to default`}
                 tooltip={gt`Reset to the device setting`}
-                disabled={readOnly || !canWriteSettings}
+                disabled={!canWriteSettings}
                 onClick={projectOverride.onReset}
               />
             </span>
@@ -1306,9 +1295,7 @@ export function ProviderInstanceCard({
             <Switch
               checked={enabled}
               disabled={
-                instance.driver === "grok" ||
-                readOnly ||
-                (projectOverride !== undefined && !canWriteSettings)
+                instance.driver === "grok" || (projectOverride ? !canWriteSettings : readOnly)
               }
               onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
               aria-label={gt`Enable ${{ provider: displayName }}`}
@@ -1470,6 +1457,7 @@ export function ProviderInstanceCard({
             </div>
           }
         />
+        {accountSettings}
         {readsUsage ? (
           <SettingsRow
             title={gt`Usage access`}

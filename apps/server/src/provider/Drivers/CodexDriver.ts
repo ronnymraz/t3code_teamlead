@@ -84,6 +84,7 @@ import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { providerAccountHome } from "@t3tools/shared/providerAccount";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -255,6 +256,22 @@ export const CodexDriver: ProviderDriver<
         canInstall: ["", "codex"].includes(config.binaryPath.trim()),
       },
     });
+    // Codex expects an explicit CODEX_HOME to exist before its first launch.
+    if (homeLayout.mode === "direct" && config.homePath === providerAccountHome(instanceId)) {
+      yield* fileSystem
+        .makeDirectory(homeLayout.sharedHomePath, { recursive: true, mode: 0o700 })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderDriverError({
+                driver: DRIVER_KIND,
+                instanceId,
+                detail: "Could not create the private Codex account directory.",
+                cause,
+              }),
+          ),
+        );
+    }
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.mapError(
         (cause) =>

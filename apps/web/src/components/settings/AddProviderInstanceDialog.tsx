@@ -61,7 +61,7 @@ import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearch
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
 import { resolveOfficialAcpRegistryIconUrl } from "./AcpRegistryIcon";
 import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
-import { MultipleAccountsNote } from "./MultipleAccountsNote";
+import { AddProviderAccountDialog, isAccountDriver } from "./AddProviderAccountDialog";
 import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 
@@ -173,7 +173,7 @@ export function AddProviderInstanceDialog({
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
 
   const [wizardStep, setWizardStep] = useState(0);
-  const [addingChatGptAccount, setAddingChatGptAccount] = useState(false);
+  const [accountSetup, setAccountSetup] = useState<"cli" | "managed" | null>(null);
   // Drivers the administrator's policy leaves out are not offered at all.
   const managedPolicy = useManagedPolicy(environmentId);
   const featuredDriverOptions = FEATURED_DRIVER_OPTIONS.filter((option) =>
@@ -214,7 +214,7 @@ export function AddProviderInstanceDialog({
   const isAcpRegistry = driver === ACP_REGISTRY_DRIVER_KIND;
   const showRegistrySearch =
     !createdInstanceId &&
-    !addingChatGptAccount &&
+    accountSetup === null &&
     wizardStep === 0 &&
     !(isAcpRegistry && isManualAcpConfiguration);
   // Searches while Show more is closed, so the fold opens on results.
@@ -383,8 +383,7 @@ export function AddProviderInstanceDialog({
   // A policy that owns this driver's launch settings also rules out ChatGPT's own runtime.
   const driverLocks = managedInstanceLocks(managedPolicy, driver, m);
 
-  // `signIn` moves on to the new instance's sign-in instead of closing, as Sign in to Codex does.
-  const handleSave = async ({ signIn = false } = {}) => {
+  const handleSave = async () => {
     if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
     if (isSaving || createdInstanceId) return;
     setHasAttemptedSubmit(true);
@@ -426,7 +425,7 @@ export function AddProviderInstanceDialog({
       return;
     }
     onCreated?.(brandedId, driver);
-    if (signIn || (isAcpRegistry && !isLocalAcp)) {
+    if (isAcpRegistry && !isLocalAcp) {
       setCreatedInstanceId(brandedId);
       setIsSaving(false);
       setWizardStep(2);
@@ -447,7 +446,19 @@ export function AddProviderInstanceDialog({
     else navigateToStep(wizardStep + 1);
   };
 
-  if (addingChatGptAccount) {
+  if (accountSetup === "cli" && isAccountDriver(driver)) {
+    return (
+      <AddProviderAccountDialog
+        driver={driver}
+        environmentId={environmentId}
+        environmentLabel={environmentLabel}
+        onClose={() => onOpenChange(false)}
+        onAccountCreated={(id) => onCreated?.(id, driver)}
+      />
+    );
+  }
+
+  if (accountSetup === "managed") {
     return (
       <AddManagedCodexAccountDialog
         environmentId={environmentId}
@@ -511,7 +522,6 @@ export function AddProviderInstanceDialog({
                   onValueChange={selectDriver}
                   aria-labelledby="add-instance-driver-label"
                 />
-                <MultipleAccountsNote environmentId={environmentId} driver={driver} />
                 {offerChatGptAccount &&
                 driver === "codex" &&
                 !driverLocks?.configKeys.has("setupMode") ? (
@@ -519,7 +529,7 @@ export function AddProviderInstanceDialog({
                     variant="ghost-muted"
                     size="xs"
                     className="w-fit"
-                    onClick={() => setAddingChatGptAccount(true)}
+                    onClick={() => setAccountSetup("managed")}
                   >
                     <T>Connect a ChatGPT account instead</T>
                   </Button>
@@ -782,17 +792,19 @@ export function AddProviderInstanceDialog({
               >
                 {wizardStep === 0 ? gt`Cancel` : gt`Back`}
               </Button>
-              {wizardStep === 0 && driver === "codex" ? (
+              {wizardStep === 0 && isAccountDriver(driver) ? (
                 <>
                   <Button variant="outline" size="sm" onClick={() => navigateToStep(1)}>
                     <T>Configure manually</T>
                   </Button>
                   <Button
                     size="sm"
-                    disabled={isSaving || !canManageProviders || instanceIdError !== null}
-                    onClick={() => void handleSave({ signIn: true })}
+                    disabled={isSaving || !canManageProviders}
+                    onClick={() => setAccountSetup("cli")}
                   >
-                    {isSaving ? gt`Adding...` : gt`Sign in to Codex`}
+                    {driver === "codex"
+                      ? gt`Sign in to Codex`
+                      : gt`Sign in to ${{ agent: driverOption.label }}`}
                   </Button>
                 </>
               ) : wizardStep < (isAcpRegistry ? 1 : 2) ? (

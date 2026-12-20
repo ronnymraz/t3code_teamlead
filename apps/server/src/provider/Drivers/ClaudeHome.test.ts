@@ -2,9 +2,15 @@ import * as NodeOS from "node:os";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { providerAccountConfig } from "@t3tools/shared/providerAccount";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+
+import { claudeUsageReader } from "./claudeUsage.ts";
 
 import {
   makeClaudeCapabilitiesCacheKey,
@@ -13,6 +19,8 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
+
+const decodeClaude = Schema.decodeEffect(ClaudeSettings);
 
 it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   describe("Claude home resolution", () => {
@@ -28,6 +36,33 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         expect(yield* makeClaudeCapabilitiesCacheKey({ binaryPath: "claude", homePath })).toBe(
           `claude\0${resolved}\0`,
         );
+      }),
+    );
+
+    it.effect("keeps named Claude logins, continuation keys and usage directories separate", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-accounts-" });
+        const environment = { CLAUDE_CONFIG_DIR: path.join(root, "inherited") };
+        if (claudeUsageReader.kind !== "transcripts")
+          return yield* Effect.die("Expected Claude transcripts");
+        for (const name of ["work", "personal"]) {
+          const instanceId = ProviderInstanceId.make(`claudeAgent_${name}`);
+          const config = yield* decodeClaude(providerAccountConfig("claudeAgent", instanceId));
+          const home = path.join(root, ".t3-provider-accounts", instanceId);
+          const [env, key, dirs] = yield* Effect.all([
+            makeClaudeEnvironment(config, environment),
+            makeClaudeContinuationGroupKey(config, environment),
+            claudeUsageReader.directories(
+              { instanceId, config, environment, configured: true },
+              { awaitRefresh: false },
+            ),
+          ]).pipe(Effect.provideService(HostProcess.HomeDirectory, root));
+          expect(env.CLAUDE_CONFIG_DIR).toBe(home);
+          expect(key).toBe(`claude:home:${home}`);
+          expect(dirs).toEqual([{ dir: path.join(home, "projects") }]);
+        }
       }),
     );
 

@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 
@@ -71,6 +72,23 @@ export function RedactedSensitiveText(props: {
         </button>
       }
       label={revealed ? props.hideTooltip : props.revealTooltip}
+    />
+  );
+}
+
+export function ProviderAuthEmail(props: { readonly email: string | undefined }) {
+  const gt = useGT();
+  const email = props.email?.trim();
+  if (!email) return null;
+
+  return (
+    <RedactedSensitiveText
+      key={email}
+      value={email}
+      ariaLabel={gt`Toggle account email visibility`}
+      revealTooltip={gt`Click to reveal email`}
+      hideTooltip={gt`Click to hide email`}
+      className="max-w-full truncate"
     />
   );
 }

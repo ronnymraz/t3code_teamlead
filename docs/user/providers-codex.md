@@ -4,7 +4,7 @@ T3 Code runs OpenAI's Codex CLI on your environment and uses the CLI's own sign-
 
 ## Set up Codex
 
-Click **Set up** next to Codex on the Welcome page, or **Add provider → Codex → Sign in to Codex** in **Settings → Providers**. T3 Code installs the Codex CLI if it is missing, then signs you in.
+Click **Set up** next to Codex on the Welcome page to use the default CLI login. To create a separate login, open **Settings → Providers → Add provider → Codex → Sign in to Codex**, name the account, then continue to sign-in. T3 Code installs the Codex CLI if it is missing.
 
 - **Same computer**: OpenAI's sign-in page opens in your browser. Sign in with your ChatGPT account and T3 Code updates.
 - **Another device**: T3 Code shows a code. Open the link, enter the code, and sign in. The first time, turn on device code sign-in in your ChatGPT security settings.
@@ -15,7 +15,19 @@ If provider status checks time out on a slower machine, set `T3CODE_CODEX_PROBE_
 
 ## Use multiple accounts
 
-Configure multiple CLI logins with a **shadow home** so work and personal accounts can continue the same threads:
+On web or desktop, open **Settings → Providers**, choose the device and select Codex. Click **Add account**, give it a name such as Work, then sign in with the other ChatGPT account. The new account uses the selected CLI installation with its own Codex home, sign-in, settings, and session history.
+
+Start a new thread and choose the new account in the model picker. Existing threads keep their account. If setup fails before sign-in, choose **Remove** to discard the incomplete entry.
+
+Select a named account to see its [usage limits](./usage.md#subscription-limits). Choose **Set as default** to use that account for new threads on the device. **Automatic** clears the device default. New threads can then use the current thread's account or the last account you used. A project's own default takes priority.
+
+You can switch accounts in an existing thread only if both accounts share a Codex home. The model picker shows compatible accounts.
+
+**Reconnect account** replaces the selected login. Reconnecting or signing out stops threads sharing that login. To disconnect a named account, sign out before deleting its instance. Deleting the instance removes its settings and leaves local files in place.
+
+### Configure an existing CLI login manually
+
+If you already manage separate CLI logins, use **Configure manually** and set a **shadow home** to let work and personal accounts continue the same threads.
 
 ```bash
 mkdir -p ~/.codex_personal
@@ -32,8 +44,6 @@ CODEX_HOME=~/.codex_personal codex login
 - Both instances must share the same **CODEX_HOME path**. Keep the shadow directory fresh—don't copy your full Codex home into it.
 - The shadow account needs file-based credential storage (`auth.json`); see [OpenAI's credential storage guide](https://learn.chatgpt.com/docs/auth#credential-storage).
 - Use a separate **CODEX_HOME path** (no shadow home) if you want completely isolated sessions.
-
-To switch accounts mid-thread, pick another compatible Codex instance sharing the same **CODEX_HOME path** from the model picker.
 
 ## Connect a ChatGPT account
 

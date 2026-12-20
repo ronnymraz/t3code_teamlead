@@ -20,6 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   defaultInstanceIdForDriver,
+  isManagedDriverAllowed,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
   PROVIDER_DISPLAY_NAMES,
@@ -99,6 +100,12 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import {
+  AddProviderAccountDialog,
+  isAccountDriver,
+  type AccountDriver,
+} from "./AddProviderAccountDialog";
+import { ProviderAccountSettings } from "./ProviderAccountSettings";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
@@ -566,7 +573,7 @@ const NO_FAVORITES: UnifiedSettings["favorites"] = [];
 export function EnvironmentProviderSettings({
   environmentId,
   environmentLabel,
-  readOnly = false,
+  readOnly: sessionReadOnly = false,
   deviceTabs,
   targetInstanceId,
   projectIds = NO_PROJECT_IDS,
@@ -584,11 +591,13 @@ export function EnvironmentProviderSettings({
   const registry = useContext(RegistryContext);
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
+  const canManageProviders =
+    useEnvironmentScope(environmentId, AuthProvidersManageScope) && !sessionReadOnly;
+  const canWriteSettings =
+    useEnvironmentScope(environmentId, AuthSettingsWriteScope) && !sessionReadOnly;
   // A policy that allows no provider leaves nothing to add.
   const canAddProvider =
-    !readOnly && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
-  const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
-  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+    canManageProviders && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
   const canRefreshProviders = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const updateModelPreferences = useUpdateEnvironmentModelPreferences(environmentId);
@@ -614,6 +623,10 @@ export function EnvironmentProviderSettings({
     reportFailure: false,
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
+  const [accountSource, setAccountSource] = useState<{
+    driver: AccountDriver;
+    instanceId: ProviderInstanceId;
+  } | null>(null);
   const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | null>(
     targetInstanceId ?? null,
@@ -898,14 +911,19 @@ export function EnvironmentProviderSettings({
 
   const deleteInstance = useStableCallback(
     async (instanceId: ProviderInstanceId, instance: ProviderInstanceConfig) => {
+      const account = isAccountDriver(instance.driver);
       const confirmed = await confirmProviderInstanceRemoval(
         gt`Remove the ${{ provider: providerInstanceName(instance) }} provider instance?`,
+        account ? " " + gt`Sign out first if you also want to disconnect the account.` : "",
       );
-      if (!confirmed) return;
-      const updateResult = await persistProviderInstance({
-        operation: "remove",
-        instanceId,
-      });
+      if (!confirmed || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+      const remove = { operation: "remove", instanceId } as const;
+      const updateResult =
+        account &&
+        settings.defaultModelSelection?.instanceId === instanceId &&
+        readEnvironmentScope(environmentId, AuthSettingsWriteScope)
+          ? await persistProviderInstance(remove, { defaultModelSelection: null })
+          : await persistProviderInstance(remove);
       if (updateResult._tag === "Failure") {
         const error = squashAtomCommandFailure(updateResult);
         toastManager.add({
@@ -1002,8 +1020,26 @@ export function EnvironmentProviderSettings({
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
+    const driver = row.driver;
     return (
       <ProviderInstanceRow
+        defaultForNewThreads={settings.defaultModelSelection?.instanceId === row.instanceId}
+        accountSettings={
+          mode === "editor" && isAccountDriver(driver) ? (
+            <ProviderAccountSettings
+              environmentId={environmentId}
+              instanceId={row.instanceId}
+              settings={settings}
+              providers={serverProviders}
+              canWriteSettings={canWriteSettings}
+              onAdd={
+                canAddProvider && isManagedDriverAllowed(managedPolicy, driver)
+                  ? () => setAccountSource({ driver, instanceId: row.instanceId })
+                  : undefined
+              }
+            />
+          ) : undefined
+        }
         key={row.instanceId}
         environmentId={environmentId}
         environmentLabel={environmentLabel}
@@ -1014,7 +1050,7 @@ export function EnvironmentProviderSettings({
         isDirty={row.isDirty === true}
         mode={mode}
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
-        readOnly={readOnly}
+        readOnly={!canManageProviders}
         canWriteSettings={canWriteSettings}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
@@ -1106,7 +1142,7 @@ export function EnvironmentProviderSettings({
         {deviceTabs ? (
           <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">{deviceTabs}</div>
         ) : null}
-        {readOnly ? (
+        {!canManageProviders && !canWriteSettings ? (
           <SettingsGroup divided={false} className="overflow-hidden">
             <SettingsRow
               title={gt`Limited permissions`}
@@ -1167,7 +1203,7 @@ export function EnvironmentProviderSettings({
         environmentId={environmentId}
         environmentLabel={environmentLabel}
         sources={settings.usageLimitSources}
-        readOnly={readOnly}
+        readOnly={!canManageProviders}
       />
 
       {/* The server drops text generators under a provider allow-list. */}
@@ -1177,7 +1213,7 @@ export function EnvironmentProviderSettings({
           environmentId={environmentId}
           environmentLabel={environmentLabel}
           providers={serverProviders}
-          readOnly={readOnly}
+          readOnly={!canManageProviders}
         />
       ) : null}
 
@@ -1189,7 +1225,7 @@ export function EnvironmentProviderSettings({
           control={
             <Switch
               checked={settings.autoUpdateProviders}
-              disabled={readOnly || !canManageProviders}
+              disabled={!canManageProviders}
               onCheckedChange={(checked) =>
                 updateSettings({ autoUpdateProviders: Boolean(checked) })
               }
@@ -1270,7 +1306,17 @@ export function EnvironmentProviderSettings({
         <CompactIdleThreadsRow />
       </SettingsSection>
 
-      {isAddInstanceDialogOpen && !readOnly ? (
+      {accountSource && canManageProviders ? (
+        <AddProviderAccountDialog
+          driver={accountSource.driver}
+          sourceId={accountSource.instanceId}
+          environmentId={environmentId}
+          environmentLabel={environmentLabel}
+          onAccountCreated={setSelectedInstanceId}
+          onClose={() => setAccountSource(null)}
+        />
+      ) : null}
+      {isAddInstanceDialogOpen && canManageProviders ? (
         <AddProviderInstanceDialog
           open
           environmentId={environmentId}
@@ -1319,6 +1365,8 @@ const NO_MODELS: ReadonlyArray<string> = [];
 
 /** Stable props let this boundary return cached cards even when settings rebuild parent row elements. */
 function ProviderInstanceRow({
+  defaultForNewThreads,
+  accountSettings,
   environmentId,
   environmentLabel,
   instanceId,
@@ -1344,6 +1392,8 @@ function ProviderInstanceRow({
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly explicitInstance: ProviderInstanceConfig | undefined;
+  readonly defaultForNewThreads: boolean;
+  readonly accountSettings: ReactNode;
   readonly isDefault: boolean;
   readonly isDirty: boolean;
   readonly mode: "list" | "editor";
@@ -1403,6 +1453,8 @@ function ProviderInstanceRow({
 
   return (
     <ProviderInstanceCard
+      defaultForNewThreads={defaultForNewThreads}
+      accountSettings={accountSettings}
       environmentId={environmentId}
       secretSources={secretSources}
       acpProjects={acpProjects}

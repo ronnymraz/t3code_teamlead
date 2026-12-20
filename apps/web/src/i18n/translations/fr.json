@@ -15953,12 +15953,19 @@
   "ab5a2a5731282a75": "Désactiver",
   "6a2ffa44596f88ca": "Personnel",
   "ec1861cb511607a6": "Ajouter un compte ChatGPT",
+  "23ec79921fa6875c": ["Ajouter un compte ", ["product"]],
+  "65c605a62f331cf3": [
+    "Ce compte dispose de ses propres identifiants et de son propre historique de sessions sur ",
+    ["environment"],
+    ". Démarrez un nouveau fil pour l’utiliser."
+  ],
   "2586a4f199e1b2ab": "Chaque compte a sa propre instance Codex et sa propre connexion. Choisissez l’autre compte sur la page de connexion.",
   "0708395b968a9c69": "Runtime Codex",
   "67aa733858141cde": "Préparation de la configuration gérée.",
   "9c239cd8bbce4799": "Nom du compte",
   "e15b371d6fbeeadd": "Affiché dans la liste des fournisseurs et dans le sélecteur de modèle.",
   "47ccc853f0820a36": "ex. Personnel ou Travail",
+  "de712effded903e7": "Choisissez un autre nom de compte.",
   "512373bedfc9726f": "Ajout du compte…",
   "dcd0fc3afe1b15d5": "Terminer plus tard",
   "05c20e07375e8110": "Route ajoutée",
@@ -16637,7 +16644,6 @@
   "971ac9e4c3a1fbad": "Géré par T3 Code.",
   "76b43259ce12e1d7": "T3 Code télécharge et gère Codex pour vous.",
   "66f98835467ce801": "Finalisation de la connexion...",
-  "222f13f4adfb81ed": ["Continuez en tant que ", ["email"], " sur OpenAI."],
   "ba40572040ee5f0f": "Terminez la connexion dans votre navigateur.",
   "ed66a38561f3551f": "Afficher/masquer l’adresse e-mail du compte",
   "b7dfcbdfda54b4e4": "Cliquez pour afficher l’adresse e-mail",
@@ -16669,12 +16675,20 @@
   "d384ffb94a5cd878": "Chemin du dossier home fantôme de Codex",
   "9f8126f4ba0d14c7": "Non utilisé",
   "cf752b8679a723c4": "Terminez la connexion dans votre navigateur.",
-  "2c2643bd8741ad26": [
+  "bb349f32e78112c9": [
+    "Continuez en tant que ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " sur OpenAI."
+  ],
+  "cfd56a651e99b9a4": [
     "Connecté en tant que",
     " ",
     {
-      "t": "RedactedSensitiveText",
-      "i": 1
+      "i": 1,
+      "v": "v"
     },
     "."
   ],
@@ -18098,20 +18112,6 @@
   "9c44d877725e13a7": "Connectez-vous à votre serveur depuis votre téléphone ou votre tablette.",
   "a70037f5ab490816": ["Lien ", ["store"]],
   "cdcdc54a444a3636": "Scannez avec l’appareil photo de votre téléphone.",
-  "3f2d35c74165d3fb": [
-    "Nous déconseillons de gérer plusieurs comptes ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " dans T3 Code.",
-    " ",
-    {
-      "t": "a",
-      "i": 2,
-      "c": "En savoir plus"
-    }
-  ],
   "b98758fde5f1896b": "Alertes système quand un fil se termine, échoue ou attend une réponse ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
   "8f3543ce0f2efc8f": "Les notifications nécessitent un navigateur compatible via HTTPS, ou l’app de bureau. Le son seul reste disponible.",
   "ef17f1556922239b": "Les notifications ne sont pas disponibles dans ce navigateur. Le son seul reste disponible.",
@@ -18360,6 +18360,10 @@
   "b6475c221b0fa725": "Changer la couleur d’accent",
   "68f5659ea150ca22": "Effacer la couleur",
   "09455633d6d8eb3a": "Couleur d’accent",
+  "41949d479c4f52d3": "Les projets peuvent modifier le choix par défaut. Les fils existants conservent leur compte. Si le sélecteur de modèle ne propose pas ce compte, ouvrez un nouveau fil.",
+  "cdf96d5bbc3c5a85": "Cette connexion figure peut-être déjà dans la liste. Ses limites peuvent être partagées.",
+  "2a43caa760b07756": "Définir par défaut",
+  "783bc75769839629": "Ajouter un compte",
   "87a02e918f260b79": "Impossible d’ouvrir le lien du fournisseur.",
   "1dc7d71048455fa8": "Impossible de charger le terminal de connexion. Annulez et relancez la connexion.",
   "1ee0928d28ec4af2": "Terminal de connexion du fournisseur",
@@ -18383,6 +18387,7 @@
   "21ed11c81a6d836a": "Copier le lien de connexion",
   "d1ed830af3585884": "Impossible de copier le lien de connexion.",
   "e3149348ae6d1a75": "Annuler la connexion",
+  "63e436f84402775a": "Reconnecter ce compte ? La connexion sera remplacée et les fils qui la partagent seront arrêtés. Pour conserver les deux connexions, ajoutez un compte.",
   "dee7577532a78229": "Changer de compte",
   "8be9d7f3874364ef": "Réessayer la connexion",
   "54696ff0d5fe1b8e": "Se connecter",
@@ -18395,12 +18400,12 @@
   ],
   "16eb9cfd35dd38cd": "Le terminal de connexion du fournisseur n’est plus disponible.",
   "918e0fc512a9f13b": "Impossible d’envoyer la saisie au terminal de connexion du fournisseur.",
-  "3dc5298b137a9434": [
+  "bdfb936297111ef5": [
     "Connecté en tant que",
     " ",
     {
-      "t": "RedactedSensitiveText",
-      "i": 1
+      "i": 1,
+      "v": "v"
     }
   ],
   "f507d41f66760d83": "Valeur par défaut du fournisseur",
@@ -18665,6 +18670,7 @@
   "16cd2351d95d9dbc": "Ce paramètre n'existe plus dans la version de T3 Code de cet environnement.",
   "1e152e52e1854268": "Cet environnement ne prend pas en charge ce paramètre. Mettez-y T3 Code à jour.",
   "169deb753849aaea": ["Supprimer l’instance du fournisseur ", ["provider"], " ?"],
+  "28255cd7f5371198": "Déconnectez-vous d’abord si vous souhaitez également dissocier le compte.",
   "c7cbf68c5346e288": "Impossible de supprimer l’instance du fournisseur",
   "e2b388715f77b641": "Fournisseur supprimé, mais des fichiers gérés restent",
   "07d441d36e89e44a": "Le nettoyage du binaire géré a échoué.",
@@ -22551,6 +22557,8 @@
   "b7d2b3e87fd73e81": [["remaining"], " % restant"],
   "8916271b7399914a": ["Réinitialisation ", ["resetsAt"], " · ", ["resetsIn"]],
   "655e5ff47f47156c": ["Réinitialisation ", ["resetsAt"]],
+  "d4111b58decfa721": "Heure de réinitialisation indisponible",
+  "8a2962dac59463c1": "Heure de réinitialisation dépassée",
   "c517732cc9303a51": "Utilisation…",
   "59e6cdf357f52c19": "La ligne indique où en serait une consommation régulière.",
   "82f94ffdb2c10992": "Utiliser un crédit de réinitialisation ?",

@@ -2,12 +2,15 @@ import { RegistryContext } from "@effect/atom-react";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderAuthState,
+  type ProviderInstanceMutation,
   type ServerProvider,
   type UnifiedSettings,
 } from "@t3tools/contracts";
+import { Cause } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -28,6 +31,7 @@ const state = vi.hoisted(() => ({
   updateEnvironmentIds: [] as string[],
   mutationEnvironmentIds: [] as string[],
   refresh: vi.fn(),
+  startAuth: vi.fn(),
   updateProvider: vi.fn(),
   uninstall: vi.fn(),
   acceptUrlAuth: vi.fn(),
@@ -43,11 +47,17 @@ vi.mock(import("../../state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const providers = Atom.make<ReadonlyArray<ServerProvider>>([]).pipe(Atom.keepAlive);
   state.providers = providers;
-  const config = Atom.make(null);
+  const config = Atom.make({
+    environment: {
+      platform: { os: "linux" },
+      capabilities: { projectProviderInstanceOverrides: true },
+    },
+  });
   const providerAuth = Atom.make(null);
   state.providerAuthQuery = providerAuth;
   const commandLabels = {
     refreshProviders: "refresh",
+    startProviderAuth: "start-auth",
     updateProvider: "update",
     uninstallAcpRegistryManagedBinary: "uninstall",
     acceptAcpRegistryUrlAuth: "accept-url-auth",
@@ -75,13 +85,17 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
   useAtomCommand: ((command: { label?: string }) =>
     ({
       refresh: state.refresh,
+      "start-auth": state.startAuth,
       update: state.updateProvider,
       uninstall: state.uninstall,
       "accept-url-auth": state.acceptUrlAuth,
     })[command.label ?? ""] ?? vi.fn()) as never,
 }));
 vi.mock(import("~/localApi"), async (original) => {
-  const api = { dialogs: { confirm: state.confirm } };
+  const api = {
+    dialogs: { confirm: state.confirm },
+    persistence: { getClientSettings: async () => ({}) },
+  };
   return {
     ...(await original()),
     readLocalApi: (() => api) as never,
@@ -95,6 +109,7 @@ vi.mock(import("../../state/query"), async (original) => ({
     error: null,
     isPending: false,
     refresh: vi.fn(),
+    startAuth: vi.fn(),
   })) as never,
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
@@ -206,6 +221,7 @@ const setProviders = (providers: ReadonlyArray<ServerProvider>) =>
 
 function panel(options?: {
   readonly readOnly?: boolean;
+  readonly projectIds?: readonly ProjectId[];
   readonly targetInstanceId?: ProviderInstanceId;
 }) {
   return (
@@ -214,6 +230,7 @@ function panel(options?: {
         <EnvironmentProviderSettings
           environmentId={environmentId}
           environmentLabel="Remote device"
+          projectIds={options?.projectIds ?? []}
           {...(options?.readOnly === undefined ? {} : { readOnly: options.readOnly })}
           {...(options?.targetInstanceId === undefined
             ? {}
@@ -241,6 +258,7 @@ async function setup() {
   state.toggleFavorite.mockReset();
   state.mutateProviderInstance.mockReset().mockResolvedValue(AsyncResult.success({}));
   state.confirm.mockReset().mockResolvedValue(false);
+  state.startAuth.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.refresh.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.updateProvider.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.uninstall.mockReset().mockResolvedValue(AsyncResult.success({}));
@@ -249,6 +267,219 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it.each(["codex", "claudeAgent"])(
+    "keeps %s usage and new-thread defaults scoped to the selected account",
+    async (kind) => {
+      await setup();
+      const driver = ProviderDriverKind.make(kind);
+      const first = ProviderInstanceId.make(kind);
+      const second = ProviderInstanceId.make(`${kind}_work`);
+      const account = (instanceId: ProviderInstanceId, usedPercent: number): ServerProvider => ({
+        ...provider(),
+        driver,
+        instanceId,
+        displayName: instanceId === first ? "Personal" : "Work",
+        auth: { status: "authenticated", email: `${instanceId}@example.test` },
+        usageLimits: {
+          checkedAt: "2026-01-01T12:03:00.000Z",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent,
+              resetsAt: "2099-01-03T12:00:00.000Z",
+            },
+          ],
+        },
+      });
+      state.settings = {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        defaultModelSelection: { instanceId: first, model: "chosen" },
+        providerInstances: {
+          [first]: { driver, enabled: true, displayName: "Personal", usageAccess: "denied" },
+          [second]: { driver, enabled: true, displayName: "Work" },
+        },
+      };
+      state.providerAuth = {
+        instanceId: second,
+        phase: "idle",
+        flowId: null,
+        authorizationUrl: null,
+        expiresAt: null,
+        message: null,
+      };
+      await setProviders([
+        account(first, 12),
+        { ...account(second, 67), setup: { canAuthenticate: true, canInstall: false } },
+      ]);
+      await using screen = await render(panel({ targetInstanceId: first }));
+      await expect.element(screen.getByText("88% left")).toBeVisible();
+      await expect.element(screen.getByText("Default", { exact: true })).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Select Work" }));
+      await expect.element(screen.getByText("33% left")).toBeVisible();
+      expect(document.body.textContent).not.toContain("88% left");
+      expect(document.body.textContent).toContain("Resets ");
+      expect(document.body.textContent).toContain("May be stale");
+      expect(state.updateSettings).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+      expect(state.refresh).toHaveBeenCalledWith({
+        environmentId,
+        input: { instanceId: second, limitsOnly: true, fresh: true },
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Set as default" }));
+      expect(state.updateSettings).toHaveBeenCalledWith({
+        defaultModelSelection: { instanceId: second, model: "chosen" },
+      });
+      expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+      expect(document.body.textContent).not.toContain("@example.test");
+      state.settings = { ...state.settings, defaultModelSelection: null };
+      await screen.rerender(panel({ targetInstanceId: first }));
+      expect(screen.getByText("Default", { exact: true }).elements()).toHaveLength(0);
+      const reconnect = screen.getByRole("button", { name: "Reconnect account" });
+      await userEvent.click(reconnect);
+      expect(state.startAuth).not.toHaveBeenCalled();
+      state.confirm.mockResolvedValue(true);
+      await userEvent.click(reconnect);
+      await vi.waitFor(() =>
+        expect(state.startAuth).toHaveBeenCalledWith({
+          environmentId,
+          input: { instanceId: second, callbackMode: "client" },
+        }),
+      );
+      await setProviders([
+        account(first, 12),
+        { ...account(second, 67), auth: account(first, 12).auth },
+      ]);
+      await expect.element(screen.getByText(/This sign-in may already/)).toBeVisible();
+      await setProviders([
+        account(first, 12),
+        {
+          ...account(second, 67),
+          usageLimits: { ...account(second, 67).usageLimits!, needsUsageAccess: true },
+        },
+      ]);
+      await expect.element(screen.getByText(/Allow usage access/)).toBeVisible();
+      expect(document.body.textContent).not.toContain("33% left");
+      await setProviders([
+        account(first, 12),
+        {
+          ...account(second, 67),
+          usageLimits: {
+            ...account(second, 67).usageLimits!,
+            unavailable: { reason: "unsupported" },
+          },
+        },
+      ]);
+      await expect
+        .element(screen.getByText("Usage limits are unavailable for this provider"))
+        .toBeVisible();
+      expect(document.body.textContent).not.toContain("33% left");
+      await setProviders([account(first, 12), { ...provider(), driver, instanceId: second }]);
+      await expect.element(screen.getByText("Not checked", { exact: true })).toBeVisible();
+      state.refresh.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Offline"))));
+      await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+      await expect.element(screen.getByText("Could not read limits.")).toBeVisible();
+      await setProviders([
+        account(first, 12),
+        { ...account(second, 67), auth: { status: "unauthenticated" } },
+      ]);
+      await expect.element(screen.getByText("Sign in to use it here.")).toBeVisible();
+      expect(document.body.textContent).not.toContain("33% left");
+    },
+  );
+
+  it("reuses only the selected CLI when the source Codex home is redacted", async () => {
+    await setup();
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [customId]: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          displayName: "Work",
+          config: {
+            binaryPath: "/opt/work/codex",
+            shadowHomePath: "/work/login",
+            launchArgs: "--profile work",
+          },
+          environment: [
+            { name: "CODEX_HOME", value: "", sensitive: true, valueRedacted: true },
+            { name: "WORK_PROFILE", value: "work", sensitive: false },
+          ],
+        },
+      },
+    };
+    state.mutateProviderInstance.mockImplementationOnce(
+      async (mutation: ProviderInstanceMutation) => {
+        if (mutation.operation !== "create") throw new Error("Expected a new account");
+        return AsyncResult.success({
+          providerInstances: { [mutation.instanceId]: mutation.instance },
+        });
+      },
+    );
+    await setProviders([provider(), { ...provider(), instanceId: customId, displayName: "Work" }]);
+    await using screen = await render(panel({ targetInstanceId: customId }));
+    await userEvent.click(screen.getByRole("button", { name: "Add account" }));
+    await userEvent.fill(page.getByRole("textbox", { name: "Account name" }), "Second");
+    await userEvent.click(page.getByRole("button", { name: "Continue", exact: true }));
+    expect(state.mutateProviderInstance).toHaveBeenCalledOnce();
+    const creation = state.mutateProviderInstance.mock.calls[0]![0] as ProviderInstanceMutation;
+    if (creation.operation !== "create") throw new Error("Expected a new account");
+    expect(creation.instance.config).toEqual({
+      binaryPath: "/opt/work/codex",
+      homePath: `~/.t3-provider-accounts/${creation.instanceId}`,
+      setupMode: "existing",
+      launchArgs: `-c 'cli_auth_credentials_store="file"'`,
+    });
+    expect(creation.instance.environment).toBeUndefined();
+  });
+
+  it("does not offer account management or default changes on a read-only device", async () => {
+    await setup();
+    state.canManageProviders = false;
+    state.canWriteSettings = false;
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      defaultModelSelection: { instanceId: customId, model: "chosen" },
+    };
+    await setProviders([{ ...provider(), setup: { canInstall: true, canAuthenticate: true } }]);
+    await using screen = await render(panel());
+    await expect.element(screen.getByText("Limited permissions")).toBeVisible();
+    for (const name of ["Add account", "Set as default", "Reconnect account", "Sign out"]) {
+      expect(screen.getByRole("button", { name }).elements()).toHaveLength(0);
+    }
+  });
+
+  it("lets settings writers change project enablement and defaults without managing accounts", async () => {
+    await setup();
+    state.canManageProviders = false;
+    const projectId = ProjectId.make("project");
+    await setProviders([{ ...provider(), setup: { canInstall: true, canAuthenticate: true } }]);
+    await using screen = await render(panel({ projectIds: [projectId] }));
+    expect(screen.getByText("Limited permissions").elements()).toHaveLength(0);
+    for (const name of ["Add account", "Reconnect account", "Sign out"]) {
+      expect(screen.getByRole("button", { name }).elements()).toHaveLength(0);
+    }
+    await userEvent.click(screen.getByRole("switch", { name: "Enable Codex", exact: true }));
+    expect(state.updateSettings).toHaveBeenCalledWith({
+      projectSettingsOverrides: {
+        [projectId]: { providerInstances: { codex: { enabled: false } } },
+      },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Set as default" }));
+    const defaultModelSelection = { instanceId: codexId, model: "chosen" };
+    expect(state.updateSettings).toHaveBeenCalledWith({ defaultModelSelection });
+    state.settings = { ...state.settings, defaultModelSelection };
+    await screen.rerender(panel());
+    await expect
+      .element(screen.getByRole("switch", { name: "Enable Codex", exact: true }))
+      .toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Automatic" }));
+    expect(state.updateSettings).toHaveBeenCalledWith({ defaultModelSelection: null });
+    expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+  });
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);
@@ -421,10 +652,11 @@ describe("EnvironmentProviderSettings instance removal", () => {
       .toBeVisible();
   });
 
-  it("deletes a custom instance only once the user confirms", async () => {
+  it("removes a default account and resets the device default only after confirmation", async () => {
     await setup();
     state.settings = {
       ...DEFAULT_UNIFIED_SETTINGS,
+      defaultModelSelection: { instanceId: customId, model: "chosen" },
       providerInstances: {
         [customId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
       },
@@ -439,16 +671,21 @@ describe("EnvironmentProviderSettings instance removal", () => {
     state.confirm.mockResolvedValue(true);
     await userEvent.click(remove);
     await vi.waitFor(() =>
-      expect(state.mutateProviderInstance).toHaveBeenCalledWith({
-        operation: "remove",
-        instanceId: customId,
-      }),
+      expect(state.mutateProviderInstance).toHaveBeenCalledWith(
+        {
+          operation: "remove",
+          instanceId: customId,
+        },
+        { defaultModelSelection: null },
+      ),
     );
   });
   it("lets a provider manager without settings access turn on automatic CLI updates", async () => {
     await setup();
     state.canWriteSettings = false;
+    await setProviders([provider()]);
     await using _screen = await render(panel());
+    expect(page.getByRole("button", { name: "Set as default" }).elements()).toHaveLength(0);
     await userEvent.click(page.getByRole("switch", { name: "Automatically update provider CLIs" }));
 
     expect(state.updateSettings).toHaveBeenCalledWith({ autoUpdateProviders: true });
