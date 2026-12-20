@@ -3368,6 +3368,66 @@ it.effect("does not reuse the pre-pause retry timer after a human resumes", () =
   ),
 );
 
+it.effect("combines a pending capacity proposal and a split without replacing active work", () =>
+  withExecution(
+    growingWorkers(() => null),
+    Effect.gen(function* () {
+      const { read, store, send, proposal, grant } = yield* growingTeam;
+      const initial = proposal(1, 3);
+      const [first, broad, serial] = initial.tasks;
+      const tasks = [
+        first!,
+        { ...broad!, dependsOn: [first!.taskId] },
+        { ...serial!, dependsOn: [first!.taskId], serial: true as const },
+      ];
+      yield* send({ _tag: "propose", plan: { ...initial, tasks } });
+      yield* send({ ...grant, totalTaskCap: 3 }, human);
+      const attempt = (yield* read).tasks[0]?.currentAttempt;
+      yield* send({ _tag: "propose", plan: { ...initial, tasks, version: 2, maxParallelism: 9 } });
+      const messages = (yield* store.recordOwed(scope)).owed;
+      assert.deepEqual(
+        messages.flatMap((m) => (m.kind === "parallelism" ? m.blocked : [])),
+        [broad!.taskId],
+      );
+      const part = proposal(3, 4).tasks[3]!;
+      yield* send({
+        _tag: "revise",
+        edits: [
+          { _tag: "add", task: part },
+          { _tag: "update", taskId: broad!.taskId, dependsOn: [first!.taskId, part.taskId] },
+        ],
+      });
+      assert.equal((yield* read).proposedPlanVersion, 3);
+      assert.lengthOf((yield* read).tasks, 3);
+      assert.isEmpty((yield* store.recordOwed(scope)).owed);
+      const pending = yield* store.getPlan({ scope, planVersion: 3 });
+      assert.equal(pending?.maxParallelism, 9);
+      assert.deepEqual(pending?.tasks[1]?.dependsOn, [first!.taskId, part.taskId]);
+      const approve = {
+        _tag: "approveAndStart",
+        planVersion: 2,
+        confirmedBaseSha: baseSha,
+        confirmReviewers: true,
+      } as const;
+      yield* send(approve, human).pipe(Effect.flip);
+      yield* send(
+        {
+          ...approve,
+          planVersion: 3,
+          extend: {
+            grant: (yield* read).permissions!.commandId,
+            maxParallelism: 9,
+            totalTaskCap: 4,
+          },
+        },
+        human,
+      );
+      assert.deepEqual((yield* read).tasks[0]?.currentAttempt, attempt);
+      assert.equal((yield* read).tasks[3]?.currentAttempt?.status, "running");
+    }),
+  ),
+);
+
 it.effect("keeps eight active slots across Full trust growth and permission edits", () => {
   let ceiling: number | null = 3;
   return withExecution(

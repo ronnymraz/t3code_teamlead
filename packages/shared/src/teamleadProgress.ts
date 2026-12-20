@@ -555,7 +555,6 @@ export function parallelismOpportunity(
     progress.serverStep ||
     progress.decisions.length ||
     session.halted ||
-    session.proposedPlanVersion ||
     !session.permissions ||
     !coversPlan(session.permissions, plan) ||
     session.tasks.some(userControlled)
@@ -564,8 +563,11 @@ export function parallelismOpportunity(
   const used = session.tasks.filter(occupied).length;
   const slots = workerLimit(session, plan, ceiling) - used;
   if (!used || slots <= 0) return;
+  const unstarted = new Set(
+    session.tasks.filter((t) => !t.currentAttempt && !t.correction).map((t) => t.taskId),
+  );
   const candidates = plan.tasks.filter(
-    (t) => !t.serial && progress.tasks.get(t.taskId)?.kind === "blocked",
+    (t) => !t.serial && unstarted.has(t.taskId) && progress.tasks.get(t.taskId)?.kind === "blocked",
   );
   if (!candidates.length) return;
   const blocked = candidates.map((t) => t.taskId);

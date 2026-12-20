@@ -269,7 +269,26 @@ const owedFor = Effect.fnUntraced(function* (
   const progress = teamleadProgress(session, plan);
   const current = lead(progress);
   const opportunity = parallelismOpportunity(session, plan, progress, ceiling);
-  if (opportunity) current.push(opportunity);
+  if (opportunity) {
+    // A split can be folded into a capacity-only proposal. A different pending
+    // graph needs its own decision before the running graph can be reconsidered.
+    const pending =
+      session.proposedPlanVersion &&
+      (yield* planOf(sql, {
+        scope,
+        planVersion: session.proposedPlanVersion,
+      }));
+    if (
+      !session.proposedPlanVersion ||
+      (pending &&
+        pending.maxParallelism > plan.maxParallelism &&
+        Equal.equals(
+          { ...plan, version: pending.version, maxParallelism: pending.maxParallelism },
+          pending,
+        ))
+    )
+      current.push(opportunity);
+  }
   const keys = new Set(current.map((d) => d.key));
   const held = lead(teamleadProgress(session, plan, { ignoreHolds: true })).filter(
     (d) => !keys.has(d.key),
