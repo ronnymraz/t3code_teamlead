@@ -1,4 +1,5 @@
 import * as TeamleadVerifier from "../teamlead/TeamleadVerifier.ts";
+import { followUps } from "./TeamleadChatFollowUps.ts";
 import * as TeamleadChat from "./TeamleadChat.ts";
 import { standingActor, allowsStanding } from "./TeamleadPermissions.ts";
 import * as Landing from "./TeamleadLanding.ts";
@@ -18,6 +19,8 @@ import {
   RuntimeRequestId,
   type RunId,
   type ThreadId,
+  type TeamleadFollowUpResolution,
+  type TeamleadFollowUpResult,
   type TeamleadActor,
   type TeamleadAttempt,
   TeamleadAttemptId,
@@ -216,6 +219,10 @@ export class TeamleadExecution extends Context.Service<
       expectedRevision: number,
       commandId: CommandId,
     ) => Operation<number>;
+    readonly followUps: (
+      scope: TeamleadScope,
+      resolution?: TeamleadFollowUpResolution,
+    ) => Operation<TeamleadFollowUpResult>;
     readonly chat: (
       command: TeamleadCommand,
       messageId?: MessageId,
@@ -2228,7 +2235,11 @@ const make = Effect.gen(function* () {
         eligible = yield* TeamleadChat.unchangedDecision(sql, input, evidence, session);
         if (eligible && approval) {
           const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
-          eligible = yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan);
+          const proposed = yield* store.getPlan({ scope, planVersion: action.planVersion });
+          eligible =
+            proposed?.baseSha === action.confirmedBaseSha &&
+            (!!action.confirmReviewers || !proposed.tasks.some((t) => t.reviewer)) &&
+            (yield* TeamleadChat.confirmsPlan(sql, input, evidence, session, currentPlan));
         }
         if (merge && !merge.exact && workers.strictMerge && (yield* workers.strictMerge))
           eligible = false;
@@ -2240,6 +2251,19 @@ const make = Effect.gen(function* () {
                 yield* read.confirm;
               }
               yield* landing.confirmMerge(scope, merge);
+              if (
+                !NodeUtil.isDeepStrictEqual(
+                  evidence,
+                  yield* TeamleadChat.latestMessage(sql, input),
+                ) ||
+                !(yield* TeamleadChat.unchangedDecision(
+                  sql,
+                  input,
+                  evidence,
+                  yield* store.getSession(scope),
+                ))
+              )
+                return yield* TeamleadChat.invalidCitation();
             }),
           );
         if (eligible) chatRevision = session?.revision;
@@ -2410,6 +2434,12 @@ const make = Effect.gen(function* () {
     },
     status,
     command,
+    followUps: Effect.fn("TeamleadExecution.followUps")(
+      (scope: TeamleadScope, resolution?: TeamleadFollowUpResolution) =>
+        scope.environmentId === workers.environmentId
+          ? boundary(sql.withTransaction(followUps(sql, scope, resolution)))
+          : Effect.fail(denied("Wrong environment.")),
+    ),
     chat,
     recover: boundary(recover),
     reconcile,

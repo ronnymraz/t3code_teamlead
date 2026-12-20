@@ -649,6 +649,7 @@ export class TeamleadProjectionStore extends Context.Service<
       scope: TeamleadScope,
       expectedRevision: number,
       claim: TeamleadLandingCheck,
+      consent?: TeamleadLandingCheck["consent"],
     ) => Write<number>;
     /** Records what Git did for a landing claim. */
     readonly recordLandingOutcome: (
@@ -1611,11 +1612,18 @@ const make = Effect.gen(function* () {
     scope: TeamleadScope,
     expectedRevision: number,
     claim: TeamleadLandingCheck,
+    consent?: TeamleadLandingCheck["consent"],
   ) {
     const previous = yield* current(scope, expectedRevision);
     if (!previous)
       return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
-    if (previous.tasks.find((t) => t.taskId === claim.target.result.taskId)?.standingLanding) {
+    const task = previous.tasks.find((t) => t.taskId === claim.target.result.taskId);
+    if (
+      task?.landingCheck?.chatMessageId &&
+      !Equal.equals(consent, yield* TeamleadChat.landingConsent(sql, previous, task))
+    )
+      return yield* TeamleadChat.invalidCitation();
+    if (task?.standingLanding) {
       const [stop] =
         yield* sql`SELECT 1 FROM teamlead_delivery_fences WHERE thread_id=${scope.leadThreadId} AND stop_epoch>lifted_epoch`;
       if (

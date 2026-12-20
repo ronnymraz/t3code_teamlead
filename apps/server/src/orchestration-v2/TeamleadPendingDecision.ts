@@ -12,7 +12,10 @@ type Citation = NonNullable<TeamleadActor["citation"]>;
 export type DecisionTarget = Pick<Merge, "scope" | "revision" | "actor"> & {
   readonly replyTo: Citation | null;
   readonly planVersion: number;
-  readonly target: TeamleadCommand["action"] | Merge["bindings"][number];
+  readonly target:
+    | TeamleadCommand["action"]
+    | Merge["bindings"][number]
+    | { readonly confirmation: string };
 };
 
 export type FollowUp = {

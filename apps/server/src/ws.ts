@@ -3222,7 +3222,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                     Effect.provideService(
                       TeamleadChat.submission,
                       EnvironmentAuth.canApproveTeamlead(currentSession)
-                        ? TeamleadChat.clientSubmission(command, currentSession.sessionId)
+                        ? TeamleadChat.clientInput(command, currentSession.sessionId)
                         : undefined,
                     ),
                     Effect.provideService(

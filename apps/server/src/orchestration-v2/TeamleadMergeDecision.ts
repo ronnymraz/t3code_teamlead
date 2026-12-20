@@ -292,11 +292,6 @@ function select(text: string, context: MergeContext): readonly Choice[] | "ambig
   return named.length === 1 ? named : "ambiguous";
 }
 
-export function namedMergeTasks(text: string, context: MergeContext) {
-  const choices = select(text, { ...context, focus: [] });
-  if (choices && choices !== "ambiguous") return choices.map((c) => c.target.result.taskId);
-}
-
 export function submissionContext(
   session: TeamleadSession,
   messageId: MessageId,
@@ -573,7 +568,8 @@ export function mergeEvidenceStillMatches(decision: TeamleadMergeConsent, live: 
       (binding) =>
         Equal.equals(binding.target, live.target) &&
         binding.sourceBranch === live.sourceBranch &&
-        binding.pullNumber === (live.pull?.number ?? null),
+        binding.pullNumber === (live.pull?.number ?? null) &&
+        binding.require?.every((condition) => checksAllow(live, condition, false)) !== false,
     ) &&
     checksAllow(live, decision.condition, decision.deferCi)
   );
