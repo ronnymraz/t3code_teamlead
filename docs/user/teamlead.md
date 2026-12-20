@@ -31,6 +31,10 @@ Use **Revoke permissions** to withdraw a grant. Replacing or removing an active 
 
 After reviewing a proposed plan, type or dictate a reply in the lead thread. For example, send `approve plan 1` or `Yes, go ahead with plan 1!` If the lead just asked `Approve and start plan 1?` and there’s no other decision waiting, `go ahead` or `looks good, start it` works too. If your reply could refer to something else, the lead asks you to clarify. Questions and conditional replies leave the plan pending.
 
+After a merge target has been checked, you can say "Merge PR #19 into main" or "Merge PRs #19 and #21". A direct "yes" works for one clear merge question. Each result stays tied to its reviewed commit and destination. If a local merge changes the next destination tip, confirm the remaining result against the new tip. Set `teamleadStrictMerge` to true in server settings for exact merge phrases only.
+
+You can send separate decisions back to back and keep chatting. The lead can act on each accepted result as it arrives. Ask for branch-only delivery to push reviewed results without opening pull requests or merging. Local-only work stays local.
+
 For other decisions, ask the lead for the exact words and send them in a message on their own. The lead quotes your message and names the action and target once TeamLead records it. You can check the decision in **History**. Each message works once. If the item changes, check it again before confirming.
 
 You can approve or decline plans, assign or revoke reviews, accept held results, retry after a limit, answer or reserve a worker question, release it to the lead, change permissions and control the team. For Git operations, verify the exact commit, repository, branch and destination tip before authorizing or revoking. **Accept without independent review** is a separate decision only you can make when that option is available. Provider permission requests still require you to respond in the worker thread.

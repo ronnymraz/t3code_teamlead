@@ -2262,7 +2262,7 @@ it.effect.each(correctionFaults)(
 
 const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
 const completeLine =
-  "The team is complete: every task in plan version 1 that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.";
+  "The team is complete: every task in plan version 1 that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.";
 const wakeScenarios = [
   "restart",
   "duplicate observations",

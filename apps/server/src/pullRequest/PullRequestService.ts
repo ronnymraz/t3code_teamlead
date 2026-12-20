@@ -272,6 +272,9 @@ export class PullRequestService extends Context.Service<
     readonly withSharedProjectReads: <A, E, R>(
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    readonly readForLanding?: (
+      input: PullRequestRef,
+    ) => Effect.Effect<ProviderChangeRequestDetail, PullRequestError>;
     readonly detail: (input: PullRequestRef) => Effect.Effect<PullRequestDetail, PullRequestError>;
     readonly preview: (
       input: PullRequestRef,
@@ -5253,6 +5256,15 @@ const make = Effect.gen(function* () {
     );
 
   return PullRequestService.of({
+    readForLanding: Effect.fn("PullRequestService.readForLanding")(function* (input) {
+      const project = yield* requireProject(input);
+      const { number } = input;
+      const { repository, host } = project;
+      yield* project.api.forgetChangeRequestReads?.({ repository, number }) ?? Effect.void;
+      return yield* project.api
+        .getChangeRequest({ cwd: project.project.workspaceRoot, repository, host, number })
+        .pipe(Effect.mapError(toPullRequestError("detail")));
+    }),
     withSharedProjectReads,
     routing,
     routingIdentity,

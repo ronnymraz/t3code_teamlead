@@ -432,6 +432,7 @@ export const TeamleadLandingTarget = Schema.Union([
   Schema.Struct({
     result: TeamleadResultRef,
     operation: Schema.Literals(["merge", "cherry-pick"]),
+    pullNumber: Schema.optionalKey(PositiveInt),
     ...landingFields,
     destinationTipSha: TeamleadSha,
   }),
@@ -444,7 +445,24 @@ export const TeamleadLandingTarget = Schema.Union([
 ]);
 export type TeamleadLandingTarget = typeof TeamleadLandingTarget.Type;
 
+export const TeamleadMergeConsent = Schema.Struct({
+  exact: Schema.Boolean,
+  revision: PositiveInt,
+  bindings: Schema.Array(
+    Schema.Struct({
+      target: TeamleadLandingTarget,
+      sourceBranch: Text,
+      pullNumber: Schema.NullOr(PositiveInt),
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(maxTasks)),
+  condition: Schema.optional(Schema.Literals(["ci", "local", "checks"])),
+  deferCi: Schema.Boolean,
+});
+export type TeamleadMergeConsent = typeof TeamleadMergeConsent.Type;
+
 export const TeamleadLandingCheck = Schema.Struct({
+  mergeCi: Schema.optionalKey(Schema.Literals(["absent", "passing", "blocked", "pending"])),
+  consent: Schema.optionalKey(TeamleadMergeConsent),
   target: TeamleadLandingTarget,
   status: Schema.Literals(["ready", "blocked", "stale"]),
   reason: Schema.optionalKey(Text),
@@ -614,6 +632,7 @@ export const TeamleadActor = Schema.Struct({
   citation: Schema.optionalKey(
     Schema.Struct({
       messageId: MessageId,
+      merge: Schema.optionalKey(TeamleadMergeConsent),
       quote: NonBlankString.check(Schema.isMaxLength(16_384)),
     }),
   ),

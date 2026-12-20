@@ -1,8 +1,15 @@
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
+import * as Schema from "effect/Schema";
+import { decideMerge, submissionContext } from "./TeamleadMergeDecision.ts";
+import type { readTeam } from "./TeamleadProjectionStore.ts";
 import {
   AuthOrchestrationOperateScope,
   type CommandId,
   type MessageId,
   type OrchestrationV2Command,
+  TeamleadMergeConsent,
+  type EnvironmentId,
   type TeamleadActor,
   type TeamleadCommand,
   TeamleadError,
@@ -69,17 +76,108 @@ export function clientSubmission(command: OrchestrationV2Command, sessionId: str
   };
 }
 
+const fingerprint = (body: string) =>
+  Digest.Digest.use((digest) => digest.digest(Digest.sha256, new TextEncoder().encode(body))).pipe(
+    Effect.map(Hex.encode),
+    Effect.provide(Digest.layerWebCrypto),
+  );
+const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeConsent = Schema.decodeEffect(Schema.fromJsonString(TeamleadMergeConsent));
 export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(function* (
   sql: SqlClient.SqlClient,
   leadId: ThreadId,
   commandId: CommandId,
+  read: typeof readTeam,
 ) {
   const input = yield* submission;
   if (!input || input.threadId !== leadId || input.commandId !== commandId) return;
-  yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL`;
-  if (!input.text.trim()) return;
-  yield* sql`INSERT INTO teamlead_human_messages(message_id,lead_id,session_id,project_id,revision,body)
-    SELECT m.message_id,m.thread_id,${input.sessionId},t.project_id,s.revision,${input.text}
+  const body = input.text.trim();
+  const [row] = yield* sql<{
+    environmentId: EnvironmentId;
+  }>`SELECT environment_id AS environmentId FROM teamlead_sessions WHERE lead_id=${leadId}`;
+  if (!row) return;
+  const scope = { environmentId: row.environmentId, leadThreadId: leadId };
+  const team = yield* read(sql, scope);
+  if (!team?.plan) return;
+  const { session, plan } = team;
+  const [prior] = yield* sql<{ text: string; id: string; updated: string }>`
+    SELECT json_extract(m.payload_json,'$.text') AS text,m.message_id AS id,m.updated_at AS updated
+    FROM orchestration_v2_projection_messages m
+    WHERE m.thread_id=${leadId} AND m.rowid=(SELECT max(rowid) FROM orchestration_v2_projection_messages WHERE thread_id=${leadId}
+      AND rowid < (SELECT rowid FROM orchestration_v2_projection_messages WHERE thread_id=${leadId} AND message_id=${input.messageId}))
+      AND m.role='assistant' AND NOT m.streaming`;
+  const context = submissionContext(
+    session,
+    input.messageId,
+    new Map(plan.tasks.map((t) => [t.taskId, t.title])),
+    prior?.text,
+  );
+  const decision = decideMerge({
+    context,
+    session,
+    message: { ...input, body: input.text, usedBy: null },
+    observations: context.choices,
+  });
+  const merge = decision && {
+    bindings: decision.bindings,
+    revision: decision.revision,
+    condition: decision.condition,
+    exact: decision.exact,
+    deferCi: decision.deferCi,
+  };
+  const targets =
+    merge?.bindings.map((b) => b.target.result.taskId) ??
+    session.tasks
+      .filter(
+        (t) =>
+          t.landingCheck &&
+          (t.landingCheck.target.operation !== "merge" || !t.landingCheck.target.pullNumber) &&
+          body === decisionWords({ _tag: "authorizeLanding", target: t.landingCheck.target }),
+      )
+      .map((t) => t.taskId);
+  const correction =
+    /^(?:wait|hold|stop|cancel|revoke|actually|no|don['’]t|do not|never mind|instead)\b/iu.test(
+      body,
+    ) && !body.endsWith("?");
+  const mentioned = plan.tasks.filter(
+    (task, i) =>
+      body.split(/[\s,!?]+/u).includes(task.taskId) ||
+      new RegExp("(?:task|step) #?" + (i + 1) + "\\b", "i").test(body) ||
+      context.choices.some(
+        (c) =>
+          c.target.result.taskId === task.taskId &&
+          c.pull &&
+          new RegExp("pr #?" + c.pull.number + "\\b", "i").test(body),
+      ),
+  );
+  const conflicts = correction ? mentioned.map((t) => t.taskId) : targets;
+  if (correction || targets.length) {
+    yield* sql`DELETE FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL AND
+    (${Number(correction && !conflicts.length)} OR EXISTS(SELECT 1 FROM json_each(decision_json,'$.targets') WHERE value IN (SELECT value FROM json_each(${yield* encodeSnapshot(conflicts)}))))`;
+  }
+  if (
+    !body ||
+    (!targets.length &&
+      !/^(?:approve|decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck|yes|ok|okay|go|start|looks|sounds|please|proceed|i)\b/iu.test(
+        body,
+      ))
+  )
+    return;
+  const epoch = (yield* readEpochs(sql, [leadId]))[0]!;
+  const snapshot = yield* encodeSnapshot({
+    targets,
+    merge,
+    plan:
+      !!planReply(body, session.proposedPlanVersion ?? session.planVersion) ||
+      /^decline plan /iu.test(body),
+    ...(merge &&
+      prior &&
+      /^(?:yes\b|.*\b(?:it|them|these|those|both|that|this)\b)/iu.test(body) && {
+        prior: { id: prior.id, updated: prior.updated },
+      }),
+  });
+  yield* sql`INSERT INTO teamlead_human_messages(message_id,lead_id,session_id,project_id,revision,body,decision_json,stop_epoch)
+    SELECT m.message_id,m.thread_id,${input.sessionId},t.project_id,s.revision,${yield* fingerprint(input.text)},${snapshot},${epoch.stop}
     FROM orchestration_v2_projection_messages m JOIN teamlead_sessions s ON s.lead_id=m.thread_id
     JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id
     WHERE m.thread_id=${leadId} AND m.message_id=${input.messageId} AND m.role='user'
@@ -91,6 +189,8 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     AND json_extract(m.payload_json,'$.notification') IS NULL
     AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL
     ON CONFLICT(message_id) DO NOTHING`;
+  yield* sql`DELETE FROM teamlead_human_messages WHERE rowid IN (
+    SELECT rowid FROM teamlead_human_messages WHERE lead_id=${leadId} AND used_by IS NULL ORDER BY rowid DESC LIMIT -1 OFFSET 64)`;
 });
 
 // A landing retry needs its original citation to match the receipt. A consumed message
@@ -107,8 +207,10 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     body: string;
     usedBy: string | null;
     revision: number;
+    consent: string | null;
+    fingerprint: string;
   }>`
-    SELECT a.subject,h.message_id AS messageId,h.session_id AS sessionId,h.body,h.revision,h.used_by AS usedBy
+    SELECT json_extract(h.decision_json,'$.merge') AS consent,a.subject,h.message_id AS messageId,h.session_id AS sessionId,json_extract(m.payload_json,'$.text') AS body,h.body AS fingerprint,h.revision,h.used_by AS usedBy
     FROM teamlead_human_messages h
     JOIN orchestration_v2_projection_messages m ON m.thread_id=h.lead_id AND m.message_id=h.message_id
     JOIN orchestration_v2_projection_threads t ON t.thread_id=h.lead_id AND t.project_id=h.project_id
@@ -116,33 +218,44 @@ export const latestMessage = Effect.fn("TeamleadChat.latestMessage")(function* (
     AND r.status IN ('preparing','starting','running','waiting','completed')
     JOIN auth_sessions a ON a.session_id=h.session_id
     WHERE h.lead_id=${scope.leadThreadId}
-    AND ${
-      action._tag === "authorizeLanding"
-        ? sql`h.revision<=${expectedRevision}
-        AND h.rowid=(
-          SELECT rowid FROM teamlead_human_messages WHERE lead_id=${scope.leadThreadId}
-          ORDER BY used_by IS ${commandId} DESC, rowid DESC LIMIT 1
-        )`
-        : sql`h.revision=${expectedRevision}
-        AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision)`
-    }
+    AND (h.used_by=${commandId} OR (h.used_by IS NULL
+      AND h.stop_epoch=coalesce((SELECT stop_epoch FROM teamlead_delivery_fences WHERE thread_id=h.lead_id),0)
+      AND (json_extract(h.decision_json,'$.prior') IS NULL OR EXISTS(
+        SELECT 1 FROM orchestration_v2_projection_messages prior WHERE prior.thread_id=h.lead_id
+        AND prior.message_id=json_extract(h.decision_json,'$.prior.id')
+        AND prior.updated_at=json_extract(h.decision_json,'$.prior.updated')))
+      AND ${
+        action._tag === "authorizeLanding"
+          ? sql`h.revision<=${expectedRevision} AND EXISTS(SELECT 1 FROM json_each(h.decision_json,'$.targets') WHERE value=${action.target.result.taskId})`
+          : action._tag === "approveAndStart"
+            ? sql`h.revision=${expectedRevision} AND h.rowid=(SELECT max(rowid) FROM teamlead_human_messages WHERE lead_id=h.lead_id AND revision=h.revision AND json_extract(decision_json,'$.plan')=1)`
+            : sql`h.revision=${expectedRevision} AND (trim(json_extract(m.payload_json,'$.text'))=${decisionWords(action) ?? ""} OR trim(json_extract(m.payload_json,'$.text'))=${(decisionWords(action) ?? "") + "."})`
+      }))
     AND a.revoked_at IS NULL AND a.expires_at>${now}
     AND EXISTS (SELECT 1 FROM json_each(a.scopes) WHERE value=${AuthOrchestrationOperateScope})
     AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.interaction_mode!='plan'
     AND json_extract(t.payload_json,'$.teamleadRole')='lead'
-    AND m.role='user' AND json_extract(m.payload_json,'$.text')=h.body
+    AND m.role='user'
     AND json_extract(m.payload_json,'$.createdBy')='user'
     AND json_extract(m.payload_json,'$.creationSource') IN ('web','mobile')
     AND json_extract(m.payload_json,'$.context.guest') IS NULL
     AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
     AND json_extract(m.payload_json,'$.notification') IS NULL
-    AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL`;
-  if (row && canApproveTeamlead({ subject: row.subject, scopes: [AuthOrchestrationOperateScope] }))
-    return row;
+    AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL
+    ORDER BY h.used_by IS ${commandId} DESC,h.rowid DESC LIMIT 1`;
+  if (
+    row &&
+    (row.fingerprint === (yield* fingerprint(row.body)) ||
+      (row.usedBy !== null && row.fingerprint === row.body)) &&
+    canApproveTeamlead({ subject: row.subject, scopes: [AuthOrchestrationOperateScope] })
+  )
+    return {
+      ...row,
+      merge: row.consent ? yield* decodeConsent(row.consent) : undefined,
+    };
 });
 
-// Only landing decisions on other tasks preserve this ready check. Account for every
-// intervening revision so changing a target, permission or control and restoring it cannot
+// Account for every intervening revision so changing a target, permission or control and restoring it cannot
 // revive an old message. The same proof runs again inside the command transaction.
 export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(function* (
   sql: SqlClient.SqlClient,
@@ -167,7 +280,7 @@ export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(funct
     task.landingCheck?.status !== "ready" ||
     task.landingCheck.landing ||
     !Equal.equals(task.landingCheck.target, target) ||
-    task.landingAuthorization
+    (task.landingAuthorization && !task.standingLanding)
   )
     return false;
   const { environmentId, leadThreadId } = scope;
@@ -181,6 +294,11 @@ export const unchangedLanding = Effect.fn("TeamleadChat.unchangedLanding")(funct
         (json_extract(entry_json,'$.change._tag')='command'
           AND json_extract(entry_json,'$.change.action._tag') IN ('checkLanding','authorizeLanding')
           AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId})
+        OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification')
+          AND coalesce(json_extract(entry_json,'$.change.taskId'),json_extract(entry_json,'$.change.attempt.taskId')) != ${taskId})
+        OR (json_extract(entry_json,'$.change._tag')='command'
+          AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','retry','cancel','decide','attachReviewer')
+          AND coalesce(json_extract(entry_json,'$.change.action.result.taskId'),json_extract(entry_json,'$.change.action.review.result.taskId'),json_extract(entry_json,'$.change.action.attempt.taskId'),json_extract(entry_json,'$.change.action.decision.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='landingCheck'
           AND json_extract(entry_json,'$.change.check.target.result.taskId') != ${taskId})
       )`;
@@ -251,6 +369,7 @@ export function decisionWords(action: TeamleadCommand["action"]) {
       return [
         action._tag === "authorizeLanding" ? "Authorize" : "Revoke",
         t.operation,
+        ...(t.operation === "merge" && t.pullNumber ? ["PR #" + t.pullNumber] : []),
         t.result.taskId,
         t.result.resultSha,
         "to",
@@ -392,7 +511,7 @@ export function confirmsExact(quote: string, words: string) {
 export const invalidCitation = () =>
   new TeamleadError({
     code: "forbidden",
-    message: "Use the latest explicit client message for this decision and revision, once.",
+    message: "Use the matching explicit client message once for this unchanged decision.",
   });
 
 export const consume = Effect.fn("TeamleadChat.consume")(function* (
@@ -413,10 +532,18 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
     actor.id !== message.sessionId ||
     citation.messageId !== message.messageId ||
     !words ||
-    (command.action._tag === "approveAndStart"
+    !Equal.equals(message.merge, citation.merge) ||
+    (message.merge
       ? citation.quote !== message.body ||
-        !(yield* confirmsPlan(sql, command, message, session, currentPlan))
-      : citation.quote !== message.body.trim() || !confirmsExact(citation.quote, words))
+        !message.merge.bindings.some(
+          (b) =>
+            command.action._tag === "authorizeLanding" &&
+            Equal.equals(b.target, command.action.target),
+        )
+      : command.action._tag === "approveAndStart"
+        ? citation.quote !== message.body ||
+          !(yield* confirmsPlan(sql, command, message, session, currentPlan))
+        : citation.quote !== message.body.trim() || !confirmsExact(citation.quote, words))
   )
     return yield* invalidCitation();
   if (
@@ -424,6 +551,16 @@ export const consume = Effect.fn("TeamleadChat.consume")(function* (
     (actor.grant || !(yield* unchangedLanding(sql, command, message, session)))
   )
     return yield* invalidCitation();
+  for (const { target } of message.merge?.bindings ?? [])
+    if (
+      !(yield* unchangedLanding(
+        sql,
+        { ...command, action: { _tag: "authorizeLanding", target } },
+        message,
+        session,
+      ))
+    )
+      return yield* invalidCitation();
   yield* sql`UPDATE teamlead_human_messages SET used_by=${command.commandId} WHERE message_id=${message.messageId}`;
 });
 

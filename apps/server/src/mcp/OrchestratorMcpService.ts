@@ -3827,6 +3827,10 @@ const make = Effect.gen(function* () {
     Effect.provideService(effect, GitVcsDriver.ObjectsAsStored, true);
   return OrchestratorMcpService.of({
     workers: {
+      strictMerge: serverSettings.getSettings.pipe(
+        Effect.map((settings) => settings.teamleadStrictMerge),
+        Effect.orElseSucceed(() => true),
+      ),
       leadStopped,
       assignReviewers: Effect.fn("OrchestratorMcpService.assignReviewers")(
         function* (plan, started) {

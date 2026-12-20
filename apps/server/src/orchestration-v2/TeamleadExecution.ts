@@ -111,6 +111,7 @@ export type Prepared =
   | { readonly _tag: "conflict"; readonly conflict: TeamleadInputConflict };
 
 export interface Workers {
+  readonly strictMerge?: Operation<boolean>;
   readonly environmentId: EnvironmentId;
   readonly assignReviewers?: (
     plan: TeamleadStoredPlan,
@@ -208,6 +209,7 @@ export class TeamleadExecution extends Context.Service<
       messageId?: MessageId,
     ) => Operation<{
       words: string;
+      targets?: readonly import("@t3tools/contracts").TeamleadLandingTarget[];
       messageId?: MessageId;
       receipt?: TeamleadReceipt;
       quote?: string;
@@ -513,9 +515,9 @@ function wakeLine(decision: TeamleadLeadDecision) {
 
 function milestoneLine(milestone: TeamleadMilestone) {
   if (milestone.kind === "complete" && milestone.publication)
-    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. Request checkLanding for each reviewed branch on ${milestone.publication.repositoryId} and open PRs against ${milestone.publication.mergeRef} only within that grant. Obtain authorization for any other landing.`;
+    return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. Reconcile requested delivery on ${milestone.publication.repositoryId} within that grant. Open PRs against ${milestone.publication.mergeRef} only when requested. Never repeat delivery. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")
-    return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+    return `The team is complete: every task in plan version ${milestone.planVersion} that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.`;
   const { taskId, result, review, unchecked } = milestone;
   const verdict = !review
     ? "accepted without independent review"
@@ -1821,7 +1823,13 @@ const make = Effect.gen(function* () {
             message: "Its prerequisite results changed. Refresh the TeamLead plan.",
             currentRevision: (yield* store.getSession(scope))?.revision ?? 0,
           });
-        final = (yield* landing.inspect(scope, action.target, expectedRevision)).confirm;
+        const checks = yield* Effect.forEach(
+          actor.citation?.merge?.bindings ?? [action],
+          ({ target }) => landing.inspect(scope, target, expectedRevision),
+        );
+        final = Effect.forEach(checks, (check) => check.confirm, { discard: true });
+        if (actor.citation?.merge)
+          final = Effect.andThen(landing.confirmMerge(scope, actor.citation.merge), final);
       }
       const target =
         action._tag === "propose"
@@ -2010,6 +2018,13 @@ const make = Effect.gen(function* () {
             (yield* workers.leadStopped(scope))
           )
             return yield* denied("The lead was stopped. Message the lead first.");
+          if (
+            actor.citation?.merge &&
+            !actor.citation.merge.exact &&
+            workers.strictMerge &&
+            (yield* workers.strictMerge)
+          )
+            return yield* TeamleadChat.invalidCitation();
           const accepted = yield* store.commitCommand(
             input,
             actor,
@@ -2135,7 +2150,15 @@ const make = Effect.gen(function* () {
       if (!words) return yield* denied("This decision cannot be recorded in chat.");
       const evidence = yield* TeamleadChat.latestMessage(sql, input);
       const approval = action._tag === "approveAndStart";
-      let eligible = evidence?.usedBy === null;
+      const merge = evidence?.merge;
+      const matches = merge
+        ? merge.bindings.some(
+            (b) =>
+              action._tag === "authorizeLanding" &&
+              NodeUtil.isDeepStrictEqual(action.target, b.target),
+          )
+        : evidence && TeamleadChat.confirmsExact(evidence.body.trim(), words);
+      let eligible = evidence?.usedBy === null && (approval || !!matches);
       if (approval && evidence && eligible) {
         const session = yield* store.getSession(scope);
         const currentPlan = session?.startApproval ? yield* store.getPlan(session) : null;
@@ -2143,23 +2166,38 @@ const make = Effect.gen(function* () {
       }
       let chatLandingRevision: number | undefined;
       if (action._tag === "authorizeLanding" && evidence && eligible) {
+        if (merge && !merge.exact && workers.strictMerge && (yield* workers.strictMerge))
+          eligible = false;
         const session = yield* store.getSession(scope);
-        eligible =
-          TeamleadChat.confirmsExact(evidence.body.trim(), words) &&
-          (yield* TeamleadChat.unchangedLanding(sql, input, evidence, session));
+        for (const { target } of merge?.bindings ?? [action]) {
+          if (
+            !(yield* TeamleadChat.unchangedLanding(
+              sql,
+              { ...input, action: { ...action, target } },
+              evidence,
+              session,
+            ))
+          )
+            eligible = false;
+        }
+        if (eligible && merge && !messageId)
+          eligible = yield* Effect.isSuccess(landing.confirmMerge(scope, merge));
         if (eligible) chatLandingRevision = session?.revision;
       }
       if (!messageId)
-        return { words, ...(evidence && eligible && { messageId: evidence.messageId }) };
+        return {
+          words,
+          ...(merge && eligible && { targets: merge.bindings.map((b) => b.target) }),
+          ...(evidence && eligible && { messageId: evidence.messageId }),
+        };
       if (!evidence || messageId !== evidence.messageId)
         return yield* TeamleadChat.invalidCitation();
-      const quote = approval ? evidence.body : evidence.body.trim();
-      if (!approval && !TeamleadChat.confirmsExact(quote, words))
-        return yield* TeamleadChat.invalidCitation();
+      const quote = approval || merge ? evidence.body : evidence.body.trim();
+      if (!approval && !matches) return yield* TeamleadChat.invalidCitation();
       const actor: TeamleadActor = {
         kind: "user",
         id: evidence.sessionId,
-        citation: { messageId, quote },
+        citation: { messageId, quote, ...(merge && { merge }) },
       };
       const previous = yield* store.getReceipt(input, actor);
       if (previous) return { words, messageId, receipt: previous, quote };

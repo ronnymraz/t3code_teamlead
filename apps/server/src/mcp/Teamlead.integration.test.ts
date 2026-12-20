@@ -10477,12 +10477,14 @@ it.live.each(
 // landing service runs Git, once the team's workers exist.
 const tappedTeamlead = () => {
   const tap: {
+    strict?: boolean;
     verified?: Effect.Effect<void> | undefined;
     execute?: GitVcsDriver.GitVcsDriver["Service"]["execute"] | undefined;
   } = {};
   const { layer } = teamleadLayer(true, false, {
     workers: (workers) => ({
       ...workers,
+      strictMerge: Effect.sync(() => tap.strict ?? false),
       verifyResult: (scope, attempt) =>
         workers.verifyResult(scope, attempt).pipe(
           Effect.tap(() =>
@@ -12377,7 +12379,7 @@ it.live.each([
   }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
-it.live.each(["push", "merge"] as const)(
+it.live.each(["push", "merge", "natural", "batch"] as const)(
   "records an explicit %s from chat after another task is authorized",
   (operation) => {
     const { tap, layer } = tappedTeamlead();
@@ -12406,11 +12408,14 @@ it.live.each(["push", "merge"] as const)(
         const result = yield* team.finish(execution, taskId, team.write(taskId + ".txt", taskId));
         yield* team.accept(execution, result);
         const target: TeamleadLandingTarget =
-          operation === "merge" && taskId === "a"
+          operation === "batch" || (operation !== "push" && taskId === "a")
             ? {
                 result,
-                operation,
-                repositoryId: "file:" + origin,
+                operation: "merge",
+                repositoryId:
+                  operation !== "merge"
+                    ? "local:" + team.workspaceRoot + "/.git"
+                    : "file:" + origin,
                 destinationRef: "refs/heads/main",
                 destinationTipSha: team.plan.baseSha,
               }
@@ -12530,8 +12535,23 @@ it.live.each(["push", "merge"] as const)(
         yield* team.command(execution, { _tag: "resume", planVersion: 1 }, human);
         yield* refuse(replaced);
       }
+      const early = operation === "natural" ? yield* send("early", "Please merge a.") : undefined;
       const other = yield* ready("b");
-      const messageId = yield* send("authorize-a");
+      const messageId =
+        early ??
+        (yield* send(
+          "authorize-a",
+          operation === "batch"
+            ? "Please merge task a and task b."
+            : operation === "natural"
+              ? "Please merge a."
+              : text,
+        ));
+      const second =
+        operation === "push"
+          ? yield* send("authorize-b", TeamleadChat.decisionWords({ ...action, target: other }))
+          : undefined;
+      yield* send("follow-up", "What is the status of task #4?");
       const request = yield* input;
       const { commandId, expectedRevision } = request;
       const decision = (id?: MessageId) =>
@@ -12557,8 +12577,34 @@ it.live.each(["push", "merge"] as const)(
             Effect.provideService(McpSchema.McpServerClient, stackedClient),
           );
       const preview = yield* decision();
+      if (operation === "natural" || operation === "batch") {
+        assert.deepInclude(preview.structuredContent, { messageId });
+        tap.strict = true;
+        assert.isUndefined((yield* execution.chat(request)).messageId);
+        assert.isTrue((yield* decision(messageId)).isError);
+        tap.strict = false;
+        assert.isNotTrue((yield* decision(messageId)).isError);
+        assert.deepEqual((yield* team.task("a")).landingAuthorization, target);
+        if (operation === "batch") {
+          assert.deepEqual((yield* team.task("b")).landingAuthorization, other);
+          assert.isNotTrue((yield* decision(messageId)).isError);
+          yield* team.git(team.workspaceRoot, "checkout", "--detach");
+          yield* execution.landing.land(team.owner, target);
+          yield* execution.landing.land(team.owner, other).pipe(Effect.flip);
+          assert.equal((yield* team.task("b")).landingCheck?.status, "stale");
+        }
+        return;
+      }
       assert.deepEqual(preview.structuredContent, { words: text, messageId });
-      yield* team.command(execution, { _tag: "authorizeLanding", target: other }, human);
+      if (second) {
+        const command = {
+          ...request,
+          commandId: CommandId.make("other"),
+          action: { ...action, target: other },
+        };
+        assert.equal((yield* execution.chat(command)).messageId, second);
+        yield* execution.chat(command, second);
+      } else yield* team.command(execution, { _tag: "authorizeLanding", target: other }, human);
       const live = yield* input;
       assert.equal((yield* execution.chat(live)).messageId, messageId);
       yield* execution.command(request, human).pipe(Effect.flip);
@@ -13121,7 +13167,7 @@ const stackedClient = McpSchema.McpServerClient.of({
 const wakeHeader = "TeamLead needs your decision.";
 const milestoneHeader = "TeamLead progress. Check teamlead_status for details:";
 const completeWake = (planVersion = 1) =>
-  `- The team is complete: every task in plan version ${planVersion} that was not cancelled has an accepted result. Wrap up every accepted result for the user, then carry on with the delivery the approved plan names: request each landing step with checkLanding and ask the user to authorize it.`;
+  `- The team is complete: every task in plan version ${planVersion} that was not cancelled has an accepted result. Summarize results and any held delivery. Respect local-only or branch-only requests and never repeat a completed landing.`;
 const acceptedWake = (task: TeamleadTask) => {
   const { attemptId, resultSha } = task.acceptedResult!;
   const verdict = task.review

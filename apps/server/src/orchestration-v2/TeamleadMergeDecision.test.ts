@@ -144,6 +144,7 @@ it("binds a direct answer only to a single unambiguous merge question and consis
     "PR #19 passed review. Should I merge it?",
     "The retry policy passed review. PR #19 is ready. Should I merge it?",
     "**The retry policy** passed review.\n\n**PR #19** is ready.\n\n**Should I merge it?**",
+    "Checks pass. Should I merge PR #19 into main?",
     "Should I merge PR #19 now?",
     "Should I merge P.R. nineteen?",
     "Pull request 19 is ready.\nShall I land it now?",
@@ -181,6 +182,7 @@ it("binds a direct answer only to a single unambiguous merge question and consis
     "Should I merge #19? Or retry?",
     "Merge #19",
     "Should I push and merge #19?",
+    "Checks pass. Should I merge PR #19 into release?",
     "Should I merge #19 if CI passes?",
   ])
     assert.isUndefined(
@@ -399,7 +401,7 @@ it("requires SHA-bound checks both at submission and at use, and distinguishes a
   const observations = choices.map((c) => ({
     ...c,
     localChecks: { sha: c.target.result.resultSha, state: "passing" as const },
-    pull: { ...c.pull, checksState: "pending" as const },
+    pull: c.pull,
   }));
   const pair = {
     ...context,
@@ -420,12 +422,13 @@ it("requires SHA-bound checks both at submission and at use, and distinguishes a
   assert.isFalse(mergeEvidenceStillMatches(decision, retry));
   for (const changed of [
     { ...first, localChecks: { ...first.localChecks, sha: "a".repeat(40) } },
+    { ...first, pull: { ...first.pull, checksState: "pending" } },
     { ...first, pull: { ...first.pull, checksState: "failing" } },
   ] satisfies MergeObservation[]) {
     assert.isFalse(mergeEvidenceStillMatches(decision, changed));
     assert.isUndefined(decideMerge({ ...request, observations: [changed, observations[1]!] }));
   }
-  assert.isUndefined(decideMerge({ ...input("merge #19"), observations }));
+  assert.isDefined(decideMerge({ ...input("merge #19"), observations }));
   assert.isUndefined(decideMerge(input("merge #19 if CI passes")));
   const passing = {
     ...retry,
@@ -509,14 +512,14 @@ it("honors accepted waivers and user replacement of standing authority while pre
   } as const;
   for (const current of [waived, standing]) {
     assert.isDefined(decideMerge({ ...input("merge #19"), session: current }));
-    assert.isDefined(
+    assert.isUndefined(
       decideMerge({ ...input(exact), strict: true, session: current, observations: [pending] }),
     );
     assert.isUndefined(
       decideMerge({ ...input("merge #19"), session: current, observations: [pending] }),
     );
   }
-  assert.isDefined(
+  assert.isUndefined(
     decideMerge({
       ...input("merge #19, CI can wait"),
       session: standing,

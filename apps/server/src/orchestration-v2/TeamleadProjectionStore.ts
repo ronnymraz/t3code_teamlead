@@ -121,7 +121,7 @@ export const projectTeams = (
     ORDER BY s.lead_id`;
 
 const key = (scope: TeamleadScope) => JSON.stringify([scope.environmentId, scope.leadThreadId]);
-const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
+export const readTeam = Effect.fn("TeamleadProjectionStore.read")(function* (
   sql: SqlClient.SqlClient,
   scope: TeamleadScope,
   plans?: Map<string, { json: string; plan: TeamleadStoredPlan }>,

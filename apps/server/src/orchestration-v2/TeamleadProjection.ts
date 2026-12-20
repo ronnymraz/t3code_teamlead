@@ -721,6 +721,27 @@ export function projectCommand(
           message: "Authorization requires the accepted result and matching ready check.",
         });
       }
+      const consent = actor.citation?.merge;
+      if (consent) {
+        let next = session;
+        for (const binding of consent.bindings) {
+          const member = resultTask(next, binding.target.result);
+          if (isTeamleadError(member)) return member;
+          if (
+            !member.landingCheck ||
+            !Equal.equals(member.landingCheck.target, binding.target) ||
+            member.landingCheck.status !== "ready" ||
+            pendingLanding(member)
+          )
+            return invalid("Merge target changed.");
+          next = replace(next, {
+            ...Struct.omit(member, ["standingLanding", "landingRevoked"]),
+            landingAuthorization: binding.target,
+            landingCheck: { ...member.landingCheck, consent: { ...consent, bindings: [binding] } },
+          });
+        }
+        return next;
+      }
       return replace(session, {
         ...Struct.omit(task, ["standingLanding", "landingRevoked"]),
         ...(actor.grant && { standingLanding: actor.grant.commandId }),

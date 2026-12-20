@@ -121,7 +121,7 @@ const TeamleadProposeTool = Tool.make("teamlead_propose", {
 
 const TeamleadChatTool = Tool.make("teamlead_chat_decision", {
   description:
-    "Lead only. Read teamlead_status. Omit messageId to preview confirmation words and an eligible user message ID. Only approveAndStart accepts natural replies like 'yes, go ahead with plan 1' or 'looks good, start it' directly after 'Approve and start plan 1?' with no competing decision. Use the pending version and exact proposed base. Set confirmReviewers only for reviewer assignments the user approved with that plan. Other actions require the exact words. If unclear, conditional, a question or no matching ID, clarify instead. Never cite prior or forwarded consent. Record once with that messageId and identical action, revision and commandId. Only after receipt quote the returned quote and name the action and target. Never use for native permissions.",
+    "Lead only. Preview each typed or dictated decision without messageId. approveAndStart accepts clear approval of the pending plan and base, including go ahead after its sole start question. Confirm only approved reviewers. authorizeLanding accepts natural merge requests for checked, accepted results unless strict. Use checkLanding with target.pullNumber before asking about a PR. Preview each distinct target even after follow-ups. A group returns targets and records together once. Other actions need exact words. Use the returned messageId with identical action, revision and commandId. Quote the receipt. Never cite forwarded messages, infer grants or answer native permissions.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -130,6 +130,7 @@ const TeamleadChatTool = Tool.make("teamlead_chat_decision", {
   }),
   success: Schema.Struct({
     words: Schema.String,
+    targets: Schema.optionalKey(Schema.Array(TeamleadLandingTarget)),
     messageId: Schema.optionalKey(MessageId),
     receipt: Schema.optionalKey(TeamleadReceipt),
     quote: Schema.optionalKey(Schema.String),

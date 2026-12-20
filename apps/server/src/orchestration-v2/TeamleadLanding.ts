@@ -1,3 +1,11 @@
+import { PullRequestService } from "../pullRequest/PullRequestService.ts";
+import {
+  mergeEvidenceStillMatches,
+  matchesTarget,
+  ciState,
+  localProof,
+  type MergeObservation,
+} from "./TeamleadMergeDecision.ts";
 import { resolveSshRemoteUrl } from "../project/RepositoryIdentityResolver.ts";
 import { ProcessRunner } from "../processRunner.ts";
 import * as Path from "effect/Path";
@@ -8,6 +16,8 @@ import {
   CommandId,
   TeamleadError,
   TeamleadSha,
+  type ProjectId,
+  type TeamleadMergeConsent,
   type GitCommandError,
   type TeamleadActor,
   type TeamleadCommand,
@@ -87,6 +97,10 @@ type AttemptRow = {
 export class TeamleadLanding extends Context.Service<
   TeamleadLanding,
   {
+    readonly confirmMerge: (
+      scope: TeamleadScope,
+      consent: TeamleadMergeConsent,
+    ) => Effect.Effect<void, TeamleadError>;
     readonly request: (
       input: TeamleadCommand,
       actor: TeamleadActor,
@@ -187,6 +201,7 @@ const failureDetail = (cause: Cause.Cause<unknown>) => {
 };
 
 const make = Effect.gen(function* () {
+  const pulls = Option.getOrUndefined(yield* Effect.serviceOption(PullRequestService));
   const store = yield* Store.TeamleadProjectionStore;
   const dependencyInputs = yield* DependencyInputs.TeamleadDependencyInputs;
   const driver = yield* GitVcsDriver;
@@ -586,6 +601,56 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const mergeObservation = Effect.fn("TeamleadLanding.mergeObservation")(function* (
+    scope: TeamleadScope,
+    target: Target,
+  ) {
+    if (target.operation !== "merge") return yield* blocked();
+    const { task } = yield* current(scope, target);
+    const sourceBranch = task.currentAttempt?.resultIdentity?.branch;
+    if (!sourceBranch) return yield* blocked();
+    const base = {
+      target,
+      sourceBranch,
+      destinationTipSha: target.destinationTipSha,
+      ...localProof(task),
+    };
+    if (target.repositoryId.startsWith("local:")) return { ...base, pull: null };
+    const [host, ...pathParts] = target.repositoryId.split("/");
+    if (!target.pullNumber || !pulls?.readForLanding || !host || !pathParts.length)
+      return yield* blocked("Check a specific pull request number first.");
+    const [lead] = yield* sql<{
+      projectId: ProjectId;
+    }>`SELECT project_id AS projectId FROM orchestration_v2_projection_threads WHERE thread_id=${scope.leadThreadId}`;
+    if (!lead) return yield* blocked();
+    const repository = pathParts.join("/");
+    const pr = yield* pulls
+      .readForLanding({ projectId: lead.projectId, host, repository, number: target.pullNumber })
+      .pipe(Effect.mapError(() => blocked("Cannot read the current pull request.")));
+    const source = pr.headRepositoryNameWithOwner ?? (pr.sourceIsRepository ? repository : null);
+    if (!source || pr.number !== target.pullNumber) return yield* blocked();
+    const observation: MergeObservation = {
+      ...base,
+      pull: {
+        ...pr,
+        sourceRepositoryId: sourceControlDefinitions.canonicalRepositoryKey(
+          (host + "/" + source).toLowerCase(),
+        ),
+      },
+    };
+    if (!matchesTarget(observation, "authorize"))
+      return yield* blocked("Pull request no longer matches the reviewed result.");
+    return observation;
+  }, boundary);
+  const confirmMerge = Effect.fn("TeamleadLanding.confirmMerge")(function* (
+    scope: TeamleadScope,
+    consent: TeamleadMergeConsent,
+  ) {
+    for (const { target } of consent.bindings) {
+      if (!mergeEvidenceStillMatches(consent, yield* mergeObservation(scope, target)))
+        return yield* blocked("Merge conditions changed. Check the reviewed result again.");
+    }
+  });
   const record = Effect.fn("TeamleadLanding.record")(function* (
     input: TeamleadCommand,
     actor: TeamleadActor,
@@ -594,8 +659,19 @@ const make = Effect.gen(function* () {
   ) {
     const previous = yield* store.getReceipt(input, actor);
     if (previous) return previous;
+    const pull =
+      !reason && target.operation === "merge" && target.pullNumber
+        ? (yield* mergeObservation(input.scope, target)).pull
+        : null;
     const receipt = yield* store.commitCommand(input, actor);
     const check: TeamleadLandingCheck = {
+      ...(pull && {
+        mergeCi:
+          pull.mergeability === "conflicting" ||
+          (pull.reviewDecision && pull.reviewDecision !== "approved")
+            ? "blocked"
+            : ciState(pull),
+      }),
       target,
       status: reason ? "stale" : "ready",
       ...(reason ? { reason } : {}),
@@ -1085,6 +1161,19 @@ const make = Effect.gen(function* () {
       const observed = yield* final;
       if (typeof observed === "string") return yield* invalidate(latest, target, observed);
       yield* unheld(repository, target.destinationRef);
+      const consent = latest.tasks.find((t) => t.taskId === target.result.taskId)?.landingCheck
+        ?.consent;
+      if (
+        consent &&
+        !mergeEvidenceStillMatches(consent, {
+          target,
+          pull: null,
+          destinationTipSha: tip,
+          sourceBranch: observed.sourceBranch,
+          ...localProof(task),
+        })
+      )
+        return yield* blocked("Check the remaining local merges again and obtain fresh consent.");
       // The final observation read the destination at the authorized tip. An empty replay onto it
       // is refused; a tip that already contains the result is already landed. Neither is claimed.
       if (empty)
@@ -1444,6 +1533,10 @@ const make = Effect.gen(function* () {
           target,
           "Merge a pull request from branch " + sourceBranch + ".",
         );
+      const consent = session.tasks.find((t) => t.taskId === target.result.taskId)?.landingCheck
+        ?.consent;
+      if (target.pullNumber && target.pullNumber !== input.number)
+        return yield* blocked("Pull request number changed.");
       const sha = target.result.resultSha;
       const pull = `pull request #${input.number}`;
       // A landing only when the host shows the pull request merged with the reviewed head.
@@ -1461,11 +1554,16 @@ const make = Effect.gen(function* () {
           stopped: `TeamLead stopped while it merged ${pull}, so it does not know whether the host merged it. Check the pull request, then check the target again.`,
         },
         Effect.void,
-        standing ? pr.confirmPassing : undefined,
+        standing
+          ? pr.confirmPassing
+          : consent
+            ? confirmMerge(session.scope, consent).pipe(Effect.as(true))
+            : undefined,
       );
       return { sha, land };
     }, boundary);
   return TeamleadLanding.of({
+    confirmMerge,
     request,
     prepareLanding,
     resolveLandings,

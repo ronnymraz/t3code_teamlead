@@ -48,7 +48,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import { liftStop, raiseEpochs } from "./TeamleadDeliveryFence.ts";
 import { type Answer, stageAnswer } from "./TeamleadAnswers.ts";
 import * as TeamleadChat from "./TeamleadChat.ts";
-import { recordLeadHolds } from "./TeamleadProjectionStore.ts";
+import { readTeam, recordLeadHolds } from "./TeamleadProjectionStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -1292,7 +1292,7 @@ const layerBase: Layer.Layer<
           if (input.stageAnswer !== undefined) yield* stageAnswer(sql, input.stageAnswer);
           if (input.liftsStop !== undefined) {
             yield* liftStop(sql, input.liftsStop);
-            yield* TeamleadChat.recordSubmission(sql, input.liftsStop, input.commandId);
+            yield* TeamleadChat.recordSubmission(sql, input.liftsStop, input.commandId, readTeam);
           }
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
