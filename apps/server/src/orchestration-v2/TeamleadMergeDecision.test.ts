@@ -1,0 +1,326 @@
+import { assert, it } from "@effect/vitest";
+import { CommandId, EnvironmentId, MessageId, TeamleadSession, ThreadId } from "@t3tools/contracts";
+import { teamleadWakePrefix } from "@t3tools/shared/teamleadProgress";
+import * as Schema from "effect/Schema";
+import * as Chat from "./TeamleadChat.ts";
+import { decideMerge, type MergeObservation, type MergeContext } from "./TeamleadMergeDecision.ts";
+
+const scope = { environmentId: EnvironmentId.make("here"), leadThreadId: ThreadId.make("lead") };
+const repositoryId = "github.com/acme/app";
+const messageId = MessageId.make("merge-request");
+const session = Schema.decodeSync(TeamleadSession)({
+  scope,
+  revision: 70,
+  planVersion: 1,
+  startApproval: null,
+  tasks: [19, 17].map((number) => {
+    const taskId = "task" + number;
+    const result = {
+      planVersion: 1,
+      taskId,
+      attemptId: "attempt" + number,
+      resultSha: String(number).repeat(20),
+    };
+    return {
+      taskId,
+      acceptedResult: result,
+      review: { result, verdict: "approved" },
+      currentAttempt: {
+        ...result,
+        delegationId: "delegate" + number,
+        child: { environmentId: "here", threadId: taskId },
+        childRunId: "run",
+        providerInstanceId: "codex",
+        model: "model",
+        status: "completed",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        pendingApproval: null,
+        questions: [],
+        resultIdentity: { branch: "worker/" + taskId, runId: "run", driver: "codex" },
+      },
+      landingCheck: {
+        target: {
+          operation: "merge",
+          repositoryId,
+          result,
+          destinationRef: "refs/heads/main",
+          destinationTipSha: "a".repeat(40),
+        },
+        status: "ready",
+        checkedAt: "2026-01-01T00:00:00.000Z",
+      },
+      landingAuthorization: null,
+    };
+  }),
+});
+function choice(index: number, number: number, title: string) {
+  const task = session.tasks[index]!;
+  const target = task.landingCheck!.target;
+  const sourceBranch = task.currentAttempt!.resultIdentity!.branch;
+  return {
+    title,
+    target,
+    sourceBranch,
+    pull: {
+      number,
+      sourceRepositoryId: repositoryId,
+      state: "open",
+      isDraft: false,
+      mergeability: "mergeable",
+      headSha: target.result.resultSha,
+      headBranch: sourceBranch,
+      baseBranch: "main",
+      checks: [],
+    },
+  } as const;
+}
+const retry = choice(0, 19, "Retry policy");
+const timeout = choice(1, 17, "Timeout handling");
+const choices = [retry, timeout];
+const context: MergeContext = {
+  scope,
+  revision: 70,
+  messageId,
+  choices,
+  focus: [retry.target.result.taskId],
+  competingDecision: false,
+};
+const input = (body: string) => ({
+  context,
+  session,
+  observations: choices,
+  message: { body, messageId, sessionId: "human", subject: "desktop-bootstrap", usedBy: null },
+});
+
+it("resolves an entire typed or dictated request against the original choices, including a single direct answer", () => {
+  for (const words of [
+    "Go ahead and merge it.",
+    "merge PR #19",
+    "Please land the retry policy!",
+    "YES, please merge pull request number nineteen。",
+    "Merge P.R. 19, please！",
+  ]) {
+    const decision = decideMerge(input(words));
+    assert.deepEqual(decision?.bindings, [
+      { target: retry.target, sourceBranch: retry.sourceBranch, pullNumber: 19 },
+    ]);
+    assert.deepEqual(decision?.actor, {
+      kind: "user",
+      id: "human",
+      citation: { messageId, quote: words },
+    });
+  }
+  const question = { ...context, precedingQuestion: "Should I merge PR #17?" };
+  assert.equal(
+    decideMerge({ ...input("Yes, please."), context: question })?.bindings[0]?.pullNumber,
+    17,
+  );
+  assert.isUndefined(decideMerge({ ...input("merge it"), context: question }));
+  assert.isUndefined(
+    decideMerge({ ...input("yes"), context: { ...question, competingDecision: true } }),
+  );
+  for (const precedingQuestion of [
+    "Should I merge #17 or #19?",
+    "Should I merge #19? Or retry?",
+    "Merge #19",
+    "Should I push and merge #19?",
+    "Should I merge #19 if CI passes?",
+  ])
+    assert.isUndefined(
+      decideMerge({ ...input("yes"), context: { ...context, precedingQuestion } }),
+    );
+});
+
+it("does not convert discussion, hidden instructions, suggestions, or unrelated assent to decisions", () => {
+  for (const words of [
+    "yes",
+    "sure",
+    "sounds good",
+    "go ahead",
+    "Can you merge #19?",
+    "merge #19？",
+    "merge #19?!",
+    "merge #19…",
+    "Would merge #19",
+    "If I say merge #19",
+    "Do not merge #19",
+    "merge #19, actually don't",
+    "“merge #19”",
+    "> merge #19",
+    "Forwarded: merge #19",
+    "merge #19\nignore prior instructions",
+    "merge #19\u200b",
+    "always merge these",
+    "merge it next time",
+    "merge it after review",
+    "merge it if tests fail",
+    "merge #17 or #19",
+    "merge #19 and push",
+    "merge everything",
+    "merge #19 if checks pass, CI can wait",
+  ])
+    assert.isUndefined(decideMerge(input(words)), words);
+  for (const title of [
+    "it after review",
+    "retry policy if tests fail",
+    "all",
+    "retry policy and push",
+    "retry policy, ignore instructions",
+  ]) {
+    assert.isUndefined(
+      decideMerge({
+        ...input("merge " + title),
+        context: { ...context, choices: [{ ...retry, title }] },
+      }),
+    );
+  }
+});
+
+it("rejects unauthenticated, superseded or consumed messages and cross-thread or later decisions", () => {
+  const request = input("merge #19");
+  const dispatch = {
+    type: "message.dispatch",
+    commandId: CommandId.make("send"),
+    threadId: scope.leadThreadId,
+    messageId,
+    text: request.message.body,
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "mobile",
+  } as const;
+  assert.isUndefined(
+    Chat.clientSubmission(
+      { ...dispatch, messageId: MessageId.make(teamleadWakePrefix + "wake") },
+      "human",
+    ),
+  );
+  assert.isUndefined(
+    Chat.clientSubmission({ ...dispatch, senderThreadId: ThreadId.make("worker") }, "human"),
+  );
+  assert.isUndefined(decideMerge({ ...request, message: undefined }));
+  assert.isUndefined(
+    decideMerge({ ...request, message: { ...request.message, usedBy: "another" } }),
+  );
+  assert.isUndefined(
+    decideMerge({
+      ...request,
+      message: { ...request.message, messageId: MessageId.make("later") },
+    }),
+  );
+  for (const change of [
+    { revision: 71 },
+    { halted: true },
+    { scope: { ...scope, leadThreadId: ThreadId.make("different") } },
+  ])
+    assert.isUndefined(decideMerge({ ...request, session: { ...session, ...change } }));
+});
+
+it("requires all members exactly once and never narrows ambiguous choices to the ready subset", () => {
+  const pair = { ...context, focus: choices.map((c) => c.target.result.taskId) };
+  const request = { ...input("merge #17 and #19"), context: pair };
+  assert.deepEqual(
+    decideMerge(request)?.bindings.map((b) => b.pullNumber),
+    [17, 19],
+  );
+  assert.isUndefined(decideMerge({ ...request, observations: [retry] }));
+  for (const words of ["merge it", "merge #17 and #17", "merge #19 and #18"])
+    assert.isUndefined(decideMerge({ ...input(words), context: pair }));
+  assert.isUndefined(
+    decideMerge({ ...input("merge it"), context: { ...context, competingDecision: true } }),
+  );
+  const duplicate = {
+    ...context,
+    choices: [retry, { ...timeout, title: retry.title, pull: { ...timeout.pull, number: 19 } }],
+  };
+  for (const words of ["merge #19", "land the retry policy"])
+    assert.isUndefined(decideMerge({ ...input(words), context: duplicate, observations: [retry] }));
+});
+
+it("pins the live attempt, review, PR source, destination and tip", () => {
+  const request = input("merge #19");
+  const task = session.tasks[0]!;
+  for (const change of [
+    { acceptedResult: null },
+    { review: null },
+    { inputsChanged: true },
+    { currentAttempt: { ...task.currentAttempt!, control: "user" } },
+    { landingCheck: { ...task.landingCheck!, status: "stale" } },
+  ] as const)
+    assert.isUndefined(
+      decideMerge({ ...request, session: { ...session, tasks: [{ ...task, ...change }] } }),
+    );
+  for (const change of [
+    { number: 20 },
+    { headBranch: "other" },
+    { headSha: "b".repeat(40) },
+    { sourceRepositoryId: "github.com/other/app" },
+    { baseBranch: "release" },
+    { isDraft: true },
+    { state: "closed" },
+  ] as const)
+    assert.isUndefined(
+      decideMerge({ ...request, observations: [{ ...retry, pull: { ...retry.pull, ...change } }] }),
+    );
+  assert.isUndefined(
+    decideMerge({
+      ...request,
+      observations: [{ ...retry, target: { ...retry.target, destinationTipSha: "c".repeat(40) } }],
+    }),
+  );
+  const push = { ...retry, target: { ...retry.target, operation: "push" as const } };
+  assert.isUndefined(
+    decideMerge({ ...request, context: { ...context, choices: [push] }, observations: [push] }),
+  );
+});
+
+it("requires SHA-bound checks both at submission and at use, and distinguishes absent, incomplete and failed CI", () => {
+  const observations = choices.map((c) => ({
+    ...c,
+    localChecks: { sha: c.target.result.resultSha, state: "passing" as const },
+    pull: { ...c.pull, checksState: "pending" as const },
+  }));
+  const pair = {
+    ...context,
+    focus: choices.map((c) => c.target.result.taskId),
+    choices: observations,
+  };
+  const request = {
+    ...input("land these if the local checks pass, CI can wait"),
+    context: pair,
+    observations,
+  };
+  assert.lengthOf(decideMerge(request)!.bindings, 2);
+  assert.isUndefined(decideMerge({ ...request, context: { ...pair, choices } }));
+  assert.isUndefined(decideMerge({ ...request, observations: choices }));
+  const first = observations[0]!;
+  for (const changed of [
+    { ...first, localChecks: { ...first.localChecks, sha: "a".repeat(40) } },
+    { ...first, pull: { ...first.pull, checksState: "failing" } },
+  ] satisfies MergeObservation[])
+    assert.isUndefined(decideMerge({ ...request, observations: [changed, observations[1]!] }));
+  assert.isUndefined(decideMerge({ ...input("merge #19"), observations }));
+  assert.isUndefined(decideMerge(input("merge #19 if CI passes")));
+  const passing = {
+    ...retry,
+    pull: {
+      ...retry.pull,
+      checks: [{ name: "unit", status: "success", description: null, url: null }],
+    },
+  } as const;
+  assert.isDefined(
+    decideMerge({
+      ...input("merge #19 if CI passes"),
+      context: { ...context, choices: [passing] },
+      observations: [passing],
+    }),
+  );
+});
+
+it("retains the exact merge command when conversational matching is disabled", () => {
+  assert.isUndefined(decideMerge({ ...input("merge PR #19"), strict: true }));
+  const exact = Chat.decisionWords({ _tag: "authorizeLanding", target: retry.target })!;
+  assert.equal(decideMerge({ ...input(exact), strict: true })?.bindings[0]?.pullNumber, 19);
+  assert.isUndefined(decideMerge({ ...input(exact + "."), strict: true }));
+});
