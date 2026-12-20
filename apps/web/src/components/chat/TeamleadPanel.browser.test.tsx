@@ -647,6 +647,7 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   });
   registry.mount(serverEnvironment.providersValueAtom(scope.environmentId));
   const pair = { providerInstanceId: "codex", model: "model" };
+  const effort = { id: "reasoningEffort", value: "high" };
   const policy = { ...pair, autoAccept: true };
   const proposal = (version: number) =>
     decodePlan({
@@ -655,7 +656,7 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
       brief: "New objective",
       limits: {
         workers: [pair],
-        reviewers: [pair],
+        reviewers: [pair, { ...pair, effort }],
         maxTasks: 4,
         correctionCycles: 1,
         requireReview: true,
@@ -843,6 +844,18 @@ it("compares limits, declines or approves a pending proposal and keeps verdicts 
   await expect.element(screen.getByText(/^Build UI\s+· Accepted ·/)).toBeVisible();
   publish(15, 5, 4, true, landing("landed"));
   await expect.element(screen.getByText(/^Build UI\s+· Landed ·/)).toBeVisible();
+  publish(16, 5, 4, true, {
+    review: null,
+    acceptedResult: null,
+    reviewGate: { policy, status: "revoked" },
+  });
+  await screen.getByText("Assign reviewer").click();
+  await screen.getByRole("combobox", { name: "Provider instance" }).click();
+  await page.getByRole("option", { name: /reasoningEffort.*high/ }).click();
+  await button("Approve and assign").click();
+  expect(calls[3]).toMatchObject({
+    action: { _tag: "attachReviewer", policy: { ...policy, effort } },
+  });
   await screen.unmount();
   registry.dispose();
 });
