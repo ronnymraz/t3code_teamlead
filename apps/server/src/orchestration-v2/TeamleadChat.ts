@@ -125,7 +125,7 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
   );
   const predicates = Array.from(
     tokens.matchAll(
-      /\b(?:has|had|looks|seems|is|isn['’]t|was|wasn['’]t|needs|must|should|shouldn['’]t|can|can['’]t|still|out of|merged|pushed|landed|accepted) /gu,
+      /\b(?:has|had|looks|seems|is|isn['’]t|was|wasn['’]t|needs|must|should|shouldn['’]t|could|would|can|can['’]t|still|out of|merged|pushed|landed|accepted) /gu,
     ),
     (match) => match.index,
   );
@@ -141,7 +141,7 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
         ({ start, explicit }) =>
           tokens.startsWith(value, start) &&
           (explicit ||
-            /^(?:back|tomorrow|next|later|not|yet|now|into|to|from|please|until|unmerged|[a-f0-9]{40,64})\b/u.test(
+            /^(?:back|tomorrow|next|later|not|yet|now|into|to|from|please|until|without|unmerged|[a-f0-9]{40,64})\b/u.test(
               tokens.slice(start + value.length),
             )),
       )
@@ -178,46 +178,61 @@ type Conflict = {
   keep?: readonly string[];
 };
 
-// Strip request wrappers before recognizing inquiries. A question mark alone
-// cannot distinguish "Did you wait?" from "Could you wait?".
+// Recognize a complete status request. Question words and punctuation alone
+// also introduce objections like "Who said this could be merged?".
 function progressReportOrInquiry(directive: string) {
-  // A second clause can change the request. Allow conjunctions between
-  // numbered targets without treating the following instruction as an inquiry.
-  if (
-    /\b(?:but|instead|hold off|changed my mind)\b|[:,] |\band (?!(?:(?:pr|task|step|pull request) )?#?\d+\b)/u.test(
-      directive,
+  const report = directive
+    .replaceAll("’", "'")
+    .replace(/^(?:do you know (?:if |whether )?|explain |tell me |show me )/u, "")
+    .replace(/^how's /u, "how is ")
+    .replace(
+      /\b(?:(?:pr|pull request) #?\d+|(?:task|step) #?(?:\d+|[a-z]\d*))\b|#\d+\b/gu,
+      "target",
     )
-  )
-    return false;
+    .replace(/(?:both )?target and target/gu, "target");
+
+  const status = report.replace(
+    /\b(?:the )?(?:merge|push|build|review|ci|tests?|checks|(?:other )?workers?|it|they)\b/gu,
+    "target",
+  );
   if (
-    /^(?:give me |get )?(?:an? )?(?:status|update|progress)(?: report)?$/u.test(directive) ||
-    /^(?:(?:give me |get )?(?:an? )?(?:status|update|progress)(?: (?:on|of|for))? (?:(?:task|step|pr|pull request) )?#?\d+|(?:(?:task|step|pr|pull request) )?#?\d+ (?:status|update|progress))$/u.test(
-      directive,
+    /^(?:(?:give me |get )?(?:an? )?(?:status|update|progress)(?: report)?(?: (?:on |of |for )?(?:target|\d+))?|(?:target|\d+) (?:status|update|progress))$/u.test(
+      status,
+    ) ||
+    /^(?:any (?:news|updates?|progress)(?: on target)?|what about (?:the (?:checks|status|progress) (?:on|of|for) )?(?:target|\d+|ci|tests|checks))$/u.test(
+      report,
+    ) ||
+    /^(?:what(?:'s| is) (?:next|blocking target|the (?:status|progress) of target)|how (?:is|are) target|how long is the wait for target|what happens(?: to target)? after target(?: passes)?)$/u.test(
+      status,
+    ) ||
+    /^(?:check on target|check (?:the )?status of target|thanks? for the update(?: on (?:target of )?target)?|target passed)$/u.test(
+      status,
+    ) ||
+    /^(?:has|have) target (?:been )?(?:merged|pushed|passed|finished|failed|started|landed|completed|accepted|run)(?: target)?(?: yet)?$/u.test(
+      status,
+    ) ||
+    /^(?:(?:(?:why|how) )?(?:is|are)(?:n't)? target|why target (?:is|are)(?:n't)?) (?:not (?:yet )?)?(?:merged|pushed|accepted|started|ready|done|running|going|doing|blocked|finished|passing|failing|green|pending|cancell?ed|revoked|withdrawn|paused|on hold)(?: yet| now)?$/u.test(
+      status,
     )
   )
     return true;
-  if (directive.startsWith("what about "))
-    return /^what about (?:the (?:checks|status|progress) (?:on|of|for) )?(?:(?:task|step|pr|pull request) #?\S+|#?\d+|ci|tests|checks)$/u.test(
-      directive,
-    );
   return (
-    /^(?:what(?! if)|who|where|why|how(?! about)|which|did|does|do you know|any (?:news|updates?|progress))\b/u.test(
-      directive,
+    /^target is (?:merged|pushed)$/u.test(report) ||
+    /^target (?:is not|isn't|hasn't been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
+      report,
     ) ||
-    /^(?:has|have) .+ (?:merged|pushed|passed|finished|failed|started|landed|completed|accepted|run|been)\b/u.test(
-      directive,
+    /^(?:what did (?:the )?(?:reviewer|worker|lead) say|what should i look at first|(?:which|what) branch are (?:we|you) (?:merging into|pushing to))$/u.test(
+      report,
     ) ||
-    /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
-    /^(?:is|are) [^,]+ (?:merged|pushed|ready|done|running|going|blocked|finished|passing|failing|green|pending|cancell?ed|revoked|withdrawn|paused|on hold)(?: yet| now)?$/u.test(
-      directive,
+    /^(?:when (?:will|can) (?:you|we)|did (?:you|we)) (?:merge|push|start|accept) (?:it|target)(?: yet)?$/u.test(
+      report,
     ) ||
-    /^(?:task|step|pr|pull request) #?\S+ (?:is not|isn['’]t|hasn['’]t been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
-      directive,
+    /^(?:did the (?:merge|push) go through|did you (?:call off the (?:merge|push)|wait for ci before (?:merging|pushing))|have you (?:merged|pushed) (?:it|target)(?: yet)?)$/u.test(
+      report,
     ) ||
-    (/^(?:explain|summarize|tell me|show me|check on|check (?:the )?status of|thanks? for) /u.test(
-      directive,
-    ) &&
-      !/\b(?:before|first|until)\b/u.test(directive))
+    (/^summarize (?:what changed|it(?: for me)?|(?:the )?(?:[\w-]+ ){0,3}changes)$/u.test(report) &&
+      !/\b(?:not|don't|never|without|before|first|but|instead)\b/u.test(report) &&
+      !withdrawalVerb.test(report))
   );
 }
 
@@ -229,10 +244,10 @@ const artifact =
 
 // Preserve positively identified side conversations. An unfamiliar follow-up
 // may withdraw consent even if it names neither an operation nor a target.
-function separateFollowup(text: string, previousSentence?: string) {
+function separateFollowup(text: string, operations: readonly string[], previousSentence?: string) {
   const words = text.replaceAll("’", "'");
   if (
-    /^(?:thanks?|thank you|good (?:morning|afternoon|evening)|hi|hey|hello|ok(?:ay)?|cool|great|perfect|nice work|great job|lgtm|sounds good|looks good|yes please|👍)(?:,? (?:thanks|thank you|sounds good|keep going))*$/u.test(
+    /^(?:thanks?|thank you|good (?:morning|afternoon|evening)|hi|hey|hello|ok(?:ay)?|cool|great|perfect|awesome|nice(?: work)?|great job|lgtm|got it|understood|makes sense|(?:sounds|looks) (?:good|great)(?: to me)?|yes please|👍)(?:,? (?:thanks|thank you|sounds good|keep going|got it|understood))*(?: for (?:the )?(?:update|heads up|help))?$/u.test(
       words,
     ) ||
     /^(?:no (?:issues|problems?|changes needed)(?: (?:with|in) (?:the )?(?:tests|docs|build))?|ci is (?:not )?running(?: yet)?|i(?:'m| am) going to lunch|i(?:'ll| will) be back after lunch)$/u.test(
@@ -250,7 +265,7 @@ function separateFollowup(text: string, previousSentence?: string) {
   const work = words
     .replace(/^(?:cool, |by the way |if you have time, |now |also,? |no, (?=the ))/u, "")
     .replace(/^(?:can|could|would) you /u, "")
-    .replace(/^also /u, "")
+    .replace(/^(?:(?:also|please) )+/u, "")
     .replace(/^hold on, i also want /u, "add ");
   if (
     /^(?:(?:before|after) lunch, send me a summary|only update the docs after the build|(?:merge|land) the [\w-]+ (?:changes|work) (?:too|next)|push the other branch when it is ready)$/u.test(
@@ -262,29 +277,38 @@ function separateFollowup(text: string, previousSentence?: string) {
   )
     return true;
 
-  // Require a separate subject and a complete request or observation. Just
-  // mentioning a page in a report about "this change" isn't enough.
+  // A work request can name an arbitrary subject. Only use the artifact
+  // vocabulary for observations that might otherwise be objections.
   if (
-    !artifact.test(work) ||
+    operations.length ||
     withdrawalVerb.test(work) ||
-    /\b(?:before|first|until|unless|but|then|this|that|changes?|approval|merge|push|land|ship|release|deploy|revert|freeze(?! in the )|wait(?! time)|not ready)\b/u.test(
+    /\b(?:before|first|until|unless|if|after|when|once|only|but|then|instead|without|this|that|changes?|approval|consent|decision|ship|release|deploy|revert|freeze(?! in the )|wait(?! time)|never|no|stand down|do nothing)\b/u.test(
       work,
     )
   )
     return false;
-  return work
-    .split(/, | and /u)
-    .every(
-      (clause, i) =>
-        /^(?:add|write|update|tidy|fix|refactor|make|check|shorten|run|resize|look at|don'?t forget to update|i like|i'm not sure about|a few notes on) [\w -]+$/u.test(
-          clause,
-        ) ||
-        /^i found a typo in [\w -]+$/u.test(clause) ||
+  return work.split(/, | and /u).every((clause, i) => {
+    if (i > 0 && /^(?:it says \w+|can you look at it|please fix both)$/u.test(clause)) return true;
+    if (
+      artifact.test(clause) &&
+      (/^(?:i like|i'm not sure about|a few notes on|i found a typo in) [\w -]+$/u.test(clause) ||
         /^the [\w -]+ (?:looks? (?:great|off)|feels? (?:a bit )?cramped|is (?:still )?(?:broken|long)|doesn't work|needs work|has \w+ bugs)$/u.test(
           clause,
-        ) ||
-        (i > 0 && /^(?:it says \w+|can you look at it|please fix both)$/u.test(clause)),
+        ))
+    )
+      return true;
+
+    const request =
+      /^(?:add|write|create|draft|update|tidy|fix|refactor|implement|investigate|document|research|make|check|shorten|run|resize|look at|don'?t forget to update) ([\w -]+)$/u.exec(
+        clause,
+      );
+    if (!request) return false;
+    const subject = request[1]!;
+    if (/^(?:it|them|all of them)\b/u.test(subject) && !i) return false;
+    return !/\b(?:not|dont|something|anything|everything|sure|pr|branch|result|diff|patch|review|build|regression|with me|with us)\b/u.test(
+      subject,
     );
+  });
 }
 
 // A pronoun can be the subject of an objection or the object of a decision.
@@ -342,7 +366,6 @@ function neutralFollowup(directive: string) {
       report,
     ) ||
     /^(?:nice|great|good) work on (?:task|step|pr|pull request) #?\S+$/u.test(report) ||
-    /^(?:is|are) [^,]+ not yet (?:merged|pushed|accepted|started)$/u.test(report) ||
     /^don['’]?t forget to (?:update|write|add|fix) .+ for (?:task|step|pr|pull request) #?\S+$/u.test(
       report,
     )
@@ -435,13 +458,20 @@ function pendingConflict(
 
   if (/^(?:halt|stop|stand down|freeze|do nothing|don['’]?t ship|do not ship)$/u.test(action))
     return { operations: [], tasks: [] };
-  if (!replacement && !planEdit && neutralFollowup(directive)) return;
+  if (
+    !replacement &&
+    !planEdit &&
+    !operations.length &&
+    !withdrawalVerb.test(directive) &&
+    neutralFollowup(directive)
+  )
+    return;
 
   // A named target or approval is enough to put consent in doubt. Only a
   // recognized inquiry, acknowledgment or separate task can leave it pending.
   if (tasks.length) return { operations, tasks, ...(replacement && { reference: "context" }) };
 
-  if (!replacement && separateFollowup(directive, previousSentence)) return;
+  if (!replacement && separateFollowup(directive, operations, previousSentence)) return;
   const reference = decisionReference(action);
   if (reference === "group" || (operations.length && !reference && !replacement))
     return { operations, tasks: [] };

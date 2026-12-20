@@ -14290,6 +14290,20 @@ it.live.each(chatDecisionCases)(
           );
         }
         for (const correction of [
+          "What I meant was do not merge it.",
+          "Which is why you must not merge it.",
+          "Does not look right to me.",
+          "How can you merge a without asking me?",
+          "Who said a could be merged?",
+          "Did I say you could merge a?",
+          "When did I authorize that merge?",
+          "Show me why you would merge without approval.",
+          "Got it, but do not merge.",
+          "Add a changelog entry before merging.",
+          "Please also investigate this change first.",
+          "Make sure CI passes.",
+          "Check with me.",
+          "For task #1, fix the typo and do not merge.",
           "Nothing should land today.",
           "The release window closed.",
           "Thanks. Let me double-check.",
@@ -14410,6 +14424,10 @@ it.live.each(chatDecisionCases)(
           yield* refuse(id);
         }
         for (const correction of [
+          "Who said a could be merged?",
+          "How can you merge a without asking me?",
+          "Who said PR #19 could be merged?",
+          "Which is why you should not merge PR #19.",
           "Approval for #19 revoked.",
           "Unapprove #19.",
           "Holding off on #19.",
@@ -14504,6 +14522,15 @@ it.live.each(chatDecisionCases)(
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         for (const followup of [
+          "Sounds good to me.",
+          "Nice, thanks!",
+          "Got it.",
+          "Add a changelog entry.",
+          "Also please write a migration for the users table.",
+          "Please also investigate the flaky login bug.",
+          "Can you also document the database schema?",
+          "Please refactor the payment gateway.",
+          "Understood, thank you!",
           "Thanks!",
           "Are the tests passing?",
           "Are the tests failing?",
