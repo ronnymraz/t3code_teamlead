@@ -128,8 +128,29 @@ function referencedTasks(body: string, plan: TeamleadStoredPlan, session: Teamle
     .map((t) => t.taskId);
 }
 
-const withdrawal =
-  /\b(?:abort|skip|cancel|hold|stop|pause|wait|revoke|withdraw|retract|postpone|defer|delay|instead|changed my mind|scratch|leave|never ?mind|never|not|no|unmerged|don['’]t)\b/u;
+// An objection or new prerequisite can stand alone, including in a spoken follow-up.
+// Match the directive independently of explanations, politeness and trailing clauses.
+function holdsDecision(text: string) {
+  return (
+    /\b(?:abort|skip|cancel|hold|halt|stop|pause|wait|hang on|revoke|withdraw|retract|postpone|defer|delay|changed my mind|scratch that|forget (?:it|that)|take (?:it|that) back|never ?mind)\b/u.test(
+      text,
+    ) ||
+    /^(?:but |and )?(?:if|once|after|when|before|until)\b/u.test(text) ||
+    /\b(?:only (?:if|when|once|after)|unless|provided (?:that|we)|on condition|not (?:yet|now|until|before|anymore))\b/u.test(
+      text,
+    ) ||
+    /\b(?:let['’]s not|do not|don['’]t|no)(?=$|[,.!?;]| (?:please|do|go|proceed|thanks|more|longer|just yet|for now|right now)\b)/u.test(
+      text,
+    )
+  );
+}
+
+function withdrawal(text: string) {
+  return (
+    holdsDecision(text) ||
+    /\b(?:instead|scratch|leave|never|not|no|unmerged|don['’]t)\b/u.test(text)
+  );
+}
 
 // Resolve informational sentences before collecting targets. A status question about one PR
 // and a changed instruction about another can arrive in the same client message.
@@ -145,10 +166,10 @@ function concernsDecision(sentence: string) {
     /^(?:why|what|where|when|who|how|is|are|has|have|did|does|do we|should|will|was|were)\b/u.test(
       sentence,
     ) &&
-    (sentence.endsWith("?") || !withdrawal.test(sentence))
+    (sentence.endsWith("?") || !withdrawal(sentence))
   )
     return false;
-  if (withdrawal.test(sentence)) return true;
+  if (withdrawal(sentence)) return true;
   if (
     sentence.endsWith("?") ||
     /^(?:thanks for|checking on|any (?:updates?|news)|status of|tell me about|i (?:saw|noticed|mentioned)|just mentioning)\b/u.test(
@@ -176,15 +197,6 @@ function pendingConflict(
     .replace(/[.!]+$/u, "")
     .trim();
   if (!text) return;
-  if (
-    /^(?:(?:actually|on second thought|please|sorry)[ ,]+)*(?:wait|hold(?: off)?|stop|pause|halt|cancel|abort|never ?mind|forget it|scratch that|no|i changed my mind|(?:do not|don['’]t)(?: do (?:that|it))?)(?: (?:that|it|everything|all|the team|for now|please|a moment))?$/u.test(
-      text,
-    )
-  )
-    return { operations: [], tasks: /\b(?:that|it)\b/u.test(text) ? focus : [] };
-
-  // A change concerning an operation holds its pending decisions by default, regardless
-  // of how the person phrases a withdrawal. Bare negatives never imply a global stop.
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
     ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(text) ? ["push"] : []),
@@ -192,14 +204,23 @@ function pendingConflict(
     ...(/\b(?:start(?:ing)?|plan)\b/u.test(text) ? ["plan"] : []),
     ...(/\baccept(?:ing|ance)?\b/u.test(text) ? ["exact"] : []),
   ];
-  const mentioned = referencedTasks(text, plan, session);
+  // A short task ID like "a" can also be the article in "wait a moment".
+  const mentioned = referencedTasks(
+    text.replace(/\ba (?:moment|minute|second|bit)\b/gu, " "),
+    plan,
+    session,
+  );
   const named = /(?:\b(?:prs?|pull requests?|tasks?|steps?)\s*#?|#)\s*\d+\b/u.test(text);
   if (!mentioned.length && named) return;
   if (!operations.length) {
-    if (!mentioned.length || /^(?:(?:pr|pull request|task|step) )?#?[\w.:-]+$/u.test(text)) return;
     const reminder = /^(?:please )?(?:don['’]t|do not) forget to (.+)$/u.exec(text);
-    if (reminder && !withdrawal.test(reminder[1]!)) return;
-    if (!named && !withdrawal.test(text)) return;
+    if (reminder && !withdrawal(reminder[1]!)) return;
+    if (!mentioned.length) {
+      if (!holdsDecision(text)) return;
+      return { operations, tasks: /\b(?:all|everything|the team)\b/u.test(text) ? [] : focus };
+    }
+    if (/^(?:(?:pr|pull request|task|step) )?#?[\w.:-]+$/u.test(text)) return;
+    if (!named && !withdrawal(text)) return;
   }
   const tasks =
     !mentioned.length && /\b(?:it|that|this|them|those|these)\b/u.test(text) ? focus : mentioned;

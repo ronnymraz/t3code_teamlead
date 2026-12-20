@@ -3639,6 +3639,26 @@ const teamleadLayer = (
   };
 };
 
+const pendingWithdrawals = [
+  "wait, not yet",
+  "Wait a moment.",
+  "Not yet.",
+  "Let's not do that.",
+  "Let's not.",
+  "no, don't",
+  "cancel that please",
+  "Don't do it yet.",
+  "Can you hold off on that?",
+  "Scratch that, I want changes first.",
+  "hold on",
+  "Hang on.",
+  "Wait - I changed my mind.",
+  "I take that back.",
+  "Not now.",
+  "Only if CI passes.",
+  "But only after the tests pass.",
+];
+
 const chatApprovals = new Map<string, { reply: string; prompt?: string }>([
   ["chat decision", { reply: "approve plan 1" }],
   [
@@ -4378,6 +4398,7 @@ it.live.each([
             assert.isTrue((yield* decision(source)).isError, id);
           }
           for (const correction of [
+            ...pendingWithdrawals,
             "Wait, don't start yet",
             "Actually, don't start it.",
             "Hold off for now",
@@ -13383,6 +13404,7 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
       }
       if (operation === "natural") {
         for (const correction of [
+          ...pendingWithdrawals,
           "Don't merge it.",
           "No, do not merge that.",
           "Please don't merge a.",
@@ -13428,10 +13450,16 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         yield* send("mention", "Thanks for the update on the merge of PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
-        yield* send("unclear", "Why is PR #19 not merged? Rethink the merge of PR #21.");
+        yield* send("focused-hold", "Only after CI passes.", "Should I merge PR #21 into main?");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
         yield* execution.chat(otherRequest, second).pipe(Effect.flip);
+        const renewed = yield* send("renewed", "Merge PR #21.");
+        assert.equal((yield* execution.chat(otherRequest)).messageId, renewed);
+        yield* send("unclear", "Why is PR #19 not merged? Rethink the merge of PR #21.");
+        assert.equal((yield* execution.chat(yield* input)).messageId, first);
+        assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
+        yield* execution.chat(otherRequest, renewed).pipe(Effect.flip);
         const again = yield* send("again-pr", "Merge PR #21.");
         yield* send("hold-both", "Wait, don't merge PR #19 and #21.");
         yield* refuse(first);
@@ -13478,6 +13506,8 @@ it.live.each(["push", "merge", "natural", "batch", "numbered", "PR"] as const)(
         assert.isUndefined((yield* execution.chat(otherRequest)).messageId);
       }
       yield* send("follow-up", "What is the status of task #4?");
+      yield* send("negative-status", "CI is not running yet.");
+      yield* send("no-change", "No changes needed in the docs.");
       yield* send("ci", "Why is CI not running yet?");
       yield* send("docs", "Don't forget to update the docs.");
       const request = yield* input;
