@@ -9,15 +9,17 @@ import type {
 import { occupied, rejected, userControlled } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import { reviewTarget } from "./TeamleadProjection.ts";
+import { recurringFindings, type TeamleadReviewEvidence } from "./TeamleadReviewEvidence.ts";
 
 type RetryInput = {
   readonly task: TeamleadTask;
-  /** Omit for legacy scheduling. Zero explicitly disables automatic retries. */
+  /** Effective standing limit after applicable caps. Omit for legacy scheduling. */
   readonly adaptiveLimit?: TeamleadPermissions["retries"];
   /** Session halt, cancelled task or manual stop, including while a retry was waiting. */
   readonly stopped: boolean;
   /** Persisted terminal outcome time, never the time of reconciliation. */
   readonly outcomeAtMs: number;
+  readonly reviewEvidence?: ReadonlyArray<TeamleadReviewEvidence>;
   readonly authStatus?: ServerProviderAuthStatus;
   /** The failed worker or reviewer result run. childRunId stays pinned to the assignment. */
   readonly failedRunId?: RunId;
@@ -25,12 +27,21 @@ type RetryInput = {
   readonly previousFailure?: Pick<OrchestrationV2ProviderFailure, "class" | "code">;
 };
 
-const normalize = (text?: string) => text?.trim().replace(/\s+/gu, " ").toLowerCase();
+const rootCause = [
+  "compare-prior-attempts",
+  "failing-reproduction",
+  "proposed-causal-fix",
+] as const;
+const reassess = {
+  action: "reassess",
+  requires: ["architecture", "task-split", "dependencies", "eligible-model-or-effort"],
+} as const;
 
 // The largest finite standing grant also bounds a sequence of ever-changing failures.
 const safetyLimit = 100;
 
-/** The caller rechecks the grant and dispatches against the same attempt or reviewer policy. */
+/** Only retry and attachReviewer authorize scheduling after rechecking the grant and target.
+ * Diagnosis and lead reassessment are prerequisites, never permission to start implementation. */
 export function decideTeamleadRetry(input: RetryInput) {
   const { task, adaptiveLimit, outcomeAtMs, error, previousFailure } = input;
   const worker = task.currentAttempt;
@@ -97,16 +108,51 @@ export function decideTeamleadRetry(input: RetryInput) {
     )
       return { action: "hold", reason: "review-blocked" } as const;
   } else if (correction) {
-    const findings = normalize(task.review?.summary ?? reviewer?.verdict?.summary);
-    const prior = worker.correction;
-    if (!findings) return { action: "hold", reason: "missing-findings" } as const;
-    const priorFindings = normalize(prior?.findings);
-    if (findings === priorFindings) return { action: "hold", reason: "repeated-findings" } as const;
-    if (count > 1 && !prior?.resultSha && !priorFindings)
-      return { action: "hold", reason: "missing-evidence" } as const;
-    if (prior?.resultSha === worker.resultSha)
+    const verdict = reviewer?.verdict;
+    if (
+      gate &&
+      (gate.status !== "settled" ||
+        !gate.independence ||
+        !gate.target ||
+        !Equal.equals(gate.target, reviewTarget(worker)) ||
+        reviewer?.status !== "completed" ||
+        reviewer.delegationId !== task.review?.reviewerDelegationId ||
+        verdict?.verdict !== "changes-requested" ||
+        verdict.resultSha !== worker.resultSha)
+    )
+      return { action: "hold", reason: "review-blocked" } as const;
+    if (verdict && verdict.checksNotRun !== null)
+      return { action: "hold", reason: "checks-not-run" } as const;
+    if (!task.review || !(task.review.summary ?? verdict?.summary)?.trim())
+      return { action: "hold", reason: "missing-findings" } as const;
+
+    const priorSha = worker.correction?.resultSha;
+    const assessment =
+      input.reviewEvidence && recurringFindings(input.reviewEvidence, task.review, count, priorSha);
+    if (assessment && assessment.occurrences > 1) {
+      const { findings, occurrences } = assessment;
+      const repeated = { reason: "repeated-findings", findings, retryAtMs } as const;
+      if (occurrences === 2)
+        return { ...repeated, action: "analyzeRootCause", requires: rootCause } as const;
+      if (occurrences === 3)
+        return {
+          ...repeated,
+          action: "diagnoseIndependently",
+          requires: [...rootCause, "independent-diagnosis", "materially-different-strategy"],
+        } as const;
+      return { ...repeated, ...reassess } as const;
+    }
+    if (priorSha === worker.resultSha || assessment?.previousSha === worker.resultSha)
       return { action: "hold", reason: "no-progress" } as const;
-    return { action: "retry", reason: "correction", retryAtMs } as const;
+    if (!assessment && (count > 1 || input.reviewEvidence))
+      return { ...reassess, reason: "missing-evidence", retryAtMs } as const;
+    return {
+      action: "retry",
+      reason: "correction",
+      requires: ["focused-feedback"],
+      findings: assessment?.findings ?? [],
+      retryAtMs,
+    } as const;
   }
 
   const action = review ? "attachReviewer" : "retry";
