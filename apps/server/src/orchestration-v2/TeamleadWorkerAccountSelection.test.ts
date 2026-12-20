@@ -18,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
+import { CURSOR_USAGE_WINDOWS } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -78,6 +79,41 @@ function claude(usedPercent: number) {
     checkedAt,
     response: { rate_limits_available: true, rate_limits },
   }).limits;
+}
+
+function claudeWithSpend(plan: number | null, spend: number) {
+  const limit = plan === null ? null : { utilization: plan, resets_at: resetsAt };
+  return claudeUsageResponseToLimits({
+    checkedAt,
+    response: {
+      rate_limits_available: true,
+      rate_limits: {
+        five_hour: limit,
+        seven_day: limit,
+        extra_usage: {
+          is_enabled: true,
+          monthly_limit: 100,
+          used_credits: spend,
+          utilization: spend,
+        },
+      },
+    },
+  }).limits;
+}
+
+function cursor(autoPercentUsed: number | null, apiPercentUsed: number | null, reset = resetsAt) {
+  const planUsage = {
+    totalPercentUsed: Math.max(autoPercentUsed ?? 0, apiPercentUsed ?? 0),
+    autoPercentUsed,
+    apiPercentUsed,
+  };
+  return {
+    checkedAt,
+    windows: CURSOR_USAGE_WINDOWS.flatMap(({ id, label }) => {
+      const used = planUsage[id];
+      return used === null ? [] : [window(id, used, { label, kind: "monthly", resetsAt: reset })];
+    }),
+  };
 }
 
 function capability(key: string) {
@@ -185,6 +221,16 @@ const reserve = Effect.fn("test.reserve")(function* (batch: Batch) {
 it.effect.each([
   { kind: "codex", model: "gpt-test", limits: seat },
   { kind: "claudeAgent", model: "claude-sonnet-test", limits: claude },
+  ...["composer-2", "auto", "default", "grok-4"].map((model) => ({
+    kind: "cursor",
+    model,
+    limits: (used: number) => cursor(used, used),
+  })),
+  {
+    kind: "cursor",
+    model: "gpt-5",
+    limits: (used: number) => cursor(used === 20 ? 100 : 0, used),
+  },
   {
     kind: "antigravity",
     model: "gemini-test",
@@ -247,6 +293,72 @@ it.effect.each([
         retryAtMs: Date.parse(resetsAt),
       });
     }).pipe(Effect.provide(memory)),
+);
+
+it.effect.each([80, 100])(
+  "ignores Claude extra usage at %i percent when ranking subscriptions",
+  (spend) =>
+    Effect.gen(function* () {
+      const batch = fixture("claudeAgent", "claude-sonnet-test", (used) =>
+        used === 20 ? claudeWithSpend(10, spend) : claudeWithSpend(used, 0),
+      );
+      const results = yield* reserve(batch);
+      assert.deepEqual(
+        results.map((r) => (r._tag === "selected" ? r.selection.instanceId : r.reason)),
+        [a, b, "busy"],
+      );
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect("never substitutes Claude extra usage for missing or exhausted subscription limits", () =>
+  Effect.gen(function* () {
+    const batch = fixture("claudeAgent", "claude-sonnet-test", () => claudeWithSpend(null, 10));
+    const [result] = yield* reserve(batch);
+    assert.equal(result?.reason, "usage-unavailable");
+    const [exhausted] = yield* reserve({
+      ...batch,
+      providers: [{ ...batch.providers[0]!, usageLimits: claudeWithSpend(100, 10) }],
+    });
+    assert.deepInclude(exhausted, { reason: "exhausted", retryAtMs: Date.parse(resetsAt) });
+  }).pipe(Effect.provide(memory)),
+);
+
+it.effect("uses either Cursor allowance only with fresh evidence for both pools", () =>
+  Effect.gen(function* () {
+    const batch = fixture("cursor", "composer-2", () => cursor(45, 45));
+    for (const usageLimits of [cursor(100, 10), cursor(10, 100)]) {
+      const [best] = yield* reserve({
+        ...batch,
+        providers: [{ ...batch.providers[0]!, usageLimits }, batch.providers[1]!],
+      });
+      assert.deepInclude(best, { selection: createModelSelection(a, "composer-2", options) });
+    }
+    const stale = now - batch.maxAgeMs;
+    const observed = (auto: number, api: number) =>
+      new Map([
+        ["autoPercentUsed", auto],
+        ["apiPercentUsed", api],
+      ]);
+    for (const [usageLimits, evidence, reason] of [
+      [cursor(null, 10), "full", "usage-unavailable"],
+      [cursor(10, null), "full", "usage-unavailable"],
+      [cursor(10, 100), observed(now, stale), "usage-unavailable"],
+      [cursor(100, 10), observed(stale, now), "usage-unavailable"],
+      [cursor(10, 10), new Map([["apiPercentUsed", now]]), "usage-unavailable"],
+      [cursor(100, 100, checkedAt), "full", "usage-unavailable"],
+      [cursor(10, 10), observed(now, now), "subscription-headroom"],
+    ] as const) {
+      const [result] = yield* reserve({
+        ...batch,
+        providers: [{ ...batch.providers[0]!, usageLimits }],
+        capability: () => ({
+          ...capability("one"),
+          usage: { accountKey: "one", observed: evidence },
+        }),
+      });
+      assert.equal(result?.reason, reason);
+    }
+  }).pipe(Effect.provide(memory)),
 );
 
 it.effect("holds on unknown or stale applicable limits, even after sparse updates or reset", () =>
