@@ -935,7 +935,33 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
       reviewer: { ...gate.reviewer, verdict: { ...gate.reviewer.verdict, checksNotRun: missing } },
     },
   };
-  publish(snapshot(1, hold));
+  publish({
+    ...snapshot(1, hold),
+    decisions: [
+      {
+        messageId: MessageId.make("first"),
+        taskId: plan.tasks[0]!.taskId,
+        operation: "merge",
+        status: "applied",
+        pullNumber: 19,
+        destination: "refs/heads/main",
+      },
+      {
+        messageId: MessageId.make("second"),
+        taskId: plan.tasks[0]!.taskId,
+        operation: "merge",
+        status: "pending",
+        pullNumber: 21,
+        destination: "refs/heads/main",
+      },
+    ],
+  });
+  await expect
+    .element(screen.getByText("Build UI · Merge #19 main · Applied", { exact: true }))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText("Build UI · Merge #21 main · Pending", { exact: true }))
+    .toBeVisible();
   await expect.element(screen.getByText(missing).first()).toBeVisible();
   await expect.element(accept).toBeEnabled();
   expect(region()).toBe(initial);

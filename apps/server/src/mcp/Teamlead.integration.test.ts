@@ -10815,8 +10815,10 @@ it.live("backs up two active worker commits before review only with team consent
     assert.notEqual((yield* tip).exitCode, 0);
     yield* team.command(execution, { ...grant, backupRepositoryId: "file:" + origin }, human);
     for (const body of ["first", "second"]) {
-      if (body === "second") yield* team.write("a.txt", body)(cwd);
-      yield* execution.reconcile(team.owner);
+      if (body === "second") {
+        yield* team.write("a.txt", body)(cwd);
+        yield* execution.observeActivity(id, true);
+      } else yield* execution.reconcile(team.owner);
       yield* execution.drainVerification;
       const task = yield* team.task("b");
       assert.equal(task.backup?.state, "current", task.currentAttempt?.status);
@@ -14184,9 +14186,14 @@ it.live.each(chatDecisionCases)(
           (yield* execution.chat({ ...(yield* input), action: accept.action })).messageId,
         );
         assert.isTrue((yield* decide(accept, stale)).isError);
+        const receiptState = (yield* Store.TeamleadProjectionStore)
+          .snapshot(team.owner)
+          .pipe(Effect.map((s) => s.decisions?.[0]?.status));
+        assert.equal(yield* receiptState, "stale");
         const current = { ...(yield* input), action: accept.action };
         const id = yield* send("accept-b", TeamleadChat.decisionWords(accept.action));
         assert.deepInclude((yield* decide(current)).structuredContent, { messageId: id });
+        assert.equal(yield* receiptState, "pending");
         yield* team.command(execution, { _tag: "checkLanding", target }, human);
         const live = { ...(yield* input), action: accept.action };
         assert.isAbove(live.expectedRevision, current.expectedRevision);
@@ -14198,6 +14205,7 @@ it.live.each(chatDecisionCases)(
           recorded.structuredContent,
         );
         assert.deepEqual((yield* team.task("b")).acceptedResult, result);
+        assert.equal(yield* receiptState, "applied");
         assert.isTrue((yield* decide(live, id)).isError);
         return;
       }

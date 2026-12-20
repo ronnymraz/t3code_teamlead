@@ -250,6 +250,7 @@ export class TeamleadExecution extends Context.Service<
     readonly status: (scope: TeamleadScope) => Operation<TeamleadSession | null>;
     readonly recover: Operation<void>;
     /** Follows a worker's thread, or a lead's while it owes or waits on a decision. */
+    readonly observeActivity: (threadId: ThreadId, command: boolean) => Effect.Effect<void>;
     readonly observe: (threadId: ThreadId) => Operation<void> | undefined;
     readonly reconcile: (scope: TeamleadScope) => Operation<void>;
     /** Applies `teamleadWakeDue` after a commit to the lead's session. */
@@ -1854,10 +1855,14 @@ const make = Effect.gen(function* () {
     lock
       .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)))
       .pipe(Effect.andThen(scheduleRetries(scope)));
+  const backupLeads = new Set<ThreadId>();
   const verifyOutstanding = Effect.fn("TeamleadExecution.verifyOutstanding")(function* (
     scope: TeamleadScope,
   ) {
     const current = yield* store.getSession(scope);
+    if (current?.permissions?.backupRepositoryId && !current.halted)
+      backupLeads.add(scope.leadThreadId);
+    else backupLeads.delete(scope.leadThreadId);
     for (const task of current?.tasks ?? []) {
       const { review } = task;
       if (
@@ -2628,13 +2633,35 @@ const make = Effect.gen(function* () {
     followUps: Effect.fn("TeamleadExecution.followUps")(
       (scope: TeamleadScope, resolution?: TeamleadFollowUpResolution) =>
         scope.environmentId === workers.environmentId
-          ? boundary(sql.withTransaction(followUps(sql, scope, resolution)))
+          ? boundary(
+              sql.withTransaction(
+                followUps(sql, scope, resolution).pipe(
+                  Effect.tap(() =>
+                    resolution
+                      ? sql`UPDATE teamlead_sessions SET delivery_sequence=delivery_sequence+1 WHERE lead_id=${scope.leadThreadId}`
+                      : Effect.void,
+                  ),
+                ),
+              ),
+            ).pipe(Effect.tap(() => Effect.sync(() => store.notifyChat(scope))))
           : Effect.fail(denied("Wrong environment.")),
     ),
     chat,
     recover: boundary(recover),
     reconcile,
     observe,
+    observeActivity: Effect.fn("TeamleadExecution.observeActivity")(function* (threadId, command) {
+      if (!command) {
+        store.notifyChat({ environmentId: workers.environmentId, leadThreadId: threadId });
+        return;
+      }
+      const scope = owners.get(threadId);
+      if (!scope || !backupLeads.has(scope.leadThreadId)) return;
+      const current = yield* store.getSession(scope).pipe(Effect.orElseSucceed(() => null));
+      if (!current?.permissions?.backupRepositoryId || current.halted) return;
+      const task = current.tasks.find((t) => t.currentAttempt?.child?.threadId === threadId);
+      if (task && !task.review && !userControlled(task)) yield* verifier.backup(scope, task.taskId);
+    }),
     keepWakeLive,
     commits: store.commits,
   });

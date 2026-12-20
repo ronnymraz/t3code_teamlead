@@ -25,6 +25,16 @@ export const layer = Layer.effectDiscard(
       const commits = yield* execution.commits;
       yield* execution.recover;
       const threads = events.stream({ afterSequence }).pipe(
+        Stream.tap(({ event }) =>
+          event.type === "message.updated" && event.payload.role === "user"
+            ? execution.observeActivity(event.threadId, false)
+            : event.type === "turn-item.updated" &&
+                (event.payload.type === "command_execution" ||
+                  event.payload.type === "dynamic_tool") &&
+                event.payload.status === "completed"
+              ? execution.observeActivity(event.threadId, true)
+              : Effect.void,
+        ),
         Stream.map(({ event }) =>
           event.type === "subagent.updated"
             ? event.payload.origin === "provider_native"

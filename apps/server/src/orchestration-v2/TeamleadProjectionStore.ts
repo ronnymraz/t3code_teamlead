@@ -643,6 +643,7 @@ export class TeamleadProjectionStore extends Context.Service<
      * own events change them without a TeamLead write, so the wake pass that follows those events
      * records them and has each subscriber compare its sequence.
      */
+    readonly notifyChat: (scope: TeamleadScope) => void;
     readonly recordOwed: (scope: TeamleadScope) => Read<LeadOwed>;
     /**
      * If exactly these decisions are owed, records that a wake attempt's prompt names them, with the
@@ -960,10 +961,12 @@ const make = Effect.gen(function* () {
     const session = yield* load(scope);
     const [row] = yield* sql<{ owed_json: string; delivery_sequence: number }>`
       SELECT owed_json, delivery_sequence FROM teamlead_sessions WHERE ${owned(scope)}`;
+    const decisions = session ? yield* TeamleadChat.recentDecisions(sql, session) : [];
     return {
       _tag: "snapshot",
       scope,
       session,
+      ...(decisions.length && { decisions }),
       owed: row ? yield* decodeOwed(row.owed_json) : [],
       sequence: row?.delivery_sequence ?? 0,
     } satisfies TeamleadSnapshot;
@@ -1773,6 +1776,7 @@ const make = Effect.gen(function* () {
     leadScope,
     leadThreads,
     owedDecisions,
+    notifyChat: notify,
     recordOwed,
     carryWake,
     uncarryWake,

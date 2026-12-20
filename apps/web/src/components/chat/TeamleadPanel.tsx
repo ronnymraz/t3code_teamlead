@@ -2580,6 +2580,35 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
   return (
     <>
       {team && <TeamProgress team={team} progress={progress} />}
+      {stored?.decisions.map((d) => (
+        <div key={JSON.stringify([d.messageId, d.taskId])} className="break-words">
+          {rows.get(d.taskId)?.spec?.title ?? d.taskId} ·{" "}
+          {
+            {
+              merge: gt`Merge`,
+              push: gt`Push`,
+              accept: gt`Accept result`,
+              acceptWithoutReview: gt`Accept without independent review`,
+              retry: gt`Retry`,
+              cancel: gt`Cancel`,
+              takeControl: gt`Take control`,
+              releaseControl: gt`Release control`,
+            }[d.operation]
+          }
+          {d.pullNumber && <> #{d.pullNumber}</>} {d.destination?.replace(/^refs\/heads\//u, "")} ·{" "}
+          <strong>
+            {
+              {
+                pending: gt`Pending`,
+                applied: gt`Applied`,
+                failed: gt`Failed`,
+                stale: gt`Out of date`,
+              }[d.status]
+            }
+          </strong>
+          {!chat && d.sha && <code className="block break-all">{d.sha}</code>}
+        </div>
+      ))}
       <div
         aria-live={panelIndex ? "off" : "polite"}
         aria-atomic="true"

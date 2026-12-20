@@ -1012,6 +1012,28 @@ export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   session: Schema.NullOr(TeamleadSession),
   /** Tasks whose decision the lead has not received yet, as the server last recorded them. */
   owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
+  decisions: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        messageId: MessageId,
+        taskId: TeamleadTaskId,
+        status: Schema.Literals(["pending", "applied", "stale", "failed"]),
+        operation: Schema.Literals([
+          "merge",
+          "push",
+          "accept",
+          "retry",
+          "cancel",
+          "takeControl",
+          "releaseControl",
+          "acceptWithoutReview",
+        ]),
+        destination: Schema.optionalKey(Schema.String),
+        pullNumber: Schema.optionalKey(PositiveInt),
+        sha: Schema.optionalKey(TeamleadSha),
+      }),
+    ),
+  ),
   /**
    * Advances in the transaction of every change to the session, to `owed`, or to what of the lead's
    * own thread holds its decisions (a held queue, plan mode, a Stop), so of two snapshots the newer

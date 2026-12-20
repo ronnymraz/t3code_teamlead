@@ -474,6 +474,10 @@ const make = Effect.gen(function* () {
         return yield* blocked();
       // A Git advertisement alone does not establish hosted branch protection.
       if (!repositoryId.startsWith("file:") || !path.isAbsolute(push.url)) return yield* blocked();
+      if (
+        (yield* run(cwd, "--git-dir=" + push.url, "rev-parse", "--is-bare-repository")) !== "true"
+      )
+        return yield* blocked();
       const defaultBranch = yield* run(
         cwd,
         "--git-dir=" + push.url,
@@ -499,6 +503,10 @@ const make = Effect.gen(function* () {
         remote: { repositoryId, ref, defaultBranch, tip, protected: false },
       };
     });
+    if (repositoryId.startsWith("file:") && !(yield* fs.exists(repositoryId.slice(5)))) {
+      yield* save(session.revision, "offline");
+      return;
+    }
     const observed = yield* inspect().pipe(Effect.option);
     if (Option.isNone(observed)) {
       yield* save(session.revision, "blocked");
