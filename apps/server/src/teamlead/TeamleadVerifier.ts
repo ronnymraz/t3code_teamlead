@@ -67,6 +67,7 @@ export function deliverySettled(task: TeamleadTask, session: TeamleadSession) {
       outcome.status === "pr-opened" ||
       outcome.status === "already-present" ||
       (outcome.status !== "push-deferred" &&
+        outcome.status !== "check-pending" &&
         outcome.grantCommandId === session.permissions?.commandId))
   );
 }
@@ -377,6 +378,13 @@ export const make = Effect.gen(function* () {
       const task = session?.tasks.find((t) => t.taskId === taskId);
       const review = task?.review;
       const ids = review?.requiredChecks ?? [];
+      const held = task?.deliveryOutcome;
+      const retryCheck =
+        request &&
+        held?.status === "check-held" &&
+        session?.permissions?.commandId === held.grantCommandId &&
+        Equal.equals(held.result, request.result) &&
+        Equal.equals(held.result, task?.acceptedResult);
       const worker = task?.currentAttempt;
       const reviewer = task?.reviewGate?.reviewer;
       if (
@@ -385,7 +393,7 @@ export const make = Effect.gen(function* () {
         !task ||
         !reviewGapsMapped(task, ids) ||
         userControlled(task) ||
-        (!ids.length && (request || !reviewChecksSatisfied(task))) ||
+        (!ids.length && ((request && !retryCheck) || !reviewChecksSatisfied(task))) ||
         !worker?.child ||
         !reviewer?.child ||
         !reviewer.resultIdentity ||
@@ -397,7 +405,7 @@ export const make = Effect.gen(function* () {
       const last = task.verification?.run;
       const same = last?.target.reviewRevision === review.revision && !!last;
       if (same && (last.status === "running" || last.status === "pending")) return;
-      const resume = !request && reviewChecksSatisfied(task);
+      const resume = (!request || retryCheck) && reviewChecksSatisfied(task);
       if (!request && !resume && !canScheduleChecks(task)) return;
       if (
         request &&
@@ -444,10 +452,28 @@ export const make = Effect.gen(function* () {
           providerInstanceId: reviewer.providerInstanceId,
         },
       });
+      const saveReceipt = (commandId: CommandId, revision: number) =>
+        sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
+            VALUES(${scope.environmentId},${scope.leadThreadId},${commandId},${encoded},${revision})`;
       if (resume) {
-        if (!same || Equal.equals(target, last.target))
-          yield* deliver(session, taskId, row.cwd, row.projectId, observe, base);
-        return;
+        if (same && !Equal.equals(target, last.target)) return;
+        let current = session;
+        if (retryCheck) {
+          // This check belongs to delivery. Do not change the review's required set or its evidence.
+          current = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const live = yield* store.getSession(scope);
+              if (live?.revision !== request.expectedRevision)
+                return yield* hold("Publication changed.");
+              yield* store.recordDelivery(scope, { ...held, status: "check-pending" });
+              yield* saveReceipt(request.commandId, live.revision + 1);
+              return (yield* store.getSession(scope))!;
+            }),
+          );
+          yield* Deferred.succeed(receiptReady, current.revision);
+        }
+        yield* deliver(current, taskId, row.cwd, row.projectId, observe, base);
+        return retryCheck ? current.revision : undefined;
       }
       if ((yield* observe)._tag !== "shown") return;
       const outstanding = task.verification?.outstanding;
@@ -511,8 +537,7 @@ export const make = Effect.gen(function* () {
               yield* store.recordVerification(dispatch, dispatch.sequence - 1);
               recorded = true;
               if (request && before === session)
-                yield* sql`INSERT INTO teamlead_receipts(environment_id,lead_id,command_id,request_json,revision)
-            VALUES(${scope.environmentId},${scope.leadThreadId},${request.commandId},${encoded},${dispatch.sequence})`;
+                yield* saveReceipt(request.commandId, dispatch.sequence);
             }),
           );
           yield* Deferred.succeed(receiptReady, dispatch.sequence);

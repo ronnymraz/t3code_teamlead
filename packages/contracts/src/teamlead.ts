@@ -550,6 +550,7 @@ const DeliveryOutcome = Schema.Struct({
   status: Schema.Literals([
     "push-deferred",
     "check-held",
+    "check-pending",
     "already-present",
     "push-held",
     "pushed",

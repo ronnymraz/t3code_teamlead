@@ -7985,6 +7985,7 @@ it.live.each([
                     ...fake.landing,
                     inspect: () => Effect.die("Unexpected landing inspection"),
                     prepareLanding: () => Effect.die("Unexpected landing preparation"),
+                    preparePublication: () => Effect.die("Unexpected publication"),
                     resolveLandings: () => Effect.die("Unexpected landing recovery"),
                     observe: () => Effect.die("Unexpected prerequisite read"),
                   }),
@@ -10391,7 +10392,7 @@ const deliveryCases = [
   "wrong-origin",
   "already-present",
   "pr-present",
-  "project-check",
+  "unlisted-script",
   "late-grant",
   "unlisted",
 ];
@@ -10436,10 +10437,12 @@ it.live.each(deliveryCases)(
           {
             taskId: "b",
             reviewed: true,
-            requiredChecks:
-              mode === "git" || mode === "unlisted" || mode === "project-check"
-                ? ["git:diff"]
-                : ["git:diff", "check:changed"],
+            ...(mode !== "unlisted-script" && {
+              requiredChecks:
+                mode === "git" || mode === "unlisted"
+                  ? ["git:diff"]
+                  : ["git:diff", "check:changed"],
+            }),
             delivery:
               mode === "local" ? "local" : mode.startsWith("pr") ? "pull-request" : "branch",
           },
@@ -10487,13 +10490,15 @@ it.live.each(deliveryCases)(
         "Reviewed.",
         mode === "unlisted"
           ? [{ id: "model-eval", reason: "Live eval missing" }]
-          : mode === "git" || mode === "project-check"
-            ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
-            : [{ id: "check:changed", reason: "Package store locked." }],
+          : mode === "unlisted-script"
+            ? null
+            : mode === "git"
+              ? [{ id: "git:diff", reason: "Sandbox blocked Git." }]
+              : [{ id: "check:changed", reason: "Package store locked." }],
       );
       yield* execution.drainVerification;
       const held = yield* team.task("b");
-      if (mode === "project-check") {
+      if (mode === "unlisted-script") {
         assert.deepEqual(held.acceptedResult, result);
         assert.equal(held.deliveryOutcome?.status, "check-held");
         assert.isNull(held.landingCheck);
@@ -10501,13 +10506,12 @@ it.live.each(deliveryCases)(
           (yield* team.git(cwd, "--git-dir=" + origin, "for-each-ref", "refs/heads/")).stdout,
           "",
         );
-        return;
       }
       if (mode === "git") {
         assert.equal(held.landingCheck?.landing?.state, "landed");
         return;
       }
-      assert.isNull(held.acceptedResult);
+      if (mode !== "unlisted-script") assert.isNull(held.acceptedResult);
       if (mode === "unlisted") {
         yield* team.command(execution, { _tag: "accept", result }, human);
         yield* execution.drainVerification;
@@ -10526,8 +10530,10 @@ it.live.each(deliveryCases)(
         );
         return;
       }
-      assert.equal(held.verification?.status, "incomplete");
-      assert.deepEqual(held.verification?.outstanding, ["check:changed"]);
+      if (mode !== "unlisted-script") {
+        assert.equal(held.verification?.status, "incomplete");
+        assert.deepEqual(held.verification?.outstanding, ["check:changed"]);
+      }
       const branch = held.currentAttempt!.resultIdentity!.branch;
       const remote = team.git(
         cwd,
@@ -10593,6 +10599,13 @@ it.live.each(deliveryCases)(
       assert.deepEqual((yield* retry).structuredContent, receipt.structuredContent);
       yield* execution.drainVerification;
       const verified = yield* team.task("b");
+      if (mode === "unlisted-script") {
+        assert.equal(openings, 0);
+        assert.equal(verified.deliveryOutcome?.status, "pushed");
+        assert.equal((yield* remote).stdout.trim(), result.resultSha);
+        assert.deepEqual(verified.review, held.review);
+        return;
+      }
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);

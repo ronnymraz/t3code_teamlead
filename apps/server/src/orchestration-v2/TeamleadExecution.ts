@@ -533,7 +533,9 @@ function milestoneLine(milestone: TeamleadMilestone) {
     const detail = {
       "push-deferred":
         "Branch check blocked before writing. Report the hold. TeamLead will check again on reconciliation.",
-      "check-held": "Project check:changed did not pass. Report the hold. No push attempted.",
+      "check-pending": "TeamLead is retrying the project check before publication.",
+      "check-held":
+        "Project check:changed did not pass. No push attempted. Report the hold. Retry with verifyChecks after resolving it.",
       "already-present":
         "Origin already has the reviewed result. No push recorded. Do not repeat the push.",
       "push-held":
