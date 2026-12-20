@@ -116,7 +116,8 @@ const C = "(?:(?![.!?;](?:\\s|$))[^\\n])";
 const SELF =
   "(?:I|we)(?:['’](?:ll|d|m going to)| will| would| can| could| should| (?:have|need|had|want|plan|tried|am going|are going) to| then| just| also| first| now)*";
 const NEG = `(?<!(?i:\\b(?:don['’]t(?! (?:hesitate|forget))|do not(?! (?:hesitate|forget))|never|no need to|not(?! (?:hesitate|forget))|needn['’]t|won['’]t (?:ask you to|need you to|make you)|without|instead of|rather than|shouldn['’]t|mustn['’]t|avoid|declined to|refused to|chose not to|didn['’]t want to|${SELF})\\s+(?:\\w+\\s+){0,2}))`;
-const VERB_BASE = "(?:send(?: over)?|paste|share|give|tell|post|drop|provide|reply with|DM)";
+// Node 24.11 loses the outer case-insensitive flag for alternatives nested in (?:...).
+const VERB_BASE = "send(?: over)?|paste|share|give|tell|post|drop|provide|reply with|DM";
 const VERB = `(?i:${VERB_BASE}|sending(?: over)?|pasting|sharing|giving|telling|posting|dropping|providing|replying with|DMing)`;
 const WHO = "(?:\\s+(?i:me|us))?";
 const DET = "\\s+(?i:the|your|its|their|that|this|a|an|both|any)";
