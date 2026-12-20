@@ -3671,6 +3671,9 @@ const pendingWithdrawals = [
   "Not now.",
   "Only if CI passes.",
   "Only after task #4 finishes.",
+  "Go ahead only after task #4 finishes.",
+  "If the checks pass, go ahead.",
+  "Wait until task #4 finishes.",
   "If tests pass.",
   "But only after the tests pass.",
 ];
@@ -14009,6 +14012,7 @@ it.live.each(chatDecisionCases)(
           "Leave a unmerged.",
           "Actually, hold off for now.",
           "Merge a only if the checks pass.",
+          "Merge it only after task #4 finishes.",
           "Wait, can you hold off on the merge?",
           "Please do not merge task #1.",
           "Merge a into dev instead.",
@@ -14058,6 +14062,8 @@ it.live.each(chatDecisionCases)(
         for (const followup of [
           "For task #4, use the new API.",
           "For task #4, cache results only when offline.",
+          "What happens to PR #19 after CI passes?",
+          "For task #1, cache results only when offline.",
           "Once the docs build finishes, summarize it for me.",
           "Ignore the lint warning for now.",
           "If you have time, tidy the README.",
@@ -14109,7 +14115,7 @@ it.live.each(chatDecisionCases)(
         yield* send("mention", "Thanks for the update on the merge of PR #21.");
         assert.equal((yield* execution.chat(yield* input)).messageId, first);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
-        yield* send("conditional", "Merge PR #19 only after CI passes.");
+        yield* send("conditional", "Merge PR #19 only after PR #21 passes CI.");
         assert.isUndefined((yield* execution.chat(yield* input)).messageId);
         assert.equal((yield* execution.chat(otherRequest)).messageId, second);
         const restored = yield* send("restored-pr", "Merge PR #19.");

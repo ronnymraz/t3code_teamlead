@@ -157,23 +157,28 @@ function pendingConflict(
   session: TeamleadSession,
 ): Conflict | undefined {
   const text = body.replace(/[.!?]+$/u, "");
-  const operations = [
-    ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
-    ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(text) ? ["push"] : []),
-    ...(/\bcherry[- ]pick(?:ing)?\b/u.test(text) ? ["cherry-pick"] : []),
-    ...(/\b(?:start(?:ing)?|plan)\b/u.test(text) ? ["plan"] : []),
-    ...(/\b(?:accept(?:ing|ance)?|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control)\b/u.test(
-      text,
-    )
-      ? ["exact"]
-      : []),
-  ];
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
       /^(?:(?:sorry|hmm|actually|on second thought|but|please|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why don['’]t we)[, ]+)+/u,
       "",
     );
+  // Scope a conditional instruction to the action, not the prerequisite.
+  // "Merge #19 only after #21 passes CI" must leave approval for #21 alone.
+  const action = directive
+    .replace(/^(?:only )?(?:if|when|once|after|unless|provided that) [^,]+, /u, "")
+    .replace(/ (?:only with|(?:only )?(?:if|when|after|once|until|unless|provided that)) .+$/u, "");
+  const operations = [
+    ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(action) ? ["merge"] : []),
+    ...(/\b(?:push(?:ed|ing)?|publish(?:ed|ing)?|publication)\b/u.test(action) ? ["push"] : []),
+    ...(/\bcherry[- ]pick(?:ing)?\b/u.test(action) ? ["cherry-pick"] : []),
+    ...(/\b(?:start(?:ing)?|plan)\b/u.test(action) ? ["plan"] : []),
+    ...(/\b(?:accept(?:ing|ance)?|retry|recheck inputs|assign|reserve question|release question|answer question|(?:take|release) control)\b/u.test(
+      action,
+    )
+      ? ["exact"]
+      : []),
+  ];
   const replacement =
     /\b(?:i meant|not that one|wrong (?:one|chat|target)|i changed my mind|i take that back)\b/u.test(
       text,
@@ -186,8 +191,6 @@ function pendingConflict(
   )
     return { operations, tasks: [] };
 
-  // A standalone condition qualifies the focused decision. A task in the
-  // prerequisite ("only after task #4 finishes") is not the decision's target.
   const standaloneCondition =
     /^(?:only (?:if|when|with|after|once)|unless|provided that) [^,]+$/u.test(directive) ||
     /^(?:if|when|once|after|until|wait for) [^,]+ (?:pass(?:es)?|succeed(?:s)?|finish(?:es)?|complete(?:s)?|is green|are green)$/u.test(
@@ -197,24 +200,24 @@ function pendingConflict(
   if (standaloneCondition && !operations.length)
     return { operations, tasks: [], includeFocus: true };
 
-  const tasks = referencedTasks(text, plan, session);
-  const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
+  const tasks = referencedTasks(action, plan, session);
+  const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(action);
   if (named && !tasks.length && !replacement) return;
 
-  // A withdrawal verb with an unrelated object ("ignore the warning") cannot
-  // borrow a target from the conversation, even when a prompt is in focus.
   const scoped = operations.length > 0 || tasks.length > 0;
   const conditional =
-    /\b(?:do (?:it|this|that)|go ahead|proceed) (?:only )?(?:if|when|after|once|until|unless|with)\b/u.test(
-      text,
-    ) ||
+    (action !== directive &&
+      (/^(?:do (?:it|this|that)|go ahead|proceed|wait)$/u.test(action) ||
+        (operations.length > 0 &&
+          !/^(?:what|who|where|when|why|how|which|is|are|has|have|did|does)\b/u.test(action)) ||
+        (tasks.length > 0 && /^(?:(?:task|step|pr|pull request)\s*#?|#)\d+$/u.test(action)))) ||
     /\b(?:review|check|see) (?:it|this|that|them) (?:myself )?first$/u.test(text) ||
     (scoped &&
       (/^(?:if|before|until|after|unless|provided|once|wait for)\b/u.test(directive) ||
-        /\b(?:only (?:if|when|with|after|once)|before (?:you|we)|unless|provided that)\b/u.test(
-          text,
-        ) ||
+        /\bbefore (?:you|we)\b/u.test(text) ||
         (text.endsWith(" first") && !/^(?:what|who|where|when|why|how|which)\b/u.test(directive))));
+  // A withdrawal verb with an unrelated object ("ignore the warning") cannot
+  // borrow a target from the conversation, even when a prompt is in focus.
   const holdObject =
     /^(?:wait|hang on|hold(?: on| off)?|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b(.*)$/u
       .exec(directive)?.[1]
