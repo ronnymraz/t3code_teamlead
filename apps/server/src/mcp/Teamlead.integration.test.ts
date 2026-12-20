@@ -13732,10 +13732,21 @@ it.live.each(chatDecisionCases)(
       }
       if (operation === "push") {
         const controlled = yield* send("controlled");
-        const attempt = (yield* team.task("b")).currentAttempt!;
-        yield* team.command(execution, { _tag: "takeControl", attempt }, human);
-        yield* team.command(execution, { _tag: "releaseControl", attempt }, human);
-        yield* refuse(controlled);
+        const { taskId, planVersion, attemptId } = (yield* team.task("b")).currentAttempt!;
+        const attempt = { taskId, planVersion, attemptId };
+        const cancel = { _tag: "cancel", attempt } as const;
+        const cancelId = yield* send("cancel-b", TeamleadChat.decisionWords(cancel));
+        assert.equal(
+          (yield* execution.chat({ ...(yield* input), action: cancel })).messageId,
+          cancelId,
+        );
+        for (const _tag of ["takeControl", "releaseControl"] as const) {
+          yield* team.command(execution, { _tag, attempt }, human);
+          const live = yield* input;
+          assert.deepInclude((yield* decide(live)).structuredContent, { messageId: controlled });
+          assert.isUndefined((yield* execution.chat({ ...live, action: cancel })).messageId);
+        }
+        assert.isTrue((yield* decide({ ...(yield* input), action: cancel }, cancelId)).isError);
         yield* refuse(yield* send("conditional", text + " if CI passes"));
         const original = yield* send("original");
         yield* send("competing", "Wait");
@@ -13859,11 +13870,30 @@ it.live.each(chatDecisionCases)(
           "Great, thanks.",
           "Can you summarize what changed?",
           "Also add a dark mode toggle to the settings page.",
+          "Can you also look at the flaky test?",
+          "OK",
+          "Great!",
+          "Please add more tests.",
+          "Also fix the typo in the header.",
+          "lgtm",
+          "Nice work!",
+          "What's next?",
+          "How are the other workers doing?",
+          "I'm going to lunch.",
         ]) {
           yield* send("ordinary-" + followup, followup);
-          assert.equal((yield* execution.chat(yield* input)).messageId, first, followup);
-          assert.equal((yield* execution.chat(otherRequest)).messageId, second, followup);
+          assert.deepInclude(
+            (yield* decide(yield* input)).structuredContent,
+            { messageId: first },
+            followup,
+          );
+          assert.deepInclude(
+            (yield* decide(otherRequest)).structuredContent,
+            { messageId: second },
+            followup,
+          );
         }
+        yield* send("focused-chat", "Nice work!", "Should I merge PR #19 into main?");
         yield* send("question", "Why isn't PR #19 merged yet?");
         yield* send("status", "PR #21 is pending.");
         yield* send("dictated-status", "How is PR #21 going");

@@ -200,14 +200,7 @@ function pendingConflict(
   plan: TeamleadStoredPlan,
   session: TeamleadSession,
 ): Conflict | undefined {
-  if (
-    informational(body) ||
-    /^(?:(?:sounds good|great|perfect|ok(?:ay)?)[, ]+)?(?:thanks|thank you)[!.]*$/u.test(body) ||
-    /^(?:(?:can|could|would) you |please )?summari[sz]e (?:what changed|the changes)[?.!]*$/u.test(
-      body,
-    )
-  )
-    return;
+  if (informational(body)) return;
   const text = body.replace(/[.!?]+$/u, "");
   const operations = [
     ...(/\b(?:(?:un)?merg(?:e[ds]?|ing)|land(?:ing)?)\b/u.test(text) ? ["merge"] : []),
@@ -229,8 +222,6 @@ function pendingConflict(
       text,
     ) ||
     (/\binstead\b/u.test(text) && (operations.length > 0 || /#\d+/u.test(text)));
-  // A later turn must be independently scoped or clearly unrelated. Unknown wording
-  // can amend or withdraw the focused decision, even without a negation or imperative.
   if (
     /^(?:stop|hold|cancel|pause|revoke|withdraw|don['’]t merge) (?:all|everything|the team)\b/u.test(
       directive,
@@ -241,20 +232,29 @@ function pendingConflict(
   const tasks = referencedTasks(text, plan, session);
   const named = tasks.length || /(?:\b(?:task|step|pr|pull request)\s*#?|#)\d+\b/u.test(text);
   // A task named in a condition is not necessarily the operation's target.
-  const conditional = /\b(?:before|until|after|unless|only if|provided|once|wait for)\b/u.test(
-    text,
-  );
+  const conditional =
+    /^(?:if|only (?:when|with))\b/u.test(directive) ||
+    /\b(?:before|until|after|unless|only if|provided|once|wait for|first$)\b/u.test(text);
   if (named && !tasks.length && !replacement && !conditional) return;
-  if (
-    !named &&
-    !operations.length &&
-    !replacement &&
-    /^also (?:add|build|implement) (?:a|an) [\w -]+ (?:to|on|in) the [\w -]+ (?:page|screen|view)$/u.test(
+  if (named || operations.length || replacement || conditional)
+    return { operations, tasks, includeFocus: replacement || conditional || !named };
+
+  // Focus resolves a conflict. Ordinary conversation alone is never a conflict,
+  // even when the previous turn asked about one specific decision.
+  const withdrawal =
+    /^(?:no(?:pe)?(?=$|,| (?:thanks|don|do|not|wait|stop|cancel)\b)|never ?mind|wait|hang on|not (?:yet|now|so fast)|scratch|belay|stop|cancel|pause|revoke|withdraw|skip|hold|abort|ignore|disregard|forget|rethink|defer|delay|postpone)\b/u.test(
+      directive,
+    ) ||
+    /\b(?:hold off|think (?:about|it over)|rather you didn['’]t|can wait|(?:don['’]t|do not|never|not) (?:do (?:it|that)|go ahead|proceed|yet))\b/u.test(
       text,
-    )
+    ) ||
+    /^(?:not|don['’]t|do not)$/u.test(directive);
+  if (withdrawal) return { operations, tasks, includeFocus: true };
+  if (
+    /\b(?:change|replace|use|switch|drop|remove|add|revise)\b/u.test(text) &&
+    /\b(?:workers?|reviewers?|models?|effort|tasks?|steps?|parallelism)\b/u.test(text)
   )
-    return;
-  return { operations, tasks, includeFocus: replacement || conditional || !named };
+    return { operations: ["plan"], tasks: [] };
 }
 
 const fingerprint = (body: string) =>
@@ -373,7 +373,8 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
           const related = pending.find(
             (row) => row.operation && operations.includes(row.operation),
           );
-          focused.add((related ?? pending[0]!).id);
+          if (related) focused.add(related.id);
+          else if (!operations.length) focused.add(pending[0]!.id);
         }
         for (const id of focused) remove.add(id);
       }
@@ -570,7 +571,7 @@ export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince
         OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification','delivery')
           AND coalesce(json_extract(entry_json,'$.change.taskId'),json_extract(entry_json,'$.change.attempt.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='command'
-          AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','acceptWithoutReview','retry','cancel','decide','attachReviewer','revokeReviewer','answerQuestion','reserveQuestion','releaseQuestion','recheckInputs')
+          AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','acceptWithoutReview','retry','cancel','decide','attachReviewer','revokeReviewer','answerQuestion','reserveQuestion','releaseQuestion','recheckInputs','takeControl','releaseControl')
           AND coalesce(json_extract(entry_json,'$.change.action.taskId'),json_extract(entry_json,'$.change.action.result.taskId'),json_extract(entry_json,'$.change.action.review.result.taskId'),json_extract(entry_json,'$.change.action.attempt.taskId'),json_extract(entry_json,'$.change.action.decision.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='landingCheck'
           AND json_extract(entry_json,'$.change.check.target.result.taskId') != ${taskId})
