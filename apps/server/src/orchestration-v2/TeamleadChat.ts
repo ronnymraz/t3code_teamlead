@@ -178,14 +178,23 @@ type Conflict = {
 // Strip request wrappers before recognizing inquiries. A question mark alone
 // cannot distinguish "Did you wait?" from "Could you wait?".
 function progressReportOrInquiry(directive: string) {
+  // A second clause can change the request. Allow conjunctions between
+  // numbered targets without treating the following instruction as an inquiry.
   if (
-    /\b(?:but|instead|hold off|changed my mind|and (?:please |then )?(?:don[’']?t|do not|stop|halt|hold|wait|retract|rescind|cancel|pause|withdraw))\b|, /u.test(
+    /\b(?:but|instead|hold off|changed my mind)\b|, |\band (?!(?:(?:pr|task|step|pull request) )?#?\d+\b)/u.test(
       directive,
     )
   )
     return false;
+  if (directive.startsWith("what about "))
+    return /^what about (?:the (?:checks|status|progress) (?:on|of|for) )?(?:(?:task|step|pr|pull request) #?\S+|#?\d+|ci|tests|checks)$/u.test(
+      directive,
+    );
   return (
-    /^(?:what(?! if)|who|where|why|how(?! about)|which|did|does|has|have|do you know|any (?:news|updates?|progress)|status)\b/u.test(
+    /^(?:what(?! if)|who|where|why|how(?! about)|which|did|does|do you know|any (?:news|updates?|progress)|status)\b/u.test(
+      directive,
+    ) ||
+    /^(?:has|have) .+ (?:merged|pushed|passed|finished|failed|started|landed|completed|accepted|run|been)\b/u.test(
       directive,
     ) ||
     /^when (?:will|can|could|do|did|is|are|should|would)\b/u.test(directive) ||
@@ -195,7 +204,9 @@ function progressReportOrInquiry(directive: string) {
     /^(?:task|step|pr|pull request) #?\S+ (?:is not|isn['’]t|hasn['’]t been) (?:merged|pushed|accepted|started)(?: yet)?$/u.test(
       directive,
     ) ||
-    (/^(?:explain|summarize|tell me|show me|check on|thanks? for) /u.test(directive) &&
+    (/^(?:explain|summarize|tell me|show me|check on|check (?:the )?status of|thanks? for) /u.test(
+      directive,
+    ) &&
       !/\b(?:before|first|until)\b/u.test(directive))
   );
 }
@@ -319,7 +330,7 @@ function pendingConflict(
   const directive = text
     .replace(/^wait,? (?=(?:what|when|where|why|who|how|which|is|are|has|have|did|does)\b)/u, "")
     .replace(
-      /^(?:(?:sorry|hmm|whoa|actually|on (?:second thoughts?|(?:further )?reflection)|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]t (?:we|you)|not))[, ]+)+/u,
+      /^(?:(?:sorry|hmm|whoa|actually|on (?:second thoughts?|(?:further )?reflection)|but|please|(?:what if|how about) we|let['’]s|(?:i|we) (?:want|need) (?:you )?to|i['’]d like (?:you )?to|(?:can|could|will|would) you|why (?:don['’]?t (?:we|you)|not))[, ]+)+/u,
       "",
     );
   if (progressReportOrInquiry(directive)) return;
