@@ -10149,6 +10149,11 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     const effort = { id: "reasoningEffort", value: "light" };
     const reviewerEffort = { id: "depth", value: "deep" };
     const inherited = { id: "reasoningEffort", value: "deep" };
+    const override = {
+      providerInstanceId: alternate.instanceId,
+      model: alternate.model,
+      effort: { id: "depth", value: "light" },
+    };
     const team = yield* stackedTeam(
       [{ taskId: "b", effort, reviewerEffort, inheritOptions: true }, { taskId: "c" }],
       2,
@@ -10222,6 +10227,7 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
           workers: [
             ...team.plan.limits!.workers,
             { ...team.plan.limits!.workers[0], effort: inherited },
+            override,
           ],
         },
       },
@@ -10229,6 +10235,10 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
     const store = yield* Store.TeamleadProjectionStore;
     const proposed = (yield* store.getPlan({ scope: team.owner, planVersion: 1 }))!;
+    assert.deepEqual(
+      proposed.tasks.map((t) => t.worker.effort),
+      [effort, inherited],
+    );
     const change = (manual: boolean, version: number) =>
       team.command(
         execution,
@@ -10239,7 +10249,9 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
             version,
             limits: proposed.limits!,
             tasks: proposed.tasks.map((t) =>
-              t.taskId === "c" ? { ...t, worker: { ...t.worker, manual, effort } } : t,
+              t.taskId === "c"
+                ? { ...t, worker: { ...t.worker, manual, effort } }
+                : { ...t, worker: { ...t.worker, ...override, manual: true } },
             ),
           },
         },
@@ -10265,6 +10277,12 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
       },
       { kind: "user", id: "human" },
     );
+    const pinned = (yield* team.task("b")).currentAttempt!;
+    assert.deepEqual((yield* team.preparedChild(pinned.child!.threadId)).runs[0]!.modelSelection, {
+      instanceId: override.providerInstanceId,
+      model: override.model,
+      options: [override.effort],
+    });
     yield* team.finish(execution, "b", team.write("b.txt", "review"));
     const other = (yield* team.task("c")).currentAttempt!;
     const dispatched = (yield* team.preparedChild(other.child!.threadId)).runs[0]!.modelSelection;
@@ -10284,7 +10302,7 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     assert.include(scoped, '"assignments":[{"taskId":"b"');
     assert.notInclude(scoped, '"taskId":"c"');
     const status = JSON.stringify((yield* call("teamlead_status", {})).structuredContent);
-    for (const selected of [effort, reviewerEffort]) {
+    for (const selected of [override.effort, inherited, reviewerEffort]) {
       assert.include(status, '"requestedEffort":' + JSON.stringify(selected));
       assert.include(status, '"dispatchedEffort":' + JSON.stringify(selected));
     }
