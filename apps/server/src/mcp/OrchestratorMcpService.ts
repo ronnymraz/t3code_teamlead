@@ -140,6 +140,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -4159,9 +4160,24 @@ const make = Effect.gen(function* () {
             },
           );
         });
+        // A lead may repeat its original proposal without the server's assignment details.
+        // Carry those forward only for unchanged choices, leaving actual edits to the projection.
+        const retain = <T extends { manual?: boolean; why?: string }>(before: T, next: T) =>
+          Equal.equals(Struct.omit(before, ["manual", "why"]), next) ? before : next;
         const tasks: TeamleadTaskSpec[] = [];
         for (const task of plan.tasks) {
           const old = prior?.tasks.find((t) => t.taskId === task.taskId);
+          if (old && started.has(task.taskId)) {
+            tasks.push({
+              ...task,
+              worker: retain(old.worker, task.worker),
+              ...(old.reviewer &&
+                task.reviewer && {
+                  reviewer: retain(old.reviewer, task.reviewer),
+                }),
+            });
+            continue;
+          }
           if (started.has(task.taskId) || task.cancelled || (old && Equal.equals(old, task))) {
             tasks.push(task);
             continue;

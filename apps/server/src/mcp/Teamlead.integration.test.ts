@@ -8675,7 +8675,12 @@ it.live.each([
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
         const status = yield* execution.status(owner);
         assert.isDefined(status?.capacity);
-        assert.deepEqual(status, { ...committed, capacity: status!.capacity! });
+        const approved = (yield* store.getPlan(committed))!;
+        assert.deepEqual(status, {
+          ...committed,
+          capacity: status!.capacity!,
+          assignments: approved.tasks.map(({ taskId, worker }) => ({ taskId, worker })),
+        });
         assert.deepEqual(yield* session, committed);
         yield* TeamleadExecution.pipe(
           Effect.flatMap((runtime) => runtime.recover),
@@ -16840,6 +16845,8 @@ describe("lead wakes, counted at the lead's provider", () => {
       const [planRun] = lead.runs.toSorted((x, y) => x.ordinal - y.ordinal);
       yield* story.restartWith(
         Effect.gen(function* () {
+          yield* sql`DROP TABLE teamlead_account_consent`;
+          yield* sql`ALTER TABLE teamlead_attempts DROP COLUMN account_binding`;
           yield* sql`DROP TABLE teamlead_project_permissions`;
           yield* sql`DROP TABLE teamlead_chat_followups`;
           yield* sql`DROP TABLE teamlead_human_messages`;
