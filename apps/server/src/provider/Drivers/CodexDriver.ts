@@ -33,7 +33,11 @@ import {
   CodexProviderCapabilities,
   type CodexAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
-import { isProviderAccountHome, withoutAccountOverrides } from "../accountEnvironment.ts";
+import {
+  accountOverrideNames,
+  isProviderAccountHome,
+  withoutAccountOverrides,
+} from "../accountEnvironment.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import {
@@ -255,6 +259,12 @@ export const CodexDriver: ProviderDriver<
     });
     const stampIdentity: typeof stampInstance = (draft) => ({
       ...stampInstance(draft),
+      ...(privateHome &&
+        !config.launchArgs.trim() &&
+        draft.auth.type === "chatgpt" &&
+        !accountOverrideNames.codex.some((key) => processEnv[key]?.trim()) && {
+          isolatedWorkerAccount: true as const,
+        }),
       // The vendor installer puts `codex` on PATH, so it cannot fill a custom binary path.
       setup: {
         canAuthenticate: true,

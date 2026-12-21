@@ -3230,7 +3230,17 @@ const make = Effect.gen(function* () {
         if (!teamleadModelAllowed(oldReviewers, pair)) yield* resolve(pair, true);
       for (const pair of limits.workers) {
         const carried = teamleadModelAllowed(oldWorkers, pair);
-        if (!carried) yield* resolve(pair, false);
+        const pooled = plan.tasks.some(
+          (t) =>
+            t.worker.accounts &&
+            (t.worker.accounts.instances.includes(pair.providerInstanceId) ||
+              t.worker.providerInstanceId === pair.providerInstanceId) &&
+            teamleadModelAllowed([pair], {
+              ...t.worker,
+              providerInstanceId: pair.providerInstanceId,
+            }),
+        );
+        if (!carried && !pooled) yield* resolve(pair, false);
         if (
           limits.requireReview &&
           !limits.reviewers.some((reviewer) => admitsPair(pair, reviewer, carried))
@@ -3247,7 +3257,26 @@ const make = Effect.gen(function* () {
         ((spec.cancelled && Equal.equals({ ...old, cancelled: true }, spec)) ||
           (prior?.started.has(spec.taskId) && Equal.equals(old, spec)));
       const { worker, reviewer } = spec;
-      if (!historical) yield* resolve(worker, false);
+      if (!historical && !worker.accounts) yield* resolve(worker, false);
+      if (!historical && worker.accounts) {
+        const { accounts } = worker;
+        if (
+          accounts.projectId !== parent.thread.projectId ||
+          drivers.get(worker.providerInstanceId) !== accounts.driver
+        )
+          return yield* TeamleadExecution.denied(
+            "Check the project and provider of the worker accounts.",
+          );
+        const usable = accounts.instances.filter(
+          (id) =>
+            drivers.get(id) === accounts.driver &&
+            providers.find((p) => p.instanceId === id)?.enabled,
+        );
+        if (!usable.length)
+          return yield* TeamleadExecution.denied("Choose an enabled worker account.");
+        for (const providerInstanceId of usable)
+          yield* resolve({ ...worker, providerInstanceId }, false);
+      }
       if (review !== "admit" || !reviewer) continue;
       if (!historical) yield* resolve(reviewer, true);
       if (!admitsPair(worker, reviewer, !!historical)) return yield* unsuitable();
@@ -3517,7 +3546,7 @@ const make = Effect.gen(function* () {
           parent,
           cwd,
           providers,
-          task.worker,
+          { ...task.worker, providerInstanceId: attempt.providerInstanceId },
           !!review,
           review ? plan.limits?.reviewers : plan.limits?.workers,
         ).pipe(
@@ -3636,6 +3665,13 @@ const make = Effect.gen(function* () {
           task: review ? brief : taskPrompt({ task: brief, role: task.worker.role }, "lead"),
           title: task.title,
           ...target,
+          ...(task.worker.accounts && {
+            modelSelection: createModelSelection(
+              attempt.providerInstanceId,
+              task.worker.model,
+              task.worker.effort ? [task.worker.effort] : [],
+            ),
+          }),
           interactionMode: parent.thread.interactionMode,
           workspaceStrategy: {
             type: "worktree",
@@ -4008,6 +4044,29 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => true),
       ),
       leadStopped,
+      accountChanges: providerRegistry.streamChanges,
+      accountCatalog: Effect.fn("OrchestratorMcpService.accountCatalog")(function* (scope) {
+        const parent = yield* loadThreadRecords(scope.leadThreadId, []);
+        const cwd = yield* parentWorkspaceCwd(parent);
+        if (!cwd || parent.thread.linkOrigin || parent.thread.teamleadRole !== "lead")
+          return yield* failure("invalid_request", "Local TeamLead project required.");
+        const projectId = parent.thread.projectId;
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Cannot verify project settings.")),
+        );
+        const adapters = yield* loadOrchestrationCapableInstanceIds();
+        const providers = yield* loadProviders;
+        const projectInstances = new Set(
+          providers
+            .filter(
+              (p) =>
+                resolveProjectProviderInstanceEnabled(settings, projectId, p.instanceId) &&
+                providerConstraints(p, adapters.has(p.instanceId)).length === 0,
+            )
+            .map((p) => p.instanceId),
+        );
+        return { projectId, cwd, providers, projectInstances };
+      }, Effect.mapError(workerFailure)),
       prepareAssignments: Effect.fn("OrchestratorMcpService.prepareAssignments")(function* (
         scope,
         plan,
@@ -4757,6 +4816,10 @@ const make = Effect.gen(function* () {
             provider.supportedRuntimeModes.length === 0
               ? {}
               : { runtimeModes: [...provider.supportedRuntimeModes] }),
+            ...(parent?.thread.teamleadRole === "lead" &&
+              !constraints.length &&
+              provider.isolatedWorkerAccount &&
+              provider.usageLimits?.subscriptionOnly && { subscriptionWorker: true as const }),
             canRunChildTask: constraints.length === 0,
             canRunCrossProviderChildTask: constraints.length === 0,
             constraints: [...constraints],

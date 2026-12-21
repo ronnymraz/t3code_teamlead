@@ -645,6 +645,12 @@ export class TeamleadProjectionStore extends Context.Service<
       taskId: TeamleadTaskId,
       reason: string,
     ) => Write<number>;
+    readonly holdAccount: (
+      scope: TeamleadScope,
+      revision: number,
+      taskId: TeamleadTaskId,
+      message: string,
+    ) => Write<number>;
     readonly holdTask: (
       scope: TeamleadScope,
       taskId: TeamleadTaskId,
@@ -1842,6 +1848,28 @@ const make = Effect.gen(function* () {
     recordAttempt: writeAttempt(false),
     supersede,
     holdRetry,
+    holdAccount: Effect.fn("TeamleadProjectionStore.holdAccount")(function* (
+      scope,
+      revision,
+      taskId,
+      message,
+    ) {
+      const previous = yield* current(scope, revision);
+      if (!previous)
+        return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+      const task = previous.tasks.find((t) => t.taskId === taskId);
+      if (!task || task.accountHold === message) return revision;
+      const plan = yield* requirePlan(previous);
+      return yield* save(
+        {
+          ...previous,
+          revision: revision + 1,
+          tasks: previous.tasks.map((t) => (t === task ? { ...task, accountHold: message } : t)),
+        },
+        plan,
+        { _tag: "accountHold", taskId, message },
+      );
+    }, sql.withTransaction),
     holdTask,
     recordLandingCheck,
     claimLanding,

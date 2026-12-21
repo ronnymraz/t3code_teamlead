@@ -133,7 +133,8 @@ export function permits(
   if (actor.kind === "system" && actor.grant && actor.id === "teamlead")
     return ["approveAndStart", "retry", "attachReviewer", "authorizeLanding"].includes(action._tag);
   const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
-  if (action._tag === "propose" || action._tag === "revise") return lead;
+  if (action._tag === "propose") return lead || (actor.kind === "user" && !actor.citation);
+  if (action._tag === "revise") return lead;
   if (actor.kind === "user") return true;
   if (!lead) return false;
   if (action._tag === "review")
@@ -1311,7 +1312,7 @@ export function projectAttempt(
     reserve && task.reviewGate?.status !== "revoked" && spec.reviewer
       ? { policy: spec.reviewer, status: "pending" as const }
       : task.reviewGate;
-  const updated = changed ? resetTask(task) : task;
+  const updated = changed ? Struct.omit(resetTask(task), ["accountHold"]) : task;
   return replace(
     { ...session, revision: session.revision + 1 },
     {

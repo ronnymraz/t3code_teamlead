@@ -723,6 +723,7 @@ export const TeamleadTask = Schema.Struct({
   failureCount: Schema.optionalKey(NonNegativeInt),
   rejectionCount: Schema.optionalKey(NonNegativeInt),
   counted: Schema.optionalKey(TeamleadAttemptId),
+  accountHold: Schema.optionalKey(TrimmedNonEmptyString),
   inputConflict: Schema.optionalKey(TeamleadInputConflict),
   inputsChanged: Schema.optionalKey(Schema.Literal(true)),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
@@ -993,6 +994,7 @@ export const TeamleadHistoryEntry = Schema.Struct({
       accepted: Schema.Boolean,
     }),
     Schema.TaggedStruct("reviewGate", { taskId: TeamleadTaskId, gate: TeamleadReviewGate }),
+    Schema.TaggedStruct("accountHold", { taskId: TeamleadTaskId, message: TrimmedNonEmptyString }),
     Schema.TaggedStruct("inputConflict", {
       taskId: TeamleadTaskId,
       conflict: TeamleadInputConflict,

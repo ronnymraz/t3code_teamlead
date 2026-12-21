@@ -1,3 +1,5 @@
+import * as TeamleadAccounts from "./TeamleadAccounts.ts";
+import * as Selection from "./TeamleadWorkerAccountSelection.ts";
 import { decideTeamleadRetry } from "./TeamleadRetry.ts";
 import * as Clock from "effect/Clock";
 import { teamleadCapacity } from "@t3tools/shared/teamleadCapacity";
@@ -120,6 +122,8 @@ export type Prepared =
   | { readonly _tag: "conflict"; readonly conflict: TeamleadInputConflict };
 
 export interface Workers {
+  readonly accountChanges?: Stream.Stream<unknown>;
+  readonly accountCatalog?: TeamleadAccounts.Catalog;
   readonly canVerify?: (scope: TeamleadScope, automatic: boolean) => Operation<boolean>;
   readonly strictMerge?: Operation<boolean>;
   readonly retryEvidence?: (
@@ -746,6 +750,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const digest = yield* Digest.Digest;
   const workers = yield* WorkerRuntime;
+  const accounts = yield* TeamleadAccounts.make(workers.accountCatalog);
   const dispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const lock = yield* KeyedLock.make<ThreadId>();
   // Wake passes for one lead run one at a time, apart from the reconciliation lock.
@@ -792,11 +797,13 @@ const make = Effect.gen(function* () {
     const workersReady = new Set(
       ready
         .filter((s) => s.kind === "worker")
-        .slice(0, Math.max(0, limit - occupied))
+
         .map((s) => s.taskId),
     );
     let revision = session.revision;
+    let slots = limit - occupied;
     for (const task of plan.tasks) {
+      if (slots <= 0) break;
       if (!workersReady.has(task.taskId)) continue;
       let inputs: Ready | null | undefined;
       if (task.dependsOn.length) {
@@ -819,7 +826,7 @@ const make = Effect.gen(function* () {
       // Without dependencies, a rejected commit built on prerequisites is not continued.
       const restart = inputs ? inputs.restart : !!pending?.inputs;
       const correction = restart && pending ? restartOf(pending) : pending;
-      revision = yield* store.reserveLaunch(scope, revision, {
+      const attempt: TeamleadAttempt = {
         taskId: task.taskId,
         planVersion: plan.version,
         baseSha: inputs?.candidateSha ?? plan.baseSha,
@@ -840,7 +847,16 @@ const make = Effect.gen(function* () {
         hasPendingChildRuns: false,
         pendingApproval: null,
         questions: [],
-      });
+      };
+      if (task.worker.accounts) {
+        const outcome = yield* accounts.reserve(scope, plan, attempt, revision);
+        if (outcome._tag === "hold") {
+          revision = yield* store.holdAccount(scope, revision, task.taskId, outcome.message);
+          continue;
+        }
+        revision++;
+      } else revision = yield* store.reserveLaunch(scope, revision, attempt);
+      slots--;
     }
   });
 
@@ -938,7 +954,7 @@ const make = Effect.gen(function* () {
           }
           prepared.set(spec.taskId, ready.success);
         }
-        slots--;
+        if (!spec.worker.accounts) slots--;
       }
     }
     yield* sql.withTransaction(reserve(scope, plan, prepared));
@@ -1608,7 +1624,14 @@ const make = Effect.gen(function* () {
       const canLaunch = boundary(
         permission.pipe(
           Effect.flatMap((row) =>
-            !!row && !row.cancel_requested && !row.held ? pinnedCurrent : Effect.succeed(false),
+            !!row && !row.cancel_requested && !row.held
+              ? pinnedCurrent.pipe(
+                  Effect.filterOrElse(
+                    (ok) => !ok || !task.worker.accounts || !!attempt.child,
+                    () => accounts.confirm(scope, attempt),
+                  ),
+                )
+              : Effect.succeed(false),
           ),
         ),
       );
@@ -2077,6 +2100,34 @@ const make = Effect.gen(function* () {
           ? ((yield* store.getPlan(session)) ?? undefined)
           : target
         : undefined;
+      const editing = action._tag === "propose" && actor.kind === "user";
+      const source =
+        action._tag === "propose" && session
+          ? yield* store.getPlan({
+              scope,
+              planVersion: session.proposedPlanVersion ?? session.planVersion,
+            })
+          : undefined;
+      if (editing) {
+        if (
+          !source ||
+          !session ||
+          !source.limits ||
+          (session.startApproval && !session.proposedPlanVersion)
+        )
+          return yield* denied("Edit the pending proposal before approval.");
+        const structure = (p: TeamleadStoredPlan) => ({
+          ...p,
+          version: 0,
+          limits: { ...p.limits, workers: [], reviewers: [] },
+          tasks: p.tasks.map(({ worker, reviewer: _reviewer, ...task }) => ({
+            ...task,
+            role: worker.role,
+          })),
+        });
+        if (!NodeUtil.isDeepStrictEqual(structure(source), structure(candidate)))
+          return yield* denied("Only model assignments can change here.");
+      }
       const plan =
         workers.prepareAssignments && (action._tag === "propose" || action._tag === "revise")
           ? yield* workers.prepareAssignments(
@@ -2266,6 +2317,8 @@ const make = Effect.gen(function* () {
             action._tag === "propose" || action._tag === "revise" ? plan : undefined,
             chatRevision,
           );
+          if (action._tag === "propose" || action._tag === "revise")
+            yield* accounts.authorize(scope, plan, source ?? pending ?? prior, editing);
           if (changesPermissions && action.mode === "supervised" && !action.change) {
             for (const lead_id of inherited) {
               const other = yield* store.getSession({ ...scope, leadThreadId: lead_id });
@@ -2287,7 +2340,7 @@ const make = Effect.gen(function* () {
           // Resume also lifts a Stop of the lead, as a person's message to it does.
           if (action._tag === "resume") yield* liftStop(sql, scope.leadThreadId);
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
-          if (action._tag === "propose" || changesPermissions) {
+          if ((action._tag === "propose" && !editing) || changesPermissions) {
             const live = yield* store.getSession(scope);
             if (live?.permissions && (!live.startApproval || action._tag === "propose")) {
               const start = {
@@ -2558,6 +2611,24 @@ const make = Effect.gen(function* () {
       discard: true,
     });
   });
+  if (workers.accountChanges) {
+    yield* workers.accountChanges.pipe(
+      Stream.debounce("250 millis"),
+      Stream.runForEach(() =>
+        Effect.gen(function* () {
+          const held = yield* sql<{
+            lead_id: ThreadId;
+          }>`SELECT lead_id FROM teamlead_sessions WHERE environment_id=${workers.environmentId} AND launchable=1 AND halted=0 AND EXISTS (SELECT 1 FROM json_each(state_json,'$.tasks') WHERE json_extract(value,'$.accountHold') IS NOT NULL)`;
+          for (const row of held)
+            yield* reconcile({
+              environmentId: workers.environmentId,
+              leadThreadId: row.lead_id,
+            }).pipe(Effect.ignore);
+        }).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
+      ),
+      Effect.forkScoped,
+    );
+  }
   if (workers.preferenceChanges) {
     yield* workers.preferenceChanges.pipe(
       Stream.changesWith(
@@ -2675,7 +2746,9 @@ const make = Effect.gen(function* () {
 });
 
 /** Execution over a provided landing service, which reads the prerequisite evidence. */
-export const layerWithExecutor = Layer.effect(TeamleadExecution, make);
+export const layerWithExecutor = Layer.effect(TeamleadExecution, make).pipe(
+  Layer.provide(Selection.layer),
+);
 export const layerWithoutLanding = layerWithExecutor.pipe(
   Layer.provide(ThreadCommandExecutor.layer),
 );

@@ -18,6 +18,8 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
   RunAttemptId,
   RunId,
   TeamleadError,
@@ -176,6 +178,122 @@ const start = {
   expectedRevision: 1,
   action: { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: baseSha },
 } as const;
+
+it.effect.each(["codex", "claudeAgent", "fixture"])(
+  "reserves authorized %s accounts across a parallel plan and skips exhausted models",
+  (kind) => {
+    const driver = ProviderDriverKind.make(kind);
+    const projectId = ProjectId.make("app");
+    const ids = [ProviderInstanceId.make("codex"), ProviderInstanceId.make("second")];
+    const checkedAt = "1970-01-01T00:00:00.000Z";
+    const providers = ids.map((instanceId): ServerProvider => ({
+      instanceId,
+      driver,
+      checkedAt,
+      installed: true,
+      enabled: true,
+      status: "ready",
+      version: null,
+      skills: [],
+      slashCommands: [],
+      isolatedWorkerAccount: true,
+      auth: { status: "authenticated", email: instanceId + "@example.test" },
+      models: ["model", "blocked"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      usageLimits: {
+        checkedAt,
+        subscriptionOnly: true,
+        windows: ["model", "blocked"].map((id) => ({
+          id,
+          label: id,
+          kind: "session",
+          modelIds: [id],
+          usedPercent: id === "blocked" ? 100 : 10,
+        })),
+      },
+    }));
+    const launches = new Set<string>();
+    const workers = Execution.WorkerRuntime.of({
+      environmentId: scope.environmentId,
+      leadStopped: () => Effect.succeed(false),
+      ...pinnedInputs,
+      ...quietLead,
+      retire: () => Effect.void,
+      resumeQueue: () => Effect.void,
+      resumeQueues: Effect.void,
+      validate: () => Effect.void,
+      accountCatalog: () =>
+        Effect.succeed({ cwd: "/project", projectId, providers, projectInstances: new Set(ids) }),
+      reconcile: Effect.fn(function* (_, __, ___, attempt, canLaunch) {
+        if (yield* canLaunch) launches.add(attempt.providerInstanceId);
+        return attempt;
+      }),
+    });
+    return Effect.gen(function* () {
+      const execution = yield* Execution.TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const proposed = decodePlan({
+        ...plan,
+        maxParallelism: 2,
+        limits: {
+          ...plan.limits,
+          workers: ids.flatMap((providerInstanceId) =>
+            ["model", "blocked"].map((model) => ({ providerInstanceId, model })),
+          ),
+        },
+        tasks: plan.tasks.map((t, i) => ({
+          ...t,
+          dependsOn: [],
+          worker: { ...t.worker, model: i === 0 ? "blocked" : "model" },
+        })),
+      });
+      const replacement = decodePlan({
+        ...proposed,
+        version: 2,
+        tasks: proposed.tasks.map((t) => ({
+          ...t,
+          worker: { ...t.worker, accounts: { projectId, driver, instances: ids } },
+        })),
+      });
+      const propose = (value: typeof plan) => ({
+        ...start,
+        commandId: CommandId.make("proposal-" + value.version),
+        expectedRevision: value.version - 1,
+        action: { _tag: "propose" as const, plan: value },
+      });
+      yield* execution.command(propose(proposed), lead);
+      assert.equal(
+        (yield* execution.command(propose(replacement), lead).pipe(Effect.flip)).code,
+        "forbidden",
+      );
+      yield* execution.command(propose(replacement), human);
+      yield* execution.command(
+        { ...start, expectedRevision: 2, action: { ...start.action, planVersion: 2 } },
+        human,
+      );
+      yield* execution.reconcile(scope);
+      const session = yield* store.getSession(scope);
+      assert.match(session!.tasks[0]!.accountHold!, /quota/);
+      assert.sameMembers([...launches], ids);
+      assert.lengthOf(yield* store.listActive(scope.environmentId), 2);
+      assert.notInclude(JSON.stringify(session), "example.test");
+    }).pipe(
+      Effect.provide(
+        executionLayer.pipe(
+          Layer.provideMerge([
+            Store.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            landingSupport,
+            Layer.succeed(Execution.WorkerRuntime, workers),
+          ]),
+        ),
+      ),
+    );
+  },
+);
 
 it.effect(
   "binds approval to the revision, recovers the same reservation and fills only eligible slots",

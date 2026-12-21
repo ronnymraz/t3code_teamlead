@@ -45,6 +45,8 @@ export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
 /** Clear bars for unavailable accounts; retain last good bars after a failed probe. */
 export const ServerProviderUsageLimits = Schema.Struct({
+  // Only a complete, native reading can establish that paid fallback is disabled.
+  subscriptionOnly: Schema.optionalKey(Schema.Literal(true)),
   checkedAt: IsoDateTime,
   windows: ForwardCompatibleArray(ServerProviderUsageWindow),
   /** A $0 monthly spend cap has no percentage, so it cannot be a window. */
