@@ -556,7 +556,11 @@ function AccountChoices({ plan, spec }: { plan: TeamleadStoredPlan; spec: Teamle
   const [first, ...rest] = picked;
   const { accounts: _old, ...fixed } = worker;
   const next = first
-    ? { ...fixed, accounts: { driver, projectId, instances: [first, ...rest] as const } }
+    ? {
+        ...fixed,
+        manual: false,
+        accounts: { driver, projectId, instances: [first, ...rest] as const },
+      }
     : { ...fixed, manual: true };
   const workers = [...plan.limits.workers];
   for (const providerInstanceId of picked) {

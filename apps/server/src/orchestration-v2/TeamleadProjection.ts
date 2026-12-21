@@ -241,6 +241,20 @@ export function applyEdits(
     : invalid("Tasks must fit the approved limits and have valid dependencies.");
 }
 
+export function changesApprovedAssignment(current: TeamleadStoredPlan, next: TeamleadStoredPlan) {
+  const tasks = new Map(next.tasks.map((t) => [t.taskId, t]));
+  return current.tasks.some(({ taskId, worker, reviewer }) => {
+    const task = tasks.get(taskId);
+    return (
+      !task ||
+      !teamleadModelAllowed([worker], task.worker) ||
+      !Equal.equals(worker.accounts, task.worker.accounts) ||
+      !!reviewer !== !!task.reviewer ||
+      (reviewer && task.reviewer && !teamleadModelAllowed([reviewer], task.reviewer))
+    );
+  });
+}
+
 function validateRevision(
   current: TeamleadStoredPlan,
   next: TeamleadStoredPlan,
@@ -484,6 +498,7 @@ export function projectCommand(
       if (
         session.proposedPlanVersion ||
         !session.permissions ||
+        changesApprovedAssignment(currentPlan, plan) ||
         !coversPlan(session.permissions, plan)
       )
         return { ...session, proposedPlanVersion: plan.version };
@@ -1190,7 +1205,8 @@ export function projectAttempt(
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
         !reservedInputs(session, plan, spec, task, attempt) ||
         (spec.worker.accounts
-          ? !binding ||
+          ? spec.worker.manual ||
+            !binding ||
             binding.driver !== spec.worker.accounts.driver ||
             binding.projectId !== spec.worker.accounts.projectId ||
             !spec.worker.accounts.instances.includes(attempt.providerInstanceId) ||

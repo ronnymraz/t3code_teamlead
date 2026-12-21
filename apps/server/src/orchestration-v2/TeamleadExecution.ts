@@ -77,6 +77,7 @@ import {
   accepted,
   controlError,
   applyEdits,
+  changesApprovedAssignment,
   authorityError,
   dependencyInputs,
   inputsCurrent,
@@ -2344,7 +2345,11 @@ const make = Effect.gen(function* () {
           if (action._tag === "approveAndStart") yield* reserve(scope, plan);
           if ((action._tag === "propose" && !editing) || changesPermissions) {
             const live = yield* store.getSession(scope);
-            if (live?.permissions && (!live.startApproval || action._tag === "propose")) {
+            if (
+              live?.permissions &&
+              (!live.startApproval ||
+                (action._tag === "propose" && prior && !changesApprovedAssignment(prior, plan)))
+            ) {
               const start = {
                 _tag: "approveAndStart",
                 planVersion: plan.version,

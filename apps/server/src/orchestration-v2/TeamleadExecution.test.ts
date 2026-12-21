@@ -270,6 +270,14 @@ it.effect.each(["codex", "claudeAgent", "fixture"])(
         (yield* execution.command(propose(replacement), lead).pipe(Effect.flip)).code,
         "forbidden",
       );
+      const ambiguous = decodePlan({
+        ...replacement,
+        tasks: replacement.tasks.map((t) => ({ ...t, worker: { ...t.worker, manual: true } })),
+      });
+      assert.equal(
+        (yield* execution.command(propose(ambiguous), human).pipe(Effect.flip)).code,
+        "forbidden",
+      );
       yield* execution.command(propose(replacement), human);
       yield* execution.command(
         { ...start, expectedRevision: 2, action: { ...start.action, planVersion: 2 } },

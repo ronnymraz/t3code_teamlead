@@ -76,14 +76,17 @@ export const make = Effect.fn("TeamleadAccounts.make")(function* (catalog?: Cata
       const pool = worker.accounts;
       if (!pool) continue;
       const old = previous?.tasks.find((t) => t.taskId === task.taskId)?.worker;
-      const carried = Equal.equals(old, worker);
-      if (pool.projectId !== projectId || (!carried && !user))
+      const carried =
+        old && Equal.equals(old.accounts, pool) && teamleadModelAllowed([old], worker);
+      if (worker.manual || pool.projectId !== projectId || (!carried && !user))
         return yield* denied(
           "Select worker accounts for this project in the plan before approval.",
         );
       for (const id of pool.instances) {
         const p = providers.find((p) => p.instanceId === id);
-        const key = carried ? consent.get(id) : keys.get(id);
+        // Editing another account must not silently renew permission for a changed login.
+        const retained = old?.accounts?.instances.includes(id);
+        const key = retained ? consent.get(id) : keys.get(id);
         if (
           !key ||
           (!carried && (p?.driver !== pool.driver || !p.usageLimits?.subscriptionOnly)) ||
@@ -144,7 +147,7 @@ export const make = Effect.fn("TeamleadAccounts.make")(function* (catalog?: Cata
           canStartSession: true,
           subscriptionOnly: p.usageLimits?.subscriptionOnly === true,
           usage: { accountKey: key, observed: "full" },
-          maxConcurrency: plan.maxParallelism,
+          maxConcurrency: Number.MAX_SAFE_INTEGER,
           lastAssignedAtMs: null,
         };
       },
