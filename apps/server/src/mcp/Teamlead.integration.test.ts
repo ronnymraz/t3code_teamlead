@@ -10131,11 +10131,39 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
       },
     });
     assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
+    const store = yield* Store.TeamleadProjectionStore;
+    const proposed = (yield* store.getPlan({ scope: team.owner, planVersion: 1 }))!;
+    const change = (manual: boolean, version: number) =>
+      team.command(
+        execution,
+        {
+          _tag: "propose",
+          plan: {
+            ...proposed,
+            version,
+            limits: proposed.limits!,
+            tasks: proposed.tasks.map((t) =>
+              t.taskId === "c" ? { ...t, worker: { ...t.worker, manual, effort } } : t,
+            ),
+          },
+        },
+        { kind: "user", id: "human" },
+      );
+    yield* change(true, 2);
+    assert.deepEqual(
+      (yield* store.getPlan({ scope: team.owner, planVersion: 2 }))!.tasks[1]!.worker.effort,
+      effort,
+    );
+    yield* change(false, 3);
+    assert.deepEqual(
+      (yield* store.getPlan({ scope: team.owner, planVersion: 3 }))!.tasks[1]!.worker.effort,
+      inherited,
+    );
     yield* team.command(
       execution,
       {
         _tag: "approveAndStart",
-        planVersion: 1,
+        planVersion: 3,
         confirmedBaseSha: team.plan.baseSha,
         confirmReviewers: true,
       },

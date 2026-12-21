@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -644,6 +645,12 @@ const command = (expectedRevision: number, action: TeamleadCommand["action"]): T
 });
 const actor = { kind: "user", id: "owner" } as const;
 
+const allow = Effect.fn("test.allow")(function* (id: ProviderInstanceId) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO teamlead_account_consent(environment_id,lead_id,project_id,plan_version,instance_id,account_key)
+ VALUES(${scope.environmentId},${scope.leadThreadId},${projectId},1,${id},${"private-" + id})`;
+});
+
 const scheduler = Effect.fn("test.scheduler")(function* (batch: Batch) {
   const service = yield* Selection.TeamleadWorkerAccountSelection;
   const store = yield* Store.TeamleadProjectionStore;
@@ -714,6 +721,11 @@ it.effect(
         actor,
       );
       const pair = requests.slice(0, 2);
+      yield* allow(a);
+      const denied = yield* Effect.flip(start(pair));
+      assert.equal(denied.message, "The current login is not approved for this plan.");
+      assert.deepEqual(yield* store.listActive(scope.environmentId), []);
+      yield* allow(b);
       const failure = yield* Effect.flip(start(pair, true));
       assert.equal(failure.message, "Attempt does not match the approved task.");
       assert.deepEqual(yield* store.listActive(scope.environmentId), []);
@@ -735,7 +747,7 @@ it.effect(
       assert.equal((yield* start([requests[2]!]))[0]?.reason, "busy");
     }).pipe(
       Effect.provide(
-        Layer.merge(Store.layer, Selection.layer).pipe(Layer.provide(Sqlite.layerMemory)),
+        Layer.merge(Store.layer, Selection.layer).pipe(Layer.provideMerge(Sqlite.layerMemory)),
       ),
     ),
 );
@@ -749,7 +761,7 @@ it.effect(
       const path = yield* Path.Path;
       const filename = path.join(yield* fs.makeTempDirectoryScoped(), "statev2.sqlite");
       const database = Layer.merge(Store.layer, Selection.layer).pipe(
-        Layer.provide(Sqlite.layerFromPath(filename)),
+        Layer.provideMerge(Sqlite.layerFromPath(filename)),
       );
       const original = fixture();
       const batch = {
@@ -775,6 +787,7 @@ it.effect(
           command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha }),
           actor,
         );
+        yield* allow(a);
         const outcomes = yield* Effect.forEach(contenders, (request) => start([request]), {
           concurrency: "unbounded",
         });

@@ -1368,8 +1368,20 @@ const make = Effect.gen(function* () {
             code: "invalid-transition",
             message: "Attempt or delegation is already reserved.",
           });
-        if (binding)
-          yield* sql`UPDATE teamlead_attempts SET account_binding=${yield* encodeBinding(binding)} WHERE ${owned(scope)} AND attempt_id=${attempt.attemptId}`;
+        if (binding) {
+          const bound =
+            yield* sql`UPDATE teamlead_attempts SET account_binding=${yield* encodeBinding(binding)}
+            WHERE ${owned(scope)} AND attempt_id=${attempt.attemptId}
+            AND EXISTS (SELECT 1 FROM teamlead_account_consent WHERE ${owned(scope)}
+              AND plan_version=${plan.version} AND project_id=${binding.projectId}
+              AND instance_id=${attempt.providerInstanceId} AND account_key=${binding.accountKey})
+            RETURNING attempt_id`;
+          if (!bound.length)
+            return yield* new TeamleadError({
+              code: "forbidden",
+              message: "The current login is not approved for this plan.",
+            });
+        }
       } else yield* updateAttempt(scope, attempt);
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);

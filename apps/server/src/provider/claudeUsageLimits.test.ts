@@ -34,6 +34,7 @@ describe("claudeUsageResponseToLimits", () => {
     ).toEqual({
       names: { overageIncluded: "Fable" },
       limits: {
+        subscriptionOnly: true,
         checkedAt,
         windows: [
           {

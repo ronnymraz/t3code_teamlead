@@ -47,6 +47,29 @@ describe("codexRateLimitsToLimits", () => {
     ).toBeUndefined();
   });
 
+  it("only offers isolated workers on an unambiguous allowance without paid credits", () => {
+    const snapshot = {
+      primary: { usedPercent: 15 },
+      credits: { hasCredits: false, unlimited: false },
+    };
+    expect(codexRateLimitsToLimits({ checkedAt, snapshot }).subscriptionOnly).toBe(true);
+    for (const credits of [
+      null,
+      { hasCredits: true, unlimited: false },
+      { hasCredits: false, unlimited: true },
+    ]) {
+      expect(
+        codexRateLimitsToLimits({ checkedAt, snapshot: { ...snapshot, credits } }).subscriptionOnly,
+      ).toBeUndefined();
+    }
+    expect(
+      codexRateLimitsToLimits({
+        checkedAt,
+        snapshot,
+        rateLimitsByLimitId: { codex: snapshot, other: snapshot },
+      }).subscriptionOnly,
+    ).toBeUndefined();
+  });
   it("maps primary and secondary onto the session and weekly windows", () => {
     expect(
       codexRateLimitsToLimits({
