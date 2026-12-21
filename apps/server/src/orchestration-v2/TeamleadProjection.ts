@@ -1,3 +1,5 @@
+import type { Binding } from "./TeamleadWorkerAccountSelection.ts";
+import { createModelSelection, modelSelectionsEqual } from "@t3tools/shared/model";
 import { recordRejection, recordCorrection } from "./TeamleadReviewEvidence.ts";
 import { allowsStanding, changePermissions, canPublish } from "./TeamleadPermissions.ts";
 import {
@@ -131,7 +133,8 @@ export function permits(
   if (actor.kind === "system" && actor.grant && actor.id === "teamlead")
     return ["approveAndStart", "retry", "attachReviewer", "authorizeLanding"].includes(action._tag);
   const lead = actor.kind === "agent" && actor.id === scope.leadThreadId;
-  if (action._tag === "propose" || action._tag === "revise") return lead;
+  if (action._tag === "propose") return lead || (actor.kind === "user" && !actor.citation);
+  if (action._tag === "revise") return lead;
   if (actor.kind === "user") return true;
   if (!lead) return false;
   if (action._tag === "review")
@@ -236,6 +239,20 @@ export function applyEdits(
   return isProposal(plan)
     ? plan
     : invalid("Tasks must fit the approved limits and have valid dependencies.");
+}
+
+export function changesApprovedAssignment(current: TeamleadStoredPlan, next: TeamleadStoredPlan) {
+  const tasks = new Map(next.tasks.map((t) => [t.taskId, t]));
+  return current.tasks.some(({ taskId, worker, reviewer }) => {
+    const task = tasks.get(taskId);
+    return (
+      !task ||
+      !teamleadModelAllowed([worker], task.worker) ||
+      !Equal.equals(worker.accounts, task.worker.accounts) ||
+      !!reviewer !== !!task.reviewer ||
+      (reviewer && task.reviewer && !teamleadModelAllowed([reviewer], task.reviewer))
+    );
+  });
 }
 
 function validateRevision(
@@ -481,6 +498,7 @@ export function projectCommand(
       if (
         session.proposedPlanVersion ||
         !session.permissions ||
+        changesApprovedAssignment(currentPlan, plan) ||
         !coversPlan(session.permissions, plan)
       )
         return { ...session, proposedPlanVersion: plan.version };
@@ -1173,6 +1191,7 @@ export function projectAttempt(
   attempt: TeamleadAttempt,
   reserve: boolean,
   continuationRuns: ReadonlySet<RunId>,
+  binding?: Binding,
 ) {
   const spec = plan.tasks.find((t) => t.taskId === attempt.taskId);
   const task = session.tasks.find((t) => t.taskId === attempt.taskId);
@@ -1185,7 +1204,26 @@ export function projectAttempt(
         session.startApproval?.planVersion !== plan.version ||
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
         !reservedInputs(session, plan, spec, task, attempt) ||
-        attempt.providerInstanceId !== spec.worker.providerInstanceId ||
+        (spec.worker.accounts
+          ? spec.worker.manual ||
+            !binding ||
+            binding.driver !== spec.worker.accounts.driver ||
+            binding.projectId !== spec.worker.accounts.projectId ||
+            !spec.worker.accounts.instances.includes(attempt.providerInstanceId) ||
+            !plan.limits ||
+            !teamleadModelAllowed(plan.limits.workers, {
+              ...spec.worker,
+              providerInstanceId: attempt.providerInstanceId,
+            }) ||
+            !modelSelectionsEqual(
+              binding.selection,
+              createModelSelection(
+                attempt.providerInstanceId,
+                spec.worker.model,
+                spec.worker.effort ? [spec.worker.effort] : [],
+              ),
+            )
+          : !!binding || attempt.providerInstanceId !== spec.worker.providerInstanceId) ||
         attempt.model !== spec.worker.model ||
         !Equal.equals(attempt.requestedEffort, spec.worker.effort)))
   ) {
@@ -1290,7 +1328,7 @@ export function projectAttempt(
     reserve && task.reviewGate?.status !== "revoked" && spec.reviewer
       ? { policy: spec.reviewer, status: "pending" as const }
       : task.reviewGate;
-  const updated = changed ? resetTask(task) : task;
+  const updated = changed ? Struct.omit(resetTask(task), ["accountHold"]) : task;
   return replace(
     { ...session, revision: session.revision + 1 },
     {

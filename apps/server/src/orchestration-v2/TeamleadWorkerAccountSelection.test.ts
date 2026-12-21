@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -12,7 +13,6 @@ import {
   TeamleadAttempt,
   TeamleadAttemptId,
   type TeamleadCommand,
-  TeamleadError,
   TeamleadPlan,
   TeamleadTaskId,
   ThreadId,
@@ -180,7 +180,11 @@ function fixture(
     baseSha: "a".repeat(40),
     maxParallelism: 3,
     limits: {
-      workers: [a, b].map((providerInstanceId) => ({ providerInstanceId, model })),
+      workers: [a, b].map((providerInstanceId) => ({
+        providerInstanceId,
+        model,
+        effort: options[0],
+      })),
       reviewers: [],
       maxTasks: 3,
       requireReview: false,
@@ -194,6 +198,7 @@ function fixture(
         environmentId: scope.environmentId,
         providerInstanceId: a,
         model,
+        effort: options[0],
         role: "implementation",
       },
     })),
@@ -499,6 +504,7 @@ it.effect("selects a ready alternate even when the configured catalog is unavail
       slashCommands: [],
     };
     const cases: Batch["providers"][] = [
+      [{ ...first, enabled: false }, second],
       [{ ...first, auth: { status: "unauthenticated" }, models: [] }, second],
       [second],
       [{ ...first, workspaceSnapshots: [stale] }, second],
@@ -543,7 +549,10 @@ it.effect(
         ...batch.plan,
         limits: {
           ...batch.plan.limits,
-          workers: [...batch.plan.limits.workers, { providerInstanceId: third, model }],
+          workers: [
+            ...batch.plan.limits.workers,
+            { providerInstanceId: third, model, effort: options[0] },
+          ],
         },
         tasks: batch.plan.tasks.map((task) => ({
           ...task,
@@ -621,8 +630,14 @@ it.effect("counts running work by its reserved login across leads without moving
       _tag: "selected",
       selection: createModelSelection(b, model, options),
     });
-    const [unknown] = yield* reserve({ ...batch, assignments: [{ ...row, binding: null }] });
-    assert.equal(unknown?.reason, "assignments");
+    const [legacy] = yield* reserve({
+      ...batch,
+      assignments: [{ ...row, attempt: { ...attempt, providerInstanceId: a }, binding: null }],
+    });
+    assert.deepInclude(legacy, {
+      _tag: "selected",
+      selection: createModelSelection(b, model, options),
+    });
     const [existing] = yield* reserve({ ...batch, assignments: [{ ...row, scope }] });
     assert.equal(existing?.reason, "stale-attempt");
     assert.equal(attempt.providerInstanceId, alias);
@@ -637,6 +652,12 @@ const command = (expectedRevision: number, action: TeamleadCommand["action"]): T
 });
 const actor = { kind: "user", id: "owner" } as const;
 
+const allow = Effect.fn("test.allow")(function* (id: ProviderInstanceId) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO teamlead_account_consent(environment_id,lead_id,project_id,plan_version,instance_id,account_key)
+ VALUES(${scope.environmentId},${scope.leadThreadId},${projectId},1,${id},${"private-" + id})`;
+});
+
 const scheduler = Effect.fn("test.scheduler")(function* (batch: Batch) {
   const service = yield* Selection.TeamleadWorkerAccountSelection;
   const store = yield* Store.TeamleadProjectionStore;
@@ -649,24 +670,10 @@ const scheduler = Effect.fn("test.scheduler")(function* (batch: Batch) {
       ...batch,
       ...change,
       requests,
-      assignments: rows.map((row) => ({
-        ...row,
-        // This fixture's login and options are fixed for the life of the attempt.
-        binding: {
-          driver: batch.providers[0]!.driver,
-          projectId,
-          accountKey: "private-" + row.attempt.providerInstanceId,
-          slug: row.attempt.model!,
-          selection: createModelSelection(
-            row.attempt.providerInstanceId,
-            row.attempt.model!,
-            options,
-          ),
-        },
-      })),
+      assignments: rows.map((row) => ({ ...row, binding: row.binding ?? null })),
     };
   });
-  const start = (requests: Batch["requests"], rollback = false) =>
+  const start = (requests: Batch["requests"], denySecond = false) =>
     service.reserveBatch(read(requests), (selected) =>
       Effect.gen(function* () {
         let revision = (yield* store.getSession(scope))!.revision;
@@ -679,20 +686,15 @@ const scheduler = Effect.fn("test.scheduler")(function* (batch: Batch) {
             childRunId: null,
             providerInstanceId: binding.selection.instanceId,
             model: binding.selection.model,
+            requestedEffort:
+              denySecond && ref === selected[1]?.ref ? { id: "effort", value: "low" } : options[0]!,
             status: "queued",
             workState: "working",
             hasPendingChildRuns: false,
             pendingApproval: null,
             questions: [],
           });
-          revision = yield* store.reserveLaunch(scope, revision, queued);
-        }
-        if (rollback) {
-          assert.lengthOf(selected, 2);
-          return yield* new TeamleadError({
-            code: "invalid-transition",
-            message: "Rollback fixture",
-          });
+          revision = yield* store.reserveLaunch(scope, revision, queued, binding);
         }
       }),
     );
@@ -701,50 +703,81 @@ const scheduler = Effect.fn("test.scheduler")(function* (batch: Batch) {
   return { store, start, validate };
 });
 
-it.effect("persists a two-account batch when each selection matches its configured worker", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(now);
-    const original = fixture();
-    const { requests } = original;
-    // The projection currently requires each reservation to match the task's instance.
-    const plan = decodePlan({
-      ...original.plan,
-      tasks: original.plan.tasks.map((task, index) =>
-        index === 1 ? { ...task, worker: { ...task.worker, providerInstanceId: b } } : task,
+it.effect(
+  "persists a two-account batch from one configured instance and reloads private bindings",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const original = fixture();
+      const { requests } = original;
+      const plan = decodePlan({
+        ...original.plan,
+        tasks: original.plan.tasks.map((task, index) => ({
+          ...task,
+          worker:
+            index === 2
+              ? { ...task.worker, manual: true }
+              : {
+                  ...task.worker,
+                  accounts: { projectId, driver: requests[0]!.driver, instances: [a, b] },
+                },
+        })),
+      });
+      const batch = { ...original, plan };
+      const { store, start, validate } = yield* scheduler(batch);
+      yield* store.commitCommand(command(0, { _tag: "propose", plan }), actor);
+      yield* store.commitCommand(
+        command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha }),
+        actor,
+      );
+      const pair = requests.slice(0, 2);
+      yield* Effect.flip(start(pair));
+      assert.deepEqual(yield* store.listActive(scope.environmentId), []);
+      yield* allow(a);
+      const denied = yield* Effect.flip(start(pair));
+      assert.equal(denied.message, "The current login is not approved for this plan.");
+      assert.deepEqual(yield* store.listActive(scope.environmentId), []);
+      yield* allow(b);
+      const failure = yield* Effect.flip(start(pair, true));
+      assert.equal(failure.message, "Attempt does not match the approved task.");
+      assert.deepEqual(yield* store.listActive(scope.environmentId), []);
+      assert.equal((yield* store.getSession(scope))?.revision, 2);
+      yield* start(pair);
+      const active = yield* store.listActive(scope.environmentId);
+      assert.deepEqual(
+        pair.map(
+          (r) =>
+            active.find(({ attempt }) => attempt.attemptId === r.attemptId)?.attempt
+              .providerInstanceId,
+        ),
+        [a, b],
+      );
+      assert.deepEqual(
+        (yield* validate(pair)).map((r) => r._tag),
+        ["selected", "selected"],
+      );
+      assert.equal((yield* start([requests[2]!]))[0]?.reason, "busy");
+      const first = active.find(({ attempt }) => attempt.providerInstanceId === a)!;
+      const pinned = yield* decodeAttempt({
+        ...first.attempt,
+        taskId: requests[2]!.taskId,
+        attemptId: requests[2]!.attemptId,
+        delegationId: "delegate-pinned",
+      });
+      yield* Effect.flip(store.reserveLaunch(scope, 4, { ...pinned, providerInstanceId: b }));
+      yield* Effect.flip(
+        store.reserveLaunch(scope, 4, {
+          ...pinned,
+          requestedEffort: { id: "reasoningEffort", value: "low" },
+        }),
+      );
+      yield* Effect.flip(store.reserveLaunch(scope, 4, pinned, first.binding!));
+      yield* store.reserveLaunch(scope, 4, pinned);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(Store.layer, Selection.layer).pipe(Layer.provideMerge(Sqlite.layerMemory)),
       ),
-    });
-    const batch = { ...original, plan };
-    const { store, start, validate } = yield* scheduler(batch);
-    yield* store.commitCommand(command(0, { _tag: "propose", plan }), actor);
-    yield* store.commitCommand(
-      command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha }),
-      actor,
-    );
-    const pair = requests.slice(0, 2);
-    const failure = yield* Effect.flip(start(pair, true));
-    assert.equal(failure.message, "Rollback fixture");
-    assert.deepEqual(yield* store.listActive(scope.environmentId), []);
-    assert.equal((yield* store.getSession(scope))?.revision, 2);
-    yield* start(pair);
-    const active = yield* store.listActive(scope.environmentId);
-    assert.deepEqual(
-      pair.map(
-        (r) =>
-          active.find(({ attempt }) => attempt.attemptId === r.attemptId)?.attempt
-            .providerInstanceId,
-      ),
-      [a, b],
-    );
-    assert.deepEqual(
-      (yield* validate(pair)).map((r) => r._tag),
-      ["selected", "selected"],
-    );
-    assert.equal((yield* start([requests[2]!]))[0]?.reason, "busy");
-  }).pipe(
-    Effect.provide(
-      Layer.merge(Store.layer, Selection.layer).pipe(Layer.provide(Sqlite.layerMemory)),
     ),
-  ),
 );
 
 it.effect(
@@ -756,10 +789,23 @@ it.effect(
       const path = yield* Path.Path;
       const filename = path.join(yield* fs.makeTempDirectoryScoped(), "statev2.sqlite");
       const database = Layer.merge(Store.layer, Selection.layer).pipe(
-        Layer.provide(Sqlite.layerFromPath(filename)),
+        Layer.provideMerge(Sqlite.layerFromPath(filename)),
       );
       const original = fixture();
-      const batch = { ...original, projectInstances: new Set([a]) };
+      const batch = {
+        ...original,
+        projectInstances: new Set([a]),
+        plan: decodePlan({
+          ...original.plan,
+          tasks: original.plan.tasks.map((task) => ({
+            ...task,
+            worker: {
+              ...task.worker,
+              accounts: { projectId, driver: original.requests[0]!.driver, instances: [a, b] },
+            },
+          })),
+        }),
+      };
       const { plan, requests } = batch;
       const contenders = requests.slice(0, 2);
       const winner = yield* Effect.gen(function* () {
@@ -769,6 +815,7 @@ it.effect(
           command(1, { _tag: "approveAndStart", planVersion: 1, confirmedBaseSha: plan.baseSha }),
           actor,
         );
+        yield* allow(a);
         const outcomes = yield* Effect.forEach(contenders, (request) => start([request]), {
           concurrency: "unbounded",
         });

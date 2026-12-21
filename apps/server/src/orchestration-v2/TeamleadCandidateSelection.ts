@@ -131,6 +131,36 @@ function eligible(catalog: readonly Candidate[], role: Role) {
   return { choices } as const;
 }
 
+interface Score {
+  quality: number;
+  efficient: number;
+  strong: number;
+  workload: number;
+  tie: number;
+  key: string;
+}
+const compare = (a: Score, b: Score) =>
+  b.quality - a.quality ||
+  b.efficient - a.efficient ||
+  b.strong - a.strong ||
+  a.workload - b.workload ||
+  a.tie - b.tie ||
+  (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
+export function selectTeamleadWorker(
+  input: Pick<TeamleadSelectionInput, "taskId" | "catalog" | "worker">,
+) {
+  const result = eligible(input.catalog, input.worker);
+  if (!result.choices) return { status: "hold", reason: result.reason } as const;
+  const best = result.choices
+    .map((choice) => {
+      const key = JSON.stringify([choice.key, input.taskId]);
+      return { ...choice, key, tie: Hash.string(key) };
+    })
+    .sort(compare)[0]!;
+  return { status: "selected", worker: best.selection, reviewer: undefined } as const;
+}
+
 export function selectTeamleadCandidates(input: TeamleadSelectionInput) {
   const workers = eligible(input.catalog, input.worker);
   if (!workers.choices) return { status: "hold", role: "worker", reason: workers.reason } as const;
@@ -158,15 +188,7 @@ export function selectTeamleadCandidates(input: TeamleadSelectionInput) {
       ];
     }),
   );
-  const best = pairs.sort(
-    (a, b) =>
-      b.quality - a.quality ||
-      b.efficient - a.efficient ||
-      b.strong - a.strong ||
-      a.workload - b.workload ||
-      a.tie - b.tie ||
-      (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
-  )[0];
+  const best = pairs.sort(compare)[0];
   if (!best) return { status: "hold", reason: "no-independent-pair" } as const;
   const { worker, reviewer, independence } = best;
   return { status: "selected", worker, reviewer, independence } as const;

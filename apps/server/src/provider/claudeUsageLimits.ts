@@ -226,6 +226,8 @@ export function claudeUsageResponseToLimits(input: {
   return {
     limits: {
       ...makeUsageLimits({ checkedAt, windows }),
+      ...(extra?.is_enabled === false &&
+        !("spend" in response.rate_limits) && { subscriptionOnly: true as const }),
       ...(extra?.is_enabled && extra.monthly_limit === 0 ? { zeroSpendCap: true } : {}),
     },
     names: { overageIncluded },

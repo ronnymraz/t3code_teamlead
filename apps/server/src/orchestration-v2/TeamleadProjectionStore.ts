@@ -1,3 +1,4 @@
+import { Binding } from "./TeamleadWorkerAccountSelection.ts";
 import {
   effectiveChecks,
   serverCheckSource,
@@ -89,6 +90,9 @@ const decodeGrant = Schema.decodeEffect(GrantJson);
 const encodeGrant = Schema.encodeEffect(GrantJson);
 const SessionJson = Schema.fromJsonString(TeamleadSession);
 const PlanJson = Schema.fromJsonString(TeamleadStoredPlan);
+const BindingJson = Schema.fromJsonString(Binding);
+const decodeBinding = Schema.decodeEffect(BindingJson);
+const encodeBinding = Schema.encodeEffect(BindingJson);
 const AttemptJson = Schema.fromJsonString(TeamleadAttempt);
 const EntryJson = Schema.fromJsonString(TeamleadHistoryEntry);
 const RequestJson = Schema.fromJsonString(
@@ -560,6 +564,7 @@ type AttemptWrite = (
   scope: TeamleadScope,
   expectedRevision: number,
   attempt: TeamleadAttempt,
+  binding?: Binding,
 ) => Write<number>;
 
 export class TeamleadProjectionStore extends Context.Service<
@@ -591,10 +596,13 @@ export class TeamleadProjectionStore extends Context.Service<
     ) => Read<ReadonlyArray<{ readonly scope: TeamleadScope; readonly reconcile: boolean }>>;
     /** Records what reading derives for state written before its prerequisites were pinned. */
     readonly settle: (environmentId: EnvironmentId) => Write<void>;
-    readonly listActive: (
-      environmentId: EnvironmentId,
-    ) => Read<
-      ReadonlyArray<{ scope: TeamleadScope; attempt: TeamleadAttempt; cancelRequested: boolean }>
+    readonly listActive: (environmentId: EnvironmentId) => Read<
+      ReadonlyArray<{
+        scope: TeamleadScope;
+        attempt: TeamleadAttempt;
+        binding?: Binding;
+        cancelRequested: boolean;
+      }>
     >;
     readonly history: (input: TeamleadHistoryInput) => Read<TeamleadHistoryPage>;
     readonly getReceipt: (
@@ -636,6 +644,12 @@ export class TeamleadProjectionStore extends Context.Service<
       expectedRevision: number,
       taskId: TeamleadTaskId,
       reason: string,
+    ) => Write<number>;
+    readonly holdAccount: (
+      scope: TeamleadScope,
+      revision: number,
+      taskId: TeamleadTaskId,
+      message: string,
     ) => Write<number>;
     readonly holdTask: (
       scope: TeamleadScope,
@@ -873,8 +887,9 @@ const make = Effect.gen(function* () {
       lead_id: TeamleadScope["leadThreadId"];
       attempt_json: string;
       cancel_requested: number;
+      account_binding?: string | null;
     }>`
-      SELECT lead_id,attempt_json,cancel_requested FROM teamlead_attempts WHERE environment_id = ${environmentId} AND active = 1 AND is_current = 1`;
+      SELECT * FROM teamlead_attempts WHERE environment_id = ${environmentId} AND active = 1 AND is_current = 1`;
     return yield* Effect.forEach(
       rows,
       Effect.fnUntraced(function* (row) {
@@ -882,6 +897,7 @@ const make = Effect.gen(function* () {
           scope: { environmentId, leadThreadId: row.lead_id },
           attempt: yield* decodeAttempt(row.attempt_json),
           cancelRequested: row.cancel_requested === 1,
+          ...(row.account_binding && { binding: yield* decodeBinding(row.account_binding) }),
         };
       }),
     );
@@ -1321,7 +1337,12 @@ const make = Effect.gen(function* () {
   const writeAttempt = (reserve: boolean) =>
     Effect.fn(
       reserve ? "TeamleadProjectionStore.reserveLaunch" : "TeamleadProjectionStore.recordAttempt",
-    )(function* (scope: TeamleadScope, expectedRevision: number, attempt: TeamleadAttempt) {
+    )(function* (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      attempt: TeamleadAttempt,
+      binding?: Binding,
+    ) {
       const previous = yield* current(scope, expectedRevision);
       if (!previous)
         return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
@@ -1332,6 +1353,7 @@ const make = Effect.gen(function* () {
         attempt,
         reserve,
         yield* continuationRuns(scope, attempt),
+        binding,
       );
       if (isTeamleadError(session)) return yield* session;
       if (session === previous) return previous.revision;
@@ -1346,6 +1368,20 @@ const make = Effect.gen(function* () {
             code: "invalid-transition",
             message: "Attempt or delegation is already reserved.",
           });
+        if (binding) {
+          const bound =
+            yield* sql`UPDATE teamlead_attempts SET account_binding=${yield* encodeBinding(binding)}
+            WHERE ${owned(scope)} AND attempt_id=${attempt.attemptId}
+            AND EXISTS (SELECT 1 FROM teamlead_account_consent WHERE ${owned(scope)}
+              AND plan_version=${plan.version} AND project_id=${binding.projectId}
+              AND instance_id=${attempt.providerInstanceId} AND account_key=${binding.accountKey})
+            RETURNING attempt_id`;
+          if (!bound.length)
+            return yield* new TeamleadError({
+              code: "forbidden",
+              message: "The current login is not approved for this plan.",
+            });
+        }
       } else yield* updateAttempt(scope, attempt);
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
@@ -1824,6 +1860,28 @@ const make = Effect.gen(function* () {
     recordAttempt: writeAttempt(false),
     supersede,
     holdRetry,
+    holdAccount: Effect.fn("TeamleadProjectionStore.holdAccount")(function* (
+      scope,
+      revision,
+      taskId,
+      message,
+    ) {
+      const previous = yield* current(scope, revision);
+      if (!previous)
+        return yield* new TeamleadError({ code: "not-found", message: "Session does not exist." });
+      const task = previous.tasks.find((t) => t.taskId === taskId);
+      if (!task || task.accountHold === message) return revision;
+      const plan = yield* requirePlan(previous);
+      return yield* save(
+        {
+          ...previous,
+          revision: revision + 1,
+          tasks: previous.tasks.map((t) => (t === task ? { ...task, accountHold: message } : t)),
+        },
+        plan,
+        { _tag: "accountHold", taskId, message },
+      );
+    }, sql.withTransaction),
     holdTask,
     recordLandingCheck,
     claimLanding,

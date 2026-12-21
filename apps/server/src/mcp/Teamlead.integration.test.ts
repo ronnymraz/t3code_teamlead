@@ -3231,6 +3231,7 @@ const heldProvider = () => {
 interface TeamleadHooks {
   readonly pulls?: Layer.Layer<PullRequestService.PullRequestService>;
   readonly effortOptions?: boolean;
+  readonly accountsAt?: string;
   /** Wraps the worker runtime TeamLead execution uses. */
   readonly workers?: (workers: Omit<Workers, "environmentId">) => Omit<Workers, "environmentId">;
   /** Wraps the Git driver TeamLead execution's landing service reads workers with. */
@@ -3577,57 +3578,74 @@ const teamleadLayer = (
           ),
         ),
         providerRegistry: ProviderRegistryMock.layer(
-          [{ instanceId, driver, model }, reviewer, alias, alternate, same].map(
-            ({ instanceId, driver, model }) => ({
-              instanceId,
-              driver,
-              enabled: true,
-              installed: true,
-              version: "test",
-              status: "ready",
-              auth: { status: "authenticated" },
-              checkedAt: "2026-06-17T00:00:00.000Z",
-              models: [
-                {
-                  slug: model,
-                  name: model,
-                  isCustom: false,
-                  capabilities: hooks.effortOptions
-                    ? {
-                        optionDescriptors: [
-                          {
-                            type: "select",
-                            id: driver === "codex" ? "reasoningEffort" : "depth",
-                            role: "reasoning",
-                            label: "Depth",
-                            options: [
-                              { id: "light", label: "Light" },
-                              { id: "deep", label: "Deep" },
-                            ],
-                          },
-                          {
-                            type: "select",
-                            id: "session",
-                            role: "mode",
-                            label: "Session",
-                            options: [{ id: "build", label: "Build" }],
-                          },
-                          { type: "boolean", id: "ultracode", label: "Ultracode" },
-                          {
-                            type: "select",
-                            id: "serviceTier",
-                            label: "Tier",
-                            options: [{ id: "priority", label: "Fast" }],
-                          },
-                        ],
-                      }
-                    : null,
+          [
+            { instanceId, driver, model },
+            reviewer,
+            alias,
+            alternate,
+            hooks.accountsAt ? { ...same, model } : same,
+          ].map(({ instanceId, driver, model }) => ({
+            instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: "test",
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-06-17T00:00:00.000Z",
+            ...(hooks.accountsAt &&
+              driver === "codex" && {
+                checkedAt: hooks.accountsAt,
+                isolatedWorkerAccount: true as const,
+                auth: { status: "authenticated" as const, email: instanceId + "@example.test" },
+                usageLimits: {
+                  checkedAt: hooks.accountsAt,
+                  subscriptionOnly: true as const,
+                  windows: [
+                    { kind: "weekly" as const, id: "seat", label: "seat", usedPercent: 10 },
+                  ],
                 },
-              ],
-              slashCommands: [],
-              skills: [],
-            }),
-          ),
+              }),
+            models: [
+              {
+                slug: model,
+                name: model,
+                isCustom: false,
+                capabilities: hooks.effortOptions
+                  ? {
+                      optionDescriptors: [
+                        {
+                          type: "select",
+                          id: driver === "codex" ? "reasoningEffort" : "depth",
+                          role: "reasoning",
+                          label: "Depth",
+                          options: [
+                            { id: "light", label: "Light" },
+                            { id: "deep", label: "Deep" },
+                          ],
+                        },
+                        {
+                          type: "select",
+                          id: "session",
+                          role: "mode",
+                          label: "Session",
+                          options: [{ id: "build", label: "Build" }],
+                        },
+                        { type: "boolean", id: "ultracode", label: "Ultracode" },
+                        {
+                          type: "select",
+                          id: "serviceTier",
+                          label: "Tier",
+                          options: [{ id: "priority", label: "Fast" }],
+                        },
+                      ],
+                    }
+                  : null,
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          })),
         ),
       }),
     ),
@@ -8657,7 +8675,12 @@ it.live.each([
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
         const status = yield* execution.status(owner);
         assert.isDefined(status?.capacity);
-        assert.deepEqual(status, { ...committed, capacity: status!.capacity! });
+        const approved = (yield* store.getPlan(committed))!;
+        assert.deepEqual(status, {
+          ...committed,
+          capacity: status!.capacity!,
+          assignments: approved.tasks.map(({ taskId, worker }) => ({ taskId, worker })),
+        });
         assert.deepEqual(yield* session, committed);
         yield* TeamleadExecution.pipe(
           Effect.flatMap((runtime) => runtime.recover),
@@ -10046,6 +10069,84 @@ it.live(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live("launches parallel opted-in accounts with only the approved effort", () =>
+  Effect.gen(function* () {
+    const accountsAt = DateTime.formatIso(yield* DateTime.now);
+    yield* Effect.gen(function* () {
+      const effort = { id: "reasoningEffort", value: "light" };
+      const team = yield* stackedTeam(
+        [
+          { taskId: "left", effort, inheritOptions: true },
+          { taskId: "right", effort },
+        ],
+        2,
+      );
+      const execution = yield* TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const choice = { providerInstanceId: instanceId, model, effort };
+      const plan = decodePlan({
+        ...team.plan,
+        limits: { ...team.plan.limits, workers: [choice], reviewers: [] },
+      });
+      yield* execution.command(
+        {
+          scope: team.owner,
+          expectedRevision: 0,
+          commandId: CommandId.make("proposal"),
+          action: { _tag: "propose", plan },
+        },
+        { kind: "agent", id: team.threadId },
+      );
+      const proposed = (yield* store.getPlan({ scope: team.owner, planVersion: 1 }))!;
+      const accounts = {
+        projectId: ProjectId.make("project:teamlead"),
+        driver,
+        instances: [instanceId, same.instanceId],
+      };
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.command(
+        execution,
+        {
+          _tag: "propose",
+          plan: decodePlan({
+            ...proposed,
+            version: 2,
+            limits: {
+              ...proposed.limits,
+              workers: [choice, { ...choice, providerInstanceId: same.instanceId }],
+            },
+            tasks: proposed.tasks.map((t) => ({ ...t, worker: { ...t.worker, accounts } })),
+          }),
+        },
+        human,
+      );
+      yield* team.command(
+        execution,
+        {
+          _tag: "approveAndStart",
+          planVersion: 2,
+          confirmedBaseSha: plan.baseSha,
+          confirmReviewers: true,
+        },
+        human,
+      );
+      const assigned = [];
+      for (const task of plan.tasks) {
+        const attempt = (yield* team.task(task.taskId)).currentAttempt!;
+        assert.isDefined(attempt?.child);
+        const run = (yield* team.preparedChild(attempt.child!.threadId)).runs[0]!;
+        assert.equal(run.modelSelection.instanceId, attempt.providerInstanceId);
+        assert.deepEqual(run.modelSelection.options, [effort]);
+        assigned.push(attempt.providerInstanceId);
+      }
+      assert.sameMembers(assigned, accounts.instances);
+    }).pipe(
+      Effect.provide(teamleadLayer(true, false, { effortOptions: true, accountsAt }).layer),
+      Effect.scoped,
+    );
+  }),
+);
+
 it.live("proposes advertised effort over MCP and launches its assigned reviewer", () =>
   Effect.gen(function* () {
     const execution = yield* TeamleadExecution;
@@ -10053,6 +10154,11 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     const effort = { id: "reasoningEffort", value: "light" };
     const reviewerEffort = { id: "depth", value: "deep" };
     const inherited = { id: "reasoningEffort", value: "deep" };
+    const override = {
+      providerInstanceId: alternate.instanceId,
+      model: alternate.model,
+      effort: { id: "depth", value: "light" },
+    };
     const team = yield* stackedTeam(
       [{ taskId: "b", effort, reviewerEffort, inheritOptions: true }, { taskId: "c" }],
       2,
@@ -10084,38 +10190,124 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
       commandId: "propose-effort",
       plan: {
         ...team.plan,
+        tasks: team.plan.tasks.map((task, i) => ({
+          ...task,
+          workerFit: {
+            priority: i === 0 ? "routine" : "quality",
+            requiredCapabilities: ["reasoning"],
+            fits: [
+              {
+                ...team.plan.limits!.workers[0],
+                effort: inherited,
+                quality: "strong",
+                evidence: "Trace interactions across modules",
+              },
+              {
+                ...team.plan.limits!.workers[0],
+                effort,
+                quality: "sufficient",
+                efficient: true,
+                evidence: "Small isolated edit",
+              },
+            ],
+          },
+          reviewerFit: {
+            priority: "quality",
+            fits: [
+              {
+                ...team.plan.limits!.reviewers[1],
+                quality: "sufficient",
+                evidence: "Basic verification",
+              },
+              {
+                ...team.plan.limits!.reviewers[0],
+                quality: "strong",
+                evidence: "Check integration risks",
+              },
+            ],
+          },
+        })),
         limits: {
           ...team.plan.limits,
           workers: [
             ...team.plan.limits!.workers,
             { ...team.plan.limits!.workers[0], effort: inherited },
+            override,
           ],
         },
       },
     });
     assert.isNotTrue(proposal.isError, JSON.stringify(proposal));
+    const store = yield* Store.TeamleadProjectionStore;
+    const proposed = (yield* store.getPlan({ scope: team.owner, planVersion: 1 }))!;
+    assert.deepEqual(
+      proposed.tasks.map((t) => t.worker.effort),
+      [effort, inherited],
+    );
+    const change = (manual: boolean, version: number) =>
+      team.command(
+        execution,
+        {
+          _tag: "propose",
+          plan: {
+            ...proposed,
+            version,
+            limits: proposed.limits!,
+            tasks: proposed.tasks.map((t) =>
+              t.taskId === "c"
+                ? { ...t, worker: { ...t.worker, manual, effort } }
+                : { ...t, worker: { ...t.worker, ...override, manual: true } },
+            ),
+          },
+        },
+        { kind: "user", id: "human" },
+      );
+    yield* change(true, 2);
+    assert.deepEqual(
+      (yield* store.getPlan({ scope: team.owner, planVersion: 2 }))!.tasks[1]!.worker.effort,
+      effort,
+    );
+    yield* change(false, 3);
+    assert.deepEqual(
+      (yield* store.getPlan({ scope: team.owner, planVersion: 3 }))!.tasks[1]!.worker.effort,
+      inherited,
+    );
     yield* team.command(
       execution,
       {
         _tag: "approveAndStart",
-        planVersion: 1,
+        planVersion: 3,
         confirmedBaseSha: team.plan.baseSha,
         confirmReviewers: true,
       },
       { kind: "user", id: "human" },
     );
+    const pinned = (yield* team.task("b")).currentAttempt!;
+    assert.deepEqual((yield* team.preparedChild(pinned.child!.threadId)).runs[0]!.modelSelection, {
+      instanceId: override.providerInstanceId,
+      model: override.model,
+      options: [override.effort],
+    });
     yield* team.finish(execution, "b", team.write("b.txt", "review"));
     const other = (yield* team.task("c")).currentAttempt!;
     const dispatched = (yield* team.preparedChild(other.child!.threadId)).runs[0]!.modelSelection;
-    assert.deepInclude([...(dispatched.options ?? [])], inherited);
+    assert.sameDeepMembers(
+      [...(dispatched.options ?? [])],
+      [inherited, { id: "session", value: "build" }],
+    );
     assert.deepEqual(other.dispatchedEffort, inherited);
     const review = (yield* team.task("b")).reviewGate!.reviewer!;
     assert.deepEqual(
       (yield* team.preparedChild(review.child!.threadId)).runs[0]?.modelSelection.options,
       [reviewerEffort],
     );
+    const scoped = JSON.stringify(
+      (yield* call("teamlead_status", { taskId: "b" })).structuredContent,
+    );
+    assert.include(scoped, '"assignments":[{"taskId":"b"');
+    assert.notInclude(scoped, '"taskId":"c"');
     const status = JSON.stringify((yield* call("teamlead_status", {})).structuredContent);
-    for (const selected of [effort, reviewerEffort]) {
+    for (const selected of [override.effort, inherited, reviewerEffort]) {
       assert.include(status, '"requestedEffort":' + JSON.stringify(selected));
       assert.include(status, '"dispatchedEffort":' + JSON.stringify(selected));
     }
@@ -16653,6 +16845,8 @@ describe("lead wakes, counted at the lead's provider", () => {
       const [planRun] = lead.runs.toSorted((x, y) => x.ordinal - y.ordinal);
       yield* story.restartWith(
         Effect.gen(function* () {
+          yield* sql`DROP TABLE teamlead_account_consent`;
+          yield* sql`ALTER TABLE teamlead_attempts DROP COLUMN account_binding`;
           yield* sql`DROP TABLE teamlead_project_permissions`;
           yield* sql`DROP TABLE teamlead_chat_followups`;
           yield* sql`DROP TABLE teamlead_human_messages`;

@@ -331,6 +331,8 @@ it.live(
             GIT_CONFIG_GLOBAL: "/dev/null",
             GIT_CONFIG_NOSYSTEM: "1",
             GIT_ALLOW_PROTOCOL: "file",
+            // The fixture must observe the replacement before checking that backup ignores it.
+            GIT_NO_REPLACE_OBJECTS: undefined,
           },
         });
       const run = Effect.fn("BackupTest.git")(function* (dir: string, ...args: string[]) {

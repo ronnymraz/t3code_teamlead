@@ -33,6 +33,7 @@ export interface WorkerAccountRankingInput {
   readonly assignment: "new" | "running" | "resume" | "retry";
   readonly driver: ProviderDriverKind;
   readonly model: string;
+  readonly effort?: TeamleadModelChoice["effort"];
   readonly pinnedInstanceId: ProviderInstanceId | null;
   readonly projectInstances: ReadonlySet<ProviderInstanceId>;
   readonly planWorkers: readonly TeamleadModelChoice[];
@@ -94,7 +95,11 @@ function eligibleLogins(input: WorkerAccountRankingInput) {
       accountKey !== account.optedInAccountKey ||
       !account.models.includes(input.model) ||
       !input.projectInstances.has(providerInstanceId) ||
-      !teamleadModelAllowed(input.planWorkers, { providerInstanceId, model: input.model })
+      !teamleadModelAllowed(input.planWorkers, {
+        providerInstanceId,
+        model: input.model,
+        ...(input.effort && { effort: input.effort }),
+      })
     )
       continue;
     const aliases = logins.get(accountKey);

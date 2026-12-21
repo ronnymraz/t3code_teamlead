@@ -29,7 +29,11 @@ import {
   ClaudeProviderCapabilities,
   type ClaudeAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
-import { isProviderAccountHome, withoutAccountOverrides } from "../accountEnvironment.ts";
+import {
+  accountOverrideNames,
+  isProviderAccountHome,
+  withoutAccountOverrides,
+} from "../accountEnvironment.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames, recordClaudeUsageResponse } from "../claudeUsageLimits.ts";
@@ -179,6 +183,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const canInstall = ["", "claude"].includes(config.binaryPath.trim());
     const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => ({
       ...stampInstanceIdentity(provider),
+      ...(privateHome &&
+        provider.auth.type &&
+        !["apiKey", "customEndpoint"].includes(provider.auth.type) &&
+        !accountOverrideNames.claudeAgent.some((key) => processEnv[key]?.trim()) && {
+          isolatedWorkerAccount: true as const,
+        }),
       setup: { canAuthenticate: true, canInstall },
     });
 

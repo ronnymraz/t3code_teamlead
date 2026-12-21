@@ -17,6 +17,7 @@ interface CodexRateLimitWindow {
 }
 
 export interface CodexRateLimitSnapshot {
+  readonly credits?: { readonly unlimited: boolean; readonly hasCredits: boolean } | null;
   readonly limitId?: string | null;
   readonly planType?: string | null;
   readonly rateLimitReachedType?: string | null;
@@ -123,12 +124,19 @@ export function codexRateLimitsToLimits(input: {
   readonly checkedAt: string;
 }): ServerProviderUsageLimits {
   const resetCredits = codexResetCreditsToContract(input.resetCredits);
-  const windows = codexRateLimitsToWindows(input.rateLimitsByLimitId?.codex ?? input.snapshot);
+  const snapshot = input.rateLimitsByLimitId?.codex ?? input.snapshot;
+  const windows = codexRateLimitsToWindows(snapshot);
   return {
     ...makeUsageLimits({
       checkedAt: input.checkedAt,
       windows,
     }),
+    ...(snapshot.credits?.hasCredits === false &&
+      !snapshot.credits.unlimited &&
+      !snapshot.individualLimit &&
+      !Object.keys(input.rateLimitsByLimitId ?? {}).some((id) => id !== "codex") && {
+        subscriptionOnly: true as const,
+      }),
     ...(resetCredits ? { resetCredits } : {}),
   };
 }

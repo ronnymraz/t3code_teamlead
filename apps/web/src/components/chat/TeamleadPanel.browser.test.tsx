@@ -103,6 +103,114 @@ function setup() {
   return { atoms, calls, deferReceipt };
 }
 
+it.each(["codex", "claudeAgent", "fixture"])(
+  "limits %s workers to accounts chosen for this project before approval",
+  async (driver) => {
+    const { atoms, calls } = setup();
+    const providers = ["codex", "second", "disabled", "paid"].map((instanceId) =>
+      decodeProvider({
+        instanceId,
+        driver,
+        enabled: instanceId !== "disabled",
+        installed: true,
+        status: "ready",
+        version: null,
+        isolatedWorkerAccount: true,
+        auth: { status: "authenticated", email: "private@example.test" },
+        checkedAt: "2026-06-17T00:00:00.000Z",
+        usageLimits: {
+          checkedAt: "2026-06-17T00:00:00.000Z",
+          windows: [
+            { id: "quota", modelIds: ["model"], label: "Quota", kind: "weekly", usedPercent: 50 },
+          ],
+          ...(instanceId !== "paid" && { subscriptionOnly: true }),
+        },
+        models: [{ slug: "model", name: "Model", isCustom: false, capabilities: null }],
+      }),
+    );
+    const registry = AtomRegistry.make({
+      initialValues: [
+        Atom.initialValue(serverEnvironment.providersValueAtom(scope.environmentId), providers),
+      ],
+    });
+    registry.mount(serverEnvironment.providersValueAtom(scope.environmentId));
+    registry.set(permission, true);
+    const other = {
+      providerInstanceId: "second",
+      model: "model",
+      effort: { id: "depth", value: "high" },
+    };
+    const bounded = decodePlan({
+      ...plan,
+      limits: {
+        workers: [{ providerInstanceId: "codex", model: "model" }, other],
+        reviewers: [],
+        requireReview: false,
+        maxTasks: 4,
+      },
+      tasks: plan.tasks.map((t) => ({ ...t, worker: { ...t.worker, why: "Routine label edit" } })),
+    });
+    registry.set(readerAtom, {
+      snapshot: () => Effect.never,
+      plan: () => Effect.succeed(bounded),
+      history: () => Effect.succeed({ scope, entries: [], nextBeforeRevision: null }),
+      subscribe: () =>
+        Stream.concat(
+          Stream.succeed<TeamleadUpdate>({
+            _tag: "snapshot",
+            scope,
+            owed: [],
+            session: { scope, revision: 1, planVersion: 3, tasks: [], startApproval: null },
+          }),
+          Stream.never,
+        ),
+    });
+    await using screen = await render(
+      <RegistryContext value={registry}>
+        <TeamleadPanel
+          chat
+          leads={atoms}
+          scope={scope}
+          projectId={ProjectId.make("app")}
+          openChild={vi.fn()}
+        />
+      </RegistryContext>,
+    );
+    await screen.getByRole("button", { name: "Review plan" }).click();
+    await expect.element(screen.getByRole("columnheader", { name: "Why" })).toBeVisible();
+    await expect.element(screen.getByText("Routine label edit")).toBeVisible();
+    const edit = screen.getByText("Models and effort", { exact: true });
+    await edit.click();
+    const worker = screen.getByRole("combobox", { name: "Worker" });
+    await worker.click();
+    await page.getByRole("option", { name: /second.*high/ }).click();
+    await expect.element(worker).toHaveTextContent("second · model · depth=high");
+    await worker.click();
+    await page.getByRole("option", { name: "Automatic" }).click();
+    await expect.element(worker).toHaveTextContent("Automatic");
+    await edit.click();
+    await screen.getByText("Worker accounts", { exact: true }).click();
+    await expect
+      .element(screen.getByRole("checkbox", { name: /disabled|paid/ }))
+      .not.toBeInTheDocument();
+    await screen.getByRole("checkbox", { name: "codex" }).click();
+    await screen.getByRole("checkbox", { name: "second" }).click();
+    await screen.getByRole("button", { name: "Update proposal" }).click();
+    expect(calls[0]).toMatchObject({
+      action: {
+        _tag: "propose",
+        plan: {
+          version: 4,
+          tasks: [
+            { worker: { accounts: { projectId: "app", driver, instances: ["codex", "second"] } } },
+          ],
+        },
+      },
+    });
+    expect(JSON.stringify(calls)).not.toContain("private@");
+  },
+);
+
 it("saves and revokes a project grant in chat at the displayed revision with live owner permission", async () => {
   const { atoms, calls } = setup();
   const registry = AtomRegistry.make();
