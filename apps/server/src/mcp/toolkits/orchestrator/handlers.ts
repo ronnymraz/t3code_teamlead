@@ -140,7 +140,13 @@ const handlers = {
       const { execution, scope } = yield* leadContext;
       const session = yield* execution.status(scope).pipe(Effect.mapError(leadFailure));
       return taskId && session
-        ? { ...session, tasks: session.tasks.filter((t) => t.taskId === taskId) }
+        ? {
+            ...session,
+            tasks: session.tasks.filter((t) => t.taskId === taskId),
+            ...(session.assignments && {
+              assignments: session.assignments.filter((t) => t.taskId === taskId),
+            }),
+          }
         : session;
     }),
   ),

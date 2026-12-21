@@ -118,7 +118,7 @@ export function TeamleadModels({
   // A proposed reassignment has no launch yet. A missing launch record cannot be
   // reconstructed from the lead's current options.
   const memberSelection = (
-    choice: TeamleadModelChoice,
+    choice: TeamleadModelChoice & { manual?: boolean },
     attempt: TeamleadAttempt | null | undefined,
   ) => {
     if (
@@ -126,7 +126,9 @@ export function TeamleadModels({
       attempt.providerInstanceId !== choice.providerInstanceId ||
       (attempt.model !== null && attempt.model !== choice.model)
     )
-      return selection;
+      return choice.manual === undefined
+        ? selection
+        : { instanceId: choice.providerInstanceId, model: choice.model };
     return launches.get(attempt.delegationId);
   };
   return (
@@ -152,7 +154,9 @@ export function TeamleadModels({
       {plan.tasks.map(({ taskId, title, worker, reviewer, cancelled }, i) => {
         const attempt = rows.get(taskId)?.task.currentAttempt;
         const actual =
-          attempt && worker.accounts?.instances.includes(attempt.providerInstanceId)
+          attempt &&
+          attempt.model === worker.model &&
+          worker.accounts?.instances.includes(attempt.providerInstanceId)
             ? { ...worker, providerInstanceId: attempt.providerInstanceId }
             : worker;
         return (
@@ -166,13 +170,13 @@ export function TeamleadModels({
             <ModelRow
               role={gt`Worker`}
               choice={actual}
-              why={
-                worker.accounts
-                  ? attempt
-                    ? gt`Subscription capacity`
-                    : gt`Choose at launch`
-                  : worker.why
-              }
+              why={[
+                worker.why,
+                worker.accounts &&
+                  (actual !== worker ? gt`Subscription capacity` : gt`Choose at launch`),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
               selection={memberSelection(actual, attempt)}
               providers={providers}
             />

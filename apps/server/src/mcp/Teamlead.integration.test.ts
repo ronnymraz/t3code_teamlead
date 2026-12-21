@@ -10278,6 +10278,11 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
       (yield* team.preparedChild(review.child!.threadId)).runs[0]?.modelSelection.options,
       [reviewerEffort],
     );
+    const scoped = JSON.stringify(
+      (yield* call("teamlead_status", { taskId: "b" })).structuredContent,
+    );
+    assert.include(scoped, '"assignments":[{"taskId":"b"');
+    assert.notInclude(scoped, '"taskId":"c"');
     const status = JSON.stringify((yield* call("teamlead_status", {})).structuredContent);
     for (const selected of [effort, reviewerEffort]) {
       assert.include(status, '"requestedEffort":' + JSON.stringify(selected));
