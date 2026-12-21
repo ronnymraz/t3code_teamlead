@@ -3231,6 +3231,7 @@ const heldProvider = () => {
 interface TeamleadHooks {
   readonly pulls?: Layer.Layer<PullRequestService.PullRequestService>;
   readonly effortOptions?: boolean;
+  readonly accountsAt?: string;
   /** Wraps the worker runtime TeamLead execution uses. */
   readonly workers?: (workers: Omit<Workers, "environmentId">) => Omit<Workers, "environmentId">;
   /** Wraps the Git driver TeamLead execution's landing service reads workers with. */
@@ -3577,57 +3578,74 @@ const teamleadLayer = (
           ),
         ),
         providerRegistry: ProviderRegistryMock.layer(
-          [{ instanceId, driver, model }, reviewer, alias, alternate, same].map(
-            ({ instanceId, driver, model }) => ({
-              instanceId,
-              driver,
-              enabled: true,
-              installed: true,
-              version: "test",
-              status: "ready",
-              auth: { status: "authenticated" },
-              checkedAt: "2026-06-17T00:00:00.000Z",
-              models: [
-                {
-                  slug: model,
-                  name: model,
-                  isCustom: false,
-                  capabilities: hooks.effortOptions
-                    ? {
-                        optionDescriptors: [
-                          {
-                            type: "select",
-                            id: driver === "codex" ? "reasoningEffort" : "depth",
-                            role: "reasoning",
-                            label: "Depth",
-                            options: [
-                              { id: "light", label: "Light" },
-                              { id: "deep", label: "Deep" },
-                            ],
-                          },
-                          {
-                            type: "select",
-                            id: "session",
-                            role: "mode",
-                            label: "Session",
-                            options: [{ id: "build", label: "Build" }],
-                          },
-                          { type: "boolean", id: "ultracode", label: "Ultracode" },
-                          {
-                            type: "select",
-                            id: "serviceTier",
-                            label: "Tier",
-                            options: [{ id: "priority", label: "Fast" }],
-                          },
-                        ],
-                      }
-                    : null,
+          [
+            { instanceId, driver, model },
+            reviewer,
+            alias,
+            alternate,
+            hooks.accountsAt ? { ...same, model } : same,
+          ].map(({ instanceId, driver, model }) => ({
+            instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: "test",
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-06-17T00:00:00.000Z",
+            ...(hooks.accountsAt &&
+              driver === "codex" && {
+                checkedAt: hooks.accountsAt,
+                isolatedWorkerAccount: true as const,
+                auth: { status: "authenticated" as const, email: instanceId + "@example.test" },
+                usageLimits: {
+                  checkedAt: hooks.accountsAt,
+                  subscriptionOnly: true as const,
+                  windows: [
+                    { kind: "weekly" as const, id: "seat", label: "seat", usedPercent: 10 },
+                  ],
                 },
-              ],
-              slashCommands: [],
-              skills: [],
-            }),
-          ),
+              }),
+            models: [
+              {
+                slug: model,
+                name: model,
+                isCustom: false,
+                capabilities: hooks.effortOptions
+                  ? {
+                      optionDescriptors: [
+                        {
+                          type: "select",
+                          id: driver === "codex" ? "reasoningEffort" : "depth",
+                          role: "reasoning",
+                          label: "Depth",
+                          options: [
+                            { id: "light", label: "Light" },
+                            { id: "deep", label: "Deep" },
+                          ],
+                        },
+                        {
+                          type: "select",
+                          id: "session",
+                          role: "mode",
+                          label: "Session",
+                          options: [{ id: "build", label: "Build" }],
+                        },
+                        { type: "boolean", id: "ultracode", label: "Ultracode" },
+                        {
+                          type: "select",
+                          id: "serviceTier",
+                          label: "Tier",
+                          options: [{ id: "priority", label: "Fast" }],
+                        },
+                      ],
+                    }
+                  : null,
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          })),
         ),
       }),
     ),
@@ -10044,6 +10062,84 @@ it.live(
       );
       assert.include(prompt, "Work without a.");
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
+it.live("launches parallel opted-in accounts with only the approved effort", () =>
+  Effect.gen(function* () {
+    const accountsAt = DateTime.formatIso(yield* DateTime.now);
+    yield* Effect.gen(function* () {
+      const effort = { id: "reasoningEffort", value: "light" };
+      const team = yield* stackedTeam(
+        [
+          { taskId: "left", effort, inheritOptions: true },
+          { taskId: "right", effort },
+        ],
+        2,
+      );
+      const execution = yield* TeamleadExecution;
+      const store = yield* Store.TeamleadProjectionStore;
+      const choice = { providerInstanceId: instanceId, model, effort };
+      const plan = decodePlan({
+        ...team.plan,
+        limits: { ...team.plan.limits, workers: [choice], reviewers: [] },
+      });
+      yield* execution.command(
+        {
+          scope: team.owner,
+          expectedRevision: 0,
+          commandId: CommandId.make("proposal"),
+          action: { _tag: "propose", plan },
+        },
+        { kind: "agent", id: team.threadId },
+      );
+      const proposed = (yield* store.getPlan({ scope: team.owner, planVersion: 1 }))!;
+      const accounts = {
+        projectId: ProjectId.make("project:teamlead"),
+        driver,
+        instances: [instanceId, same.instanceId],
+      };
+      const human = { kind: "user", id: "human" } as const;
+      yield* team.command(
+        execution,
+        {
+          _tag: "propose",
+          plan: decodePlan({
+            ...proposed,
+            version: 2,
+            limits: {
+              ...proposed.limits,
+              workers: [choice, { ...choice, providerInstanceId: same.instanceId }],
+            },
+            tasks: proposed.tasks.map((t) => ({ ...t, worker: { ...t.worker, accounts } })),
+          }),
+        },
+        human,
+      );
+      yield* team.command(
+        execution,
+        {
+          _tag: "approveAndStart",
+          planVersion: 2,
+          confirmedBaseSha: plan.baseSha,
+          confirmReviewers: true,
+        },
+        human,
+      );
+      const assigned = [];
+      for (const task of plan.tasks) {
+        const attempt = (yield* team.task(task.taskId)).currentAttempt!;
+        assert.isDefined(attempt?.child);
+        const run = (yield* team.preparedChild(attempt.child!.threadId)).runs[0]!;
+        assert.equal(run.modelSelection.instanceId, attempt.providerInstanceId);
+        assert.deepEqual(run.modelSelection.options, [effort]);
+        assigned.push(attempt.providerInstanceId);
+      }
+      assert.sameMembers(assigned, accounts.instances);
+    }).pipe(
+      Effect.provide(teamleadLayer(true, false, { effortOptions: true, accountsAt }).layer),
+      Effect.scoped,
+    );
+  }),
 );
 
 it.live("proposes advertised effort over MCP and launches its assigned reviewer", () =>
