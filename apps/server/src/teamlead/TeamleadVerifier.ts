@@ -71,7 +71,8 @@ export function deliverySettled(task: TeamleadTask, session: TeamleadSession) {
     (outcome.status === "pushed" ||
       outcome.status === "pr-opened" ||
       outcome.status === "already-present" ||
-      (outcome.status !== "access-held" &&
+      (outcome.status !== "confirmation-required" &&
+        outcome.status !== "access-held" &&
         outcome.status !== "push-deferred" &&
         outcome.status !== "check-pending" &&
         outcome.grantCommandId === session.permissions?.commandId))
@@ -246,6 +247,8 @@ export const make = Effect.gen(function* () {
     };
     if (!canPublish(session, target)) return;
     if (!(yield* permitted(scope, "delivery"))) return yield* record("access-held");
+    if (yield* landing.needsConfirmation(session, target))
+      return yield* record("confirmation-required");
     const published =
       yield* sql`SELECT 1 FROM teamlead_publications WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId} AND attempt_id=${result.attemptId} AND result_sha=${result.resultSha} AND repository_id=${grant.repositoryId} AND published_branch=${branch} AND standing_grant=${permissions.commandId}`;
     let writing = false;
@@ -715,5 +718,47 @@ export const make = Effect.gen(function* () {
     }
     return scopes;
   });
-  return { schedule, recover, drain: FiberSet.awaitEmpty(jobs) };
+  const runningBackups = new Map<string, boolean>();
+  const backup = Effect.fn("TeamleadVerifier.backup")(function* (
+    scope: TeamleadScope,
+    taskId: TeamleadTaskId,
+  ) {
+    const key = [scope.environmentId, scope.leadThreadId, taskId].join("\0");
+    if (runningBackups.has(key)) {
+      runningBackups.set(key, true);
+      return;
+    }
+    runningBackups.set(key, false);
+    const check = Effect.fn("TeamleadVerifier.backupCheck")(
+      function* (cwd: string, base: string, sha: string) {
+        if (!(yield* hasVitePlusCheck(cwd, sha))) return true;
+        return (
+          (yield* execute("check:changed", cwd, base, sha)) === "passed" &&
+          !(yield* git.execute({
+            operation: "TeamleadVerifier.backup",
+            cwd,
+            args: ["status", "--porcelain"],
+          })).stdout
+        );
+      },
+      Effect.orElseSucceed(() => false),
+    );
+    yield* FiberSet.run(
+      jobs,
+      Effect.gen(function* () {
+        do {
+          runningBackups.set(key, false);
+          yield* landing
+            .backup(
+              scope,
+              taskId,
+              check,
+              permitted(scope, "delivery").pipe(Effect.orElseSucceed(() => false)),
+            )
+            .pipe(Effect.ignore);
+        } while (runningBackups.get(key));
+      }).pipe(Effect.ensuring(Effect.sync(() => runningBackups.delete(key)))),
+    );
+  });
+  return { backup, schedule, recover, drain: FiberSet.awaitEmpty(jobs) };
 });

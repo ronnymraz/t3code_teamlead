@@ -20,6 +20,7 @@ import {
   type TeamleadCommand,
   TeamleadError,
   type TeamleadSession,
+  type TeamleadSnapshot,
   type TeamleadStoredPlan,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -209,7 +210,11 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
       )?.landingCheck?.target
     : undefined;
   const version = session.proposedPlanVersion ?? session.planVersion;
-  const planResponse = !merge && planReply(body, version);
+  const planResponse =
+    !merge &&
+    (body.startsWith("Approve plan " + version + " and extend team limits to ")
+      ? "named"
+      : planReply(body, version));
   const planDecision = !!planResponse || /^decline plan /iu.test(body);
   const operation = merge ? "merge" : (landing?.operation ?? (planDecision ? "plan" : "exact"));
   const targets =
@@ -224,21 +229,29 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const exact =
     !targets.length &&
     !explicitPlan &&
-    session.tasks.some((task) => {
+    session.tasks.flatMap((task): Pick<Decision, "taskId" | "operation" | "sha">[] => {
       const attempt = task.currentAttempt;
-      if (!attempt) return false;
-      return (
-        (["cancel", "retry", "takeControl", "releaseControl"] as const).some(
-          (_tag) => body === decisionWords({ _tag, attempt }),
-        ) ||
-        (!!attempt.resultSha &&
-          (["accept", "acceptWithoutReview"] as const).some(
-            (_tag) =>
-              body ===
-              decisionWords({ _tag, result: { ...attempt, resultSha: attempt.resultSha! } }),
-          ))
-      );
-    });
+      if (!attempt) return [];
+      for (const _tag of ["cancel", "retry", "takeControl", "releaseControl"] as const)
+        if (body === decisionWords({ _tag, attempt }))
+          return [{ taskId: task.taskId, operation: _tag }];
+      if (attempt.resultSha)
+        for (const _tag of ["accept", "acceptWithoutReview"] as const)
+          if (
+            body === decisionWords({ _tag, result: { ...attempt, resultSha: attempt.resultSha } })
+          )
+            return [{ taskId: task.taskId, operation: _tag, sha: attempt.resultSha }];
+      return [];
+    })[0];
+  const display = exact
+    ? [exact]
+    : (merge?.bindings.map((b) => b.target) ?? (landing ? [landing] : [])).map((t) => ({
+        taskId: t.result.taskId,
+        operation: t.operation,
+        sha: t.result.resultSha,
+        destination: t.destinationRef,
+        ...("pullNumber" in t && t.pullNumber && { pullNumber: t.pullNumber }),
+      }));
   const control = body.toLowerCase().replace(/[.!]$/u, "");
   const stop =
     control === "stop merging"
@@ -256,7 +269,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     (planDecision && !explicitPlan) ||
     (!targets.length &&
       !planDecision &&
-      !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck)\b/iu.test(
+      !/^(?:decline|halt|resume|take|release|retry|cancel|revoke|assign|accept|reserve|answer|set|recheck|use)\b/iu.test(
         body,
       ))
   )
@@ -280,6 +293,7 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
   const snapshot = yield* encodeSnapshot({
     operation,
     targets,
+    ...(display.length && { display }),
     landing,
     planVersion: version,
     updated: row.updated,
@@ -295,6 +309,70 @@ export const recordSubmission = Effect.fn("TeamleadChat.recordSubmission")(funct
     SELECT ${input.messageId},t.thread_id,${input.sessionId},t.project_id,${session.revision},${digest},${snapshot},${epoch.stop}
     FROM orchestration_v2_projection_threads t WHERE t.thread_id=${leadId}
     ON CONFLICT(message_id) DO NOTHING`;
+  if (display.length || edited)
+    yield* sql`UPDATE teamlead_sessions SET delivery_sequence=delivery_sequence+1 WHERE lead_id=${leadId}`;
+});
+
+type Decision = NonNullable<TeamleadSnapshot["decisions"]>[number];
+export const recentDecisions = Effect.fn("TeamleadChat.recentDecisions")(function* (
+  sql: SqlClient.SqlClient,
+  session: TeamleadSession,
+) {
+  const { scope } = session;
+  const rows = yield* sql<{
+    messageId: MessageId;
+    source: string;
+    revision: number;
+    taskId: Decision["taskId"];
+    operation: Decision["operation"];
+    destination: string | null;
+    pullNumber: number | null;
+    sha: string | null;
+    used: string | null;
+    stale: number;
+    failed: number;
+  }>`WITH recent AS (SELECT * FROM teamlead_human_messages WHERE lead_id=${scope.leadThreadId}
+      AND json_type(decision_json,'$.display')='array' ORDER BY revision DESC,rowid DESC LIMIT 10)
+    SELECT h.message_id AS messageId,h.revision,json_extract(h.decision_json,'$.commandId') AS source,
+      json_extract(d.value,'$.taskId') AS taskId,json_extract(d.value,'$.operation') AS operation,
+      json_extract(d.value,'$.sha') AS sha,json_extract(d.value,'$.destination') AS destination,
+      json_extract(d.value,'$.pullNumber') AS pullNumber,h.used_by AS used,
+      coalesce(json_extract(h.decision_json,'$.retired'),0)=1 OR r.status IN ('cancelled','interrupted')
+      OR (json_extract(h.decision_json,'$.operation') IN ('push','merge') AND NOT EXISTS(
+        SELECT 1 FROM json_each(h.decision_json,'$.targets') t WHERE t.value=json_extract(d.value,'$.taskId'))) AS stale,
+      r.status='failed' AS failed
+    FROM recent h JOIN json_each(h.decision_json,'$.display') d
+    JOIN orchestration_v2_projection_messages m ON m.message_id=h.message_id AND m.thread_id=h.lead_id
+    JOIN orchestration_v2_projection_runs r ON r.thread_id=h.lead_id AND r.run_id=m.run_id`;
+  const decisions: Decision[] = [];
+  for (const row of rows) {
+    const { messageId, taskId, operation, destination, pullNumber, sha } = row;
+    const task = session.tasks.find((t) => t.taskId === taskId);
+    const target = task?.landingCheck?.target;
+    let status: Decision["status"] = "pending";
+    if (row.stale) status = "stale";
+    else if (row.used) status = "applied";
+    else if (row.failed) status = "failed";
+    else if (
+      !task ||
+      session.halted ||
+      (sha && task.currentAttempt?.resultSha !== sha) ||
+      !(yield* targetUnchangedSince(sql, session, taskId, row.revision)) ||
+      (yield* restrictions(sql, scope, messageId, row.source))(destination ? target : undefined)
+        .kind === "withdraw"
+    )
+      status = "stale";
+    decisions.push({
+      messageId,
+      taskId,
+      status,
+      operation,
+      ...(destination && { destination }),
+      ...(pullNumber && { pullNumber }),
+      ...(sha && { sha }),
+    });
+  }
+  return decisions;
 });
 
 // A landing retry needs its original citation to match the receipt. A consumed message
@@ -483,7 +561,7 @@ export const unchangedDecision = Effect.fn("TeamleadChat.unchangedDecision")(fun
       SELECT count(*) AS preserved FROM teamlead_history
       WHERE environment_id=${scope.environmentId} AND lead_id=${scope.leadThreadId}
         AND revision > ${message.revision} AND revision <= ${session.revision}
-        AND (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','verification','delivery','landingCheck')
+        AND (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','verification','delivery','backup','landingCheck')
           OR (json_extract(entry_json,'$.change._tag')='command'
             AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','checkLanding','authorizeLanding','revokeLanding')))`;
     return row?.preserved === session.revision - message.revision;
@@ -548,7 +626,7 @@ export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince
           AND json_extract(entry_json,'$.change.action.target.result.taskId') != ${taskId}
           AND NOT EXISTS (SELECT 1 FROM json_each(entry_json,'$.change.actor.citation.merge.bindings') binding
             WHERE json_extract(binding.value,'$.target.result.taskId')=${taskId}))
-        OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification','delivery')
+        OR (json_extract(entry_json,'$.change._tag') IN ('attempt','reviewGate','retryHeld','inputConflict','verification','delivery','backup')
           AND coalesce(json_extract(entry_json,'$.change.taskId'),json_extract(entry_json,'$.change.attempt.taskId')) != ${taskId})
         OR (json_extract(entry_json,'$.change._tag')='command'
           AND json_extract(entry_json,'$.change.action._tag') IN ('review','accept','acceptWithoutReview','retry','cancel','decide','attachReviewer','revokeReviewer','answerQuestion','reserveQuestion','releaseQuestion','recheckInputs','takeControl','releaseControl')
@@ -568,7 +646,17 @@ export const targetUnchangedSince = Effect.fn("TeamleadChat.targetUnchangedSince
 export function decisionWords(action: TeamleadCommand["action"]) {
   switch (action._tag) {
     case "approveAndStart":
-      return "Approve plan " + action.planVersion;
+      return (
+        "Approve plan " +
+        action.planVersion +
+        (action.extend
+          ? " and extend team limits to " +
+            (action.extend.totalTaskCap ?? "unlimited") +
+            " total tasks and " +
+            action.extend.maxParallelism +
+            " slots"
+          : "")
+      );
     case "declineProposal":
       return "Decline plan " + action.planVersion;
     case "halt":
@@ -639,18 +727,34 @@ export function decisionWords(action: TeamleadCommand["action"]) {
       ].join(" ");
     }
     case "setPermissions":
+      if (action.change === "inherit") return "Use project defaults for this team";
       return (
-        "Set " +
+        (action.mode === "supervised" && !action.change ? "Revoke and halt " : "Set ") +
         action.level +
         " permissions to " +
         action.mode.replace("-", " ") +
         " with " +
         action.retries +
         " retries" +
+        (action.totalTaskCap === undefined
+          ? ""
+          : action.totalTaskCap === null
+            ? ", no total task cap"
+            : ", total task cap " + action.totalTaskCap) +
+        (action.workerCeiling === undefined
+          ? ""
+          : action.workerCeiling === null
+            ? ", automatic capacity"
+            : ", worker ceiling " + action.workerCeiling) +
+        (action.backupRepositoryId
+          ? ", back up isolated worker branches before review to " + action.backupRepositoryId
+          : "") +
         (action.publication
           ? " for " + action.publication.repositoryId + " " + action.publication.mergeRef
           : "")
       );
+    case "retryBackup":
+      return "Retry backup for " + action.attempt.taskId + " attempt " + action.attempt.attemptId;
     case "recheckInputs":
       return "Recheck inputs for " + action.taskId;
     default:
@@ -730,6 +834,7 @@ export const confirmsPlan = Effect.fn("TeamleadChat.confirmsPlan")(function* (
       (session.startApproval ? session.proposedPlanVersion : session.planVersion)
   )
     return false;
+  if (action.extend) return confirmsExact(message.body, decisionWords(action)!);
   const reply = planReply(message.body, action.planVersion);
   if (reply !== "short") return reply === "named";
   if (competingPlanDecision(session, currentPlan)) return false;

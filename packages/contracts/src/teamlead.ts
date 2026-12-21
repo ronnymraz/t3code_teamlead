@@ -144,6 +144,7 @@ const RequiredChecks = Schema.Array(TeamleadCheckId).check(
   Schema.makeFilter((ids) => new Set(ids).size === ids.length),
 );
 export const TeamleadTaskSpec = Schema.Struct({
+  serial: Schema.optionalKey(Schema.Literal(true)),
   requiredChecks: Schema.optionalKey(RequiredChecks),
   delivery: Schema.optionalKey(Schema.Literals(["local", "branch", "pull-request"])),
   taskId: TeamleadTaskId,
@@ -243,7 +244,13 @@ export function reviewMinimum(plan: TeamleadStoredPlan) {
 }
 
 // Stored plans remain readable independently of proposal admission rules.
-export const TeamleadProposedPlan = Schema.Struct({ ...planFields, limits: TeamleadLimits }).check(
+export const TeamleadProposedPlan = Schema.Struct({
+  ...planFields,
+  maxParallelism: planFields.maxParallelism.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(maxTasks)),
+  ),
+  limits: TeamleadLimits,
+}).check(
   planBudget,
   Schema.makeFilter(
     ({ tasks, limits }) =>
@@ -629,6 +636,7 @@ const DeliveryOutcome = Schema.Struct({
   result: TeamleadResultRef,
   grantCommandId: CommandId,
   status: Schema.Literals([
+    "confirmation-required",
     "access-held",
     "push-deferred",
     "check-held",
@@ -640,7 +648,55 @@ const DeliveryOutcome = Schema.Struct({
     "pr-opened",
   ]),
 });
+// Record once after the server has finished naming and reserving the isolated worktree.
+export const TeamleadBackupAssignment = Schema.Struct({
+  scope: TeamleadScope,
+  projectId: ProjectId,
+  repositoryId: TrimmedNonEmptyString,
+  attempt: TeamleadAttemptRef,
+  childThreadId: ThreadId,
+  worktree: Schema.NonEmptyString,
+  commonDir: Schema.NonEmptyString,
+  branch: TrimmedNonEmptyString,
+  baseBranch: TrimmedNonEmptyString,
+  // Store the confirmed attempt.actualBaseSha. A correction can start at the rejected result.
+  baseSha: TeamleadSha,
+});
+export type TeamleadBackupAssignment = typeof TeamleadBackupAssignment.Type;
+
+const BackupClaim = Schema.Struct({
+  phase: Schema.Literals(["prepared", "started"]),
+  revision: PositiveInt,
+  grantId: CommandId,
+  assignment: TeamleadBackupAssignment,
+  sha: TeamleadSha,
+  expectedTip: Schema.NullOr(TeamleadSha),
+  ref: TeamleadLandingTarget.members[1].fields.destinationRef,
+});
+
+export const TeamleadBackupRecord = Schema.Struct({
+  assignment: TeamleadBackupAssignment,
+  confirmedSha: Schema.NullOr(TeamleadSha),
+  pending: Schema.NullOr(BackupClaim),
+});
+export type TeamleadBackupRecord = typeof TeamleadBackupRecord.Type;
+
+const BackupStatus = Schema.Struct({
+  state: Schema.Literals([
+    "paused",
+    "pending",
+    "blocked",
+    "error",
+    "offline",
+    "current",
+    "idle",
+    "disabled",
+  ]),
+  localSha: TeamleadSha,
+  record: TeamleadBackupRecord,
+});
 export const TeamleadTask = Schema.Struct({
+  backup: Schema.optionalKey(BackupStatus),
   diagnosis: Schema.optionalKey(diagnosis),
   deliveryOutcome: Schema.optionalKey(DeliveryOutcome),
   verification: Schema.optionalKey(
@@ -663,12 +719,20 @@ export const TeamleadTask = Schema.Struct({
   inputConflict: Schema.optionalKey(TeamleadInputConflict),
   inputsChanged: Schema.optionalKey(Schema.Literal(true)),
   acceptedResult: Schema.NullOr(TeamleadResultRef),
+  acceptance: Schema.optionalKey(
+    Schema.Struct({
+      result: TeamleadResultRef,
+      source: Schema.Literals(["automatic", "manual", "waived", "lead"]),
+    }),
+  ),
   landingCheck: Schema.NullOr(TeamleadLandingCheck),
   landingAuthorization: Schema.NullOr(TeamleadLandingTarget),
   standingLanding: Schema.optionalKey(CommandId),
   landingRevoked: Schema.optionalKey(Schema.Literal(true)),
   reviewRetries: Schema.optionalKey(NonNegativeInt),
   retryHeld: Schema.optionalKey(Text),
+  retrySince: Schema.optionalKey(NonNegativeInt),
+  retryStatus: Schema.optionalKey(Schema.Literal("Retry scheduled")),
 });
 export type TeamleadTask = typeof TeamleadTask.Type;
 
@@ -691,7 +755,11 @@ const permissionFields = {
   level: Schema.Literals(["team", "project"]),
   projectId: ProjectId,
   mode: Schema.Literals(["supervised", "autonomous", "full-trust"]),
-  retries: Schema.Union([TeamleadRetryLimit, Schema.Literal("unlimited")]),
+  retries: Schema.Union([TeamleadRetryLimit, Schema.Literals(["automatic", "unlimited"])]),
+  // Missing on legacy grants whose displayed task budget may have been intentional.
+  totalTaskCap: Schema.optionalKey(Schema.NullOr(PositiveInt)),
+  workerCeiling: Schema.optionalKey(Schema.NullOr(PositiveInt)),
+  backupRepositoryId: Schema.optionalKey(landingFields.repositoryId),
   publication: Schema.optionalKey(
     Schema.Struct({
       repositoryId: landingFields.repositoryId,
@@ -718,6 +786,14 @@ export const TeamleadSession = Schema.Struct({
   projectPermissions: Schema.optionalKey(TeamleadPermissions),
   proposedPlanVersion: Schema.optionalKey(PositiveInt),
   halted: Schema.optionalKey(Schema.Boolean),
+  capacity: Schema.optionalKey(
+    Schema.Struct({
+      occupied: NonNegativeInt,
+      limit: PositiveInt,
+      ready: NonNegativeInt,
+      limitedBy: TrimmedNonEmptyString,
+    }),
+  ),
   tasks: Schema.Array(TeamleadTask).check(Schema.isMaxLength(maxTasks)),
 });
 export type TeamleadSession = typeof TeamleadSession.Type;
@@ -745,12 +821,28 @@ const leadActions = [
 ] as const;
 export const TeamleadLeadAction = Schema.Union([revise, ...leadActions]);
 const personOnly = [
-  Schema.TaggedStruct("setPermissions", permissionFields),
+  Schema.TaggedStruct("setPermissions", {
+    ...permissionFields,
+    retries: permissionFields.retries.pipe(
+      Schema.withDecodingDefaultKey(Effect.succeed("automatic" as const)),
+    ),
+    // Legacy supervised commands revoked the active grant and halted the team.
+    change: Schema.optionalKey(Schema.Literals(["supervise", "inherit"])),
+  }),
   Schema.TaggedStruct("answerQuestion", {
     ...questionTarget,
     answers: Schema.Record(Identifier, Text),
   }),
-  Schema.TaggedStruct("approveAndStart", TeamleadStartApproval.fields),
+  Schema.TaggedStruct("approveAndStart", {
+    ...TeamleadStartApproval.fields,
+    extend: Schema.optionalKey(
+      Schema.Struct({
+        grant: CommandId,
+        totalTaskCap: Schema.NullOr(PositiveInt),
+        maxParallelism: PositiveInt,
+      }),
+    ),
+  }),
   Schema.TaggedStruct("declineProposal", { planVersion: PositiveInt }),
   Schema.TaggedStruct("acceptWithoutReview", { result: TeamleadResultRef }),
   Schema.TaggedStruct("revokeReviewer", { attempt: TeamleadAttemptRef }),
@@ -762,6 +854,7 @@ const personOnly = [
   Schema.TaggedStruct("releaseQuestion", questionTarget),
   Schema.TaggedStruct("authorizeLanding", { target: TeamleadLandingTarget }),
   Schema.TaggedStruct("revokeLanding", { target: TeamleadLandingTarget }),
+  Schema.TaggedStruct("retryBackup", { attempt: TeamleadAttemptRef }),
   Schema.TaggedStruct("recheckInputs", { taskId: TeamleadTaskId }),
 ] as const;
 
@@ -881,6 +974,11 @@ export const TeamleadHistoryEntry = Schema.Struct({
       actor: TeamleadActor,
       reason: Text,
     }),
+    Schema.TaggedStruct("backup", {
+      taskId: TeamleadTaskId,
+      state: BackupStatus.fields.state,
+      sha: TeamleadSha,
+    }),
     Schema.TaggedStruct("delivery", { taskId: TeamleadTaskId, outcome: DeliveryOutcome }),
     Schema.TaggedStruct("verification", {
       taskId: TeamleadTaskId,
@@ -921,6 +1019,28 @@ export const TeamleadSnapshot = Schema.TaggedStruct("snapshot", {
   session: Schema.NullOr(TeamleadSession),
   /** Tasks whose decision the lead has not received yet, as the server last recorded them. */
   owed: Schema.optionalKey(Schema.Array(TeamleadTaskId)),
+  decisions: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        messageId: MessageId,
+        taskId: TeamleadTaskId,
+        status: Schema.Literals(["pending", "applied", "stale", "failed"]),
+        operation: Schema.Literals([
+          "merge",
+          "push",
+          "accept",
+          "retry",
+          "cancel",
+          "takeControl",
+          "releaseControl",
+          "acceptWithoutReview",
+        ]),
+        destination: Schema.optionalKey(Schema.String),
+        pullNumber: Schema.optionalKey(PositiveInt),
+        sha: Schema.optionalKey(TeamleadSha),
+      }),
+    ),
+  ),
   /**
    * Advances in the transaction of every change to the session, to `owed`, or to what of the lead's
    * own thread holds its decisions (a held queue, plan mode, a Stop), so of two snapshots the newer

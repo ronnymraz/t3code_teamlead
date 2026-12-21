@@ -20,6 +20,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import {
   beginBackup,
+  verifyBackupCommit,
   reconcileBackup,
   reviewedBackupPresent,
   type BackupInput,
@@ -354,7 +355,7 @@ it.live(
       const read = Effect.fn("BackupTest.read")(function* () {
         const sha = yield* run(cwd, "rev-parse", "HEAD^{commit}");
         const from = record.confirmedSha ?? base;
-        yield* run(cwd, "merge-base", "--is-ancestor", from, sha);
+        const proof = yield* verifyBackupCommit(git, cwd, from, sha);
         const current = yield* run(cwd, "ls-remote", "origin", ref);
         const tip = current ? current.split("\t")[0]! : null;
         const url = yield* run(cwd, "remote", "get-url", "--push", "--all", "origin");
@@ -372,8 +373,7 @@ it.live(
           checkout,
           record,
           remote: { ...spec.remote, tip },
-          checkedSha: sha,
-          fastForward: { from, to: sha },
+          ...proof,
         };
       });
       assert.equal(reconcileBackup(yield* read(), "settled").state, "idle");
@@ -459,6 +459,15 @@ it.live(
         assert.isFalse(reviewedBackupPresent(yield* read()));
       }
       yield* run(cwd, "restore", "work.txt");
+      const tree = yield* run(cwd, "rev-parse", "HEAD^{tree}");
+      const rewritten = yield* run(cwd, "commit-tree", tree, "-p", base, "-m", "rewrite");
+      const fake = yield* run(cwd, "commit-tree", tree, "-p", record.confirmedSha!, "-m", "fake");
+      yield* run(cwd, "replace", rewritten, fake);
+      yield* run(cwd, "merge-base", "--is-ancestor", record.confirmedSha!, rewritten);
+      assert.deepEqual(yield* verifyBackupCommit(git, cwd, record.confirmedSha!, rewritten), {
+        checkedSha: null,
+        fastForward: null,
+      });
       const result = { ...attempt, resultSha: record.confirmedSha! };
       const target = {
         operation: "push" as const,

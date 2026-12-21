@@ -133,7 +133,10 @@ it("saves and revokes a project grant in chat at the displayed revision with liv
               planVersion: 3,
               tasks: [],
               startApproval: null,
-              ...(permissions && { permissions, projectPermissions: permissions }),
+              ...(permissions && {
+                permissions,
+                ...(permissions.level === "project" && { projectPermissions: permissions }),
+              }),
             },
           }),
           Stream.never,
@@ -188,6 +191,39 @@ it("saves and revokes a project grant in chat at the displayed revision with liv
     scope,
     expectedRevision: 2,
     action: { _tag: "setPermissions", projectId, level: "project", mode: "supervised", retries: 0 },
+  });
+  publish(
+    3,
+    decodePermissions({
+      ...settings,
+      level: "team",
+      limits: { ...bounded.limits!, maxTasks: 1 },
+      totalTaskCap: null,
+      maxParallelism: 2,
+      grantedBy: "owner",
+      commandId: "team",
+      leadThreadId: scope.leadThreadId,
+    }),
+  );
+  await expect
+    .element(screen.getByText(/TeamLead permissions · Autonomous · This team/))
+    .toBeVisible();
+  await screen.getByRole("combobox", { name: "TeamLead permissions" }).click();
+  await page.getByRole("option", { name: "Full trust" }).click();
+  const cap = screen.getByRole("textbox", { name: "Total task cap" });
+  await expect.element(cap).toHaveValue("");
+  await cap.fill("22");
+  await screen.getByRole("checkbox", { name: /Back up committed work/ }).click();
+  await screen.getByRole("textbox", { name: /Backup repository/ }).fill("file:/tmp/fixture.git");
+  await save.click();
+  expect(calls[2]).toMatchObject({
+    expectedRevision: 3,
+    action: {
+      level: "team",
+      mode: "full-trust",
+      totalTaskCap: 22,
+      backupRepositoryId: "file:/tmp/fixture.git",
+    },
   });
 });
 
@@ -899,12 +935,39 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
       reviewer: { ...gate.reviewer, verdict: { ...gate.reviewer.verdict, checksNotRun: missing } },
     },
   };
-  publish(snapshot(1, hold));
+  publish({
+    ...snapshot(1, hold),
+    decisions: [
+      {
+        messageId: MessageId.make("first"),
+        taskId: plan.tasks[0]!.taskId,
+        operation: "merge",
+        status: "applied",
+        pullNumber: 19,
+        destination: "refs/heads/main",
+      },
+      {
+        messageId: MessageId.make("second"),
+        taskId: plan.tasks[0]!.taskId,
+        operation: "merge",
+        status: "pending",
+        pullNumber: 21,
+        destination: "refs/heads/main",
+      },
+    ],
+  });
+  await expect
+    .element(screen.getByText("Build UI · Merge #19 main · Applied", { exact: true }))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText("Build UI · Merge #21 main · Pending", { exact: true }))
+    .toBeVisible();
   await expect.element(screen.getByText(missing).first()).toBeVisible();
   await expect.element(accept).toBeEnabled();
   expect(region()).toBe(initial);
   expect(region()?.textContent).toContain("Needs you · 1");
   expect(container.innerText).toContain(summary);
+  expect(container.innerText).toContain("Approved · Needs your acceptance");
   expect(container.innerText).toContain("Approved");
   expect(container.innerText).toContain("Landing is separate.");
   expect(container.innerText).not.toContain("Automatically accepted");
@@ -913,14 +976,82 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   await accept.click();
   expect(calls).toMatchObject([{ expectedRevision: 1, action: { _tag: "accept", result } }]);
   await expect.element(accept).toBeDisabled();
-  refreshed.resolve(snapshot(2, { ...hold, currentAttempt: attempt, acceptedResult: result }));
+  refreshed.resolve(
+    snapshot(2, {
+      ...hold,
+      currentAttempt: attempt,
+      acceptedResult: result,
+      acceptance: { result, source: "manual" },
+    }),
+  );
   await expect.element(accept).not.toBeInTheDocument();
   expect(container.innerText).toContain("Manually accepted");
   expect(region()).toBe(initial);
   expect(region()?.textContent).toBe("");
-  publish(snapshot(3, { ...reviewed, reviewGate: { ...gate, status: "running" }, review: null }));
+  const check = { id: "git:diff", kind: "check" };
+  const rerun = (passed: boolean, delivery?: string) => ({
+    ...reviewed,
+    acceptedResult: result,
+    acceptance: { result, source: "manual" },
+    review: { ...reviewed.review, revision: 1, requiredChecks: [check.id], delivery: "branch" },
+    reviewGate: {
+      ...gate,
+      reviewer: {
+        ...gate.reviewer,
+        verdict: {
+          ...gate.reviewer.verdict,
+          checksNotRun: [{ id: check.id, reason: "Worker disconnected" }],
+        },
+      },
+    },
+    verification: {
+      status: passed ? "verified" : "incomplete",
+      outstanding: passed ? [] : [check.id],
+      run: {
+        sequence: 1,
+        status: passed ? "passed" : "running",
+        requested: [check],
+        covered: passed ? [{ id: check.id }] : [],
+        target: {
+          scope,
+          repositoryId: "host/org/repo",
+          inputsDigest: "same",
+          dependencyDigest: null,
+          required: [check],
+          result,
+          workerRunId: "run",
+          reviewerDelegationId: "reviewer",
+          reviewerRunId: "run",
+          reviewRevision: 1,
+        },
+      },
+    },
+    ...(delivery && { deliveryOutcome: { result, grantCommandId: "grant", status: delivery } }),
+  });
+  publish(snapshot(3, rerun(false)));
+  await expect.element(screen.getByText(/Rechecking · git:diff/)).toBeVisible();
+  expect(accept.all()).toHaveLength(0);
+  publish(snapshot(4, rerun(true, "confirmation-required")));
+  await expect
+    .element(screen.getByText(/Checks passed on rerun. Confirm publication to push/).first())
+    .toBeVisible();
+  publish(snapshot(5, rerun(true, "pushed")));
+  await expect
+    .element(screen.getByText(/Checks verified · git:diff · Branch pushed/))
+    .toBeVisible();
+  expect(container.innerText).toContain("Manually accepted");
+  expect(container.innerText).not.toContain("Needs you");
+  expect(container.innerText).not.toContain("Confirm publication");
+  expect(accept.all()).toHaveLength(0);
+  publish(snapshot(6, { ...reviewed, reviewGate: { ...gate, status: "running" }, review: null }));
   await expect.element(screen.getByText(/Reviewing/).first()).toBeVisible();
-  publish(snapshot(4, { ...reviewed, acceptedResult: result }));
+  publish(
+    snapshot(7, {
+      ...reviewed,
+      acceptedResult: result,
+      acceptance: { result, source: "automatic" },
+    }),
+  );
   await expect.element(screen.getByText(/Team complete/)).toBeVisible();
   expect(container.innerText).toContain("Automatically accepted");
   expect(container.innerText).not.toContain("Needs you");
@@ -934,7 +1065,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   });
   publish(snapshot(1, hold));
   publish(
-    snapshot(5, {
+    snapshot(8, {
       ...reviewed,
       currentAttempt: { ...attempt, attemptId: "replacement" },
       review: { ...reviewed.review, result: { ...result, attemptId: "replacement" } },
@@ -944,7 +1075,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
     .element(screen.getByRole("button", { name: "Build UI · Review out of date" }))
     .toBeVisible();
   unsubscribe();
-  expect(revisions).toContain(5);
+  expect(revisions).toContain(8);
   expect(revisions).not.toContain(1);
   expect(accept.all()).toHaveLength(0);
   expect(container.innerText).not.toContain(summary);
@@ -952,7 +1083,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   expect(region()).toBe(initial);
   const replacement = { ...result, attemptId: "replacement" };
   publish(
-    snapshot(6, {
+    snapshot(9, {
       ...reviewed,
       currentAttempt: { ...attempt, ...replacement },
       review: { ...reviewed.review, result: replacement },
@@ -968,7 +1099,7 @@ it("tracks the current acceptance in narrow chat with the panel closed across re
   expect(accept.all()).toHaveLength(1);
   await accept.click();
   expect(calls[1]).toMatchObject({
-    expectedRevision: 6,
+    expectedRevision: 9,
     action: { _tag: "accept", result: replacement },
   });
 });
@@ -1394,6 +1525,45 @@ it("opens a correction limit from Needs you, sends retry notes and keeps the sup
       },
     },
   ]);
+  registry.set(readerAtom, {
+    snapshot: () => Effect.never,
+    plan: () => Effect.succeed(approved),
+    history: () => Effect.never,
+    subscribe: () =>
+      Stream.concat(
+        Stream.succeed<TeamleadUpdate>({
+          _tag: "snapshot",
+          scope,
+          session: {
+            scope,
+            revision: 14,
+            planVersion: 3,
+            startApproval: { planVersion: 3, confirmedBaseSha: baseSha },
+            permissions: decodePermissions({
+              projectId: "project",
+              level: "team",
+              mode: "full-trust",
+              retries: "unlimited",
+              totalTaskCap: null,
+              limits: approved.limits!,
+              maxParallelism: 2,
+              grantedBy: "owner",
+              commandId: "unlimited",
+              leadThreadId: scope.leadThreadId,
+            }),
+            tasks: [task],
+          },
+        }),
+        Stream.never,
+      ),
+  });
+  await expect
+    .element(screen.getByRole("status").filter({ hasText: "Retry scheduled" }))
+    .toBeVisible();
+  await expect.element(button("Request correction")).not.toBeInTheDocument();
+  await expect.element(button("Build UI · Correction limit reached")).not.toBeInTheDocument();
+  await screen.rerender(surface(false));
+  await expect.element(screen.getByText("Retry scheduled").first()).toBeVisible();
   await screen.unmount();
   registry.dispose();
 });

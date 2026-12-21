@@ -1,3 +1,7 @@
+import { decideTeamleadRetry } from "./TeamleadRetry.ts";
+import * as Clock from "effect/Clock";
+import { teamleadCapacity } from "@t3tools/shared/teamleadCapacity";
+import * as Stream from "effect/Stream";
 import * as TeamleadVerifier from "../teamlead/TeamleadVerifier.ts";
 import { followUps } from "./TeamleadChatFollowUps.ts";
 import * as TeamleadChat from "./TeamleadChat.ts";
@@ -30,6 +34,7 @@ import {
   type TeamleadInputConflict,
   TeamleadError,
   type TeamleadStoredPlan,
+  type TeamleadPreferences,
   type TeamleadReceipt,
   type TeamleadResultRef,
   type TeamleadReviewGate,
@@ -49,6 +54,7 @@ import {
   type TeamleadLeadMessage,
   type TeamleadMilestone,
   automaticRetry,
+  workerLimit,
   reviewChecksSatisfied,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
@@ -71,10 +77,8 @@ import {
   applyEdits,
   authorityError,
   dependencyInputs,
-  eligibleTask,
   inputsCurrent,
   launchConfirmed,
-  occupied,
   permits,
   requiredBy,
   reviewing,
@@ -118,6 +122,15 @@ export type Prepared =
 export interface Workers {
   readonly canVerify?: (scope: TeamleadScope, automatic: boolean) => Operation<boolean>;
   readonly strictMerge?: Operation<boolean>;
+  readonly retryEvidence?: (
+    attempt: TeamleadAttempt,
+  ) => Operation<
+    Pick<Parameters<typeof decideTeamleadRetry>[0], "failedRunId" | "error" | "authStatus">
+  >;
+  readonly preferences?: Operation<TeamleadPreferences>;
+  readonly preferenceChanges?: Stream.Stream<
+    TeamleadPreferences & { readonly confirmAfterRerun: boolean }
+  >;
   readonly environmentId: EnvironmentId;
   readonly prepareAssignments?: (
     scope: TeamleadScope,
@@ -237,6 +250,7 @@ export class TeamleadExecution extends Context.Service<
     readonly status: (scope: TeamleadScope) => Operation<TeamleadSession | null>;
     readonly recover: Operation<void>;
     /** Follows a worker's thread, or a lead's while it owes or waits on a decision. */
+    readonly observeActivity: (threadId: ThreadId, command: boolean) => Effect.Effect<void>;
     readonly observe: (threadId: ThreadId) => Operation<void> | undefined;
     readonly reconcile: (scope: TeamleadScope) => Operation<void>;
     /** Applies `teamleadWakeDue` after a commit to the lead's session. */
@@ -542,6 +556,8 @@ function wakeLine(decision: TeamleadLeadDecision) {
 }
 
 function milestoneLine(milestone: TeamleadMilestone) {
+  if (milestone.kind === "parallelism")
+    return `${milestone.slots} free worker or reviewer slots. Inspect blocked tasks ${milestone.blocked.join(", ")} and their actual files, ownership, contracts and prerequisites. Extract all useful independent work in one revise. Keep integration IDs dependent on extracted tasks. Fold any pending capacity increase into this same revision. Respect serial choices, limits and active work. If nothing is safely separable, do nothing. Never repeat an unchanged proposal.`;
   if (milestone.kind === "complete" && milestone.publication)
     return `Plan ${milestone.planVersion} is complete. Check teamlead_status for the live grant. For reviewed results without review.delivery, request checkLanding for outstanding worker branches on ${milestone.publication.repositoryId} and open requested PRs against ${milestone.publication.mergeRef} only within the grant. Respect local-only and branch-only requests. Report server delivery or holds for explicit modes. Never race or repeat delivery. Obtain authorization for any other landing.`;
   if (milestone.kind === "complete")
@@ -549,6 +565,8 @@ function milestoneLine(milestone: TeamleadMilestone) {
   const { taskId, result, review, unchecked } = milestone;
   if (milestone.deliveryOutcome) {
     const detail = {
+      "confirmation-required":
+        "Checks passed on rerun. Ask the user to confirm publication before pushing.",
       "access-held":
         "Publication held. The lead lacks permission to run project commands. Report the hold and leave delivery to TeamLead.",
       "push-deferred":
@@ -738,6 +756,20 @@ const make = Effect.gen(function* () {
   const serverScope = yield* Effect.scope;
   const retrying = new Set<ThreadId>();
 
+  const preferences = workers.preferences ?? Effect.undefined;
+  const capacity = Effect.fn("TeamleadExecution.capacity")(function* (
+    session: TeamleadSession,
+    plan: TeamleadStoredPlan,
+    unavailable?: ReadonlySet<TeamleadTaskId>,
+  ) {
+    const hardCeiling = (yield* preferences)?.maxWorkers ?? null;
+    const limit = workerLimit(session, plan, hardCeiling);
+    const result = teamleadCapacity(session, plan, {
+      hardCeiling,
+      ...(unavailable && { unavailable }),
+    });
+    return { ...result, limit };
+  });
   const reserve = Effect.fn("TeamleadExecution.reserve")(function* (
     scope: TeamleadScope,
     plan: TeamleadStoredPlan,
@@ -754,12 +786,18 @@ const make = Effect.gen(function* () {
     )
       return;
     const byId = new Map(session.tasks.map((task) => [task.taskId, task]));
-    const eligible = eligibleTask(session);
-    let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+    const unavailable = new Set<TeamleadTaskId>();
+    for (const [id, value] of prepared ?? []) if (!value) unavailable.add(id);
+    const { ready, limit, occupied } = yield* capacity(session, plan, unavailable);
+    const workersReady = new Set(
+      ready
+        .filter((s) => s.kind === "worker")
+        .slice(0, Math.max(0, limit - occupied))
+        .map((s) => s.taskId),
+    );
     let revision = session.revision;
     for (const task of plan.tasks) {
-      if (slots <= 0) break;
-      if (!eligible(task)) continue;
+      if (!workersReady.has(task.taskId)) continue;
       let inputs: Ready | null | undefined;
       if (task.dependsOn.length) {
         const results = dependencyInputs(session, task);
@@ -803,7 +841,6 @@ const make = Effect.gen(function* () {
         pendingApproval: null,
         questions: [],
       });
-      slots--;
     }
   });
 
@@ -853,12 +890,13 @@ const make = Effect.gen(function* () {
     const prepared = new Map<TeamleadTaskId, Ready | null>();
     const session = yield* store.getSession(scope);
     if (session && !session.halted && session.planVersion === plan.version) {
-      const eligible = eligibleTask(session);
-      let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+      const { ready, limit, occupied } = yield* capacity(session, plan);
+      const eligible = new Set(ready.filter((s) => s.kind === "worker").map((s) => s.taskId));
+      let slots = limit - occupied;
       for (const spec of plan.tasks) {
         if (slots <= 0) break;
         const results = dependencyInputs(session, spec);
-        if (!eligible(spec) || !results) continue;
+        if (!eligible.has(spec.taskId) || !results) continue;
         // Other ready work proceeds without a dependent that cannot start now; it is retried with
         // the deferred pass.
         const skip = (error?: TeamleadError) => {
@@ -1066,6 +1104,10 @@ const make = Effect.gen(function* () {
             ...next,
             reviewer: { ...next.reviewer, control: task.reviewGate.reviewer.control },
           };
+        if (!task.reviewGate?.reviewer && next.status === "running") {
+          const available = yield* capacity(current, plan);
+          if (current.planVersion !== plan.version || available.occupied >= available.limit) return;
+        }
         const revision = yield* store.recordGate(scope, current.revision, row.taskId, next);
         if (revision !== current.revision) advanced = true;
         return true;
@@ -1128,7 +1170,10 @@ const make = Effect.gen(function* () {
         yield* save({ ...reviewAssignment(gate), status: "blocked", reasonCode: "prerequisites" });
         continue;
       }
-      if (!gate.reviewer && current.tasks.filter(occupied).length >= plan.maxParallelism) continue;
+      if (!gate.reviewer) {
+        const available = yield* capacity(current, plan);
+        if (available.occupied >= available.limit) continue;
+      }
       // A reviewer is admitted only for a result built on the current accepted prerequisites,
       // shown by their workers, and again on recovery until its checkout is done.
       if (!stopping && (first === undefined || first === "preparing")) {
@@ -1667,6 +1712,53 @@ const make = Effect.gen(function* () {
       }).pipe(boundary),
     );
 
+  const retryDecision = Effect.fn("TeamleadExecution.retryDecision")(function* (
+    session: TeamleadSession,
+    task: TeamleadTask,
+    count: number,
+  ) {
+    const grant = session.permissions!;
+    const attempt = task.currentAttempt!;
+    const limit = grant.retries;
+    const outcomeAtMs = task.retrySince ?? (yield* Clock.currentTimeMillis);
+    if (limit !== "automatic")
+      return { retryAtMs: outcomeAtMs + Math.min(60_000, 1000 * 2 ** Math.min(6, count - 1)) };
+    const failed = task.reviewGate?.status === "blocked" ? task.reviewGate.reviewer : attempt;
+    const evidence = failed && workers.retryEvidence ? yield* workers.retryEvidence(failed) : {};
+    const prior =
+      attempt.status === "failed" && attempt.correction && workers.retryEvidence
+        ? yield* store.getAttempt(session.scope, attempt.correction.from)
+        : undefined;
+    const priorFailure =
+      prior && workers.retryEvidence
+        ? (yield* workers.retryEvidence(prior)).error?.failure
+        : undefined;
+    const decision = decideTeamleadRetry({
+      task,
+      adaptiveLimit: (yield* preferences)?.retries ?? limit,
+      stopped: !!session.halted,
+      outcomeAtMs,
+      ...evidence,
+      ...(priorFailure && { previousFailure: priorFailure }),
+    });
+    if (decision.action === "retry" || decision.action === "attachReviewer")
+      return { retryAtMs: decision.retryAtMs };
+    const message = {
+      credentials: "Sign in to the assigned account, then retry.",
+      "missing-reset":
+        "The provider did not report a reset time. Check your usage before retrying.",
+      "no-progress": "The same failure recurred. Change the approach before retrying.",
+      limit: "The automatic retry limit was reached. Review the failure before retrying.",
+      disabled: "Automatic retries are disabled. Retry manually.",
+      "human-input": "Resolve the pending authorization before retrying.",
+      "non-transient": "Resolve the provider error before retrying.",
+    };
+    return {
+      hold: Object.hasOwn(message, decision.reason)
+        ? message[decision.reason as keyof typeof message]
+        : "Review the failure evidence before retrying.",
+    };
+  });
   const waiting = new Set<string>();
   const scheduleRetries = Effect.fn("TeamleadExecution.scheduleRetries")(
     function* (scope: TeamleadScope) {
@@ -1684,27 +1776,52 @@ const make = Effect.gen(function* () {
           task.currentAttempt?.attemptId,
           retry.action._tag,
           retry.count,
+          task.retrySince,
           task.review?.revision,
           session.planVersion,
         ]
           .map((value) => encodeURIComponent(String(value)))
           .join(":");
         if (waiting.has(key)) continue;
+        const decision = yield* retryDecision(session, task, retry.count);
+        if ("hold" in decision) {
+          const latest = yield* store.getSession(scope);
+          const row = latest?.tasks.find((t) => t.taskId === task.taskId);
+          if (
+            latest?.planVersion === plan.version &&
+            row &&
+            row.retrySince === task.retrySince &&
+            allowsStanding(latest, plan, actor, retry.action)
+          )
+            yield* store.holdRetry(scope, latest.revision, task.taskId, decision.hold);
+          continue;
+        }
+        if (waiting.has(key)) continue;
         waiting.add(key);
         // A new attempt gets its own delay. Unrelated team changes cannot reset this one's timer.
         yield* Effect.gen(function* () {
-          yield* Effect.sleep(Math.min(60_000, 1000 * 2 ** Math.min(6, retry.count - 1)));
+          const remaining = decision.retryAtMs - (yield* Clock.currentTimeMillis);
+          if (remaining > 0) yield* Effect.sleep(remaining);
           const latest = yield* store.getSession(scope);
           const row = latest?.tasks.find((t) => t.taskId === task.taskId);
           if (
             !latest ||
             latest.planVersion !== plan.version ||
             !row ||
+            row.retrySince !== task.retrySince ||
             !NodeUtil.isDeepStrictEqual(retry, automaticRetry(latest, plan, row)) ||
             row.review?.revision !== task.review?.revision ||
             !allowsStanding(latest, plan, actor, retry.action)
           )
             return;
+          const current = yield* retryDecision(latest, row, retry.count);
+          if ("hold" in current)
+            return yield* store
+              .holdRetry(scope, latest.revision, row.taskId, current.hold)
+              .pipe(Effect.asVoid);
+          if (yield* workers.leadStopped(scope)) return;
+          const available = yield* capacity(latest, plan);
+          if (available.occupied >= available.limit) return;
           yield* command(
             {
               scope,
@@ -1742,12 +1859,24 @@ const make = Effect.gen(function* () {
     lock
       .withLock(scope.leadThreadId, boundary(reconcileUnlocked(scope)))
       .pipe(Effect.andThen(scheduleRetries(scope)));
+  const backupLeads = new Set<ThreadId>();
   const verifyOutstanding = Effect.fn("TeamleadExecution.verifyOutstanding")(function* (
     scope: TeamleadScope,
   ) {
     const current = yield* store.getSession(scope);
+    if (current?.permissions?.backupRepositoryId && !current.halted)
+      backupLeads.add(scope.leadThreadId);
+    else backupLeads.delete(scope.leadThreadId);
     for (const task of current?.tasks ?? []) {
       const { review } = task;
+      if (
+        current?.permissions?.backupRepositoryId &&
+        !current.halted &&
+        !review &&
+        task.currentAttempt?.child &&
+        !userControlled(task)
+      )
+        yield* verifier.backup(scope, task.taskId);
       if (review?.verdict !== "approved" || current?.halted || userControlled(task)) continue;
       if (reviewChecksSatisfied(task)) {
         if (
@@ -1863,6 +1992,7 @@ const make = Effect.gen(function* () {
         action._tag === "cancel" ||
         action._tag === "attachReviewer" ||
         action._tag === "revokeReviewer" ||
+        action._tag === "retryBackup" ||
         action._tag === "recheckInputs";
       const settles = schedules || action._tag === "resume" || action._tag === "releaseControl";
       const previous = yield* store.getReceipt(input, actor);
@@ -1926,9 +2056,20 @@ const make = Effect.gen(function* () {
       if (!target) return yield* invalid("No proposed plan.");
       const deniedAction = authorityError(action, actor, session, target);
       if (deniedAction) return yield* deniedAction;
+      const pending =
+        action._tag === "revise" && session?.proposedPlanVersion
+          ? yield* store.getPlan({ scope, planVersion: session.proposedPlanVersion })
+          : undefined;
+      if (action._tag === "revise" && session?.proposedPlanVersion && !pending)
+        return yield* invalid("Refresh the pending proposal.");
       const candidate =
         action._tag === "revise"
-          ? applyEdits(target, action.edits, (yield* store.latestVersion(scope)) + 1)
+          ? applyEdits(
+              pending ?? target,
+              action.edits,
+              (yield* store.latestVersion(scope)) + 1,
+              !!session?.permissions,
+            )
           : target;
       if (isTeamleadError(candidate)) return yield* candidate;
       const prior = session?.startApproval
@@ -2068,17 +2209,20 @@ const make = Effect.gen(function* () {
         changesPermissions && action.level === "project"
           ? yield* projectTeams(sql, scope, action.projectId)
           : [];
-      const replacingGrant =
+      const revoking =
         changesPermissions &&
+        action.mode === "supervised" &&
+        !action.change &&
         session?.permissions &&
         session.startApproval &&
         (action.level === "team" || session.permissions.level === "project");
       const heldThreads =
-        action._tag === "halt" || replacingGrant
+        action._tag === "halt" || revoking
           ? [scope.leadThreadId, ...workerThreads]
           : action._tag === "takeControl" || action._tag === "revokeReviewer"
             ? workerThreads
             : [];
+      const inherited: ThreadId[] = [];
       let commit = sql.withTransaction(
         Effect.gen(function* () {
           const raced = yield* store.getReceipt(input, actor);
@@ -2108,19 +2252,24 @@ const make = Effect.gen(function* () {
             (yield* workers.strictMerge)
           )
             return yield* TeamleadChat.invalidCitation();
+          if (changesPermissions && action.level === "project") {
+            const locked = new Set(affected.map((a) => a.lead_id));
+            for (const row of yield* projectTeams(sql, scope, action.projectId)) {
+              if (!locked.has(row.lead_id))
+                return yield* invalid("Project teams changed. Refresh and try again.");
+              if (row.inherited) inherited.push(row.lead_id);
+            }
+          }
           const accepted = yield* store.commitCommand(
             input,
             actor,
             action._tag === "propose" || action._tag === "revise" ? plan : undefined,
             chatRevision,
           );
-          if (changesPermissions && action.level === "project") {
-            const locked = new Set(affected.map((a) => a.lead_id));
-            for (const { lead_id } of yield* projectTeams(sql, scope, action.projectId)) {
-              if (!locked.has(lead_id))
-                return yield* invalid("Project teams changed. Refresh and try again.");
+          if (changesPermissions && action.mode === "supervised" && !action.change) {
+            for (const lead_id of inherited) {
               const other = yield* store.getSession({ ...scope, leadThreadId: lead_id });
-              if (!other?.halted) continue;
+              if (!other?.halted || other.permissions) continue;
               heldThreads.push(lead_id);
               for (const task of other.tasks)
                 for (const attempt of [task.currentAttempt, task.reviewGate?.reviewer])
@@ -2194,7 +2343,7 @@ const make = Effect.gen(function* () {
         : commit;
       // The lead hears once: its call still waiting on the answer returns, or else a notice.
       const reason = leadAnswerRefusal(
-        { halted: action._tag === "halt", heldWorker: action._tag === "takeControl" },
+        { halted: action._tag === "halt" || !!revoking, heldWorker: action._tag === "takeControl" },
         "hold",
       );
       for (const answer of droppedAnswers)
@@ -2219,6 +2368,9 @@ const make = Effect.gen(function* () {
         }
       }
       if (settles) yield* reconcile(scope).pipe(Effect.ignore);
+      // Inherited grants get a new identity. Re-arm eligible retries under that identity.
+      for (const leadThreadId of inherited)
+        yield* reconcile({ ...scope, leadThreadId }).pipe(Effect.ignore);
       if (releases) yield* promote(scope, action);
       return receipt;
     },
@@ -2406,9 +2558,47 @@ const make = Effect.gen(function* () {
       discard: true,
     });
   });
+  if (workers.preferenceChanges) {
+    yield* workers.preferenceChanges.pipe(
+      Stream.changesWith(
+        (a, b) =>
+          a.maxWorkers === b.maxWorkers &&
+          a.retries === b.retries &&
+          a.confirmAfterRerun === b.confirmAfterRerun,
+      ),
+      Stream.runForEach(() =>
+        boundary(
+          Effect.gen(function* () {
+            const leads = new Map<ThreadId, TeamleadScope>();
+            for (const { scope } of yield* store.listActive(workers.environmentId))
+              leads.set(scope.leadThreadId, scope);
+            for (const { scope, reconcile: needed } of yield* store.listLaunchable(
+              workers.environmentId,
+            ))
+              if (needed) leads.set(scope.leadThreadId, scope);
+            for (const scope of leads.values()) yield* reconcile(scope).pipe(Effect.ignore);
+          }),
+        ).pipe(Effect.tapError(Effect.logWarning), Effect.ignore),
+      ),
+      Effect.forkScoped,
+    );
+  }
   const status = Effect.fn("TeamleadExecution.status")(function* (scope: TeamleadScope) {
     if (scope.environmentId !== workers.environmentId) return yield* denied("Wrong environment.");
-    return yield* boundary(store.getSession(scope));
+    const session = yield* boundary(store.getSession(scope));
+    if (!session) return null;
+    const plan = yield* boundary(store.getPlan(session));
+    if (!plan) return session;
+    const { occupied, limit, ready, limitedBy } = yield* capacity(session, plan);
+    return {
+      ...session,
+      capacity: { occupied, limit, ready: ready.length, limitedBy },
+      tasks: session.tasks.map((task) =>
+        automaticRetry(session, plan, task)
+          ? { ...task, retryStatus: "Retry scheduled" as const }
+          : task,
+      ),
+    };
   });
   return TeamleadExecution.of({
     drainVerification: verifier.drain,
@@ -2450,13 +2640,35 @@ const make = Effect.gen(function* () {
     followUps: Effect.fn("TeamleadExecution.followUps")(
       (scope: TeamleadScope, resolution?: TeamleadFollowUpResolution) =>
         scope.environmentId === workers.environmentId
-          ? boundary(sql.withTransaction(followUps(sql, scope, resolution)))
+          ? boundary(
+              sql.withTransaction(
+                followUps(sql, scope, resolution).pipe(
+                  Effect.tap(() =>
+                    resolution
+                      ? sql`UPDATE teamlead_sessions SET delivery_sequence=delivery_sequence+1 WHERE lead_id=${scope.leadThreadId}`
+                      : Effect.void,
+                  ),
+                ),
+              ),
+            ).pipe(Effect.tap(() => Effect.sync(() => store.notifyChat(scope))))
           : Effect.fail(denied("Wrong environment.")),
     ),
     chat,
     recover: boundary(recover),
     reconcile,
     observe,
+    observeActivity: Effect.fn("TeamleadExecution.observeActivity")(function* (threadId, command) {
+      if (!command) {
+        store.notifyChat({ environmentId: workers.environmentId, leadThreadId: threadId });
+        return;
+      }
+      const scope = owners.get(threadId);
+      if (!scope || !backupLeads.has(scope.leadThreadId)) return;
+      const current = yield* store.getSession(scope).pipe(Effect.orElseSucceed(() => null));
+      if (!current?.permissions?.backupRepositoryId || current.halted) return;
+      const task = current.tasks.find((t) => t.currentAttempt?.child?.threadId === threadId);
+      if (task && !task.review && !userControlled(task)) yield* verifier.backup(scope, task.taskId);
+    }),
     keepWakeLive,
     commits: store.commits,
   });

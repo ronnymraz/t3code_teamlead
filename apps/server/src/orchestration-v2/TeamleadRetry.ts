@@ -97,7 +97,7 @@ export function decideTeamleadRetry(input: RetryInput) {
     return { action: "hold", reason: "missing-evidence" } as const;
   if (
     (count > safetyLimit && !(correction && task.diagnosis?.occurrences)) ||
-    (adaptiveLimit !== "unlimited" && count > adaptiveLimit)
+    (typeof adaptiveLimit === "number" && count > adaptiveLimit)
   )
     return { action: "hold", reason: "limit" } as const;
   if (input.authStatus === "unauthenticated")
@@ -148,7 +148,10 @@ export function decideTeamleadRetry(input: RetryInput) {
             retryAtMs,
           } as const;
         case "diagnose":
-          if (gate && (adaptiveLimit === "unlimited" || (task.reviewRetries ?? 0) < adaptiveLimit))
+          if (
+            gate &&
+            (typeof adaptiveLimit !== "number" || (task.reviewRetries ?? 0) < adaptiveLimit)
+          )
             return {
               action: "attachReviewer",
               reason: "independent-diagnosis",

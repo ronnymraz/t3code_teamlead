@@ -40,7 +40,15 @@ import {
   type TeamleadScope,
   type ThreadId,
 } from "@t3tools/contracts";
-import { coversPlan, correctionStep } from "@t3tools/shared/teamleadProgress";
+import { Link } from "@tanstack/react-router";
+import { teamleadCapacity } from "@t3tools/shared/teamleadCapacity";
+import {
+  coversPlan,
+  correctionStep,
+  totalTaskCap,
+  growthExtension,
+  workerLimit,
+} from "@t3tools/shared/teamleadProgress";
 import { groupBy } from "effect/Array";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
@@ -317,17 +325,39 @@ type PlanState = "approved" | "initial" | "pending" | "stale";
 
 function ApproveAndStart({ plan, disabled }: { plan: TeamleadStoredPlan; disabled: boolean }) {
   const gt = useGT();
+  const { scope, leads } = use(Panel)!;
+  const grant = useAtomValue(leads.teamAtom(scope), (team) => team?.session.permissions);
+  const extend = growthExtension(grant, plan);
   return (
-    <Command
-      primary
-      disabled={disabled}
-      action={{
-        _tag: "approveAndStart",
-        planVersion: plan.version,
-        confirmedBaseSha: plan.baseSha,
-        ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
-      }}
-    >{gt`Approve and start`}</Command>
+    <>
+      {extend && grant && (
+        <div>
+          {extend.totalTaskCap !== totalTaskCap(grant) && (
+            <p>
+              {gt`Total task cap`} · {totalTaskCap(grant)} → {extend.totalTaskCap}
+            </p>
+          )}
+          {extend.maxParallelism !== grant.maxParallelism && (
+            <p>
+              {gt`Parallel workers`} · {grant.maxParallelism} → {extend.maxParallelism}
+            </p>
+          )}
+        </div>
+      )}
+      <Command
+        primary
+        disabled={disabled}
+        action={{
+          _tag: "approveAndStart",
+          ...(extend && { extend }),
+          planVersion: plan.version,
+          confirmedBaseSha: plan.baseSha,
+          ...(plan.tasks.some((t) => t.reviewer) && { confirmReviewers: true }),
+        }}
+      >
+        {extend ? gt`Extend team limits and start` : gt`Approve and start`}
+      </Command>
+    </>
   );
 }
 
@@ -391,7 +421,7 @@ function ScopeDetails({
         <Field label={labels.maxParallelism}>{plan.maxParallelism}</Field>
         {limits && (
           <>
-            <Field label={labels.maxTasks}>{limits.maxTasks}</Field>
+            {"tasks" in plan && <Field label={labels.maxTasks}>{limits.maxTasks}</Field>}
             <Field label={labels.correctionCycles}>{limits.correctionCycles}</Field>
             <Field label={labels.requireReview}>
               {limits.requireReview
@@ -937,9 +967,8 @@ function Acceptance({ row }: { row: Task }) {
   const unsaved = !row.task.reviewGate && !!drafts[resultKey(result)]?.trim();
   return (
     <div className="min-w-0 w-full space-y-1">
-      <p className="font-medium">
-        {gt`Approved`} · {unchecked ? gt`Checks not confirmed` : gt`Manual acceptance required`}
-      </p>
+      <p className="font-medium">{gt`Approved · Needs your acceptance`}</p>
+      <p>{unchecked ? gt`Checks not confirmed` : gt`Manual acceptance required`}</p>
       <div>
         <span className="text-muted-foreground">{gt`Changes and risks`}</span>
         {summary ? <ExpandableText text={summary} /> : <p>{gt`No review summary provided.`}</p>}
@@ -958,7 +987,7 @@ function Acceptance({ row }: { row: Task }) {
           )}
         </div>
       )}
-      <p>{gt`Accepting lets dependent tasks use this commit. Landing is separate.`}</p>
+      <p>{gt`Accepting unblocks eligible dependent work. It does not push or merge this commit. Landing is separate.`}</p>
       {unsaved && (
         <p className="text-warning-foreground">{gt`Save or clear your review notes first.`}</p>
       )}
@@ -1227,6 +1256,8 @@ function useTaskVerdict(row: Task | undefined) {
   if (!row) return status;
   const { task, review, accepted, state } = row;
   if (task.retryHeld) return gt`Automatic retry blocked`;
+  if (state?.kind === "retrying") return gt`Retry scheduled`;
+  if (row.rechecking && !accepted) return gt`Rechecking`;
   const step = correctionStep(task);
   if (step === "reassess") return gt`Lead reassessment`;
   if (
@@ -1237,7 +1268,6 @@ function useTaskVerdict(row: Task | undefined) {
   )
     return gt`Independent diagnosis`;
   if (step === "checks" || step === "blocked") return gt`Automatic retry blocked`;
-  if (state?.kind === "retrying") return gt`Retry scheduled`;
   if (task.inputConflict) return gt({ context: "task status" })`Prerequisites conflict`;
   if (task.inputsChanged) return gt({ context: "task status" })`Prerequisites changed`;
   if (accepted || row.acceptance === "stale") return labels[row.landed ? "landed" : row.acceptance];
@@ -1259,6 +1289,52 @@ function PlanTaskStatus({ row }: { row: Task | undefined }) {
   );
 }
 
+function BackupStatus({ backup }: { backup: NonNullable<Task["task"]["backup"]> }) {
+  const gt = useGT();
+  const labels = {
+    pending: gt`Pending`,
+    paused: gt`Paused`,
+    current: gt`Backed up`,
+    error: gt`Backup failed`,
+    offline: gt`Offline`,
+    blocked: gt`Backup blocked`,
+    idle: gt`Waiting for a commit`,
+    disabled: gt`Disabled`,
+  };
+  return (
+    <span className="break-all text-muted-foreground">
+      {gt`Worker backup`} · {labels[backup.state]} · {gt`Local`}{" "}
+      <code>{backup.localSha.slice(0, 8)}</code> · {gt`Origin`}{" "}
+      <code>{backup.record.confirmedSha?.slice(0, 8) ?? gt`Not confirmed`}</code>
+    </span>
+  );
+}
+
+function BackupRetry({ row }: { row: Task }) {
+  const gt = useGT();
+  const { scope, leads } = use(Panel)!;
+  const enabled = useAtomValue(
+    leads.teamAtom(scope),
+    (team) =>
+      !team?.session.halted &&
+      team?.session.permissions?.backupRepositoryId ===
+        row.task.backup?.record.assignment.repositoryId,
+  );
+  const backup = row.task.backup;
+  if (
+    !enabled ||
+    !backup ||
+    row.review ||
+    row.attempt?.control === "user" ||
+    !["blocked", "error", "offline"].includes(backup.state)
+  )
+    return null;
+  return (
+    <Command
+      action={{ _tag: "retryBackup", attempt: backup.record.assignment.attempt }}
+    >{gt`Retry backup`}</Command>
+  );
+}
 function TeamTask({
   listed,
   row,
@@ -1297,6 +1373,7 @@ function TeamTask({
             <> · {leadHeld ? gt`Waiting for you` : gt`Waiting for the lead`}</>
           )}
         </span>
+        {task.backup && <BackupStatus backup={task.backup} />}
         {task.reviewGate?.status === "settled" && (
           <>
             {" "}
@@ -1306,6 +1383,15 @@ function TeamTask({
       </summary>
       {expanded && (
         <div className="space-y-2 pb-3">
+          {task.backup && (
+            <>
+              <Field label={gt`Local`}>{task.backup.localSha}</Field>
+              <Field label={gt`Origin`}>
+                {task.backup.record.confirmedSha ?? gt`Not confirmed`}
+              </Field>
+              <BackupRetry row={row} />
+            </>
+          )}
           {spec && (
             <>
               <details>
@@ -1395,6 +1481,9 @@ function TeamTask({
                     <Review key={`review-${attempt.attemptId}`} row={row} listed={listed} />
                   )}
                   {!accepted &&
+                    state?.kind !== "retrying" &&
+                    !row.rechecking &&
+                    row.acceptance !== "required" &&
                     task.reviewGate?.status !== "running" &&
                     !reviewActive(task.reviewGate) &&
                     (active ? (
@@ -1640,17 +1729,28 @@ function PermissionSummary({ settings }: { settings: Settings | TeamleadPermissi
       {settings.mode !== "supervised" && (
         <p>
           {gt`Automatic retries`} ·{" "}
-          {settings.retries === "unlimited" ? gt`Unlimited` : settings.retries}
+          {settings.retries === "unlimited"
+            ? gt`Unlimited`
+            : settings.retries === "automatic"
+              ? gt`Automatic`
+              : settings.retries === 0
+                ? gt`Disabled`
+                : settings.retries}
         </p>
       )}
       {"limits" in settings && (
         <details>
           <summary className={summaryClass}>
-            {gt`Max tasks`} · {settings.limits.maxTasks} · {gt`Parallel workers`} ·{" "}
-            {settings.maxParallelism}
+            {gt`Total task cap`} · {totalTaskCap(settings) ?? gt`None`} · {gt`Parallel workers`} ·{" "}
+            {Math.min(settings.workerCeiling ?? Infinity, settings.maxParallelism)}
           </summary>
           <ScopeDetails plan={settings} />
         </details>
+      )}
+      {settings.backupRepositoryId && (
+        <p>
+          {gt`Backup repository`} · <code>{settings.backupRepositoryId}</code>
+        </p>
       )}
       {settings.publication && (
         <code>
@@ -1667,7 +1767,11 @@ type PermissionDraft = {
   level?: Settings["level"];
   mode?: Settings["mode"];
   count?: string;
+  total?: string;
+  ceiling?: string;
   unlimited?: boolean;
+  backup?: boolean;
+  backupRepository?: string;
   publish?: boolean;
   repository?: string;
   branch?: string;
@@ -1692,8 +1796,18 @@ function PermissionEditor({
   const gt = useGT();
   const labels = usePermissionLabels();
   const mode = draft.mode ?? grant?.mode ?? "supervised";
-  const count = draft.count ?? (typeof grant?.retries === "number" ? String(grant.retries) : "1");
+  const count =
+    draft.count ??
+    (typeof grant?.retries === "number" && grant.mode !== "supervised"
+      ? String(grant.retries)
+      : "");
+  const total = draft.total ?? (grant ? String(totalTaskCap(grant) ?? "") : "");
+  const ceiling = draft.ceiling ?? String(grant?.workerCeiling ?? "");
+  const validLimit = (value: string) =>
+    !value || (/^[1-9]\d*$/u.test(value) && Number.isSafeInteger(Number(value)));
   const unlimited = draft.unlimited ?? grant?.retries === "unlimited";
+  const backup = level === "team" && (draft.backup ?? !!grant?.backupRepositoryId);
+  const backupRepositoryId = (draft.backupRepository ?? grant?.backupRepositoryId ?? "").trim();
   const publish = draft.publish ?? !!grant?.publication;
   const repository = draft.repository ?? grant?.publication?.repositoryId ?? "";
   const branch = draft.branch ?? grant?.publication?.mergeRef.slice("refs/heads/".length) ?? "";
@@ -1705,19 +1819,29 @@ function PermissionEditor({
     level,
     projectId,
     mode,
-    retries: supervised ? 0 : unlimited ? "unlimited" : Number(count),
+    ...(supervised && { change: "supervise" as const }),
+    totalTaskCap: total ? Number(total) : null,
+    workerCeiling: ceiling ? Number(ceiling) : null,
+    retries: supervised ? 0 : unlimited ? "unlimited" : count === "" ? "automatic" : Number(count),
+    ...(!supervised && backup && { backupRepositoryId }),
     ...(!supervised && publish && { publication: { repositoryId, mergeRef } }),
   };
   const invalid = supervised
-    ? !grant
+    ? !plan?.limits || grant?.mode === "supervised"
     : !plan?.limits ||
+      !validLimit(total) ||
+      !validLimit(ceiling) ||
       (grant?.level === level &&
         grant.mode === action.mode &&
         grant.retries === action.retries &&
+        totalTaskCap(grant) === action.totalTaskCap &&
+        (grant.workerCeiling ?? null) === action.workerCeiling &&
         grant.maxParallelism === plan.maxParallelism &&
         Equal.equals(grant.limits, plan.limits) &&
+        grant.backupRepositoryId === action.backupRepositoryId &&
         Equal.equals(grant.publication, action.publication)) ||
-      (!unlimited && (!/^\d{1,3}$/u.test(count) || Number(count) > 100)) ||
+      (backup && !/^file:\/[^\r\n]+$/u.test(backupRepositoryId)) ||
+      (!unlimited && !!count && (!/^\d{1,3}$/u.test(count) || Number(count) > 100)) ||
       (publish && (!/^[^\s/:]+\/[^\s/]+\/\S+$/u.test(repositoryId) || !branch.trim()));
   return (
     <div className="space-y-2">
@@ -1738,9 +1862,46 @@ function PermissionEditor({
           ))}
         </SelectPopup>
       </Select>
+      {supervised && <p>{gt`Approve each plan and revision. Existing approved work continues.`}</p>}
       {!supervised && (
         <>
           <p>{gt`Allow automatic starts, plan edits, review recovery and retries within the plan limits.`}</p>
+          <p>
+            {mode === "full-trust"
+              ? gt`Covered replacement plans can start automatically.`
+              : gt`Replacement plans require approval.`}
+          </p>
+          <div className={controls}>
+            <label className="min-w-24 flex-1">
+              {gt`Total task cap`}
+              <Input
+                size="compact"
+                inputMode="numeric"
+                placeholder={gt`None`}
+                value={total}
+                aria-invalid={!validLimit(total)}
+                onChange={(e) => edit({ total: e.target.value })}
+              />
+            </label>
+            <label className="min-w-24 flex-1">
+              {gt`Parallel workers`}
+              <Input
+                size="compact"
+                inputMode="numeric"
+                placeholder={gt`Auto`}
+                value={ceiling}
+                aria-invalid={!validLimit(ceiling)}
+                onChange={(e) => edit({ ceiling: e.target.value })}
+              />
+            </label>
+          </div>
+          {grant && grant.totalTaskCap === undefined && (
+            <Button
+              size="xs-multiline"
+              variant="outline"
+              onClick={() => edit({ total: "" })}
+            >{gt`Remove legacy task cap`}</Button>
+          )}
           <div className={controls}>
             <label className="min-w-0 flex-1 space-y-1">
               {gt`Automatic retries`}
@@ -1749,6 +1910,7 @@ function PermissionEditor({
                 type="number"
                 min={0}
                 max={100}
+                placeholder={gt`Automatic`}
                 disabled={unlimited}
                 value={count}
                 onChange={(event) => edit({ count: event.target.value })}
@@ -1762,6 +1924,26 @@ function PermissionEditor({
               {gt`Unlimited`}
             </label>
           </div>
+          {level === "team" && (
+            <>
+              <label className={controls}>
+                <Checkbox checked={backup} onCheckedChange={(value) => edit({ backup: value })} />
+                {gt`Back up committed work to isolated worker branches before review`}
+              </label>
+              {backup && (
+                <label className="block space-y-1">
+                  {gt`Backup repository`}
+                  <Input
+                    size="compact"
+                    placeholder="file:/path/to/origin.git"
+                    value={draft.backupRepository ?? grant?.backupRepositoryId ?? ""}
+                    onChange={(event) => edit({ backupRepository: event.target.value })}
+                  />
+                  <span>{gt`Only a verified local bare origin is supported. Backups do not accept results or open pull requests.`}</span>
+                </label>
+              )}
+            </>
+          )}
           <label className={controls}>
             <Checkbox checked={publish} onCheckedChange={(value) => edit({ publish: value })} />
             {gt`Push reviewed branches and open pull requests`}
@@ -1793,14 +1975,24 @@ function PermissionEditor({
               </p>
             </>
           )}
-          <p className="text-muted-foreground">{gt`Saving can start this plan immediately. Changing an active grant halts the team.`}</p>
+          <p className="text-muted-foreground">{gt`Saving can start covered work immediately. Existing stops stay in effect.`}</p>
         </>
       )}
       <div className={controls}>
-        {!supervised && (
-          <Command action={action} primary disabled={invalid}>{gt`Save permissions`}</Command>
+        <Command action={action} primary disabled={invalid}>{gt`Save permissions`}</Command>
+        {level === "team" && grant?.level === "team" && (
+          <Command
+            action={{
+              _tag: "setPermissions",
+              level,
+              projectId,
+              mode: "supervised",
+              retries: 0,
+              change: "inherit",
+            }}
+          >{gt`Use project default`}</Command>
         )}
-        {grant && (
+        {grant?.level === level && (
           <Command
             action={{ _tag: "setPermissions", projectId, level, mode: "supervised", retries: 0 }}
           >{gt`Revoke permissions`}</Command>
@@ -1836,15 +2028,28 @@ function Permissions({
   );
   const level = draft.level ?? active?.level ?? "team";
   const grant = level === "project" ? session.projectPermissions : active;
-  const effective = active && plan && coversPlan(active, plan) ? active : undefined;
+  const covered = active && plan && coversPlan(active, plan);
+  const editing = Object.keys(draft).some((key) => key !== "level");
   return (
     <details id={id}>
       <summary className={summaryClass}>
-        {gt`TeamLead permissions`} · {labels[effective?.mode ?? "supervised"]}
-        {effective && <> · {labels[effective.level]}</>}
+        {gt`TeamLead permissions`} · {labels[active?.mode ?? "supervised"]}
+        {active ? <> · {labels[active.level]}</> : <> · {gt`Fallback`}</>}
+        {active && active.mode !== "supervised" && (
+          <> · {!plan ? gt`Loading…` : covered ? gt`Plan covered` : gt`Changed limits`}</>
+        )}
+        {editing && <> · {gt`Unsaved changes`}</>}
       </summary>
       <div className="space-y-2 pb-2">
-        {active && !effective && <p className="text-warning-foreground">{gt`Changed limits`}</p>}
+        {active && active.mode !== "supervised" && plan && !covered && (
+          <p className="text-warning-foreground">{gt`This plan needs separate approval.`}</p>
+        )}
+        {plan?.limits && (
+          <details>
+            <summary className={summaryClass}>{gt`Plan limits`}</summary>
+            <ScopeDetails plan={plan} />
+          </details>
+        )}
         {active && <PermissionSummary settings={active} />}
         <div className={controls}>
           {(["team", "project"] as const).map((key) => (
@@ -1864,7 +2069,14 @@ function Permissions({
         {level === "project" && (
           <p className="text-muted-foreground">{gt`Applies to this team and new teams in the project. Team settings take priority.`}</p>
         )}
-        {grant !== active && grant && <PermissionSummary settings={grant} />}
+        {session.projectPermissions && !Equal.equals(session.projectPermissions, active) && (
+          <PermissionSummary settings={session.projectPermissions} />
+        )}
+        {!session.projectPermissions && (
+          <p>
+            {gt`Project default`} · {gt`Supervised`}
+          </p>
+        )}
         <PermissionEditor
           draft={draft}
           edit={(change) => setDraft((current) => ({ ...current, ...change }))}
@@ -1878,27 +2090,38 @@ function Permissions({
   );
 }
 
+function deliveryLabel(
+  status: NonNullable<Task["task"]["deliveryOutcome"]>["status"],
+  gt: ReturnType<typeof useGT>,
+) {
+  return {
+    "confirmation-required": gt`Checks passed on rerun. Confirm publication to push.`,
+    "access-held": gt`Delivery blocked by permissions`,
+    "push-deferred": gt`Push deferred`,
+    "check-held": gt`Project check did not pass`,
+    "check-pending": gt`Retrying project check`,
+    "already-present": gt`Already on remote`,
+    "push-held": gt`Push blocked or failed`,
+    pushed: gt`Branch pushed`,
+    "pr-held": gt`Pull request blocked or failed`,
+    "pr-opened": gt`Pull request opened`,
+  }[status];
+}
+
 function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
   const gt = useGT();
   if (change._tag === "attempt") return <Attempt attempt={change.attempt} />;
+  if (change._tag === "backup")
+    return (
+      <strong>
+        {change.taskId} · {gt`Worker backup`} · {change.sha}
+      </strong>
+    );
   if (change._tag === "delivery")
     return (
       <>
         <strong>
-          {change.taskId} ·{" "}
-          {
-            {
-              "access-held": gt`Delivery blocked by permissions`,
-              "push-deferred": gt`Push deferred`,
-              "check-held": gt`Project check did not pass`,
-              "check-pending": gt`Retrying project check`,
-              "already-present": gt`Already on remote`,
-              "push-held": gt`Push blocked or failed`,
-              pushed: gt`Branch pushed`,
-              "pr-held": gt`Pull request blocked or failed`,
-              "pr-opened": gt`Pull request opened`,
-            }[change.outcome.status]
-          }
+          {change.taskId} · {deliveryLabel(change.outcome.status, gt)}
         </strong>
         <Field label={gt`Result`}>{change.outcome.result.resultSha}</Field>
       </>
@@ -2008,6 +2231,7 @@ function HistoryChange({ change }: { change: TeamleadHistoryEntry["change"] }) {
     );
   const { action, actor } = change;
   const title = {
+    retryBackup: gt`Retry backup`,
     answerQuestion: gt`Answer question`,
     setPermissions: gt`TeamLead permissions`,
     propose: gt`Plan`,
@@ -2164,18 +2388,93 @@ function TeamProgress({ team, progress }: { team: Team; progress: string | undef
   const panelIndex = use(TeamleadDocked) && !chat;
   const labels = useAcceptanceLabels();
   const approved = team.session.startApproval?.planVersion === team.session.planVersion;
+  const settings = useAtomValue(
+    serverEnvironment.settingsValueAtom(team.session.scope.environmentId),
+  );
+  const hardCeiling = settings?.teamlead.maxWorkers ?? null;
+  const capacity = team.plan && teamleadCapacity(team.session, team.plan, { hardCeiling });
+  const limit = team.plan && workerLimit(team.session, team.plan, hardCeiling);
   const active = team.tasks.filter(({ spec }) => !spec?.cancelled);
   const accepted = active.filter((row) => row.accepted);
   const count = accepted.length;
   const working = active.filter(
-    ({ state }) =>
-      state?.kind === "working" || state?.kind === "starting" || state?.kind === "retrying",
+    ({ state, task }) => state?.kind === "working" || task.reviewGate?.status === "running",
   );
   const reviewing = working.filter((row) => row.task.reviewGate?.status === "running");
   const next =
     working[0] ?? active.find(({ state }) => state?.kind === "lead" || state?.kind === "user");
   return (
     <>
+      {approved && capacity && limit && !team.complete && (
+        <div className={controls}>
+          <span>
+            {gt`Slots in use`} {capacity.occupied}/{limit}
+          </span>
+          {capacity.occupied > limit ? (
+            <span>{gt`Waiting for active work to finish before applying the lower limit.`}</span>
+          ) : capacity.limitedBy === "ceiling" || capacity.limitedBy === "authorization" ? (
+            <span>{gt`Waiting for a free slot`}</span>
+          ) : (
+            active.some((row) => row.state?.kind === "blocked") && (
+              <span>{gt`Waiting for prerequisites`}</span>
+            )
+          )}
+        </div>
+      )}
+      {approved &&
+        active.map((row) => {
+          const delivery = row.task.deliveryOutcome;
+          const verified = row.verification?.status === "verified";
+          const checks = row.rechecking
+            ? row.verification?.run.requested.map((check) => check.id)
+            : verified
+              ? row.verification?.run.target.required?.map((check) => check.id)
+              : row.verification?.outstanding;
+          const pending = row.state?.kind === "retrying";
+          if (
+            !row.task.backup &&
+            !row.rechecking &&
+            !row.verification &&
+            !pending &&
+            !row.task.retryHeld &&
+            !delivery
+          )
+            return null;
+          return (
+            <div key={row.task.taskId} className="break-words">
+              {row.spec?.title ?? row.task.taskId} ·{" "}
+              {row.task.backup && (
+                <>
+                  <BackupStatus backup={row.task.backup} />
+                  <BackupRetry row={row} />
+                </>
+              )}
+              {pending
+                ? gt`Retry scheduled`
+                : (row.task.retryHeld ??
+                  (row.rechecking
+                    ? gt`Rechecking`
+                    : verified
+                      ? gt`Checks verified`
+                      : row.verification
+                        ? gt`Checks not confirmed`
+                        : null))}
+              {!!checks?.length && <> · {checks.join(", ")}</>}
+              {delivery &&
+                row.result &&
+                delivery.result.attemptId === row.result.attemptId &&
+                delivery.result.resultSha === row.result.resultSha && (
+                  <> · {deliveryLabel(delivery.status, gt)}</>
+                )}
+              {verified &&
+                !delivery &&
+                settings?.teamleadConfirmAfterRerun &&
+                row.accepted &&
+                team.session.permissions?.publication &&
+                row.review?.delivery !== "local" && <> · {gt`Confirm publication`}</>}
+            </div>
+          );
+        })}
       {approved && !team.complete && (
         <div className={controls}>
           <strong role={panelIndex ? undefined : "status"}>
@@ -2284,6 +2583,35 @@ function Session({ projectId }: { projectId: ProjectId | undefined }) {
   return (
     <>
       {team && <TeamProgress team={team} progress={progress} />}
+      {stored?.decisions.map((d) => (
+        <div key={JSON.stringify([d.messageId, d.taskId])} className="break-words">
+          {rows.get(d.taskId)?.spec?.title ?? d.taskId} ·{" "}
+          {
+            {
+              merge: gt`Merge`,
+              push: gt`Push`,
+              accept: gt`Accept result`,
+              acceptWithoutReview: gt`Accept without independent review`,
+              retry: gt`Retry`,
+              cancel: gt`Cancel`,
+              takeControl: gt`Take control`,
+              releaseControl: gt`Release control`,
+            }[d.operation]
+          }
+          {d.pullNumber && <> #{d.pullNumber}</>} {d.destination?.replace(/^refs\/heads\//u, "")} ·{" "}
+          <strong>
+            {
+              {
+                pending: gt`Pending`,
+                applied: gt`Applied`,
+                failed: gt`Failed`,
+                stale: gt`Out of date`,
+              }[d.status]
+            }
+          </strong>
+          {!chat && d.sha && <code className="block break-all">{d.sha}</code>}
+        </div>
+      ))}
       <div
         aria-live={panelIndex ? "off" : "polite"}
         aria-atomic="true"
@@ -2384,7 +2712,8 @@ function SessionContent({
         listed={listedDecisions.has(row.task.taskId)}
         row={row}
         limit={
-          team.session.permissions?.retries === "unlimited"
+          team.session.permissions?.retries === "unlimited" ||
+          team.session.permissions?.retries === "automatic"
             ? undefined
             : (team.session.permissions?.retries ?? team.limits?.correctionCycles)
         }
@@ -2436,6 +2765,11 @@ function SessionContent({
           </div>
         ) : (
           <>
+            <Link
+              to="/settings/teamlead"
+              search={{ machine: scope.environmentId }}
+              className="py-1.5 text-info-foreground hover:underline"
+            >{gt`TeamLead settings`}</Link>
             {projectId &&
             (team.limits || team.session.permissions || team.session.projectPermissions) ? (
               <Permissions
@@ -2522,6 +2856,7 @@ function PlanContent({
 
 export function TeamleadPanel({
   chat = false,
+  permissionsOnly = false,
   selection,
   projectId,
   leads,
@@ -2534,6 +2869,7 @@ export function TeamleadPanel({
   leads: typeof teamleadEnvironment;
   scope: TeamleadScope;
   chat?: boolean;
+  permissionsOnly?: boolean;
   selection?: ModelSelection | undefined;
   projectId?: ProjectId | undefined;
   /** The lead's own thread, whose queue and mode can hold the lead's decisions. */
@@ -2547,6 +2883,7 @@ export function TeamleadPanel({
   const m = useMessages();
   const registry = use(RegistryContext);
   const state = useAtomValue(leads.stateAtom(scope));
+  const current = useAtomValue(leads.teamAtom(scope));
   const panelIndex = use(TeamleadDocked) && !chat;
   const run = useAtomCommand(leads.command);
   const [error, setError] = useState<string | null>(null);
@@ -2612,7 +2949,7 @@ export function TeamleadPanel({
             {error}
           </p>
         )}
-        {!panelIndex && (
+        {!panelIndex && !permissionsOnly && (
           <ChildThreadApprovals
             threadRef={scopeThreadRef(scope.environmentId, scope.leadThreadId)}
             exclude={(entry) =>
@@ -2627,10 +2964,22 @@ export function TeamleadPanel({
             }
           />
         )}
-        <Session
-          projectId={projectId}
-          key={JSON.stringify([scope.environmentId, scope.leadThreadId])}
-        />
+        {permissionsOnly ? (
+          current &&
+          projectId && (
+            <Permissions
+              id={"settings-" + scope.leadThreadId}
+              projectId={projectId}
+              session={current.session}
+              plan={current.plan}
+            />
+          )
+        ) : (
+          <Session
+            projectId={projectId}
+            key={JSON.stringify([scope.environmentId, scope.leadThreadId])}
+          />
+        )}
         {!session && !panelIndex && state.status === "live" && (
           <p className="text-muted-foreground">{gt`Waiting for a plan`}</p>
         )}

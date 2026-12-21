@@ -4229,6 +4229,7 @@ it.live.each([
         assert.deepEqual(yield* rpc("desktop-bootstrap")(grant), receipt);
         const started = yield* store.getSession(owner);
         assert.equal(started?.permissions?.mode, "autonomous");
+        assert.isNull(started?.permissions?.totalTaskCap);
         assert.equal(started?.startApproval?.planVersion, 1);
         assert.equal(started?.tasks[0]?.reviewGate?.policy.providerInstanceId, selected.instanceId);
         const history = yield* store.history({ scope: owner, limit: 20 });
@@ -8654,7 +8655,9 @@ it.live.each([
         assert.deepEqual(yield* session, committed);
         yield* restore;
         yield* run("-C", cwd, "commit", "--allow-empty", "-m", "moved while offline");
-        assert.deepEqual(yield* execution.status(owner), committed);
+        const status = yield* execution.status(owner);
+        assert.isDefined(status?.capacity);
+        assert.deepEqual(status, { ...committed, capacity: status!.capacity! });
         assert.deepEqual(yield* session, committed);
         yield* TeamleadExecution.pipe(
           Effect.flatMap((runtime) => runtime.recover),
@@ -10724,16 +10727,7 @@ it.live.each(["git:diff", "check:changed"])(
         .pipe(Effect.flip);
       assert.include(busy.message, "already running");
       yield* grant;
-      if (check === "check:changed") {
-        // Replacing an active grant halts the team. Resume before the old check
-        // returns so that this trigger also arrives while delivery is in flight.
-        assert.isTrue((yield* team.session).halted);
-        yield* team.command(
-          execution,
-          { _tag: "resume", planVersion: 1 },
-          { kind: "user", id: "person" },
-        );
-      }
+      assert.isFalse(!!(yield* team.session).halted);
       yield* Deferred.succeed(release, undefined);
       yield* execution.drainVerification;
       const task = yield* team.task("b");
@@ -10774,7 +10768,86 @@ it.live.each(["git:diff", "check:changed"])(
     }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
 );
 
+it.live("backs up two active worker commits before review only with team consent", () =>
+  Effect.gen(function* () {
+    const execution = yield* TeamleadExecution;
+    const fs = yield* FileSystem.FileSystem;
+    const team = yield* stackedTeam([{ taskId: "b", reviewed: true, delivery: "branch" }], 1);
+    const origin = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-" }));
+    yield* team.git(team.workspaceRoot, "clone", "--bare", team.workspaceRoot, origin);
+    yield* team.git(team.workspaceRoot, "remote", "add", "origin", origin);
+    yield* team.start(execution);
+    const cwd = yield* team.worktree("b");
+    const branch = (yield* team.git(cwd, "branch", "--show-current")).stdout.trim();
+    const tip = team.git(
+      cwd,
+      "--git-dir=" + origin,
+      "rev-parse",
+      "--verify",
+      "refs/heads/" + branch,
+    );
+    const grant = {
+      _tag: "setPermissions",
+      level: "team",
+      projectId: ProjectId.make("project:teamlead"),
+      mode: "autonomous",
+      retries: 0,
+      publication: { repositoryId: "file:" + origin, mergeRef: "refs/heads/main" },
+    } as const;
+    const human = { kind: "user", id: "person" } as const;
+    yield* team.command(execution, grant, human);
+    const id = (yield* team.task("b")).currentAttempt!.child!.threadId;
+    const run = (yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(id)).runs[0]!;
+    yield* (yield* EventSinkV2).write({
+      events: [
+        {
+          type: "run.updated",
+          threadId: id,
+          runId: run.id,
+          id: EventId.make("backup-started"),
+          occurredAt: run.requestedAt,
+          payload: { ...run, status: "running", startedAt: run.requestedAt },
+        },
+      ],
+    });
+    yield* team.write("a.txt", "first")(cwd);
+    yield* execution.reconcile(team.owner);
+    yield* execution.drainVerification;
+    assert.notEqual((yield* tip).exitCode, 0);
+    yield* team.command(execution, { ...grant, backupRepositoryId: "file:" + origin }, human);
+    for (const body of ["first", "second"]) {
+      if (body === "second") {
+        yield* team.write("a.txt", body)(cwd);
+        yield* execution.observeActivity(id, true);
+      } else yield* execution.reconcile(team.owner);
+      yield* execution.drainVerification;
+      const task = yield* team.task("b");
+      assert.equal(task.backup?.state, "current", task.currentAttempt?.status);
+      assert.isNull(task.review);
+      assert.isNull(task.acceptedResult);
+      assert.equal(
+        (yield* tip).stdout.trim(),
+        (yield* team.git(cwd, "rev-parse", "HEAD")).stdout.trim(),
+      );
+      assert.equal(
+        (yield* team.git(cwd, "--git-dir=" + origin, "rev-parse", "main")).stdout.trim(),
+        team.plan.baseSha,
+      );
+    }
+    yield* execution.recover;
+    yield* execution.drainVerification;
+    const result = yield* team.finish(execution, "b", () => Effect.void);
+    yield* team.settleReview(execution, "b", result.resultSha, "approved", "Reviewed.", null);
+    yield* execution.drainVerification;
+    const accepted = yield* team.task("b");
+    assert.deepEqual(accepted.acceptedResult, result);
+    assert.equal(accepted.deliveryOutcome?.status, "already-present");
+    assert.equal((yield* tip).stdout.trim(), result.resultSha);
+  }).pipe(Effect.provide(teamleadLayer().layer), Effect.scoped),
+);
+
 const deliveryCases = [
+  "strict-rerun",
   "manual",
   "automatic",
   "existing",
@@ -10971,6 +11044,10 @@ it.live.each(deliveryCases)(
         yield* team.command(execution, { ...grant, mode: "supervised" }, human);
       if (mode === "wrong-origin")
         yield* team.git(cwd, "remote", "set-url", "--push", "origin", origin + "-elsewhere");
+      if (mode === "strict-rerun")
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          teamleadConfirmAfterRerun: true,
+        });
       if (mode === "manual" || mode === "late-grant")
         yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
           teamleadAutomaticVerification: false,
@@ -11029,6 +11106,18 @@ it.live.each(deliveryCases)(
       assert.equal(verified.verification?.status, "verified");
       assert.deepEqual(verified.acceptedResult, result);
       assert.deepEqual(verified.review, held.review);
+      if (mode === "strict-rerun") {
+        assert.equal(verified.deliveryOutcome?.status, "confirmation-required");
+        assert.notEqual((yield* remote).exitCode, 0);
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          teamleadConfirmAfterRerun: false,
+        });
+        yield* execution.recover;
+        yield* execution.drainVerification;
+        assert.equal((yield* team.task("b")).deliveryOutcome?.status, "pushed");
+        assert.equal((yield* remote).stdout.trim(), result.resultSha);
+        return;
+      }
       if (mode === "pr-present") {
         assert.equal(verified.deliveryOutcome?.status, "pr-opened");
         assert.isNull(verified.landingCheck);
@@ -14098,9 +14187,14 @@ it.live.each(chatDecisionCases)(
           (yield* execution.chat({ ...(yield* input), action: accept.action })).messageId,
         );
         assert.isTrue((yield* decide(accept, stale)).isError);
+        const receiptState = (yield* Store.TeamleadProjectionStore)
+          .snapshot(team.owner)
+          .pipe(Effect.map((s) => s.decisions?.[0]?.status));
+        assert.equal(yield* receiptState, "stale");
         const current = { ...(yield* input), action: accept.action };
         const id = yield* send("accept-b", TeamleadChat.decisionWords(accept.action));
         assert.deepInclude((yield* decide(current)).structuredContent, { messageId: id });
+        assert.equal(yield* receiptState, "pending");
         yield* team.command(execution, { _tag: "checkLanding", target }, human);
         const live = { ...(yield* input), action: accept.action };
         assert.isAbove(live.expectedRevision, current.expectedRevision);
@@ -14112,6 +14206,7 @@ it.live.each(chatDecisionCases)(
           recorded.structuredContent,
         );
         assert.deepEqual((yield* team.task("b")).acceptedResult, result);
+        assert.equal(yield* receiptState, "applied");
         assert.isTrue((yield* decide(live, id)).isError);
         return;
       }

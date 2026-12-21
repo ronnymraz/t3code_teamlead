@@ -14,6 +14,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -1671,11 +1672,26 @@ const ref = ({ planVersion, taskId, attemptId }: TeamleadAttempt) => ({
   attemptId,
 });
 
-it.effect.each([0, 1, "unlimited"] as const)(
+it.effect.each([0, 1, "unlimited", "automatic"] as const)(
   "delays standing retries, respects %s and fences a pending retry on project revocation",
   (retries) =>
     withExecution(
-      settle(() => "failed"),
+      {
+        ...settle(() => "failed"),
+        retryEvidence: (attempt) =>
+          Effect.succeed({
+            failedRunId: attempt.childRunId!,
+            error: {
+              runId: attempt.childRunId!,
+              failure: {
+                class: "transport_error" as const,
+                code: "timeout",
+                message: "Transport interrupted",
+                retryable: null,
+              },
+            },
+          }),
+      },
       Effect.gen(function* () {
         const execution = yield* Execution.TeamleadExecution;
         const sql = yield* SqlClient.SqlClient;
@@ -1730,7 +1746,13 @@ it.effect.each([0, 1, "unlimited"] as const)(
         assert.equal((yield* read).tasks[0]?.failureCount, retries === 0 ? 1 : 2);
         yield* TestClock.adjust("2 seconds");
         const last = yield* read;
-        assert.equal(last.tasks[0]?.failureCount, retries === "unlimited" ? 3 : retries + 1);
+        assert.equal(last.tasks[0]?.failureCount, typeof retries !== "number" ? 3 : retries + 1);
+        if (retries === "automatic") {
+          assert.include(last.tasks[0]?.retryHeld ?? "", "same failure");
+          yield* execution.recover;
+          yield* TestClock.adjust("1 day");
+          assert.equal((yield* read).tasks[0]?.failureCount, 3);
+        }
         yield* execution.command(
           {
             scope: later,
@@ -2636,7 +2658,14 @@ it.effect.each(wakeScenarios)(
               outcomeAtMs: 0,
               stopped: false,
             }).action;
-          if (round === 3) assert.equal(adaptive(), "attachReviewer");
+          if (round === 3) {
+            assert.equal(adaptive(), "attachReviewer");
+            assert.equal(
+              (yield* execution.status(scope))?.tasks[0]?.retryStatus,
+              "Retry scheduled",
+            );
+            assert.isEmpty(teamleadProgress(yield* read, gated).decisions);
+          }
           if (round === 3 && scenario === "unverified diagnosis") {
             verdicts.set("first", "approved");
             yield* advance;
@@ -3191,3 +3220,337 @@ it.effect("sends subscribers each change to what the lead is owed, in order", ()
     ),
   );
 });
+
+const growingWorkers = (ceiling: () => number | null): Execution.Workers => ({
+  ...settle(() => "completed"),
+  preferences: Effect.sync(() => ({
+    ...DEFAULT_SERVER_SETTINGS.teamlead,
+    maxWorkers: ceiling(),
+  })),
+  reconcile: (_, __, task, attempt) =>
+    Effect.succeed({
+      ...attempt,
+      status: "running" as const,
+      childRunId: RunId.make(task.taskId),
+      child: {
+        environmentId: scope.environmentId,
+        threadId: IdAllocator.derive.delegatedTaskThread({
+          commandId: Execution.workerCommandId(attempt.attemptId),
+        }),
+      },
+    }),
+});
+const growingTeam = Effect.gen(function* () {
+  const execution = yield* Execution.TeamleadExecution;
+  const sql = yield* SqlClient.SqlClient;
+  const store = yield* Store.TeamleadProjectionStore;
+  yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('lead','project','Lead','codex','full-access','default','2026-01-01','2026-01-01','{"teamleadRole":"lead"}')`;
+  const read = store.getSession(scope).pipe(Effect.map((s) => s!));
+  let step = 0;
+  const send = (action: TeamleadCommand["action"], actor: TeamleadActor = lead) =>
+    Effect.flatMap(read, (session) =>
+      execution.command(
+        {
+          scope,
+          commandId: CommandId.make("growth-" + ++step),
+          expectedRevision: session?.revision ?? 0,
+          action,
+        },
+        actor,
+      ),
+    );
+  const reviewer = { providerInstanceId: "opus", model: "reviewer" };
+  const proposal = (version: number, size: number) =>
+    decodePlan({
+      ...plan,
+      version,
+      maxParallelism: 8,
+      limits: { ...plan.limits, maxTasks: size, reviewers: [reviewer], requireReview: true },
+      tasks: Array.from({ length: size }, (_, i) => ({
+        ...plan.tasks[0]!,
+        taskId: "task-" + i,
+        reviewer: { ...reviewer, autoAccept: true },
+      })),
+    });
+  const grant = {
+    _tag: "setPermissions",
+    projectId: ProjectId.make("project"),
+    level: "team",
+    mode: "full-trust",
+    retries: 1,
+  } as const;
+  return { execution, read, store, send, proposal, grant };
+});
+it.effect(
+  "narrows inherited permissions without transferring wider rights or stopping overrides",
+  () =>
+    withExecution(
+      growingWorkers(() => null),
+      Effect.gen(function* () {
+        const { execution, store, read, send, proposal, grant } = yield* growingTeam;
+        const sql = yield* SqlClient.SqlClient;
+        const other = { ...scope, leadThreadId: ThreadId.make("second-team") };
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('second-team','project','Second','codex','full-access','default','2026-01-01','2026-01-01','{"teamleadRole":"lead"}')`;
+        const project = { ...grant, level: "project", retries: 2, workerCeiling: 3 } as const;
+        const first = { _tag: "propose", plan: proposal(1, 8) } as const;
+        yield* send(first);
+        yield* send(project, human);
+        const second = store.getSession(other).pipe(Effect.map((s) => s!));
+        const update = (action: TeamleadCommand["action"]) =>
+          Effect.flatMap(second, (session) =>
+            execution.command(
+              {
+                scope: other,
+                commandId: CommandId.make("second-" + (session?.revision ?? 0)),
+                expectedRevision: session?.revision ?? 0,
+                action,
+              },
+              action._tag === "propose" ? { kind: "agent", id: other.leadThreadId } : human,
+            ),
+          );
+        yield* update(first);
+        assert.equal((yield* second).permissions?.level, "project");
+        assert.lengthOf(
+          (yield* second).tasks.filter((t) => t.currentAttempt),
+          3,
+        );
+        yield* send({ ...project, retries: 4, workerCeiling: 5 }, human);
+        assert.equal((yield* second).permissions?.retries, 2);
+        assert.equal((yield* second).permissions?.workerCeiling, 3);
+        yield* send({ ...project, retries: 1, workerCeiling: 1 }, human);
+        assert.equal((yield* second).permissions?.workerCeiling, 1);
+        assert.equal((yield* second).permissions?.retries, 1);
+        assert.isFalse(!!(yield* second).halted);
+        assert.lengthOf(
+          (yield* second).tasks.filter((t) => t.currentAttempt),
+          3,
+        );
+        yield* update({ ...grant, mode: "autonomous", workerCeiling: 2 });
+        yield* send({ ...project, mode: "supervised", retries: 0 }, human);
+        assert.isTrue((yield* read).halted);
+        assert.isFalse(!!(yield* second).halted);
+        assert.equal((yield* second).permissions?.mode, "autonomous");
+        yield* send(project, human);
+        yield* update({ ...grant, mode: "supervised", change: "inherit" });
+        assert.equal((yield* second).permissions?.level, "project");
+        yield* send({ ...project, mode: "supervised", change: "supervise" }, human);
+        assert.isFalse(!!(yield* second).halted);
+        assert.equal((yield* second).permissions?.mode, "supervised");
+        yield* send({ ...project, mode: "supervised" }, human);
+        assert.isTrue((yield* second).halted);
+        assert.isUndefined((yield* second).permissions);
+      }),
+    ),
+);
+
+it.effect("does not reuse the pre-pause retry timer after a human resumes", () =>
+  withExecution(
+    settle(() => "failed"),
+    Effect.gen(function* () {
+      const { execution, read, send, proposal, grant } = yield* growingTeam;
+      yield* send({ _tag: "propose", plan: proposal(1, 1) });
+      yield* send(grant, human);
+      yield* TestClock.adjust(900);
+      yield* send({ _tag: "halt", planVersion: 1 }, human);
+      yield* send({ _tag: "resume", planVersion: 1 }, human);
+      yield* execution.recover;
+      yield* TestClock.adjust(999);
+      assert.equal((yield* read).tasks[0]?.failureCount, 1);
+      yield* TestClock.adjust(1);
+      assert.equal((yield* read).tasks[0]?.failureCount, 2);
+      yield* TestClock.adjust("1 day");
+      assert.equal((yield* read).tasks[0]?.failureCount, 2);
+    }),
+  ),
+);
+
+it.effect("combines a pending capacity proposal and a split without replacing active work", () =>
+  withExecution(
+    growingWorkers(() => null),
+    Effect.gen(function* () {
+      const { read, store, send, proposal, grant } = yield* growingTeam;
+      const initial = proposal(1, 3);
+      const [first, broad, serial] = initial.tasks;
+      const tasks = [
+        first!,
+        { ...broad!, dependsOn: [first!.taskId] },
+        { ...serial!, dependsOn: [first!.taskId], serial: true as const },
+      ];
+      yield* send({ _tag: "propose", plan: { ...initial, tasks } });
+      yield* send({ ...grant, totalTaskCap: 3 }, human);
+      const attempt = (yield* read).tasks[0]?.currentAttempt;
+      yield* send({ _tag: "propose", plan: { ...initial, tasks, version: 2, maxParallelism: 9 } });
+      const messages = (yield* store.recordOwed(scope)).owed;
+      assert.deepEqual(
+        messages.flatMap((m) => (m.kind === "parallelism" ? m.blocked : [])),
+        [broad!.taskId],
+      );
+      const part = proposal(3, 4).tasks[3]!;
+      yield* send({
+        _tag: "revise",
+        edits: [
+          { _tag: "add", task: part },
+          { _tag: "update", taskId: broad!.taskId, dependsOn: [first!.taskId, part.taskId] },
+        ],
+      });
+      assert.equal((yield* read).proposedPlanVersion, 3);
+      assert.lengthOf((yield* read).tasks, 3);
+      assert.isEmpty((yield* store.recordOwed(scope)).owed);
+      const pending = yield* store.getPlan({ scope, planVersion: 3 });
+      assert.equal(pending?.maxParallelism, 9);
+      assert.deepEqual(pending?.tasks[1]?.dependsOn, [first!.taskId, part.taskId]);
+      const approve = {
+        _tag: "approveAndStart",
+        planVersion: 2,
+        confirmedBaseSha: baseSha,
+        confirmReviewers: true,
+      } as const;
+      yield* send(approve, human).pipe(Effect.flip);
+      yield* send(
+        {
+          ...approve,
+          planVersion: 3,
+          extend: {
+            grant: (yield* read).permissions!.commandId,
+            maxParallelism: 9,
+            totalTaskCap: 4,
+          },
+        },
+        human,
+      );
+      assert.deepEqual((yield* read).tasks[0]?.currentAttempt, attempt);
+      assert.equal((yield* read).tasks[3]?.currentAttempt?.status, "running");
+    }),
+  ),
+);
+
+it.effect("keeps eight active slots across Full trust growth and permission edits", () => {
+  let ceiling: number | null = 3;
+  return withExecution(
+    growingWorkers(() => ceiling),
+    Effect.gen(function* () {
+      const { execution, read, send, proposal, grant } = yield* growingTeam;
+      yield* send({ _tag: "propose", plan: proposal(1, 20) });
+      yield* send(grant, human);
+      const activeIds = () =>
+        read.pipe(
+          Effect.map((s) =>
+            s.tasks.flatMap((t) => (t.currentAttempt ? [t.currentAttempt.attemptId] : [])),
+          ),
+        );
+      assert.lengthOf(yield* activeIds(), 3);
+      ceiling = null;
+      yield* Effect.all([execution.reconcile(scope), execution.reconcile(scope)], {
+        concurrency: "unbounded",
+      });
+      const ids = yield* activeIds();
+      assert.lengthOf(ids, 8);
+      yield* send({ _tag: "propose", plan: proposal(2, 22) });
+      assert.equal((yield* read).tasks.length, 22);
+      yield* send({ ...grant, retries: 3, workerCeiling: 2 }, human);
+      assert.equal((yield* execution.status(scope))?.capacity?.limit, 2);
+      assert.isFalse(!!(yield* read).halted);
+      yield* execution.recover;
+      assert.deepEqual(yield* activeIds(), ids);
+      yield* send({ ...grant, totalTaskCap: 23 }, human);
+      const add = (n: number) =>
+        send({ _tag: "revise", edits: [{ _tag: "add", task: proposal(1, n).tasks[n - 1]! }] });
+      yield* add(23);
+      assert.equal((yield* read).tasks.length, 23);
+      yield* add(24);
+      assert.equal((yield* read).proposedPlanVersion, 4);
+      yield* send({ _tag: "declineProposal", planVersion: 4 }, human);
+      yield* send({ ...grant, totalTaskCap: null }, human);
+      yield* add(24);
+      assert.equal((yield* read).tasks.length, 24);
+      yield* send({ ...grant, totalTaskCap: 24 }, human);
+      yield* add(25);
+      const cap = (yield* read).permissions!;
+      yield* send(
+        {
+          _tag: "approveAndStart",
+          planVersion: 6,
+          confirmedBaseSha: baseSha,
+          confirmReviewers: true,
+          extend: { grant: cap.commandId, totalTaskCap: 25, maxParallelism: 8 },
+        },
+        human,
+      );
+      assert.equal((yield* read).permissions?.totalTaskCap, 25);
+      yield* send({ _tag: "halt", planVersion: 6 }, human);
+      yield* send({ ...grant, retries: 4 }, human);
+      assert.isTrue((yield* read).halted);
+      assert.deepEqual(yield* activeIds(), ids);
+    }),
+  );
+});
+
+it.effect(
+  "reassesses blocked integrations after dispatch and starts five extracted prerequisites",
+  () => {
+    return withExecution(
+      growingWorkers(() => null),
+      Effect.gen(function* () {
+        const { execution, read, store, send, proposal, grant } = yield* growingTeam;
+        const initial = proposal(1, 14);
+        const tasks = initial.tasks.map((task, i) => ({
+          ...task,
+          ...(i >= 6 && { cancelled: true as const }),
+          ...(i >= 2 &&
+            i < 6 && {
+              brief: "Extract independent deliverables and integrate both worker results.",
+              dependsOn: initial.tasks.slice(0, 2).map((t) => t.taskId),
+            }),
+        }));
+        yield* send({ _tag: "propose", plan: { ...initial, tasks } });
+        yield* send(grant, human);
+        const active = read.pipe(
+          Effect.map((s) => s.tasks.filter((t) => t.currentAttempt).map((t) => t.taskId)),
+        );
+        assert.lengthOf(yield* active, 2);
+        const owed = yield* store.recordOwed(scope);
+        assert.deepEqual(
+          owed.owed.map((m) => m.kind),
+          ["parallelism"],
+        );
+        yield* execution.recover;
+        assert.deepEqual((yield* store.recordOwed(scope)).owed, owed.owed);
+        const parts = proposal(2, 19).tasks.slice(14);
+        yield* send({
+          _tag: "revise",
+          edits: [
+            { _tag: "add", task: parts[0]! },
+            ...parts.slice(1).map((task) => ({ _tag: "add" as const, task })),
+            ...tasks.slice(2, 6).map((task, i) => ({
+              _tag: "update" as const,
+              taskId: task.taskId,
+              brief: "Integrate the extracted results.",
+              dependsOn: [
+                ...task.dependsOn,
+                ...parts.filter((_, j) => j % 4 === i).map((t) => t.taskId),
+              ],
+            })),
+          ],
+        });
+        assert.deepEqual(
+          yield* active,
+          [...tasks.slice(0, 2), ...parts].map((t) => t.taskId),
+        );
+        const revised = yield* store.getPlan(yield* read);
+        assert.deepEqual(revised?.tasks[2]?.dependsOn.map(String), [
+          "task-0",
+          "task-1",
+          "task-14",
+          "task-18",
+        ]);
+        assert.isUndefined((yield* read).proposedPlanVersion);
+        yield* send({ _tag: "halt", planVersion: 2 }, human);
+        assert.isEmpty((yield* store.recordOwed(scope)).owed);
+      }),
+    );
+  },
+);

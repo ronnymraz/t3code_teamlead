@@ -1479,6 +1479,7 @@ export const ServerSettings = Schema.Struct({
   teamleadAutomaticVerification: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),
+  teamleadConfirmAfterRerun: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   teamleadStrictMerge: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -2222,6 +2223,7 @@ const ModelSelectionPatch = Schema.Struct({
 
 export const ServerSettingsPatch = Schema.Struct({
   teamleadAutomaticVerification: Schema.optionalKey(Schema.Boolean),
+  teamleadConfirmAfterRerun: Schema.optionalKey(Schema.Boolean),
   teamleadStrictMerge: Schema.optionalKey(Schema.Boolean),
   rememberCodexMcpToolApproval: Schema.optionalKey(CodexMcpToolApproval),
   revokeCodexMcpToolApprovals: Schema.optionalKey(Schema.Array(CodexMcpToolApproval)),
@@ -2519,6 +2521,7 @@ export function requiredScopesForServerSettingsPatch(
     // Project scripts and TeamLead policy can affect what the host runs on a user's behalf.
     ...(carriesProjectScripts(patch) ||
     patch.teamleadAutomaticVerification !== undefined ||
+    patch.teamleadConfirmAfterRerun !== undefined ||
     patch.teamleadStrictMerge !== undefined
       ? [AuthOrchestrationOperateScope]
       : []),

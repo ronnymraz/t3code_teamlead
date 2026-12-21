@@ -1,3 +1,4 @@
+import { currentReviewEvidence } from "@t3tools/shared/teamleadProgress";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import {
@@ -60,6 +61,12 @@ import { standingActor, allowsStanding, canPublish } from "./TeamleadPermissions
 import * as Store from "./TeamleadProjectionStore.ts";
 import * as DependencyInputs from "./TeamleadDependencyInputs.ts";
 import { landingConsent, targetUnchangedSince } from "./TeamleadChat.ts";
+import {
+  planBackupWrite,
+  reconcileBackup,
+  verifyBackupCommit,
+  type BackupInput,
+} from "./TeamleadBranchBackup.ts";
 import { checkoutMismatch } from "./TeamleadCheckout.ts";
 import type {
   LandingConfirmation,
@@ -101,6 +108,16 @@ type AttemptRow = {
 export class TeamleadLanding extends Context.Service<
   TeamleadLanding,
   {
+    readonly backup: (
+      scope: TeamleadScope,
+      taskId: TeamleadTaskId,
+      check: (cwd: string, base: string, sha: string) => Effect.Effect<boolean>,
+      permitted: Effect.Effect<boolean>,
+    ) => Effect.Effect<void, TeamleadError>;
+    readonly needsConfirmation: (
+      session: TeamleadSession,
+      target: Target,
+    ) => Effect.Effect<boolean>;
     readonly preparePublication: (
       session: TeamleadSession,
       target: Target,
@@ -216,6 +233,23 @@ const failureDetail = (cause: Cause.Cause<unknown>) => {
 const make = Effect.gen(function* () {
   const pulls = Option.getOrUndefined(yield* Effect.serviceOption(PullRequestService));
   const settings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const needsConfirmation = Effect.fn("TeamleadLanding.needsConfirmation")(function* (
+    session: TeamleadSession,
+    target: Target,
+  ) {
+    const task = session.tasks.find((t) => t.taskId === target.result.taskId);
+    if (
+      !settings ||
+      !task ||
+      !currentReviewEvidence(task) ||
+      task.reviewGate?.reviewer?.verdict?.checksNotRun === null
+    )
+      return false;
+    return yield* settings.getSettings.pipe(
+      Effect.map((s) => s.teamleadConfirmAfterRerun),
+      Effect.orElseSucceed(() => true),
+    );
+  });
   const checkPolicy = Effect.fn("TeamleadLanding.checkPolicy")(function* (
     consent?: TeamleadMergeConsent,
   ) {
@@ -350,6 +384,196 @@ const make = Effect.gen(function* () {
       return yield* blocked("Worker origin does not match the publication grant.");
     return yield* advertisedTip(cwd, url, refName);
   });
+  const backup = Effect.fn("TeamleadLanding.backup")(function* (
+    scope: TeamleadScope,
+    taskId: TeamleadTaskId,
+    check: (cwd: string, base: string, sha: string) => Effect.Effect<boolean>,
+    permitted: Effect.Effect<boolean>,
+  ) {
+    const session = yield* store.getSession(scope);
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    const worker = task?.currentAttempt;
+    const grant = session?.permissions;
+    const repositoryId = grant?.backupRepositoryId;
+    if (
+      !session ||
+      !worker?.child ||
+      !worker.actualBaseSha ||
+      !grant ||
+      grant.level !== "team" ||
+      !repositoryId ||
+      session.halted ||
+      !task ||
+      task.review ||
+      worker.control !== "lead" ||
+      !(yield* permitted)
+    )
+      return;
+    const spec = (yield* store.getPlan(session))?.tasks.find((t) => t.taskId === taskId);
+    if (!spec || spec.worker.role !== "implementation" || spec.cancelled) return;
+    const childThreadId = worker.child.threadId;
+    const [row] = yield* sql<{ cwd: string; root: string; branch: string; baseBranch: string }>`
+      SELECT json_extract(t.payload_json,'$.worktreePath') AS cwd,p.workspace_root AS root,
+        json_extract(t.payload_json,'$.branch') AS branch,json_extract(l.payload_json,'$.branch') AS baseBranch
+      FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+      JOIN orchestration_v2_projection_threads l ON l.thread_id=${scope.leadThreadId} AND l.project_id=t.project_id
+      JOIN teamlead_attempts a ON a.child_thread_id=t.thread_id AND a.lead_id=l.thread_id
+      WHERE t.thread_id=${childThreadId} AND t.project_id=${grant.projectId} AND t.deleted_at IS NULL
+      AND l.deleted_at IS NULL AND p.deleted_at IS NULL AND a.environment_id=${scope.environmentId}
+      AND a.is_current=1 AND a.attempt_id=${worker.attemptId}
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads o WHERE o.thread_id<>t.thread_id
+        AND o.deleted_at IS NULL AND o.project_id=t.project_id AND
+        (json_extract(o.payload_json,'$.branch')=json_extract(t.payload_json,'$.branch') OR
+         json_extract(o.payload_json,'$.worktreePath')=json_extract(t.payload_json,'$.worktreePath')))`;
+    if (!row?.cwd || !row.branch || !row.baseBranch) return;
+    const { cwd, branch, baseBranch } = row;
+    const sha = yield* run(cwd, "rev-parse", "HEAD^{commit}");
+    if (!isSha(sha)) return;
+    const common = (dir: string) =>
+      run(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const commonDir = yield* common(cwd);
+    const assignment = {
+      scope,
+      projectId: grant.projectId,
+      repositoryId,
+      attempt: { planVersion: worker.planVersion, attemptId: worker.attemptId, taskId },
+      childThreadId,
+      branch,
+      baseBranch,
+      baseSha: worker.actualBaseSha,
+      worktree: cwd,
+      commonDir,
+    };
+    const record = task.backup?.record ?? { assignment, confirmedSha: null, pending: null };
+    const save = (
+      revision: number,
+      state: NonNullable<typeof task.backup>["state"],
+      next = record,
+    ) => store.recordBackup(scope, revision, taskId, { state, localSha: sha, record: next });
+    if (!Equal.equals(record.assignment, assignment)) return;
+    if (task.backup?.state === "current" && record.confirmedSha === sha && !record.pending) return;
+    const ref = "refs/heads/" + branch;
+    const inspect = Effect.fn("TeamleadLanding.inspectBackup")(function* () {
+      const commit = yield* run(cwd, "rev-parse", "HEAD^{commit}");
+      const fetch = yield* origin(cwd, false);
+      const push = yield* origin(cwd, true);
+      if (
+        !isSha(commit) ||
+        fetch.id !== repositoryId ||
+        push.id !== repositoryId ||
+        fetch.url !== push.url ||
+        (yield* run(cwd, "ls-remote", "--get-url", "--", push.url)) !== push.url ||
+        (yield* common(row.root)) !== commonDir ||
+        (yield* common(cwd)) !== commonDir ||
+        (yield* fs.realPath(yield* run(cwd, "rev-parse", "--show-toplevel"))) !==
+          (yield* fs.realPath(cwd)) ||
+        (yield* fs.realPath(cwd)) === (yield* fs.realPath(row.root)) ||
+        (yield* run(cwd, "branch", "--show-current")) !== branch ||
+        (yield* git.pushHooks(cwd))
+      )
+        return yield* blocked();
+      // A Git advertisement alone does not establish hosted branch protection.
+      if (!repositoryId.startsWith("file:") || !path.isAbsolute(push.url)) return yield* blocked();
+      if (
+        (yield* run(cwd, "--git-dir=" + push.url, "rev-parse", "--is-bare-repository")) !== "true"
+      )
+        return yield* blocked();
+      const defaultBranch = yield* run(
+        cwd,
+        "--git-dir=" + push.url,
+        "symbolic-ref",
+        "--short",
+        "HEAD",
+      );
+      const tip = yield* advertisedTip(cwd, push.url, ref);
+      return {
+        checkout: {
+          projectId: grant.projectId,
+          worktree: cwd,
+          commonDir,
+          clean: false,
+          isolated: true,
+          exclusive: true,
+          baseBranch,
+          branch,
+          sha: commit,
+          fetch: [fetch.id],
+          push: [{ id: push.id, url: push.url }],
+        },
+        remote: { repositoryId, ref, defaultBranch, tip, protected: false },
+      };
+    });
+    if (repositoryId.startsWith("file:") && !(yield* fs.exists(repositoryId.slice(5)))) {
+      yield* save(session.revision, "offline");
+      return;
+    }
+    const observed = yield* inspect().pipe(Effect.option);
+    if (Option.isNone(observed)) {
+      yield* save(session.revision, "blocked");
+      return;
+    }
+    const input: BackupInput = {
+      session,
+      spec,
+      paused: false,
+      grant: {
+        scope,
+        projectId: grant.projectId,
+        repositoryId,
+        enabled: true,
+        commandId: grant.commandId,
+      },
+      record,
+      ...observed.value,
+      checkedSha: null,
+      fastForward: null,
+    };
+    const first = reconcileBackup(input, "settled");
+    if (first.state !== "pending" || record.pending?.phase === "started") {
+      if (first.state !== "ready") yield* save(session.revision, first.state, first.record);
+      return;
+    }
+    const from = record.confirmedSha ?? assignment.baseSha;
+    const proof = yield* verifyBackupCommit(git, cwd, from, sha);
+    if (!proof.checkedSha || !(yield* check(cwd, assignment.baseSha, sha))) {
+      yield* save(session.revision, "error");
+      return;
+    }
+    const ready = reconcileBackup(
+      { ...input, ...proof, session: { ...session, revision: session.revision + 1 } },
+      "settled",
+    );
+    if (ready.state !== "ready") return;
+    const revision = yield* save(session.revision, "pending", ready.record);
+    const fresh = yield* inspect();
+    const live = yield* store.getSession(scope);
+    if (!live || live.revision !== revision || !(yield* permitted)) return;
+    const write = planBackupWrite({
+      ...input,
+      ...fresh,
+      ...proof,
+      session: live,
+      record: ready.record,
+    });
+    if (!write) return;
+    const started = yield* save(revision, "pending", write.record);
+    if (!(yield* permitted) || (yield* store.getSession(scope))?.revision !== started) return;
+    yield* git
+      .execute({
+        operation: "TeamleadLanding.backup",
+        cwd,
+        args: ["--no-replace-objects", ...write.args],
+        allowNonZeroExit: true,
+      })
+      .pipe(Effect.ignore);
+    const after = yield* inspect().pipe(Effect.option);
+    if (Option.isNone(after)) {
+      yield* save(started, "offline", write.record);
+      return;
+    }
+    const done = reconcileBackup({ ...input, ...after.value, record: write.record }, "settled");
+    if (done.state !== "ready") yield* save(started, done.state, done.record);
+  }, boundary);
   // A worker shows a result only from a full, clean checkout of it on its branch.
   const workerStatus = Effect.fn("TeamleadLanding.workerStatus")(function* (
     cwd: string,
@@ -721,7 +945,10 @@ const make = Effect.gen(function* () {
       ) {
         const action = { _tag: "authorizeLanding", target } as const;
         const by = standingActor(live.permissions);
-        if (allowsStanding(live, yield* plan(input.scope, live), by, action)) {
+        if (
+          !(yield* needsConfirmation(live, target)) &&
+          allowsStanding(live, yield* plan(input.scope, live), by, action)
+        ) {
           yield* store.commitCommand(
             {
               scope: input.scope,
@@ -829,6 +1056,7 @@ const make = Effect.gen(function* () {
     live: TeamleadSession,
     target: Target,
   ) {
+    if (yield* needsConfirmation(live, target)) return false;
     if (live.revision === session.revision) return true;
     const taskId = target.result.taskId;
     return (
@@ -1133,7 +1361,14 @@ const make = Effect.gen(function* () {
                 }),
               )
               .pipe(boundary);
-          } else yield* claimAt(scope, latest.revision, claim, consent);
+          } else {
+            if (
+              latest.tasks.some((t) => t.taskId === target.result.taskId && t.standingLanding) &&
+              (yield* needsConfirmation(latest, target))
+            )
+              return yield* blocked("Confirm publication after verification.");
+            yield* claimAt(scope, latest.revision, claim, consent);
+          }
           const exit = yield* Effect.exit(restore(write));
           const result: Outcome = Exit.isSuccess(exit)
             ? settled(confirmation?.replied(exit.value) ?? { state: "landed" })
@@ -1502,6 +1737,7 @@ const make = Effect.gen(function* () {
             task.review?.delivery === "local" ||
             standing !== live.permissions?.commandId ||
             (deliveryGrant && deliveryGrant !== standing) ||
+            (yield* needsConfirmation(live, target)) ||
             (caller && caller !== row.lead) ||
             live.permissions.publication?.mergeRef !== "refs/heads/" + opening.base ||
             !canPublish(live, target))
@@ -1740,6 +1976,8 @@ const make = Effect.gen(function* () {
     }, boundary);
   return TeamleadLanding.of({
     publicationTip,
+    backup,
+    needsConfirmation,
     preparePublication,
     confirmMerge,
     request,

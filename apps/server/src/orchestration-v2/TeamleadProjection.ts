@@ -31,6 +31,8 @@ import {
   accepted,
   active,
   coversPlan,
+  totalTaskCap,
+  growthExtension,
   correctionLimitReached,
   correctionStep,
   automaticRetry,
@@ -53,8 +55,6 @@ export {
   accepted,
   active,
   dependencyInputs,
-  eligibleTask,
-  occupied,
   reviewing,
   userControlled,
 } from "@t3tools/shared/teamleadProgress";
@@ -189,6 +189,7 @@ export function applyEdits(
   current: TeamleadStoredPlan,
   edits: readonly TeamleadTaskEdit[],
   version: number,
+  grow = false,
 ) {
   const tasks = [...current.tasks];
   for (const edit of edits) {
@@ -223,7 +224,15 @@ export function applyEdits(
     if (target < 0) return invalid("Move before another task in this plan.");
     tasks.splice(target, 0, next);
   }
-  const plan = { ...current, tasks, version };
+  const plan = {
+    ...current,
+    tasks,
+    version,
+    ...(grow &&
+      current.limits && {
+        limits: { ...current.limits, maxTasks: Math.max(current.limits.maxTasks, tasks.length) },
+      }),
+  };
   return isProposal(plan)
     ? plan
     : invalid("Tasks must fit the approved limits and have valid dependencies.");
@@ -398,16 +407,39 @@ export function projectCommand(
   switch (action._tag) {
     case "setPermissions": {
       if (actor.kind !== "user") return invalid("Only a person can set permissions.");
-      if (!plan.limits && action.mode !== "supervised")
+      if (!plan.limits && (action.mode !== "supervised" || action.change === "supervise"))
         return invalid("Approve limits before granting standing permissions.");
-      const { _tag, ...settings } = action;
+      const { _tag, change, ...settings } = action;
+      if (
+        change &&
+        (action.mode !== "supervised" || (change === "inherit" && action.level !== "team"))
+      )
+        return invalid("Choose a valid supervision change.");
+      if (action.backupRepositoryId && (action.mode === "supervised" || action.level !== "team"))
+        return invalid("Worker backups require a separate team grant.");
+      if (change === "inherit") {
+        if (session.projectPermissions && session.projectPermissions.projectId !== action.projectId)
+          return invalid("TeamLead project changed.");
+        return changePermissions(session, "team", session.projectPermissions, true, false);
+      }
+      const prior = action.level === "project" ? session.projectPermissions : session.permissions;
       return changePermissions(
         session,
         action.level,
-        action.mode === "supervised"
+        action.mode === "supervised" && !change
           ? undefined
           : {
               ...settings,
+              totalTaskCap:
+                settings.totalTaskCap !== undefined
+                  ? settings.totalTaskCap
+                  : prior
+                    ? totalTaskCap(prior)
+                    : null,
+              workerCeiling:
+                settings.workerCeiling === undefined
+                  ? (prior?.workerCeiling ?? null)
+                  : settings.workerCeiling,
               limits: plan.limits!,
               maxParallelism: plan.maxParallelism,
               commandId: command.commandId,
@@ -423,14 +455,34 @@ export function projectCommand(
         return invalid("Control requires the current approved plan.");
       const halted = action._tag === "halt";
       if (!!session.halted === halted) return invalid("Team already has this state.");
-      return { ...session, halted };
+      return {
+        ...session,
+        halted,
+        ...(halted && { tasks: session.tasks.map((t) => Struct.omit(t, ["retrySince"])) }),
+      };
     }
     case "revise": {
-      if (!sameScope(currentPlan, plan) || plan.version <= currentPlan.version)
+      const scope = currentPlan.limits
+        ? {
+            ...currentPlan,
+            limits: {
+              ...currentPlan.limits,
+              maxTasks: Math.max(currentPlan.limits.maxTasks, plan.tasks.length),
+            },
+          }
+        : currentPlan;
+      if (
+        (!session.proposedPlanVersion && !sameScope(scope, plan)) ||
+        plan.version <= currentPlan.version
+      )
         return invalid("A revision must keep the approved scope.");
       const error = validateRevision(currentPlan, plan, session);
       if (error) return error;
-      if (!session.permissions || !coversPlan(session.permissions, plan))
+      if (
+        session.proposedPlanVersion ||
+        !session.permissions ||
+        !coversPlan(session.permissions, plan)
+      )
         return { ...session, proposedPlanVersion: plan.version };
       return {
         ...Struct.omit(session, ["proposedPlanVersion"]),
@@ -465,8 +517,32 @@ export function projectCommand(
         });
       if (plan.tasks.some((spec) => spec.reviewer) && !action.confirmReviewers)
         return invalid("Confirm the assigned reviewers before starting.");
+      let approved = rest;
+      if (action.extend) {
+        const grant = session.permissions;
+        if (
+          !grant ||
+          actor.kind !== "user" ||
+          !Equal.equals(action.extend, growthExtension(grant, plan))
+        )
+          return invalid("Refresh the requested task and worker limits.");
+        approved = changePermissions(
+          rest,
+          "team",
+          {
+            ...grant,
+            level: "team",
+            maxParallelism: action.extend.maxParallelism,
+            totalTaskCap: action.extend.totalTaskCap,
+            commandId: command.commandId,
+            leadThreadId: scope.leadThreadId,
+            grantedBy: actor.id,
+          },
+          true,
+        );
+      }
       return {
-        ...rest,
+        ...approved,
         planVersion: plan.version,
         tasks: tasksForPlan(plan, session),
         startApproval: {
@@ -517,7 +593,7 @@ export function projectCommand(
             )
           : undefined);
       return replace(session, {
-        ...Struct.omit(task, ["retryHeld"]),
+        ...Struct.omit(task, ["retryHeld", "retrySince"]),
         review: null,
         ...((diagnosis || step === "diagnose") &&
           previous && { diagnosis: { ...previous, requested: true } }),
@@ -542,6 +618,7 @@ export function projectCommand(
         review: null,
         reviewGate: { ...gate, status: "waived" },
         acceptedResult: action.result,
+        acceptance: { result: action.result, source: "waived" },
       });
     }
     case "revokeReviewer": {
@@ -558,6 +635,20 @@ export function projectCommand(
         review: null,
         reviewGate: { ...reviewAssignment(task.reviewGate), status: "revoked" },
       });
+    }
+    case "retryBackup": {
+      const task = session.tasks.find((t) => t.taskId === action.attempt.taskId);
+      if (
+        !task?.backup ||
+        task.review ||
+        session.halted ||
+        userControlled(task) ||
+        !matches(task.currentAttempt, action.attempt) ||
+        session.permissions?.backupRepositoryId !== task.backup.record.assignment.repositoryId ||
+        !["blocked", "error", "offline"].includes(task.backup.state)
+      )
+        return invalid("Check the current worker and backup permission.");
+      return replace(session, { ...task, backup: { ...task.backup, state: "pending" } });
     }
     case "recheckInputs": {
       const task = session.tasks.find((t) => t.taskId === action.taskId);
@@ -635,7 +726,7 @@ export function projectCommand(
         const correction = rejected(task, attempt);
         const by = actor.kind === "user" ? "user" : "lead";
         if (by === "lead") {
-          if (correction && !actor.grant && automaticRetry(session, plan, task))
+          if (!actor.grant && automaticRetry(session, plan, task))
             return invalid("A standing retry is already scheduled. Wait for it.");
           if (task.retryHeld) return invalid("Automatic retry is held. Wait for the user.");
           if (!correction && !failed(attempt) && !task.inputsChanged)
@@ -764,7 +855,11 @@ export function projectCommand(
         !Equal.equals(task.review.result, action.result)
       )
         return invalid("Approve a review of this exact result before accepting it once.");
-      return replace(session, { ...task, acceptedResult: action.result });
+      return replace(session, {
+        ...task,
+        acceptedResult: action.result,
+        acceptance: { result: action.result, source: actor.kind === "user" ? "manual" : "lead" },
+      });
     }
     case "checkLanding":
     case "authorizeLanding":
@@ -1389,11 +1484,11 @@ export function projectGate(
       revision: next.revision,
     },
   };
+  const automatic =
+    verdict.verdict === "approved" && gate.policy.autoAccept && reviewChecksSatisfied(reviewed);
   return replace(next, {
-    ...reviewed,
-    acceptedResult:
-      verdict.verdict === "approved" && gate.policy.autoAccept && reviewChecksSatisfied(reviewed)
-        ? result
-        : null,
+    ...Struct.omit(reviewed, ["acceptance"]),
+    acceptedResult: automatic ? result : null,
+    ...(automatic && { acceptance: { result, source: "automatic" as const } }),
   });
 }

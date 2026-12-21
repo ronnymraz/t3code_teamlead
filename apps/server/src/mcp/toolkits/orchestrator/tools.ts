@@ -107,7 +107,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const TeamleadProposeTool = Tool.make("teamlead_propose", {
   description:
-    "Lead only. Covered plans may auto-start. Eligible reviewers auto-fill. Keep taskIds and preserve active, accepted and unreviewed tasks. Match local {providerInstanceId, model, effort?} across limits.workers, limits.reviewers and assignments. Use effortValues {id,value}. maxTasks includes cancellations. correctionCycles defaults to 1 per task each for failures and rejections. requireReview covers every implementation. reviewIndependence defaults to cross-provider (other driver). Use same-provider (other model) only with one provider or on request, same-model only by explicit choice. Match reviewer.autoAccept to autoAccept (default true, approval and complete checks required). Use supported requiredChecks only (git:diff, node:test, check:changed for Vite+ with that script, model-eval needs live evidence). Set delivery as requested. Never use dependsOn for review. Get environmentId from orchestrator_capabilities.",
+    "Lead only. Covered plans may auto-start. Eligible reviewers auto-fill. Keep taskIds and preserve active, accepted and unreviewed tasks. Match local {providerInstanceId, model, effort?} across limits.workers, limits.reviewers and assignments. Use effortValues {id,value}. Omit maxParallelism for Auto. maxTasks validates this plan including cancellations. Only permissions.totalTaskCap limits future growth. Automatic retries use server recovery policy. correctionCycles bounds lead retries. requireReview covers every implementation. reviewIndependence defaults to cross-provider (other driver). Use same-provider (other model) only with one provider or on request, same-model only by explicit choice. Match reviewer.autoAccept to autoAccept (default true, approval and complete checks required). Use supported requiredChecks only (git:diff, node:test, check:changed for Vite+ with that script, model-eval needs live evidence). Set delivery as requested. Never use dependsOn for review. Get environmentId from orchestrator_capabilities.",
   parameters: Schema.Struct({
     commandId: TeamleadCommand.fields.commandId,
     expectedRevision: TeamleadCommand.fields.expectedRevision,
@@ -161,7 +161,7 @@ const TeamleadChatTool = Tool.make("teamlead_chat_decision", {
 
 const TeamleadStatusTool = Tool.make("teamlead_status", {
   description:
-    "Lead only. Check revision, grants, attempts, questions, independent verdicts, acceptance, failureCount, rejectionCount and deliveryOutcome. Never race server delivery. requestedEffort and dispatchedEffort cannot prove effective effort. Check halted and control first. Only users resume or release control. Null before proposal.",
+    "Lead only. Check revision, grants, attempts, questions, independent verdicts, acceptance, capacity, retryStatus, failureCount, rejectionCount and deliveryOutcome. Leave scheduled retries to the server. Never race server delivery. requestedEffort and dispatchedEffort cannot prove effective effort. Check halted and control first. Only users resume or release control. Null before proposal.",
   parameters: Schema.Struct({ taskId: Schema.optionalKey(TeamleadTaskId) }),
   success: Schema.NullOr(TeamleadSession),
   failure: OrchestratorMcpFailure,

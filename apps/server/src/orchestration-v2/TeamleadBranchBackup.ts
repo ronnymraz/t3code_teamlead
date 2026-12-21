@@ -1,15 +1,13 @@
 import {
   CommandId,
   ProjectId,
-  PositiveInt,
+  type TeamleadBackupRecord as BackupRecord,
   TrimmedNonEmptyString,
-  TeamleadAttemptRef,
   TeamleadLandingTarget,
   TeamleadScope,
   type TeamleadSession,
   TeamleadSha,
   type TeamleadTaskSpec,
-  ThreadId,
 } from "@t3tools/contracts";
 import { accepted, matchesAttempt, userControlled } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
@@ -22,37 +20,31 @@ const Destination = Schema.Struct({
   repositoryId: TrimmedNonEmptyString,
 });
 
-// Record once after the server has finished naming and reserving the isolated worktree.
-export const BackupAssignment = Schema.Struct({
-  ...Destination.fields,
-  attempt: TeamleadAttemptRef,
-  childThreadId: ThreadId,
-  worktree: Schema.NonEmptyString,
-  commonDir: Schema.NonEmptyString,
-  branch: TrimmedNonEmptyString,
-  baseBranch: TrimmedNonEmptyString,
-  // Store the confirmed attempt.actualBaseSha. A correction can start at the rejected result.
-  baseSha: TeamleadSha,
-});
-export type BackupAssignment = typeof BackupAssignment.Type;
+export { TeamleadBackupRecord as BackupRecord } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import type { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 
-const BackupClaim = Schema.Struct({
-  phase: Schema.Literals(["prepared", "started"]),
-  revision: PositiveInt,
-  grantId: CommandId,
-  assignment: BackupAssignment,
-  sha: TeamleadSha,
-  expectedTip: Schema.NullOr(TeamleadSha),
-  ref: TeamleadLandingTarget.members[1].fields.destinationRef,
+export const verifyBackupCommit = Effect.fn("TeamleadBranchBackup.verifyBackupCommit")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+  from: TeamleadSha,
+  to: TeamleadSha,
+) {
+  const passes = (args: string[]) =>
+    git
+      .execute({
+        operation: "TeamleadBranchBackup.verifyBackupCommit",
+        cwd,
+        args: ["--no-replace-objects", ...args],
+        allowNonZeroExit: true,
+      })
+      .pipe(Effect.map((r) => r.exitCode === 0 && !r.stdoutTruncated && !r.stderrTruncated));
+  const fastForward = yield* passes(["merge-base", "--is-ancestor", from, to]);
+  const checked =
+    fastForward &&
+    (yield* passes(["diff", "--no-ext-diff", "--no-textconv", "--check", from, to, "--"]));
+  return { fastForward: fastForward ? { from, to } : null, checkedSha: checked ? to : null };
 });
-
-export const BackupRecord = Schema.Struct({
-  assignment: BackupAssignment,
-  confirmedSha: Schema.NullOr(TeamleadSha),
-  pending: Schema.NullOr(BackupClaim),
-});
-export type BackupRecord = typeof BackupRecord.Type;
-
 export type BackupInput = {
   readonly session: TeamleadSession;
   readonly spec: Pick<TeamleadTaskSpec, "taskId" | "cancelled"> & {
@@ -285,7 +277,7 @@ export function reconcileBackup(input: BackupInput, writer: "active" | "settled"
     input.fastForward.to !== checkout.sha
   )
     return blocked("not-fast-forward");
-  const claim: typeof BackupClaim.Type = {
+  const claim: NonNullable<BackupRecord["pending"]> = {
     phase: "prepared",
     revision: input.session.revision,
     grantId: grant.commandId,

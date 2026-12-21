@@ -222,6 +222,19 @@ export function grantCoversModel(
     : matches.length > 0;
 }
 
+export function totalTaskCap(grant: TeamleadPermissions) {
+  return grant.totalTaskCap === undefined ? grant.limits.maxTasks : grant.totalTaskCap;
+}
+
+export function growthExtension(grant: TeamleadPermissions | undefined, plan: TeamleadStoredPlan) {
+  if (!grant || coversPlan(grant, plan)) return;
+  const previous = totalTaskCap(grant);
+  const total = previous === null ? null : Math.max(plan.tasks.length, previous);
+  const parallelism = Math.max(grant.maxParallelism, plan.maxParallelism);
+  if (coversPlan({ ...grant, totalTaskCap: total, maxParallelism: parallelism }, plan))
+    return { grant: grant.commandId, totalTaskCap: total, maxParallelism: parallelism };
+}
+
 export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStoredPlan) {
   const limits = plan.limits;
   const granted = permissions.limits;
@@ -229,7 +242,7 @@ export function coversPlan(permissions: TeamleadPermissions, plan: TeamleadStore
     !!limits &&
     permissions.mode !== "supervised" &&
     plan.maxParallelism <= permissions.maxParallelism &&
-    limits.maxTasks <= granted.maxTasks &&
+    plan.tasks.length <= (totalTaskCap(permissions) ?? Infinity) &&
     limits.correctionCycles <= granted.correctionCycles &&
     (!granted.requireReview || limits.requireReview) &&
     (granted.autoAccept || !limits.autoAccept) &&
@@ -307,7 +320,7 @@ function canRetry(task: TeamleadTask, p: TeamleadPermissions) {
     return false;
   const count =
     a.status === "failed" ? task.failureCount : rejected(task, a) ? task.rejectionCount : undefined;
-  return count !== undefined && (p.retries === "unlimited" || count <= p.retries);
+  return count !== undefined && (typeof p.retries !== "number" || count <= p.retries);
 }
 
 export function automaticRetry(
@@ -352,7 +365,7 @@ export function automaticRetry(
       (gate.reviewer?.status === "cancelled" || gate.reviewer?.status === "interrupted")) ||
     !attempt.resultSha ||
     attempt.status !== "completed" ||
-    (p.retries !== "unlimited" && (task.reviewRetries ?? 0) >= p.retries)
+    (typeof p.retries === "number" && (task.reviewRetries ?? 0) >= p.retries)
   )
     return;
   return {
@@ -453,6 +466,11 @@ export type TeamleadLeadDecision = {
  */
 export type TeamleadMilestone = { readonly key: string } & (
   | {
+      readonly kind: "parallelism";
+      readonly slots: number;
+      readonly blocked: readonly TeamleadTaskId[];
+    }
+  | {
       readonly kind: "accepted";
       readonly deliveryOutcome?: NonNullable<TeamleadTask["deliveryOutcome"]>;
       readonly taskId: TeamleadTaskId;
@@ -474,7 +492,7 @@ export type TeamleadMilestone = { readonly key: string } & (
 export type TeamleadLeadMessage = TeamleadLeadDecision | TeamleadMilestone;
 
 export const isTeamleadMilestone = (message: TeamleadLeadMessage): message is TeamleadMilestone =>
-  message.kind === "accepted" || message.kind === "complete";
+  message.kind === "accepted" || message.kind === "complete" || message.kind === "parallelism";
 
 /**
  * Who moves a task next. `starting` and `queued` are the server's own steps: a reservation,
@@ -512,6 +530,55 @@ function attemptKey(kind: string, attempt: TeamleadAttempt) {
   return [attempt.taskId, kind, attempt.planVersion, attempt.attemptId].join(":");
 }
 
+export function workerLimit(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  ceiling?: number | null,
+) {
+  return Math.min(
+    plan.maxParallelism,
+    session.permissions?.workerCeiling ?? Infinity,
+    ceiling ?? Infinity,
+  );
+}
+
+// A lead can determine file ownership and genuine integration boundaries. The scheduler can
+// only prove that ready work has drained and some unstarted deliverables still wait on inputs.
+export function parallelismOpportunity(
+  session: TeamleadSession,
+  plan: TeamleadStoredPlan,
+  progress: TeamleadProgress,
+  ceiling?: number | null,
+): TeamleadMilestone | undefined {
+  if (
+    progress.status !== "working" ||
+    progress.serverStep ||
+    progress.decisions.length ||
+    session.halted ||
+    !session.permissions ||
+    !coversPlan(session.permissions, plan) ||
+    session.tasks.some(userControlled)
+  )
+    return;
+  const used = session.tasks.filter(occupied).length;
+  const slots = workerLimit(session, plan, ceiling) - used;
+  if (!used || slots <= 0) return;
+  const unstarted = new Set(
+    session.tasks.filter((t) => !t.currentAttempt && !t.correction).map((t) => t.taskId),
+  );
+  const candidates = plan.tasks.filter(
+    (t) => !t.serial && unstarted.has(t.taskId) && progress.tasks.get(t.taskId)?.kind === "blocked",
+  );
+  if (!candidates.length) return;
+  const blocked = candidates.map((t) => t.taskId);
+  return {
+    kind: "parallelism",
+    slots,
+    blocked,
+    key: JSON.stringify(["parallelism", slots, candidates.map((t) => [t.taskId, t.dependsOn])]),
+  };
+}
+
 export function teamleadProgress(
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
@@ -529,7 +596,7 @@ export function teamleadProgress(
   const limits = plan.limits;
   const rows = new Map(session.tasks.map((task) => [task.taskId, task]));
   const eligible = eligibleTask(session);
-  let slots = plan.maxParallelism - session.tasks.filter(occupied).length;
+  let slots = workerLimit(session, plan) - session.tasks.filter(occupied).length;
   let serverStep = false;
   const step = (state: TeamleadTaskState): TeamleadTaskState => {
     serverStep = true;

@@ -43,14 +43,18 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   userControlled,
   isTeamleadMilestone,
+  parallelismOpportunity,
   type TeamleadLeadMessage,
   type TeamleadLeadThread,
   type TeamleadProgress,
   teamleadProgress,
+  automaticRetry,
   teamleadThreadHold,
   teamleadWakePrefix,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -123,7 +127,8 @@ export const projectTeams = (
   scope: TeamleadScope,
   projectId: ProjectId,
 ) =>
-  sql<{ lead_id: ThreadId }>`SELECT s.lead_id FROM teamlead_sessions s
+  sql<{ lead_id: ThreadId; inherited: number }>`SELECT s.lead_id,
+    json_extract(s.state_json,'$.permissions.level')='project' AS inherited FROM teamlead_sessions s
     JOIN orchestration_v2_projection_threads t ON t.thread_id=s.lead_id
     WHERE s.environment_id=${scope.environmentId} AND s.lead_id!=${scope.leadThreadId}
     AND (t.project_id=${projectId} OR json_extract(s.state_json,'$.projectPermissions.projectId')=${projectId})
@@ -255,12 +260,35 @@ const owedFor = Effect.fnUntraced(function* (
   scope: TeamleadScope,
   session: TeamleadSession,
   plan: TeamleadStoredPlan,
+  ceiling?: number | null,
 ) {
   const lead = (progress: TeamleadProgress): TeamleadLeadMessage[] => [
     ...progress.decisions.filter((d) => d.kind !== "question"),
     ...progress.milestones,
   ];
-  const current = lead(teamleadProgress(session, plan));
+  const progress = teamleadProgress(session, plan);
+  const current = lead(progress);
+  const opportunity = parallelismOpportunity(session, plan, progress, ceiling);
+  if (opportunity) {
+    // A split can be folded into a capacity-only proposal. A different pending
+    // graph needs its own decision before the running graph can be reconsidered.
+    const pending =
+      session.proposedPlanVersion &&
+      (yield* planOf(sql, {
+        scope,
+        planVersion: session.proposedPlanVersion,
+      }));
+    if (
+      !session.proposedPlanVersion ||
+      (pending &&
+        pending.maxParallelism > plan.maxParallelism &&
+        Equal.equals(
+          { ...plan, version: pending.version, maxParallelism: pending.maxParallelism },
+          pending,
+        ))
+    )
+      current.push(opportunity);
+  }
   const keys = new Set(current.map((d) => d.key));
   const held = lead(teamleadProgress(session, plan, { ignoreHolds: true })).filter(
     (d) => !keys.has(d.key),
@@ -295,10 +323,20 @@ const owedFor = Effect.fnUntraced(function* (
   } satisfies LeadOwed;
 });
 
-const owedOf = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, scope: TeamleadScope) {
+const owedOf = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  scope: TeamleadScope,
+  ceiling?: number | null,
+) {
   const stored = yield* readTeam(sql, scope);
   if (!stored?.plan) return none;
-  return yield* owedFor(sql, scope, settleInputs(stored.session, stored.plan), stored.plan);
+  return yield* owedFor(
+    sql,
+    scope,
+    settleInputs(stored.session, stored.plan),
+    stored.plan,
+    ceiling,
+  );
 });
 
 /** No wake waits: nothing is owed or held back. A person's pause or release is then spent. */
@@ -569,6 +607,12 @@ export class TeamleadProjectionStore extends Context.Service<
       proposed?: TeamleadStoredPlan,
       inspectedChatRevision?: number,
     ) => Write<TeamleadReceipt>;
+    readonly recordBackup: (
+      scope: TeamleadScope,
+      expectedRevision: number,
+      taskId: TeamleadTaskId,
+      backup: NonNullable<TeamleadTask["backup"]>,
+    ) => Write<number>;
     readonly recordDelivery: (
       scope: TeamleadScope,
       outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
@@ -619,6 +663,7 @@ export class TeamleadProjectionStore extends Context.Service<
      * own events change them without a TeamLead write, so the wake pass that follows those events
      * records them and has each subscriber compare its sequence.
      */
+    readonly notifyChat: (scope: TeamleadScope) => void;
     readonly recordOwed: (scope: TeamleadScope) => Read<LeadOwed>;
     /**
      * If exactly these decisions are owed, records that a wake attempt's prompt names them, with the
@@ -665,6 +710,13 @@ export class TeamleadProjectionStore extends Context.Service<
 >()("t3/orchestration-v2/TeamleadProjectionStore") {}
 
 const make = Effect.gen(function* () {
+  const settings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const ceiling = settings
+    ? settings.getSettings.pipe(
+        Effect.map((s) => s.teamlead.maxWorkers),
+        Effect.orElseSucceed(() => 0),
+      )
+    : Effect.succeed(null);
   const sql = yield* SqlClient.SqlClient;
   const owned = (scope: TeamleadScope) => ownedIn(sql, scope);
 
@@ -779,7 +831,7 @@ const make = Effect.gen(function* () {
       if (!session || !plan) continue;
       const progress = teamleadProgress(session, plan);
       if (reconcilable(progress)) scopes.push({ scope, reconcile: true });
-      else if (launchable(progress, yield* owedFor(sql, scope, session, plan)))
+      else if (launchable(progress, yield* owedFor(sql, scope, session, plan, yield* ceiling)))
         scopes.push({ scope, reconcile: false });
       // Older servers indexed settled gates as launchable. Repair each stale entry
       // once without refreshing its checkouts or racing a new revision.
@@ -907,7 +959,7 @@ const make = Effect.gen(function* () {
   });
 
   const owed = Effect.fn("TeamleadProjectionStore.owed")(function* (scope: TeamleadScope) {
-    return yield* owedOf(sql, scope);
+    return yield* owedOf(sql, scope, yield* ceiling);
   });
   // Records the tasks owed to the lead and advances the sequence that orders its snapshots, in the
   // caller's transaction. A subscriber's read waits on the writer for that transaction. Once nothing
@@ -929,10 +981,12 @@ const make = Effect.gen(function* () {
     const session = yield* load(scope);
     const [row] = yield* sql<{ owed_json: string; delivery_sequence: number }>`
       SELECT owed_json, delivery_sequence FROM teamlead_sessions WHERE ${owned(scope)}`;
+    const decisions = session ? yield* TeamleadChat.recentDecisions(sql, session) : [];
     return {
       _tag: "snapshot",
       scope,
       session,
+      ...(decisions.length && { decisions }),
       owed: row ? yield* decodeOwed(row.owed_json) : [],
       sequence: row?.delivery_sequence ?? 0,
     } satisfies TeamleadSnapshot;
@@ -948,7 +1002,16 @@ const make = Effect.gen(function* () {
     change: TeamleadHistoryEntry["change"],
     request: string | null = null,
   ) {
-    const session = settleInputs(projected, plan);
+    const settled = settleInputs(projected, plan);
+    const now = yield* DateTime.now;
+    const session = {
+      ...settled,
+      tasks: settled.tasks.map((task) =>
+        task.retrySince === undefined && automaticRetry(settled, plan, task)
+          ? { ...task, retrySince: DateTime.toEpochMillis(now) }
+          : task,
+      ),
+    };
     const { scope, revision, planVersion } = session;
     const progress = teamleadProgress(session, plan);
     const state = yield* encodeSession({
@@ -957,7 +1020,7 @@ const make = Effect.gen(function* () {
     });
     const entry = yield* encodeEntry({
       revision,
-      at: DateTime.formatIso(yield* DateTime.now),
+      at: DateTime.formatIso(now),
       change,
     });
     // The lead reviewed or accepted this task itself, so it already knows what that leaves to do.
@@ -978,7 +1041,7 @@ const make = Effect.gen(function* () {
           yield* sql`INSERT OR IGNORE INTO teamlead_wakes(environment_id,lead_id,decision_key,run_attempt_id)
             VALUES (${scope.environmentId},${scope.leadThreadId},${d.key},'')`;
     }
-    const owing = yield* owedFor(sql, scope, session, plan);
+    const owing = yield* owedFor(sql, scope, session, plan, yield* ceiling);
     yield* sql`INSERT INTO teamlead_sessions(environment_id,lead_id,revision,plan_version,state_json,launchable)
       VALUES (${scope.environmentId},${scope.leadThreadId},${revision},${planVersion},${state},${Number(launchable(progress, owing))})
       ON CONFLICT(environment_id,lead_id) DO UPDATE SET
@@ -1118,8 +1181,10 @@ const make = Effect.gen(function* () {
     const boundProject =
       action._tag === "setPermissions"
         ? action.projectId
-        : (actor.grant?.projectId ??
-          (action._tag === "revise" ? previous?.permissions?.projectId : undefined));
+        : action._tag === "approveAndStart" && action.extend
+          ? previous?.permissions?.projectId
+          : (actor.grant?.projectId ??
+            (action._tag === "revise" ? previous?.permissions?.projectId : undefined));
     if (boundProject) {
       if (boundProject !== (yield* leadProject(scope)))
         return yield* new TeamleadError({
@@ -1139,11 +1204,21 @@ const make = Effect.gen(function* () {
         ? action.plan
         : yield* requirePlan(previous);
     if (actor.citation) yield* TeamleadChat.consume(sql, command, actor, previous, currentPlan);
+    const editBase =
+      action._tag === "revise" && previous?.proposedPlanVersion
+        ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
+        : currentPlan;
     const plan =
       action._tag === "propose"
         ? (proposed ?? action.plan)
         : action._tag === "revise"
-          ? (proposed ?? applyEdits(currentPlan, action.edits, (yield* latestVersion(scope)) + 1))
+          ? (proposed ??
+            applyEdits(
+              editBase,
+              action.edits,
+              (yield* latestVersion(scope)) + 1,
+              !!previous?.permissions,
+            ))
           : action._tag === "approveAndStart" && previous?.proposedPlanVersion !== undefined
             ? yield* requirePlan({ scope, planVersion: previous.proposedPlanVersion })
             : currentPlan;
@@ -1275,6 +1350,38 @@ const make = Effect.gen(function* () {
       return yield* save(session, plan, { _tag: "attempt", attempt });
     }, sql.withTransaction);
 
+  const recordBackup = Effect.fn("TeamleadProjectionStore.recordBackup")(function* (
+    scope: TeamleadScope,
+    expectedRevision: number,
+    taskId: TeamleadTaskId,
+    backup: NonNullable<TeamleadTask["backup"]>,
+  ) {
+    const session = yield* current(scope, expectedRevision);
+    const task = session?.tasks.find((t) => t.taskId === taskId);
+    if (
+      !session ||
+      !task ||
+      session.halted ||
+      userControlled(task) ||
+      task.currentAttempt?.attemptId !== backup.record.assignment.attempt.attemptId ||
+      session.permissions?.backupRepositoryId !== backup.record.assignment.repositoryId
+    )
+      return yield* new TeamleadError({
+        code: "invalid-transition",
+        message: "Worker backup no longer authorized.",
+      });
+    if (Equal.equals(task.backup, backup)) return session.revision;
+    return yield* save(
+      {
+        ...session,
+        revision: session.revision + 1,
+        tasks: session.tasks.map((t) => (t === task ? { ...t, backup } : t)),
+      },
+      yield* requirePlan(session),
+      { _tag: "backup", taskId, state: backup.state, sha: backup.localSha },
+    );
+  }, sql.withTransaction);
+
   const recordDelivery = Effect.fn("TeamleadProjectionStore.recordDelivery")(function* (
     scope: TeamleadScope,
     outcome: NonNullable<TeamleadTask["deliveryOutcome"]>,
@@ -1359,7 +1466,14 @@ const make = Effect.gen(function* () {
       task.reviewGate?.policy.autoAccept === true &&
       !session.halted &&
       !userControlled(task);
-    const next = { ...task, verification, ...(accept && { acceptedResult: result }) };
+    const next = {
+      ...task,
+      verification,
+      ...(accept && {
+        acceptedResult: result,
+        acceptance: { result, source: "automatic" as const },
+      }),
+    };
     yield* save(
       {
         ...session,
@@ -1682,6 +1796,7 @@ const make = Effect.gen(function* () {
     leadScope,
     leadThreads,
     owedDecisions,
+    notifyChat: notify,
     recordOwed,
     carryWake,
     uncarryWake,
@@ -1701,6 +1816,7 @@ const make = Effect.gen(function* () {
     history,
     getReceipt,
     commitCommand,
+    recordBackup,
     recordDelivery,
     recordVerification,
     recordGate,

@@ -68,6 +68,26 @@ const target = {
 const command = { scope, commandId: "command", expectedRevision: 3 };
 
 describe("Teamlead supervision", () => {
+  it("defaults only new proposals and permission commands to automatic scheduling", () => {
+    const proposal = { version: 1, brief: plan.brief, baseSha, tasks: [task], limits };
+    expect(decodePlan(proposal).maxParallelism).toBe(100);
+    expect(decodeStoredPlan(plan).maxParallelism).toBe(1);
+    expect(() => decodeStoredPlan(proposal)).toThrow();
+    const settings = {
+      _tag: "setPermissions",
+      level: "team",
+      projectId: "project",
+      mode: "full-trust",
+    };
+    expect(decodeCommand({ ...command, action: settings }).action).toEqual({
+      ...settings,
+      retries: "automatic",
+    });
+    for (const retries of [0, 1, "unlimited"]) {
+      const action = { ...settings, retries };
+      expect(decodeCommand({ ...command, action }).action).toEqual(action);
+    }
+  });
   it("supports publication without repository-specific tooling and accepts only known check ids", () => {
     const delivery = { ...task, delivery: "branch" };
     for (const requiredChecks of [

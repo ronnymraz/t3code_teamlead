@@ -2,6 +2,7 @@ import {
   type TeamleadActor,
   type TeamleadCommand,
   type TeamleadPermissions,
+  type TeamleadModelChoice,
   type TeamleadSession,
   type TeamleadStoredPlan,
   type TeamleadLandingTarget,
@@ -14,6 +15,7 @@ import {
   grantCoversModel,
   userControlled,
   automaticRetry,
+  totalTaskCap,
 } from "@t3tools/shared/teamleadProgress";
 import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
@@ -39,6 +41,7 @@ export function canPublish(session: TeamleadSession, target: TeamleadLandingTarg
     task.review?.delivery === "local" ||
     (target.operation === "merge" && task.review?.delivery === "branch") ||
     !p?.publication ||
+    session.tasks.length > (totalTaskCap(p) ?? Infinity) ||
     p.mode === "supervised" ||
     p.publication.repositoryId !== target.repositoryId ||
     target.repositoryId.startsWith("local:") ||
@@ -98,17 +101,89 @@ export function allowsStanding(
   }
 }
 
+// A project edit can reduce an existing team's authority. Only the team the
+// person is editing can adopt wider permissions.
+function restrictProject(previous: TeamleadPermissions, next: TeamleadPermissions) {
+  const cap = Math.min(totalTaskCap(previous) ?? Infinity, totalTaskCap(next) ?? Infinity);
+  const ceiling = Math.min(previous.workerCeiling ?? Infinity, next.workerCeiling ?? Infinity);
+  const old = previous.limits;
+  const limits = next.limits;
+  const intersect = (
+    before: readonly TeamleadModelChoice[],
+    after: readonly TeamleadModelChoice[],
+  ) => {
+    const common = after.filter((c) => grantCoversModel(before, c));
+    // A default-only entry in a grant is a wildcard. If the intersection would
+    // discard its last explicit effort, omit the model instead of broadening it.
+    return common.filter(
+      (c) =>
+        c.effort ||
+        !before
+          .concat(after)
+          .some(
+            (x) => x.effort && x.providerInstanceId === c.providerInstanceId && x.model === c.model,
+          ) ||
+        common.some(
+          (x) => x.effort && x.providerInstanceId === c.providerInstanceId && x.model === c.model,
+        ),
+    );
+  };
+  const workers = intersect(old.workers, limits.workers);
+  if (!workers.length || previous.projectId !== next.projectId) return;
+  const retries =
+    previous.retries === next.retries || previous.retries === "unlimited"
+      ? next.retries
+      : next.retries === "unlimited"
+        ? previous.retries
+        : typeof previous.retries === "number" && typeof next.retries === "number"
+          ? Math.min(previous.retries, next.retries)
+          : 0;
+  return {
+    ...Struct.omit(next, ["publication"]),
+    ...(Equal.equals(previous.publication, next.publication) &&
+      next.publication && { publication: next.publication }),
+    mode:
+      previous.mode === "supervised" || next.mode === "supervised"
+        ? ("supervised" as const)
+        : previous.mode === "autonomous"
+          ? previous.mode
+          : next.mode,
+    maxParallelism: Math.min(previous.maxParallelism, next.maxParallelism),
+    totalTaskCap: Number.isFinite(cap) ? cap : null,
+    workerCeiling: Number.isFinite(ceiling) ? ceiling : null,
+    retries,
+    limits: {
+      ...limits,
+      workers,
+      reviewers: intersect(old.reviewers, limits.reviewers),
+      correctionCycles: Math.min(old.correctionCycles, limits.correctionCycles),
+      requireReview: old.requireReview || limits.requireReview,
+      autoAccept: old.autoAccept && limits.autoAccept,
+      reviewIndependence: independenceAllows(old.reviewIndependence, limits.reviewIndependence)
+        ? limits.reviewIndependence
+        : old.reviewIndependence,
+    },
+  };
+}
+
 export function changePermissions(
   session: TeamleadSession,
   level: TeamleadPermissions["level"],
   grant: TeamleadPermissions | undefined,
   direct: boolean,
+  revoke = !grant,
 ): TeamleadSession {
   const previous = session.permissions;
   const project = level === "project" ? grant : session.projectPermissions;
   const permissions =
-    level === "project" && previous?.level === "team" ? previous : direct ? grant : undefined;
-  const stop = previous && permissions !== previous && !!session.startApproval;
+    level === "project" && previous?.level === "team"
+      ? previous
+      : direct
+        ? grant
+        : previous && grant
+          ? restrictProject(previous, grant)
+          : undefined;
+  const stop = revoke && previous && permissions !== previous && !!session.startApproval;
   return {
     ...Struct.omit(session, ["permissions", "projectPermissions"]),
     ...(project && { projectPermissions: project }),
@@ -116,10 +191,9 @@ export function changePermissions(
     ...(stop && { halted: true }),
     tasks: session.tasks.map((task) => {
       if (previous === permissions) return task;
-      const current = Struct.omit(task, ["retryHeld"]);
-      return stop && task.standingLanding
-        ? { ...Struct.omit(current, ["standingLanding"]), landingAuthorization: null }
-        : current;
+      return task.standingLanding
+        ? { ...Struct.omit(task, ["standingLanding"]), landingAuthorization: null }
+        : task;
     }),
   };
 }
