@@ -796,12 +796,7 @@ const make = Effect.gen(function* () {
     const unavailable = new Set<TeamleadTaskId>();
     for (const [id, value] of prepared ?? []) if (!value) unavailable.add(id);
     const { ready, limit, occupied } = yield* capacity(session, plan, unavailable);
-    const workersReady = new Set(
-      ready
-        .filter((s) => s.kind === "worker")
-
-        .map((s) => s.taskId),
-    );
+    const workersReady = new Set(ready.filter((s) => s.kind === "worker").map((s) => s.taskId));
     let revision = session.revision;
     let slots = limit - occupied;
     for (const task of plan.tasks) {
@@ -1288,6 +1283,7 @@ const make = Effect.gen(function* () {
         taskId: row.taskId,
         title: `Review ${row.taskId}`,
         brief: spec.brief,
+        ...(spec.reviewerFit && { workerFit: spec.reviewerFit }),
         ...(spec.requiredChecks && { requiredChecks: spec.requiredChecks }),
         dependsOn: [],
         worker: {
@@ -1295,6 +1291,7 @@ const make = Effect.gen(function* () {
           role: "review",
           providerInstanceId: reviewer.providerInstanceId,
           model: gate.policy.model,
+          ...(gate.policy.manual !== undefined && { manual: gate.policy.manual }),
           ...(gate.policy.effort && { effort: gate.policy.effort }),
         },
       };

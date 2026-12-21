@@ -23,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import { modelCapabilities } from "./TeamleadPlanning.ts";
 import { workerAccountUsage, type WorkerUsageEvidence } from "../provider/WorkerAccountUsage.ts";
 import {
   rankWorkerAccount,
@@ -151,6 +152,7 @@ function candidate(
   request: Request,
   model: string,
   nowMs: number,
+  required: readonly string[] | undefined,
 ) {
   if (!provider || provider.driver !== request.driver) return "incompatible";
   const age = nowMs - Date.parse(provider.checkedAt);
@@ -168,6 +170,7 @@ function candidate(
   const entry = resolveModel(provider, model, batch.cwd, nowMs);
   if (entry === "unavailable") return entry;
   if (!entry || entry.slug === "Default") return "incompatible";
+  if (required?.some((id) => !modelCapabilities(entry).includes(id))) return "incompatible";
   for (const { id, value } of request.options ?? []) {
     const descriptor = entry.capabilities?.optionDescriptors?.find((d) => d.id === id);
     if (
@@ -294,7 +297,14 @@ function decide(
   for (const instanceId of instances) {
     const provider = providers.get(instanceId);
     if (provider === undefined) continue;
-    const account = candidate(batch, provider, request, model, nowMs);
+    const account = candidate(
+      batch,
+      provider,
+      request,
+      model,
+      nowMs,
+      task.workerFit?.requiredCapabilities,
+    );
     if (typeof account === "string") {
       if (pin === null || instanceId === pin) rejected.add(account);
       continue;

@@ -6,6 +6,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   teamleadModelAllowed,
+  independenceAllows,
 } from "@t3tools/contracts";
 import { workerAccountUsage } from "../provider/WorkerAccountUsage.ts";
 import {
@@ -43,6 +44,15 @@ export function subscriptionCapacity(
     : ("available" as const);
 }
 
+export function modelCapabilities(model: ServerProviderModel | undefined) {
+  const descriptors = model?.capabilities?.optionDescriptors ?? [];
+  return [
+    ...(model?.supportsAudioInput ? ["audio"] : []),
+    ...(descriptors.some((d) => teamleadEffortValues(d)?.length) ? ["reasoning"] : []),
+    ...descriptors.map((d) => d.id),
+  ];
+}
+
 function roleInput(
   catalog: Catalog,
   approved: readonly TeamleadModelChoice[],
@@ -61,9 +71,15 @@ function roleInput(
             (!preference.effort || preference.effort === c.effort?.value),
         )
       : [];
-  const exact = manual ? [choice] : preferred.length ? preferred : approved;
+  const exact = manual
+    ? [choice]
+    : preferred.length
+      ? preferred
+      : !fit && choice && choice.manual === undefined
+        ? [choice]
+        : approved;
   const fits: Role["fits"] =
-    manual || !fit
+    manual || !fit || fixed
       ? exact.map((c) => ({
           ...c,
           quality: "sufficient",
@@ -85,13 +101,7 @@ function roleInput(
         const model = catalog.find(
           (c) => c.instanceId === f.providerInstanceId && c.model.slug === f.model,
         )?.model;
-        const descriptors = model?.capabilities?.optionDescriptors ?? [];
-        const capabilities = [
-          ...(model?.supportsAudioInput ? ["audio"] : []),
-          ...(descriptors.some((d) => teamleadEffortValues(d)?.length) ? ["reasoning"] : []),
-          ...descriptors.map((d) => d.id),
-        ];
-        return { ...f, capabilities };
+        return { ...f, capabilities: modelCapabilities(model) };
       }),
   };
 }
@@ -116,17 +126,21 @@ export function planTeamleadTask(
           ),
       )
     : limits.workers;
+  const minimum = preferences.reviewIndependence;
   const input = {
     taskId,
     catalog,
-    reviewIndependence: limits.reviewIndependence,
+    reviewIndependence:
+      minimum && !independenceAllows(minimum, limits.reviewIndependence) && !reviewer?.manual
+        ? minimum
+        : limits.reviewIndependence,
     worker: roleInput(
       catalog,
       allowed,
-      pool ? undefined : task.workerFit,
+      task.workerFit,
       pool ? undefined : worker,
       pool ? null : preferences.worker,
-      !task.workerFit && worker.manual === undefined && !!worker.effort,
+      !!pool || (!task.workerFit && worker.manual === undefined && !!worker.effort),
     ),
     reviewer: roleInput(
       catalog,
@@ -144,7 +158,7 @@ export function planTeamleadTask(
   const { effort: _old, ...base } = worker;
   const next: TeamleadTaskSpec = {
     ...task,
-    worker: pool ? worker : { ...base, ...work, why },
+    worker: pool ? worker : { ...base, ...work, why, manual: worker.manual ?? false },
   };
   if (selected.reviewer) {
     const { explanation, ...choice } = selected.reviewer;
@@ -156,7 +170,7 @@ export function planTeamleadTask(
           ...choice,
           why: explanation,
           autoAccept: limits.autoAccept,
-          ...(reviewer?.manual !== undefined && { manual: reviewer.manual }),
+          manual: reviewer?.manual ?? false,
         },
       },
     } as const;

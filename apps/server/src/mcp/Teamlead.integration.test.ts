@@ -10268,7 +10268,10 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
     yield* team.finish(execution, "b", team.write("b.txt", "review"));
     const other = (yield* team.task("c")).currentAttempt!;
     const dispatched = (yield* team.preparedChild(other.child!.threadId)).runs[0]!.modelSelection;
-    assert.deepInclude([...(dispatched.options ?? [])], inherited);
+    assert.sameDeepMembers(
+      [...(dispatched.options ?? [])],
+      [inherited, { id: "session", value: "build" }],
+    );
     assert.deepEqual(other.dispatchedEffort, inherited);
     const review = (yield* team.task("b")).reviewGate!.reviewer!;
     assert.deepEqual(

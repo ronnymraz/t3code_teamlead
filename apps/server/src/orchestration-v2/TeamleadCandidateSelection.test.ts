@@ -1,6 +1,10 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  EnvironmentId,
   ProviderDriverKind,
+  TeamleadTaskSpec,
+  TeamleadPreferences,
+  TeamleadLimits,
   ProviderInstanceId,
   TeamleadTaskId,
   type SelectProviderOptionDescriptor,
@@ -9,6 +13,13 @@ import {
   selectTeamleadCandidates as select,
   type TeamleadSelectionInput,
 } from "./TeamleadCandidateSelection.ts";
+
+import * as Schema from "effect/Schema";
+import { planTeamleadTask } from "./TeamleadPlanning.ts";
+
+const decodeTask = Schema.decodeUnknownSync(TeamleadTaskSpec);
+const decodePreferences = Schema.decodeSync(TeamleadPreferences);
+const decodeLimits = Schema.decodeSync(TeamleadLimits);
 
 type Candidate = TeamleadSelectionInput["catalog"][number];
 type Role = TeamleadSelectionInput["worker"];
@@ -76,6 +87,64 @@ function selected(overrides: Partial<TeamleadSelectionInput>) {
 }
 
 describe("TeamLead candidate selection", () => {
+  it("applies actual capability evidence, role defaults and overrides only inside the approved limits", () => {
+    const fits = [
+      assessment(a, { effort: deep }),
+      assessment(b, { effort: brief, quality: "sufficient", efficient: true }),
+    ];
+    const task = decodeTask({
+      taskId: input.taskId,
+      title: "Inspect the recording",
+      brief: "Review recorded output.",
+      dependsOn: [],
+      worker: { ...fits[0], role: "implementation", environmentId: EnvironmentId.make("local") },
+      workerFit: { priority: "quality", requiredCapabilities: ["audio", "reasoning"], fits },
+      reviewerFit: input.reviewer,
+    });
+    const limits = decodeLimits({
+      workers: fits,
+      reviewers: input.reviewer.approved,
+      maxTasks: 2,
+      requireReview: true,
+    });
+    const audio = (p: Candidate) => ({ ...p, model: { ...p.model, supportsAudioInput: true } });
+    const defaults = decodePreferences({});
+    const preferred = {
+      ...defaults,
+      worker: { instanceId: b.instanceId, model: b.model.slug, effort: brief.value },
+    };
+    const choose = (
+      catalog: Candidate[],
+      preferences: TeamleadPreferences = defaults,
+      manual = false,
+    ) => {
+      const result = planTeamleadTask(
+        { ...task, worker: { ...task.worker, manual } },
+        limits,
+        catalog,
+        preferences,
+      );
+      if (result.status === "hold") assert.fail(result.reason);
+      assert.equal(result.task.reviewer?.providerInstanceId, c.instanceId);
+      return result.task.worker.providerInstanceId;
+    };
+    assert.equal(choose([b, audio(a), c]), a.instanceId);
+    assert.equal(choose([audio(b), a, c]), b.instanceId);
+    assert.equal(choose([audio(b), audio(a), c]), a.instanceId);
+    assert.equal(choose([audio(a), audio(b), c], preferred), b.instanceId);
+    assert.equal(choose([audio(b), audio(a), c], preferred, true), a.instanceId);
+    for (const blocked of [
+      { ...audio(b), enabled: false },
+      { ...audio(b), capacity: "exhausted" as const },
+      b,
+    ]) {
+      assert.equal(
+        planTeamleadTask(task, limits, [audio(a), blocked, c], preferred).status,
+        "hold",
+      );
+    }
+  });
+
   it("keeps ties stable when another lead's provider is listed first or marked default", () => {
     const withLead = (lead: Candidate, other: Candidate) => ({
       inheritedProviderInstanceId: lead.instanceId,

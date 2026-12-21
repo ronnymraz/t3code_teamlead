@@ -1,4 +1,8 @@
-import { planTeamleadTask, subscriptionCapacity } from "../orchestration-v2/TeamleadPlanning.ts";
+import {
+  modelCapabilities,
+  planTeamleadTask,
+  subscriptionCapacity,
+} from "../orchestration-v2/TeamleadPlanning.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -29,6 +33,7 @@ import {
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
+  isProviderWorkspaceSnapshotCurrent,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -3063,6 +3068,7 @@ const make = Effect.gen(function* () {
     reviewer: boolean,
     approved: readonly TeamleadModelChoice[] = [choice],
     checkCapacity = true,
+    assignment?: TeamleadTaskSpec,
   ) {
     const { providerInstanceId, model } = choice;
     if (
@@ -3096,7 +3102,13 @@ const make = Effect.gen(function* () {
       reviewer ? "approval-required" : undefined,
       target,
     ).pipe(Effect.mapError(workerFailure));
-    const advertised = advertisedModel(provider, model);
+    const advertised = advertisedModel(withWorkspaceModels([provider], cwd)[0]!, model);
+    if (
+      assignment?.workerFit?.requiredCapabilities?.some(
+        (id) => !modelCapabilities(advertised).includes(id),
+      )
+    )
+      return yield* TeamleadExecution.denied("The assigned model no longer supports this task.");
     if (!advertised || advertised.slug !== model) {
       if (choice.effort)
         return yield* TeamleadExecution.denied("Effort requires an exact advertised model.");
@@ -3124,12 +3136,15 @@ const make = Effect.gen(function* () {
       catalog: effortCatalog(provider, advertised),
       choice,
       approved,
-      inherited: tier
-        ? {
-            ...inherited,
-            options: [...(inherited.options ?? []).filter((o) => o.id !== "serviceTier"), tier],
-          }
-        : inherited,
+      inherited:
+        assignment && (assignment.worker.manual !== undefined || assignment.worker.accounts)
+          ? undefined
+          : tier
+            ? {
+                ...inherited,
+                options: [...(inherited.options ?? []).filter((o) => o.id !== "serviceTier"), tier],
+              }
+            : inherited,
     });
     if (resolved.status === "hold")
       return yield* TeamleadExecution.denied(
@@ -3576,6 +3591,8 @@ const make = Effect.gen(function* () {
           { ...task.worker, providerInstanceId: attempt.providerInstanceId },
           !!review,
           review ? plan.limits?.reviewers : plan.limits?.workers,
+          true,
+          task,
         ).pipe(
           Effect.mapError(
             (error) =>
@@ -4121,6 +4138,12 @@ const make = Effect.gen(function* () {
             p.instanceId,
           );
           const constraints = providerConstraints(p, adapters.has(p.instanceId));
+          const snapshot = p.workspaceSnapshots?.find((s) => s.cwd === cwd);
+          const current =
+            !snapshot ||
+            (!snapshot.modelsPending &&
+              isProviderWorkspaceSnapshotCurrent(snapshot, now) &&
+              Date.parse(snapshot.checkedAt) <= now);
           return visibleModels(p, settings.providerModelPreferences?.[p.instanceId]).map(
             (model) => {
               const capacity = subscriptionCapacity(p, model, now);
@@ -4128,7 +4151,7 @@ const make = Effect.gen(function* () {
                 instanceId: p.instanceId,
                 driver: p.driver,
                 model,
-                enabled: enabled && p.enabled && !p.modelsRetained,
+                enabled: enabled && p.enabled && !p.modelsRetained && current,
                 constraints,
                 workload: workload.get(p.instanceId)?.length ?? 0,
                 ...(capacity && { capacity }),
