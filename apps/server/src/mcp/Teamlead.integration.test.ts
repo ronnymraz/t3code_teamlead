@@ -10084,6 +10084,43 @@ it.live("proposes advertised effort over MCP and launches its assigned reviewer"
       commandId: "propose-effort",
       plan: {
         ...team.plan,
+        tasks: team.plan.tasks.map((task, i) => ({
+          ...task,
+          workerFit: {
+            priority: i === 0 ? "routine" : "quality",
+            requiredCapabilities: ["reasoning"],
+            fits: [
+              {
+                ...team.plan.limits!.workers[0],
+                effort: inherited,
+                quality: "strong",
+                evidence: "Trace interactions across modules",
+              },
+              {
+                ...team.plan.limits!.workers[0],
+                effort,
+                quality: "sufficient",
+                efficient: true,
+                evidence: "Small isolated edit",
+              },
+            ],
+          },
+          reviewerFit: {
+            priority: "quality",
+            fits: [
+              {
+                ...team.plan.limits!.reviewers[1],
+                quality: "sufficient",
+                evidence: "Basic verification",
+              },
+              {
+                ...team.plan.limits!.reviewers[0],
+                quality: "strong",
+                evidence: "Check integration risks",
+              },
+            ],
+          },
+        })),
         limits: {
           ...team.plan.limits,
           workers: [

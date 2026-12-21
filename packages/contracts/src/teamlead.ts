@@ -60,7 +60,12 @@ export const TeamleadEffort = Schema.Struct({
 }).annotate({ identifier: "TeamleadEffort" });
 export type TeamleadEffort = typeof TeamleadEffort.Type;
 
+const selectionFields = {
+  manual: Schema.optionalKey(Schema.Boolean),
+  why: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+};
 export const TeamleadWorker = Schema.Struct({
+  ...selectionFields,
   accounts: Schema.optionalKey(
     Schema.Struct({
       projectId: ProjectId,
@@ -84,6 +89,7 @@ export const TeamleadModelChoice = Schema.Struct({
 export type TeamleadModelChoice = typeof TeamleadModelChoice.Type;
 
 export const TeamleadReviewerPolicy = Schema.Struct({
+  ...selectionFields,
   ...TeamleadModelChoice.fields,
   autoAccept: Schema.Boolean,
 }).annotate({ identifier: "TeamleadReviewerPolicy" });
@@ -150,7 +156,26 @@ const RequiredChecks = Schema.Array(TeamleadCheckId).check(
   Schema.isMaxLength(4),
   Schema.makeFilter((ids) => new Set(ids).size === ids.length),
 );
+const roleFit = Schema.Struct({
+  priority: Schema.Literals(["quality", "routine"]),
+  requiredCapabilities: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(8)),
+  ),
+  fits: Schema.Array(
+    Schema.Struct({
+      ...TeamleadModelChoice.fields,
+      quality: Schema.Literals(["strong", "sufficient"]),
+      efficient: Schema.optionalKey(Schema.Boolean),
+      evidence: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+    }),
+  ).check(Schema.isMaxLength(16)),
+}).annotate({ identifier: "TeamleadRoleFit" });
+const taskFit = {
+  workerFit: Schema.optionalKey(roleFit),
+  reviewerFit: Schema.optionalKey(roleFit),
+};
 export const TeamleadTaskSpec = Schema.Struct({
+  ...taskFit,
   serial: Schema.optionalKey(Schema.Literal(true)),
   requiredChecks: Schema.optionalKey(RequiredChecks),
   delivery: Schema.optionalKey(Schema.Literals(["local", "branch", "pull-request"])),
@@ -170,6 +195,7 @@ export const TeamleadTaskEdit = Schema.Union([
     before: Schema.optionalKey(TeamleadTaskId),
   }),
   Schema.TaggedStruct("update", {
+    ...taskFit,
     taskId: TeamleadTaskId,
     title: Schema.optionalKey(TeamleadTaskSpec.fields.title),
     brief: Schema.optionalKey(Text),
@@ -786,6 +812,15 @@ export const TeamleadPermissions = Schema.Struct({
 export type TeamleadPermissions = typeof TeamleadPermissions.Type;
 
 export const TeamleadSession = Schema.Struct({
+  assignments: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        taskId: TeamleadTaskId,
+        worker: TeamleadWorker,
+        reviewer: Schema.optionalKey(TeamleadReviewerPolicy),
+      }),
+    ),
+  ),
   scope: TeamleadScope,
   revision: PositiveInt,
   planVersion: PositiveInt,

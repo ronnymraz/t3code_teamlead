@@ -141,6 +141,7 @@ export interface Workers {
     plan: TeamleadStoredPlan,
     started: ReadonlySet<string>,
     prior: TeamleadStoredPlan | undefined,
+    active: readonly TeamleadAttempt[],
   ) => Operation<TeamleadStoredPlan>;
   readonly answer?: (
     answer: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
@@ -2134,7 +2135,8 @@ const make = Effect.gen(function* () {
               scope,
               candidate,
               new Set(session?.tasks.filter((t) => t.currentAttempt).map((t) => t.taskId)),
-              prior,
+              source ?? pending ?? prior,
+              (yield* store.listActive(scope.environmentId)).map((row) => row.attempt),
             )
           : candidate;
       if (
@@ -2661,8 +2663,18 @@ const make = Effect.gen(function* () {
     const plan = yield* boundary(store.getPlan(session));
     if (!plan) return session;
     const { occupied, limit, ready, limitedBy } = yield* capacity(session, plan);
+    const proposal = session.proposedPlanVersion
+      ? yield* boundary(store.getPlan({ scope, planVersion: session.proposedPlanVersion }))
+      : plan;
     return {
       ...session,
+      ...(proposal && {
+        assignments: proposal.tasks.map(({ taskId, worker, reviewer }) => ({
+          taskId,
+          worker,
+          ...(reviewer && { reviewer }),
+        })),
+      }),
       capacity: { occupied, limit, ready: ready.length, limitedBy },
       tasks: session.tasks.map((task) =>
         automaticRetry(session, plan, task)

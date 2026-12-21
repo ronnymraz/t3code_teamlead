@@ -760,12 +760,22 @@ export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 
 export const OrchestratorMcpProviderCapability = Schema.Struct({
   subscriptionWorker: Schema.optionalKey(Schema.Literal(true)),
+  teamleadDefaults: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        role: Schema.Literals(["worker", "reviewer"]),
+        model: Schema.String,
+        effort: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
+      subscriptionCapacity: Schema.optionalKey(Schema.Literals(["available", "exhausted"])),
       /** Omitted when it only restates the id. */
       label: Schema.optional(Schema.String),
       options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),

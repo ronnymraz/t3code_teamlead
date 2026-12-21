@@ -1,3 +1,4 @@
+import { planTeamleadTask, subscriptionCapacity } from "../orchestration-v2/TeamleadPlanning.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as TeamleadProjectionStore from "../orchestration-v2/TeamleadProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -427,10 +428,12 @@ function visibleModels(provider: ServerProvider, preferences: ModelPreferences) 
 function listCapabilityModels(input: {
   readonly provider: ServerProvider;
   readonly preferences: ModelPreferences;
+  readonly lead?: boolean;
   readonly isPinned: (model: ServerProviderModel) => boolean;
   readonly searchTerms: ReadonlyArray<string>;
 }) {
   const visible = visibleModels(input.provider, input.preferences);
+  if (input.lead) visible.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const { instanceId, driver, displayName } = input.provider;
   const providerText = `${instanceId} ${driver} ${displayName ?? ""}`
     .normalize("NFD")
@@ -458,7 +461,7 @@ function listCapabilityModels(input: {
   }
   const current = visible.filter((model) => !model.isLegacy);
   const shown = new Set(
-    FULL_CATALOG_DRIVERS.has(input.provider.driver)
+    !input.lead && FULL_CATALOG_DRIVERS.has(input.provider.driver)
       ? current
       : current.slice(0, LISTED_MODEL_LIMIT),
   );
@@ -3059,6 +3062,7 @@ const make = Effect.gen(function* () {
     choice: TeamleadModelChoice,
     reviewer: boolean,
     approved: readonly TeamleadModelChoice[] = [choice],
+    checkCapacity = true,
   ) {
     const { providerInstanceId, model } = choice;
     if (
@@ -3098,6 +3102,13 @@ const make = Effect.gen(function* () {
         return yield* TeamleadExecution.denied("Effort requires an exact advertised model.");
       return { runtimeMode, modelSelection: target.modelSelection, driver: adapter.driver };
     }
+    if (
+      checkCapacity &&
+      subscriptionCapacity(provider, advertised, yield* Clock.currentTimeMillis) === "exhausted"
+    )
+      return yield* TeamleadExecution.denied(
+        "Approved model has no remaining subscription capacity. Wait or propose another choice.",
+      );
     const inherited = parent.thread.modelSelection;
     const descriptors = advertised.capabilities?.optionDescriptors;
     // Migrate old billing selections before filtering out options absent from the live catalog.
@@ -3215,7 +3226,7 @@ const make = Effect.gen(function* () {
     ) {
       const resolved = reviewer ? reviewers : workers;
       if (teamleadModelAllowed(resolved, choice)) return;
-      yield* workerTarget(parent, cwd, providers, choice, reviewer);
+      yield* workerTarget(parent, cwd, providers, choice, reviewer, [choice], false);
       resolved.push(choice);
     });
     const limits = review === "admit" ? plan.limits : undefined;
@@ -3257,6 +3268,22 @@ const make = Effect.gen(function* () {
         ((spec.cancelled && Equal.equals({ ...old, cancelled: true }, spec)) ||
           (prior?.started.has(spec.taskId) && Equal.equals(old, spec)));
       const { worker, reviewer } = spec;
+      if (!historical)
+        for (const choice of [
+          ...(worker.accounts ? [] : [worker]),
+          ...(reviewer ? [reviewer] : []),
+        ]) {
+          const provider = providers.find((p) => p.instanceId === choice.providerInstanceId);
+          const model = provider && advertisedModel(provider, choice.model);
+          if (
+            provider &&
+            model &&
+            subscriptionCapacity(provider, model, yield* Clock.currentTimeMillis) === "exhausted"
+          )
+            return yield* TeamleadExecution.denied(
+              "Wait for subscription capacity or propose a different assignment.",
+            );
+        }
       if (!historical && !worker.accounts) yield* resolve(worker, false);
       if (!historical && worker.accounts) {
         const { accounts } = worker;
@@ -4072,109 +4099,93 @@ const make = Effect.gen(function* () {
         plan,
         started,
         prior,
+        active,
       ) {
         const limits = plan.limits;
         if (!limits) return plan;
-        const providers = yield* loadProviders;
-        const drivers = new Map(providers.map((p) => [p.instanceId, p.driver]));
-        const { thread } = yield* loadThreadRecords(scope.leadThreadId, []);
-        const inherited = thread.modelSelection;
-        const provider = providers.find((p) => p.instanceId === inherited.instanceId);
-        const advertised = provider && advertisedModel(provider, inherited.model);
-        const previous = new Map(prior?.tasks.map((task) => [task.taskId, task]));
-        const preferences = (yield* serverSettings.getSettings.pipe(
+        const parent = yield* loadThreadRecords(scope.leadThreadId, []);
+        const cwd = yield* parentWorkspaceCwd(parent);
+        const providers = withWorkspaceModels(yield* loadProviders, cwd);
+        const adapters = yield* loadOrchestrationCapableInstanceIds();
+        const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError(() =>
             failure("orchestration_error", "Cannot load TeamLead preferences."),
           ),
-        )).teamlead;
-        const preferred = preferences.reviewer;
-        const reviewers = preferred
-          ? [...limits.reviewers].sort((a, b) => {
-              const score = (item: TeamleadModelChoice) =>
-                item.providerInstanceId === preferred.instanceId && item.model === preferred.model
-                  ? item.effort?.value === preferred.effort
-                    ? 2
-                    : 1
-                  : 0;
-              return score(b) - score(a);
-            })
-          : limits.reviewers;
-        // Freeze inheritance before approval. An existing default must survive unrelated edits.
-        const pin = <T extends TeamleadModelChoice>(
-          choice: T,
-          approved: readonly TeamleadModelChoice[],
-          old?: TeamleadModelChoice,
-        ) => {
-          if (
-            choice.effort ||
-            !provider ||
-            !advertised ||
-            (old?.providerInstanceId === choice.providerInstanceId && old.model === choice.model)
-          )
-            return choice;
-          const resolved = resolveTeamleadEffort({
-            catalog: effortCatalog(provider, advertised),
-            choice,
-            approved,
-            inherited,
-            inheritEffort: true,
-          });
-          return resolved.status === "resolved" && resolved.choice.effort
-            ? { ...choice, effort: resolved.choice.effort }
-            : choice;
-        };
-        return {
-          ...plan,
-          tasks: plan.tasks.map((task) => {
-            if (started.has(task.taskId) || task.cancelled) return task;
-            const old = previous.get(task.taskId);
-            const preference = preferences.worker;
-            const effort =
-              !old &&
-              !task.worker.effort &&
-              preference?.instanceId === task.worker.providerInstanceId &&
-              preference.model === task.worker.model &&
-              preference.effort
-                ? limits.workers.find(
-                    (w) =>
-                      w.providerInstanceId === task.worker.providerInstanceId &&
-                      w.model === task.worker.model &&
-                      w.effort?.value === preference.effort,
-                  )?.effort
-                : undefined;
-            const worker = effort
-              ? { ...task.worker, effort }
-              : pin(task.worker, limits.workers, old?.worker);
-            const driver = drivers.get(worker.providerInstanceId);
-            const choice =
-              task.reviewer ??
-              (driver && worker.role === "implementation"
-                ? reviewers.find((review) => {
-                    const other = drivers.get(review.providerInstanceId);
-                    return (
-                      other &&
-                      independenceAllows(
-                        limits.reviewIndependence,
-                        teamleadIndependence(
-                          { driver, model: worker.model },
-                          { driver: other, model: review.model },
-                        ),
-                      )
-                    );
-                  })
-                : undefined);
-            return {
-              ...task,
-              worker,
-              ...(choice && {
-                reviewer: {
-                  ...pin(choice, limits.reviewers, old?.reviewer),
-                  autoAccept: task.reviewer?.autoAccept ?? limits.autoAccept,
-                },
-              }),
-            };
-          }),
-        };
+        );
+        const now = yield* Clock.currentTimeMillis;
+        const workload = Map.groupBy(active, (a) => a.providerInstanceId);
+        const catalog = providers.flatMap((p) => {
+          const enabled = resolveProjectProviderInstanceEnabled(
+            settings,
+            parent.thread.projectId,
+            p.instanceId,
+          );
+          const constraints = providerConstraints(p, adapters.has(p.instanceId));
+          return visibleModels(p, settings.providerModelPreferences?.[p.instanceId]).map(
+            (model) => {
+              const capacity = subscriptionCapacity(p, model, now);
+              return {
+                instanceId: p.instanceId,
+                driver: p.driver,
+                model,
+                enabled: enabled && p.enabled && !p.modelsRetained,
+                constraints,
+                workload: workload.get(p.instanceId)?.length ?? 0,
+                ...(capacity && { capacity }),
+              };
+            },
+          );
+        });
+        const tasks: TeamleadTaskSpec[] = [];
+        for (const task of plan.tasks) {
+          const old = prior?.tasks.find((t) => t.taskId === task.taskId);
+          if (started.has(task.taskId) || task.cancelled || (old && Equal.equals(old, task))) {
+            tasks.push(task);
+            continue;
+          }
+          const inherited = parent.thread.modelSelection;
+          const provider = providers.find((p) => p.instanceId === inherited.instanceId);
+          const model = provider && advertisedModel(provider, inherited.model);
+          const worker = task.worker;
+          // Keep pre-fit effort inheritance for existing callers on a single exact model.
+          const legacy =
+            !task.workerFit &&
+            !worker.accounts &&
+            worker.manual === undefined &&
+            !worker.effort &&
+            !settings.teamlead.worker &&
+            provider &&
+            model &&
+            limits.workers.every(
+              (c) => c.providerInstanceId === worker.providerInstanceId && c.model === worker.model,
+            )
+              ? resolveTeamleadEffort({
+                  catalog: effortCatalog(provider, model),
+                  choice: worker,
+                  approved: limits.workers,
+                  inherited,
+                  inheritEffort: true,
+                })
+              : undefined;
+          const candidate =
+            legacy?.status === "resolved"
+              ? { ...task, worker: { ...worker, ...legacy.choice, manual: false } }
+              : task;
+          const scoped =
+            legacy?.status === "resolved" ? { ...limits, workers: [legacy.choice] } : limits;
+          const result = planTeamleadTask(candidate, scoped, catalog, settings.teamlead);
+          if (result.status === "hold")
+            return yield* failure(
+              "invalid_request",
+              "Cannot assign task " +
+                task.taskId +
+                " (" +
+                result.reason +
+                "). Check allowed models, effort and independent review or wait for capacity.",
+            );
+          tasks.push(result.task);
+        }
+        return { ...plan, tasks };
       }, Effect.mapError(workerFailure)),
       answer: (answer) =>
         threadManagement
@@ -4744,6 +4755,8 @@ const make = Effect.gen(function* () {
         cwd,
       );
       const inherited = parent?.thread.modelSelection;
+      const lead = parent?.thread.teamleadRole === "lead";
+      const now = yield* Clock.currentTimeMillis;
       const searchTerms =
         input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
@@ -4773,23 +4786,41 @@ const make = Effect.gen(function* () {
                 favorite.provider === provider.instanceId &&
                 resolveModelFavoriteSlug([provider], favorite) === model.slug,
             );
+          const defaults = lead
+            ? (["worker", "reviewer"] as const).flatMap((role) => {
+                const pref = settings.teamlead[role];
+                return pref?.instanceId === provider.instanceId
+                  ? [{ role, model: pref.model, ...(pref.effort && { effort: pref.effort }) }]
+                  : [];
+              })
+            : [];
           const { listed, omitted } = listCapabilityModels({
+            lead,
             provider,
             preferences: settings.providerModelPreferences?.[provider.instanceId],
             searchTerms,
             isPinned: (model) =>
               model.isCustom ||
-              (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
+              defaults.some((c) => c.model === model.slug) ||
+              (!lead &&
+                inherited?.instanceId === provider.instanceId &&
+                inherited.model === model.slug) ||
               isFavorite(model),
           });
           return {
             providerInstanceId: provider.instanceId,
             driverKind: provider.driver,
             displayName: provider.displayName ?? null,
+            ...(defaults.length && { teamleadDefaults: defaults }),
             models: listed.map((model) => {
+              const capacity =
+                lead && !constraints.length
+                  ? subscriptionCapacity(provider, model, now)
+                  : undefined;
               const options = model.capabilities?.optionDescriptors ?? [];
               return {
                 id: model.slug,
+                ...(capacity && { subscriptionCapacity: capacity }),
                 ...(model.name.toLowerCase() === model.slug.toLowerCase()
                   ? {}
                   : { label: model.name }),
