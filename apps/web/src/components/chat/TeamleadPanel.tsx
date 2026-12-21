@@ -446,6 +446,86 @@ function ScopeDetails({
   );
 }
 
+function AssignmentChoices({ plan, spec }: { plan: TeamleadStoredPlan; spec: TeamleadTaskSpec }) {
+  const gt = useGT();
+  const { limits } = plan;
+  const [draft, setDraft] = useState(spec);
+  if (!limits) return null;
+  const roleSelect = (role: "worker" | "reviewer", label: string) => {
+    const choice = draft[role];
+    if (!choice) return null;
+    const choices = role === "worker" ? limits.workers : limits.reviewers;
+    const id = choice.manual
+      ? String(choices.findIndex((c) => teamleadModelAllowed([c], choice)))
+      : "auto";
+    return (
+      <label className="flex flex-wrap items-center gap-2">
+        {label}
+        <Select
+          value={id}
+          onValueChange={(value) => {
+            if (value === null) return;
+            const manual = value !== "auto";
+            const selected = manual ? choices[Number(value)] : choice;
+            if (!selected) return;
+            const next = {
+              providerInstanceId: selected.providerInstanceId,
+              model: selected.model,
+              ...(selected.effort && { effort: selected.effort }),
+              manual,
+            };
+            setDraft(
+              role === "worker"
+                ? {
+                    ...draft,
+                    worker: {
+                      ...next,
+                      role: spec.worker.role,
+                      environmentId: spec.worker.environmentId,
+                    },
+                  }
+                : { ...draft, reviewer: { ...next, autoAccept: limits.autoAccept } },
+            );
+          }}
+        >
+          <SelectTrigger size="compact" aria-label={label}>
+            <SelectValue>{choice.manual ? modelLabel(choice) : gt`Automatic`}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup>
+            <SelectItem value="auto">{gt`Automatic`}</SelectItem>
+            {choices.map((c, i) => (
+              <SelectItem key={modelLabel(c)} value={String(i)}>
+                {modelLabel(c)}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      </label>
+    );
+  };
+  return (
+    <details>
+      <summary className={summaryClass}>{gt`Models and effort`}</summary>
+      <div className="space-y-2">
+        {roleSelect("worker", gt`Worker`)}
+        {roleSelect("reviewer", gt`Reviewer`)}
+        <Command
+          disabled={Equal.equals(spec, draft)}
+          action={{
+            _tag: "propose",
+            plan: {
+              ...plan,
+              limits,
+              version: plan.version + 1,
+              tasks: plan.tasks.map((t) => (t === spec ? draft : t)),
+            },
+          }}
+        >{gt`Update proposal`}</Command>
+      </div>
+    </details>
+  );
+}
+
 function AccountChoices({ plan, spec }: { plan: TeamleadStoredPlan; spec: TeamleadTaskSpec }) {
   const gt = useGT();
   const { scope, projectId } = use(Panel)!;
@@ -477,7 +557,7 @@ function AccountChoices({ plan, spec }: { plan: TeamleadStoredPlan; spec: Teamle
   const { accounts: _old, ...fixed } = worker;
   const next = first
     ? { ...fixed, accounts: { driver, projectId, instances: [first, ...rest] as const } }
-    : fixed;
+    : { ...fixed, manual: true };
   const workers = [...plan.limits.workers];
   for (const providerInstanceId of picked) {
     const choice = {
@@ -491,6 +571,17 @@ function AccountChoices({ plan, spec }: { plan: TeamleadStoredPlan; spec: Teamle
     <details>
       <summary className={summaryClass}>{gt`Worker accounts`}</summary>
       <p>{gt`Allow these accounts for new work on this task in this project. Clear all to use the assigned account.`}</p>
+      {picked
+        .filter((id) => !accounts.some((p) => p.instanceId === id))
+        .map((id) => (
+          <label key={id} className="flex items-center gap-2 py-1">
+            <Checkbox
+              checked
+              onCheckedChange={() => setPicked(picked.filter((other) => other !== id))}
+            />
+            {id} · {gt`Unavailable`}
+          </label>
+        ))}
       {accounts.map((p) => (
         <label key={p.instanceId} className="flex items-center gap-2 py-1">
           <Checkbox
@@ -505,7 +596,7 @@ function AccountChoices({ plan, spec }: { plan: TeamleadStoredPlan; spec: Teamle
         </label>
       ))}
       <Command
-        disabled={workers.length > 16 || Equal.equals(worker, next)}
+        disabled={workers.length > 16 || Equal.equals(picked, worker.accounts?.instances ?? [])}
         action={{
           _tag: "propose",
           plan: {
@@ -580,7 +671,10 @@ function Proposal({
         {(state === "initial" || state === "pending") &&
           !cancelled &&
           !row?.task.currentAttempt && (
-            <AccountChoices key={plan.version} plan={plan} spec={spec} />
+            <div key={plan.version}>
+              <AssignmentChoices plan={plan} spec={spec} />
+              <AccountChoices plan={plan} spec={spec} />
+            </div>
           )}
         {reviewer && (
           <>

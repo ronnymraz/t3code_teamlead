@@ -134,10 +134,10 @@ export function TeamleadModels({
       <caption className="pb-1 text-start font-semibold">{gt`Models`}</caption>
       <thead className="text-muted-foreground">
         <tr>
-          <th className="w-[28%]">{gt`Task`}</th>
-          <th>{gt`Model`}</th>
-          <th>{gt`Effort`}</th>
-          <th>{gt`Why`}</th>
+          <th scope="col" className="w-[28%]">{gt`Task`}</th>
+          <th scope="col">{gt`Model`}</th>
+          <th scope="col">{gt`Effort`}</th>
+          <th scope="col">{gt`Why`}</th>
         </tr>
       </thead>
       <tbody>
@@ -171,7 +171,7 @@ export function TeamleadModels({
                   ? attempt
                     ? gt`Subscription capacity`
                     : gt`Choose at launch`
-                  : undefined
+                  : worker.why
               }
               selection={memberSelection(actual, attempt)}
               providers={providers}
@@ -180,6 +180,7 @@ export function TeamleadModels({
               <ModelRow
                 role={gt`Reviewer`}
                 choice={reviewer}
+                why={reviewer.why}
                 selection={memberSelection(reviewer, rows.get(taskId)?.task.reviewGate?.reviewer)}
                 providers={providers}
               />

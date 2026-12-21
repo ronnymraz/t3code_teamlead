@@ -135,14 +135,20 @@ it.each(["codex", "claudeAgent", "fixture"])(
     });
     registry.mount(serverEnvironment.providersValueAtom(scope.environmentId));
     registry.set(permission, true);
+    const other = {
+      providerInstanceId: "second",
+      model: "model",
+      effort: { id: "depth", value: "high" },
+    };
     const bounded = decodePlan({
       ...plan,
       limits: {
-        workers: [{ providerInstanceId: "codex", model: "model" }],
+        workers: [{ providerInstanceId: "codex", model: "model" }, other],
         reviewers: [],
         requireReview: false,
         maxTasks: 4,
       },
+      tasks: plan.tasks.map((t) => ({ ...t, worker: { ...t.worker, why: "Routine label edit" } })),
     });
     registry.set(readerAtom, {
       snapshot: () => Effect.never,
@@ -171,6 +177,18 @@ it.each(["codex", "claudeAgent", "fixture"])(
       </RegistryContext>,
     );
     await screen.getByRole("button", { name: "Review plan" }).click();
+    await expect.element(screen.getByRole("columnheader", { name: "Why" })).toBeVisible();
+    await expect.element(screen.getByText("Routine label edit")).toBeVisible();
+    const edit = screen.getByText("Models and effort", { exact: true });
+    await edit.click();
+    const worker = screen.getByRole("combobox", { name: "Worker" });
+    await worker.click();
+    await page.getByRole("option", { name: /second.*high/ }).click();
+    await expect.element(worker).toHaveTextContent("second · model · depth=high");
+    await worker.click();
+    await page.getByRole("option", { name: "Automatic" }).click();
+    await expect.element(worker).toHaveTextContent("Automatic");
+    await edit.click();
     await screen.getByText("Worker accounts", { exact: true }).click();
     await expect
       .element(screen.getByRole("checkbox", { name: /disabled|paid/ }))
