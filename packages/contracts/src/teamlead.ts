@@ -61,6 +61,13 @@ export const TeamleadEffort = Schema.Struct({
 export type TeamleadEffort = typeof TeamleadEffort.Type;
 
 export const TeamleadWorker = Schema.Struct({
+  accounts: Schema.optionalKey(
+    Schema.Struct({
+      projectId: ProjectId,
+      driver: ProviderDriverKind,
+      instances: Schema.NonEmptyArray(ProviderInstanceId).check(Schema.isMaxLength(16)),
+    }),
+  ),
   effort: Schema.optionalKey(TeamleadEffort),
   environmentId: EnvironmentId,
   providerInstanceId: ProviderInstanceId,

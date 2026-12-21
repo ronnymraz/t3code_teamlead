@@ -1,3 +1,5 @@
+import type { Binding } from "./TeamleadWorkerAccountSelection.ts";
+import { createModelSelection, modelSelectionsEqual } from "@t3tools/shared/model";
 import { recordRejection, recordCorrection } from "./TeamleadReviewEvidence.ts";
 import { allowsStanding, changePermissions, canPublish } from "./TeamleadPermissions.ts";
 import {
@@ -1173,6 +1175,7 @@ export function projectAttempt(
   attempt: TeamleadAttempt,
   reserve: boolean,
   continuationRuns: ReadonlySet<RunId>,
+  binding?: Binding,
 ) {
   const spec = plan.tasks.find((t) => t.taskId === attempt.taskId);
   const task = session.tasks.find((t) => t.taskId === attempt.taskId);
@@ -1185,7 +1188,25 @@ export function projectAttempt(
         session.startApproval?.planVersion !== plan.version ||
         session.startApproval.confirmedBaseSha !== plan.baseSha ||
         !reservedInputs(session, plan, spec, task, attempt) ||
-        attempt.providerInstanceId !== spec.worker.providerInstanceId ||
+        (spec.worker.accounts
+          ? !binding ||
+            binding.driver !== spec.worker.accounts.driver ||
+            binding.projectId !== spec.worker.accounts.projectId ||
+            !spec.worker.accounts.instances.includes(attempt.providerInstanceId) ||
+            !plan.limits ||
+            !teamleadModelAllowed(plan.limits.workers, {
+              ...spec.worker,
+              providerInstanceId: attempt.providerInstanceId,
+            }) ||
+            !modelSelectionsEqual(
+              binding.selection,
+              createModelSelection(
+                attempt.providerInstanceId,
+                spec.worker.model,
+                spec.worker.effort ? [spec.worker.effort] : [],
+              ),
+            )
+          : !!binding || attempt.providerInstanceId !== spec.worker.providerInstanceId) ||
         attempt.model !== spec.worker.model ||
         !Equal.equals(attempt.requestedEffort, spec.worker.effort)))
   ) {

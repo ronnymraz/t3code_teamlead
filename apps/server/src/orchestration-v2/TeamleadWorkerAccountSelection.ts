@@ -3,9 +3,9 @@ import {
   isProviderAvailable,
   isProviderWorkspaceSnapshotCurrent,
   teamleadIndependence,
-  type ModelSelection,
-  type ProjectId,
-  type ProviderDriverKind,
+  ModelSelection,
+  ProjectId,
+  ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
   type TeamleadAttempt,
@@ -20,7 +20,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type * as Schema from "effect/Schema";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import { workerAccountUsage, type WorkerUsageEvidence } from "../provider/WorkerAccountUsage.ts";
@@ -52,13 +52,14 @@ type Capability =
       readonly lastAssignedAtMs: number | null;
     });
 
-interface Binding {
-  readonly projectId: ProjectId;
-  readonly driver: ProviderDriverKind;
-  readonly accountKey: string;
-  readonly slug: string;
-  readonly selection: ModelSelection;
-}
+export const Binding = Schema.Struct({
+  projectId: ProjectId,
+  driver: ProviderDriverKind,
+  accountKey: Schema.NonEmptyString,
+  slug: Schema.NonEmptyString,
+  selection: ModelSelection,
+});
+export type Binding = typeof Binding.Type;
 
 interface Assignment {
   readonly scope: TeamleadScope;
@@ -261,12 +262,32 @@ function decide(
     )
       return hold("stale-attempt");
   }
+  const expected = worker.effort ? [worker.effort] : [];
+  if (
+    !modelSelectionsEqual(
+      createModelSelection(worker.providerInstanceId, model, expected),
+      createModelSelection(worker.providerInstanceId, model, options),
+    )
+  )
+    return hold("incompatible");
+  if (
+    worker.accounts &&
+    (worker.accounts.driver !== driver || worker.accounts.projectId !== projectId)
+  )
+    return hold("scope");
   const pin = current?.attempt.providerInstanceId ?? pinnedInstanceId;
   const candidates = [];
   const rejected = new Set<HoldReason>();
   const instances = new Set(
     plan.limits.workers
-      .filter((choice) => choice.model === model && projectInstances.has(choice.providerInstanceId))
+      .filter(
+        (choice) =>
+          choice.model === model &&
+          choice.effort?.id === worker.effort?.id &&
+          choice.effort?.value === worker.effort?.value &&
+          (!worker.accounts || worker.accounts.instances.includes(choice.providerInstanceId)) &&
+          projectInstances.has(choice.providerInstanceId),
+      )
       .map((choice) => choice.providerInstanceId),
   );
   if (!instances.size || (pin !== null && !instances.has(pin))) return hold("scope");
@@ -332,8 +353,16 @@ function decide(
   };
   for (const assignment of batch.assignments) {
     if (assignment === current || assignment.scope.environmentId !== scope.environmentId) continue;
+    if (!assignment.binding) {
+      // A legacy assignment can occupy its own instance. Its login cannot be reconstructed.
+      const index = accounts.findIndex(
+        (a) => a.providerInstanceId === assignment.attempt.providerInstanceId,
+      );
+      if (index >= 0) accounts.splice(index, 1);
+      continue;
+    }
     if (
-      !assignment.binding?.accountKey.trim() ||
+      !assignment.binding.accountKey.trim() ||
       assignment.binding.selection.instanceId !== assignment.attempt.providerInstanceId
     )
       return hold("assignments");
@@ -344,6 +373,7 @@ function decide(
     assignment: request.assignment,
     driver,
     model,
+    ...(worker.effort && { effort: worker.effort }),
     pinnedInstanceId: pin,
     projectInstances,
     planWorkers: plan.limits.workers,
