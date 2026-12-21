@@ -504,6 +504,7 @@ it.effect("selects a ready alternate even when the configured catalog is unavail
       slashCommands: [],
     };
     const cases: Batch["providers"][] = [
+      [{ ...first, enabled: false }, second],
       [{ ...first, auth: { status: "unauthenticated" }, models: [] }, second],
       [second],
       [{ ...first, workspaceSnapshots: [stale] }, second],
@@ -629,8 +630,14 @@ it.effect("counts running work by its reserved login across leads without moving
       _tag: "selected",
       selection: createModelSelection(b, model, options),
     });
-    const [unknown] = yield* reserve({ ...batch, assignments: [{ ...row, binding: null }] });
-    assert.equal(unknown?._tag, "selected");
+    const [legacy] = yield* reserve({
+      ...batch,
+      assignments: [{ ...row, attempt: { ...attempt, providerInstanceId: a }, binding: null }],
+    });
+    assert.deepInclude(legacy, {
+      _tag: "selected",
+      selection: createModelSelection(b, model, options),
+    });
     const [existing] = yield* reserve({ ...batch, assignments: [{ ...row, scope }] });
     assert.equal(existing?.reason, "stale-attempt");
     assert.equal(attempt.providerInstanceId, alias);
@@ -705,12 +712,15 @@ it.effect(
       const { requests } = original;
       const plan = decodePlan({
         ...original.plan,
-        tasks: original.plan.tasks.map((task) => ({
+        tasks: original.plan.tasks.map((task, index) => ({
           ...task,
-          worker: {
-            ...task.worker,
-            accounts: { projectId, driver: requests[0]!.driver, instances: [a, b] },
-          },
+          worker:
+            index === 2
+              ? { ...task.worker, manual: true }
+              : {
+                  ...task.worker,
+                  accounts: { projectId, driver: requests[0]!.driver, instances: [a, b] },
+                },
         })),
       });
       const batch = { ...original, plan };
@@ -721,6 +731,8 @@ it.effect(
         actor,
       );
       const pair = requests.slice(0, 2);
+      yield* Effect.flip(start(pair));
+      assert.deepEqual(yield* store.listActive(scope.environmentId), []);
       yield* allow(a);
       const denied = yield* Effect.flip(start(pair));
       assert.equal(denied.message, "The current login is not approved for this plan.");
@@ -745,6 +757,22 @@ it.effect(
         ["selected", "selected"],
       );
       assert.equal((yield* start([requests[2]!]))[0]?.reason, "busy");
+      const first = active.find(({ attempt }) => attempt.providerInstanceId === a)!;
+      const pinned = yield* decodeAttempt({
+        ...first.attempt,
+        taskId: requests[2]!.taskId,
+        attemptId: requests[2]!.attemptId,
+        delegationId: "delegate-pinned",
+      });
+      yield* Effect.flip(store.reserveLaunch(scope, 4, { ...pinned, providerInstanceId: b }));
+      yield* Effect.flip(
+        store.reserveLaunch(scope, 4, {
+          ...pinned,
+          requestedEffort: { id: "reasoningEffort", value: "low" },
+        }),
+      );
+      yield* Effect.flip(store.reserveLaunch(scope, 4, pinned, first.binding!));
+      yield* store.reserveLaunch(scope, 4, pinned);
     }).pipe(
       Effect.provide(
         Layer.merge(Store.layer, Selection.layer).pipe(Layer.provideMerge(Sqlite.layerMemory)),
