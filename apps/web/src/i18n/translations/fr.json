@@ -4907,7 +4907,7 @@
   "d567966a45ff32be": "Travail des sous-agents",
   "4740c38b2edd194d": "Lecture seule. Ces sous-agents ne peuvent pas recevoir de messages.",
   "5a0125dd9241cdec": "Chargement…",
-  "094dcde0d6e3354c": "Installez d’abord la compétence du projet.",
+  "d549d4b37e3b44a5": "Installez TeamLead globalement ou dans ce projet",
   "cd9b057b876f33bd": [{ "i": 1, "v": "v" }, " sur ", { "i": 2, "v": "v" }, " places"],
   "b08fa5f48c9266e6": "Limite de corrections",
   "292cccd1075abd6e": "Le fournisseur n’a aucune trace des sous-agents lancés par cet appel.",

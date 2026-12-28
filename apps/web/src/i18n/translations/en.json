@@ -4382,7 +4382,7 @@
   "d567966a45ff32be": "Subagent work",
   "4740c38b2edd194d": "Read only. These subagents cannot take messages.",
   "5a0125dd9241cdec": "Loading…",
-  "094dcde0d6e3354c": "Install the project skill first",
+  "d549d4b37e3b44a5": "Install TeamLead globally or in this project",
   "cd9b057b876f33bd": [{ "i": 1, "v": "v" }, " of ", { "i": 2, "v": "v" }, " seats"],
   "b08fa5f48c9266e6": "Correction limit",
   "292cccd1075abd6e": "The provider has no record of which subagents this call started.",

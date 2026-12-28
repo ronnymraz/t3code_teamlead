@@ -4840,7 +4840,7 @@
   "d567966a45ff32be": "Trabalho de subagentes",
   "4740c38b2edd194d": "Somente leitura. Estes subagentes não aceitam mensagens.",
   "5a0125dd9241cdec": "Carregando…",
-  "094dcde0d6e3354c": "Instale a habilidade do projeto primeiro.",
+  "d549d4b37e3b44a5": "Instale o TeamLead globalmente ou neste projeto",
   "cd9b057b876f33bd": [{ "i": 1, "v": "v" }, " de ", { "i": 2, "v": "v" }, " vagas"],
   "b08fa5f48c9266e6": "Limite de correções",
   "292cccd1075abd6e": "O provedor não tem registro de quais subagentes esta chamada iniciou.",

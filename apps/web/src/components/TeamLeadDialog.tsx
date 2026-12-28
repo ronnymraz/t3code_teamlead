@@ -1,3 +1,10 @@
+import { useAtomValue } from "@effect/atom-react";
+import {
+  isProviderSkillUserInvocable,
+  resolveProviderSkillsForCwd,
+} from "@t3tools/client-runtime/providerSkills";
+import { serverEnvironment, EMPTY_SERVER_PROVIDERS } from "~/state/server";
+import { useProviderWorkspaceSnapshotRefresh } from "./chat/useProviderWorkspaceSnapshotRefresh";
 import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
 import { Checkbox } from "./ui/checkbox";
@@ -151,6 +158,23 @@ export function TeamLeadDialog({
     </Dialog>
   );
 }
+function useLeadProvider(p: EnvironmentProject, driver: string, scan: boolean) {
+  const providers =
+    useAtomValue(serverEnvironment.providersValueAtom(p.environmentId)) ?? EMPTY_SERVER_PROVIDERS;
+  const matches = providers.filter((item) => item.enabled && item.driver === driver);
+  const current = matches.find((item) =>
+    resolveProviderSkillsForCwd(item, p.workspaceRoot).some(
+      (skill) => skill.name === "teamlead-v2" && isProviderSkillUserInvocable(skill),
+    ),
+  );
+  const probe = useProviderWorkspaceSnapshotRefresh({
+    environmentId: p.environmentId,
+    gitCwd: scan ? p.workspaceRoot : null,
+    instanceId: (current ?? matches[0])?.instanceId,
+  });
+  return { ...probe, available: current !== undefined };
+}
+
 function ProjectPanel({
   project: p,
   close,
@@ -181,11 +205,17 @@ function ProjectPanel({
   const [memory, setMemory] = useState(false);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const ready = state === "ready";
-  const [installed, setInstalled] = useState(false);
+  const [localSkill, setInstalled] = useState(false);
 
   const [pending, setPending] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const canRead = useEnvironmentScope(p.environmentId, AuthFilesystemReadScope);
+  const scan = canRead && ready && !localSkill;
+  const codex = useLeadProvider(p, "codex", scan);
+  const claude = useLeadProvider(p, "claudeAgent", scan);
+  const gemini = useLeadProvider(p, "antigravity", scan);
+  const installed = localSkill || codex.available || claude.available || gemini.available;
+  const scanning = !installed && (codex.scanning || claude.scanning || gemini.scanning);
   const operate = useEnvironmentScope(p.environmentId, AuthOrchestrationOperateScope);
   const turn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const lead = useQuietThreadShell(board ? scopeThreadRef(p.environmentId, board.lead) : null);
@@ -218,6 +248,11 @@ function ProjectPanel({
     };
   }, [p, canRead, state]);
   function reload() {
+    if (scan) {
+      codex.refresh();
+      claude.refresh();
+      gemini.refresh();
+    }
     setState("loading");
     setPending(null);
     setError("");
@@ -325,15 +360,15 @@ function ProjectPanel({
           {error}
         </p>
       )}
-      {!ready && canRead && !error && (
+      {(!ready || scanning) && canRead && !error && (
         <p role="status">
           <T>Loading…</T>
         </p>
       )}
-      {ready && !installed && (
+      {ready && !installed && !scanning && (
         <p role="alert" className="rounded-lg border p-3">
-          <T>Install the project skill first</T>
-          <code className="mt-1 block break-all text-xs">.agents/skills/teamlead-v2</code>
+          <T>Install TeamLead globally or in this project</T>
+          <code className="mt-1 block break-all text-xs">node install.mjs --global</code>
         </p>
       )}
       {canRead && memory && <Memory project={p} setDirty={setDirty} />}
