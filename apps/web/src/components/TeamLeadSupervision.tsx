@@ -1,4 +1,4 @@
-import type { TeamBoard } from "@t3tools/client-runtime/teamlead";
+import { currentDelivery, type TeamBoard } from "@t3tools/client-runtime/teamlead";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { textDirection } from "@t3tools/shared/textDirection";
 import { Plural, T, useGT, Var } from "gt-react";
@@ -149,8 +149,11 @@ function ProposalReview({
     ? tasks.filter((t) => t.state === "planned" && !t.attempts.length && !proposed.has(t.id))
     : [];
   function decide(decision: string) {
+    const digest = p.digest
+      ? " Include proposalDigest " + JSON.stringify(p.digest) + " unchanged in the decision event."
+      : "";
     void send(
-      `Owner decision for proposal ${JSON.stringify(p.key)} only: ${decision} If that exact proposal is no longer pending, report it and do nothing.`,
+      `Owner decision for proposal ${JSON.stringify(p.key)} only: ${decision} If that exact proposal is no longer pending, report it and do nothing.${digest}`,
     );
   }
   return (
@@ -314,8 +317,11 @@ function TaskCard({
 }) {
   const a = t.attempts.at(-1);
   const stale = isStale(t);
-  const isCurrent = (e: { attempt: string; commit: string }) =>
-    !stale && a?.commit === t.commit && e.attempt === a?.key && e.commit === t.commit;
+  const isCurrent = (e: Evidence) =>
+    !stale &&
+    a?.commit === t.commit &&
+    e.commit === t.commit &&
+    (e.attempt === a?.key || (e.reject === true && !t.resolved?.includes(e.key)));
   const evidence = [...t.checks, ...t.reviews];
   const failedCheck = t.checks.findLast(isCurrent);
   // A later passing check replaces a failed one. A rejection stands until its reviewer withdraws it.
@@ -323,13 +329,7 @@ function TaskCard({
     ...(failedCheck?.pass === false ? [failedCheck] : []),
     ...t.reviews.filter((r) => isCurrent(r) && r.reject && !t.resolved?.includes(r.key)),
   ];
-  const snapshot =
-    t.delivery &&
-    a?.state === "completed" &&
-    isCurrent(t.delivery) &&
-    (!t.delivery.snapshot.worker || t.delivery.snapshot.worker.commit === t.commit)
-      ? t.delivery.snapshot
-      : null;
+  const snapshot = currentDelivery(t);
   const target = a?.target ?? t.assignment?.target;
   const facts = (
     <>
@@ -502,6 +502,11 @@ function AttemptItem({
               {a.target.providerInstanceId} / {settingsText(a.target.model, a.target.options)}
             </Field>
             <ActualSettings attempt={a} />
+            {a.commit && (
+              <Field label={<T>Commit</T>}>
+                <code>{a.commit.slice(0, 12)}</code>
+              </Field>
+            )}
             {a.branch && (
               <Field label={<T>Branch</T>}>
                 <code>{a.branch}</code>
@@ -615,8 +620,8 @@ function EvidenceList({
             {e.findings?.length ? (
               <ul className="list-disc ps-4">
                 {e.findings.map((item) => (
-                  <li key={item}>
-                    <Prose text={item} />
+                  <li key={JSON.stringify(item)}>
+                    <Prose text={typeof item === "string" ? item : JSON.stringify(item)} />
                   </li>
                 ))}
               </ul>

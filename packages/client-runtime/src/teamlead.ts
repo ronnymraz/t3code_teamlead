@@ -1,3 +1,4 @@
+import { isAbsolutePath } from "@t3tools/shared/path";
 import * as Schema from "effect/Schema";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
@@ -8,7 +9,7 @@ const evidence = Schema.Struct({
   commit: Schema.String,
   proof: Schema.String,
   reviewer: maybe,
-  findings: Schema.optional(Schema.Array(Schema.String)),
+  findings: Schema.optional(Schema.Array(Schema.Unknown)),
   reject: Schema.optional(Schema.Boolean),
   pass: Schema.optional(Schema.Boolean),
 });
@@ -38,6 +39,7 @@ const assignment = Schema.Struct({
   why: Schema.String,
 });
 const proposal = Schema.Struct({
+  digest: maybe,
   key: Schema.String,
   status: Schema.Literals(["pending", "approved", "rejected"]),
   tasks: Schema.Array(assignment),
@@ -52,9 +54,12 @@ const checkout = {
   filesChanged: Schema.NullOr(Schema.Number),
 };
 const delivery = Schema.Struct({
+  op: maybe,
+  id: maybe,
   attempt: Schema.String,
   commit: Schema.String,
   snapshot: Schema.Struct({
+    commit: maybe,
     capturedAt: Schema.String,
     worker: Schema.NullOr(Schema.Struct(checkout)),
     integration: Schema.Struct({ ...checkout, containsWorker: Schema.NullOr(Schema.Boolean) }),
@@ -62,6 +67,7 @@ const delivery = Schema.Struct({
       Schema.Struct({
         repo: Schema.String,
         branch: Schema.String,
+        head: Schema.optional(Schema.NullOr(Schema.String)),
         containsIntegration: Schema.NullOr(Schema.Boolean),
       }),
     ),
@@ -154,6 +160,41 @@ export function sameTeam(a: TeamBoard, b: TeamBoard) {
     a.history[0].key === b.history[0].key
   );
 }
+export function currentDelivery(task: TeamBoard["tasks"][number]) {
+  const a = task.attempts.at(-1);
+  const d = task.delivery;
+  if (
+    !d ||
+    d.op !== "delivery" ||
+    d.id !== task.id ||
+    task.stale ||
+    task.state === "stale" ||
+    a?.state !== "completed" ||
+    d.attempt !== a.key ||
+    d.commit !== a.commit ||
+    d.commit !== task.commit
+  )
+    return null;
+  const { worker, integration, destination, capturedAt, commit } = d.snapshot;
+  const sha = (s: string | null | undefined) => s != null && /^[a-f0-9]{40}$/.test(s);
+  const local = (path: string) => isAbsolutePath(path) && !/[\x00-\x1f]|^[\\/]{2}|:\/\//.test(path);
+  const valid = (c: typeof integration | NonNullable<typeof worker>) =>
+    local(c.repo) && sha(c.head) && sha(c.commit);
+  if (
+    !sha(commit) ||
+    commit !== d.commit ||
+    !Number.isFinite(Date.parse(capturedAt)) ||
+    !valid(integration) ||
+    (worker && (!valid(worker) || worker.commit !== commit)) ||
+    (destination &&
+      (!local(destination.repo) ||
+        !destination.branch ||
+        (destination.containsIntegration && !sha(destination.head))))
+  )
+    return null;
+  return d.snapshot;
+}
+
 export function controlMessage(data: TeamBoard, action: string, restrict: boolean) {
   const started = data.history[0].at;
   if (!/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(started)) throw Error("TeamLead: " + started);

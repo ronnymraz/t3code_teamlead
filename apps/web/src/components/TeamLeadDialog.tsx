@@ -67,7 +67,7 @@ const boardPath = ".teamlead/v2/board.json";
 const memoryRoot = ".teamlead/memory/";
 const keyOf = (p: EnvironmentProject) => scopedProjectKey(scopeProjectRef(p.environmentId, p.id));
 const queryOptions = { label: "Read TeamLead project", reportFailure: false, refresh: true };
-async function readFile(p: EnvironmentProject, relativePath: string) {
+async function readFile(p: EnvironmentProject, relativePath: string): Promise<string | null> {
   const result = await executeAtomQuery(
     appAtomRegistry,
     projectEnvironment.readFile({
@@ -77,7 +77,27 @@ async function readFile(p: EnvironmentProject, relativePath: string) {
     queryOptions,
   );
   if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-  if (result.value.truncated || result.value.readOnly) throw Error(relativePath);
+  if (result.value.readOnly) throw Error(relativePath);
+  if (result.value.truncated) {
+    const { contents, byteLength } = result.value;
+    const header = /^\{"pageHash":"([a-f0-9]{64})",/.exec(contents);
+    if (relativePath !== boardPath || !header || byteLength > 8 * 1024 * 1024)
+      throw Error(relativePath);
+    // The stock file API streams a UTF-8 prefix. A digest prevents mixing different writes.
+    const encoder = new TextEncoder();
+    let text = contents;
+    let bytes = encoder.encode(contents).length;
+    for (let page = 1; bytes < byteLength && page <= 8; page++) {
+      const part = await readFile(p, ".teamlead/v2/board-" + page + ".txt");
+      if (!part) throw Error(boardPath);
+      bytes += encoder.encode(part).length;
+      text += part;
+    }
+    const body = "{" + text.slice(header[0].length);
+    if (bytes !== byteLength || fileContentRevision(body).split(":")[1] !== header[1])
+      throw Error(boardPath);
+    return body;
+  }
   return result.value.exists === false ? null : result.value.contents;
 }
 async function readBoard(p: EnvironmentProject) {
@@ -90,6 +110,10 @@ async function readBoard(p: EnvironmentProject) {
   )
     throw Error("TeamLead: " + data.project + " / " + data.environment);
   return data;
+}
+function sameRevision(a: TeamBoard, b: TeamBoard) {
+  // A restored backup can reuse the session, event key and revision for different work.
+  return a.revision === b.revision && JSON.stringify(a) === JSON.stringify(b);
 }
 async function runAction(
   setBusy: (value: boolean) => void,
@@ -296,7 +320,7 @@ function ProjectPanel({
           return;
         }
         setStale(false);
-        if (board && next && sameTeam(board, next) && next.revision === board.revision) return;
+        if (board && next && sameRevision(board, next)) return;
         setError("");
         setBoard(next);
         setPending(null);
@@ -356,7 +380,7 @@ function ProjectPanel({
         latest.phase === "closed" ||
         !sameTeam(latest, board) ||
         latest.lead !== lead.id ||
-        (!restrict && latest.revision !== board.revision)
+        (!restrict && !sameRevision(board, latest))
       ) {
         setStale(true);
         throw Error(gt`Board changed. Refresh before continuing.`);
@@ -508,7 +532,7 @@ function ProjectPanel({
                 </p>
               )}
               <TeamLeadSupervision
-                key={JSON.stringify([board.history[0].at, board.proposal?.key])}
+                key={JSON.stringify([board.history[0].at, board.proposal])}
                 board={board}
                 compact={compact}
                 disabled={disabled || stale || pending !== null}
