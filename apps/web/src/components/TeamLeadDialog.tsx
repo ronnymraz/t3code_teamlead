@@ -33,6 +33,8 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   boardNotes,
   controlMessage,
+  displayOptions,
+  sameTeam,
   decodeBoard,
   seatCount,
   type TeamBoard,
@@ -177,7 +179,8 @@ function ProjectPanel({
   const [board, setBoard] = useState<TeamBoard | null>(null);
   const [error, setError] = useState("");
   const [memory, setMemory] = useState(false);
-  const [ready, setReady] = useState(false);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const ready = state === "ready";
   const [installed, setInstalled] = useState(false);
 
   const [pending, setPending] = useState<number | null>(null);
@@ -188,26 +191,35 @@ function ProjectPanel({
   const lead = useQuietThreadShell(board ? scopeThreadRef(p.environmentId, board.lead) : null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Read the external board and skill when this project opens or access returns.
   useEffect(() => {
-    if (!canRead || ready) return;
+    if (!canRead || state !== "loading") return;
     let ignore = false;
-    void Promise.all([readBoard(p), readFile(p, ".agents/skills/teamlead-v2/SKILL.md")])
+    void Promise.all([
+      readBoard(p),
+      readFile(p, ".agents/skills/teamlead-v2/SKILL.md").then(
+        (skill) => skill ?? readFile(p, ".claude/skills/teamlead-v2/SKILL.md"),
+      ),
+    ])
       .then(([data, skill]) => {
         if (ignore) return;
         setBoard(data);
         setInstalled(Boolean(skill));
-        setReady(true);
+        setState("ready");
         setError("");
         setPending((old) => (old === data?.revision ? old : null));
       })
       .catch((e: unknown) => {
-        if (!ignore) setError(String(e));
+        if (!ignore) {
+          setState("error");
+          setError(String(e));
+        }
       });
     return () => {
       ignore = true;
     };
-  }, [p, canRead, ready]);
+  }, [p, canRead, state]);
   function reload() {
-    setReady(false);
+    setState("loading");
+    setPending(null);
     setError("");
   }
   async function start(team: boolean) {
@@ -232,12 +244,18 @@ function ProjectPanel({
     });
     close();
   }
-  async function send(action: string) {
+  async function send(action: string, restrict = false) {
     if (!board || !lead || lead.projectId !== p.id || !operate || busy) return;
     setBusy(true);
     try {
       const latest = await readBoard(p);
-      if (latest?.revision !== board.revision || latest.lead !== lead.id)
+      if (
+        !latest ||
+        latest.phase === "closed" ||
+        !sameTeam(latest, board) ||
+        latest.lead !== lead.id ||
+        (!restrict && latest.revision !== board.revision)
+      )
         throw Error(gt`Board changed. Refresh before continuing.`);
       const result = await turn({
         environmentId: p.environmentId,
@@ -246,16 +264,16 @@ function ProjectPanel({
           message: {
             messageId: newMessageId(),
             role: "user",
-            text: controlMessage(board, action),
+            text: controlMessage(latest, action, restrict),
             attachments: [],
           },
           runtimeMode: lead.runtimeMode,
           interactionMode: lead.interactionMode,
-          dispatchMode: "queue",
+          dispatchMode: restrict && lead.runtime?.status === "running" ? "steer" : "queue",
         },
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      setPending(board.revision);
+      setPending(latest.revision);
       setError("");
     } catch (e) {
       setError(String(e));
@@ -263,8 +281,7 @@ function ProjectPanel({
       setBusy(false);
     }
   }
-  const disabled =
-    !ready || busy || !operate || !installed || lead?.projectId !== p.id || pending !== null;
+  const disabled = !ready || busy || !operate || !installed || lead?.projectId !== p.id;
   const active = board && board.phase !== "closed";
   return (
     <div className="space-y-4 text-sm">
@@ -348,10 +365,11 @@ function ProjectPanel({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={disabled}
+                      disabled={disabled || pending !== null}
                       onClick={() =>
                         void send(
-                          board.phase === "open" ? "Pause scheduling." : "Resume this team.",
+                          board.phase === "open" ? "pause scheduling." : "Resume this team.",
+                          board.phase === "open",
                         )
                       }
                     >
@@ -363,7 +381,8 @@ function ProjectPanel({
                       disabled={disabled || board.phase === "halt"}
                       onClick={() =>
                         void send(
-                          "Halt this team, request cancellation of active assignments and summarize remaining work.",
+                          "halt this team, request cancellation of active assignments and summarize remaining work.",
+                          true,
                         )
                       }
                     >
@@ -395,7 +414,7 @@ function ProjectPanel({
                     )}
                     {a && (
                       <div className="text-xs text-muted-foreground">
-                        {a.target.model} · {Object.values(a.target.options ?? {}).join(" / ")}{" "}
+                        {a.target.model} · {displayOptions(a.target.options)}{" "}
                         {a.executedModel &&
                           a.executedModel !== a.target.model &&
                           " → " + a.executedModel}
@@ -453,7 +472,7 @@ function ProjectPanel({
                             <Button
                               size="sm"
                               variant="outline"
-                              disabled={disabled || board.phase !== "open"}
+                              disabled={disabled || pending !== null || board.phase !== "open"}
                               onClick={() =>
                                 void send(
                                   "Retry only task " +
@@ -536,6 +555,10 @@ async function memoryFiles(project: EnvironmentProject) {
     if (q.value.truncated) throw Error(directoryPath);
     return q.value.entries;
   };
+  const root = await dir("");
+  if (!root.some((e) => e.path === ".teamlead" && e.kind === "directory")) return [];
+  const folders = await dir(".teamlead");
+  if (!folders.some((e) => e.path === ".teamlead/memory" && e.kind === "directory")) return [];
   const base = await dir(".teamlead/memory");
   const groups = base.filter(
     (e) =>
@@ -606,12 +629,27 @@ function Memory({
     try {
       if (
         path === memoryRoot + "MEMORY.md" &&
+        Number(await readFile(p, memoryRoot + ".layout")) >= 2 &&
         (new TextEncoder().encode(draft).length > 6144 ||
           draft
             .split("\n")
             .some((l) => /^[-*] /.test(l) && new TextEncoder().encode(l).length > 200))
       )
         throw Error(gt`Index exceeds the memory budget`);
+      const backupPath =
+        ".teamlead/v2/backups/" + fileContentRevision(original).split(":")[1] + ".md";
+      if ((await readFile(p, backupPath)) === null) {
+        const saved = await runAtomCommand(
+          appAtomRegistry,
+          projectEnvironment.writeFile,
+          {
+            environmentId: p.environmentId,
+            input: { cwd: p.workspaceRoot, relativePath: backupPath, contents: original },
+          },
+          { label: "Back up TeamLead memory", reportFailure: false },
+        );
+        if (saved._tag === "Failure") throw squashAtomCommandFailure(saved);
+      }
       const result = await runAtomCommand(
         appAtomRegistry,
         projectEnvironment.writeFile,

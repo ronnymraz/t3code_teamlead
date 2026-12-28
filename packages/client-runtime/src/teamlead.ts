@@ -22,7 +22,15 @@ const attempt = Schema.Struct({
     model: Schema.String,
     providerInstanceId: Schema.String,
     options: Schema.optional(
-      Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean])),
+      Schema.Union([
+        Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean])),
+        Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            value: Schema.Union([Schema.String, Schema.Boolean]),
+          }),
+        ),
+      ]),
     ),
   }),
 });
@@ -55,7 +63,9 @@ const board = Schema.Struct({
       reviews: Schema.Array(evidence),
     }),
   ),
-  history: Schema.Array(Schema.Struct({ key: Schema.String, payload: Schema.String })),
+  history: Schema.NonEmptyArray(
+    Schema.Struct({ at: Schema.String, key: Schema.String, payload: Schema.String }),
+  ),
 });
 export type TeamBoard = typeof board.Type;
 export const decodeBoard = Schema.decodeUnknownSync(Schema.fromJsonString(board));
@@ -79,7 +89,27 @@ export function seatCount(data: TeamBoard) {
     ).length
   );
 }
-export function controlMessage(data: TeamBoard, action: string) {
+export function displayOptions(options: typeof attempt.Type.target.options) {
+  return (
+    Array.isArray(options) ? options.map((item) => item.value) : Object.values(options ?? {})
+  ).join(" / ");
+}
+export function sameTeam(a: TeamBoard, b: TeamBoard) {
+  return (
+    a.lead === b.lead &&
+    a.environment === b.environment &&
+    a.project === b.project &&
+    a.history[0].at === b.history[0].at &&
+    a.history[0].key === b.history[0].key
+  );
+}
+export function controlMessage(data: TeamBoard, action: string, restrict: boolean) {
+  const started = data.history[0].at;
+  if (!/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(started)) throw Error("TeamLead: " + started);
+  if (restrict) {
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Sent to the agent as a steer.
+    return `TeamLead V2 owner directive for this lead only. Verify environment, project, lead thread and board history[0].at ${started}. Only if this same session is still open, ${action} Use its latest revision even after progress updates. Persist the scheduling restriction first. Do not weaken an existing halt. Report unresolved work. No publication.`;
+  }
   // oxlint-disable-next-line t3code/no-untranslated-copy -- Sent to the agent as an instruction.
-  return `$teamlead-v2 Owner request for this lead only at board revision ${data.revision}. Reconcile first. If the revision or target changed, report it before acting. ${action} Report the actual outcome and update the board. No publication.`;
+  return `$teamlead-v2 Owner request for this lead only for session ${started} at board revision ${data.revision}. Reconcile first. If the revision or target changed, report it before acting. ${action} Report the actual outcome and update the board. No publication.`;
 }
