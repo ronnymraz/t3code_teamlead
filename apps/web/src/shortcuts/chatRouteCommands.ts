@@ -1,3 +1,4 @@
+import { shortcutDraft } from "~/lib/teamLeadDraft";
 import { AuthPreviewOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
@@ -85,6 +86,11 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
       ? selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef) === "preview"
       : false;
   };
+  const openProjectDraft = (ref: ScopedProjectRef) => {
+    const project = readNewThreadProjectRef(ref);
+    const options = shortcutDraft(project);
+    return options ? handleNewThread(project, options) : handleNewThread(project);
+  };
   const readThreadContext = () => {
     const lastUsedProjectKey = readLastUsedProjectKey();
     const target = readRouteTarget();
@@ -105,7 +111,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
         selectProjectGroupingSettings(getClientSettings()),
       ),
-      handleNewThread: (ref: ScopedProjectRef) => handleNewThread(readNewThreadProjectRef(ref)),
+      handleNewThread: openProjectDraft,
     };
   };
   // Grouped like the sidebar, so the shortcut and the New thread button agree.
@@ -184,7 +190,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         });
         if (scopedProjectRef) {
           claim(event);
-          void handleNewThread(readNewThreadProjectRef(scopedProjectRef));
+          void openProjectDraft(scopedProjectRef);
           return;
         }
         if (
