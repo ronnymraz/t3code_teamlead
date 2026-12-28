@@ -50,7 +50,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
-import * as TeamLeadContext from "./TeamLeadContext.ts";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -489,7 +488,6 @@ export const layer: Layer.Layer<
 > = Layer.effect(
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
-    const teamLeadContext = yield* TeamLeadContext.make();
     const launches = yield* DelegateLaunches.DelegateLaunches;
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
@@ -2119,24 +2117,7 @@ export const layer: Layer.Layer<
             pullRequests: projection.thread.pullRequests,
             compactionMessageIds: compactionMessageIds(),
           });
-      const role =
-        compactionMessageIds().has(run.userMessageId) ||
-        slashCommand ||
-        goalCommand ||
-        projection.thread.worktreePath !== null ||
-        isDelegatedAppThread(projection.thread)
-          ? ""
-          : yield* teamLeadContext({
-              cwd: resolvedRuntimePolicy.cwd,
-              threadId: projection.thread.id,
-              projectId: projection.thread.projectId,
-              launch:
-                providerMessage.createdBy === "user" &&
-                providerMessage.scheduledTaskId === undefined &&
-                /^\s*\$teamlead-v2(?:\s|$)/.test(providerMessage.text),
-            });
       const turnContext = [
-        role,
         !compactionMessageIds().has(run.userMessageId) &&
         previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
           ? SERVER_FAILURE_INTERRUPT_NOTE
