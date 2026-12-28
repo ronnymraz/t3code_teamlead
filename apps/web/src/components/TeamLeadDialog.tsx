@@ -7,6 +7,7 @@ import { serverEnvironment, EMPTY_SERVER_PROVIDERS } from "~/state/server";
 import { useProviderWorkspaceSnapshotRefresh } from "./chat/useProviderWorkspaceSnapshotRefresh";
 import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
+import { TeamLeadSupervision } from "./TeamLeadSupervision";
 import { Checkbox } from "./ui/checkbox";
 import { useEffect, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
@@ -25,7 +26,7 @@ import {
   AuthOrchestrationOperateScope,
 } from "@t3tools/contracts/auth";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   scopeProjectRef,
   scopeThreadRef,
@@ -40,7 +41,6 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   boardNotes,
   controlMessage,
-  displayOptions,
   sameTeam,
   decodeBoard,
   seatCount,
@@ -91,6 +91,21 @@ async function readBoard(p: EnvironmentProject) {
     throw Error("TeamLead: " + data.project + " / " + data.environment);
   return data;
 }
+async function runAction(
+  setBusy: (value: boolean) => void,
+  report: (message: string) => void,
+  action: () => Promise<void>,
+) {
+  setBusy(true);
+  try {
+    await action();
+  } catch (error) {
+    report(String(error));
+  } finally {
+    setBusy(false);
+  }
+}
+
 export function TeamLeadDialog({
   initial,
   projects,
@@ -205,6 +220,7 @@ function ProjectPanel({
   const [memory, setMemory] = useState(false);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const ready = state === "ready";
+  const [stale, setStale] = useState(false);
   const [localSkill, setInstalled] = useState(false);
 
   const [pending, setPending] = useState<number | null>(null);
@@ -232,6 +248,7 @@ function ProjectPanel({
       .then(([data, skill]) => {
         if (ignore) return;
         setBoard(data);
+        setStale(false);
         setInstalled(Boolean(skill));
         setState("ready");
         setError("");
@@ -240,6 +257,7 @@ function ProjectPanel({
       .catch((e: unknown) => {
         if (!ignore) {
           setState("error");
+          setStale(true);
           setError(String(e));
         }
       });
@@ -247,6 +265,61 @@ function ProjectPanel({
       ignore = true;
     };
   }, [p, canRead, state]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The external lead updates the board independently of T3 shell events.
+  useEffect(() => {
+    if (!ready || memory || busy || !canRead) return;
+    let disposed = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let probes = 0;
+    const schedule = (delay: number) => {
+      if (!disposed && !document.hidden) timer = setTimeout(() => void refresh(), delay);
+    };
+    async function refresh(force = false) {
+      if (disposed || inFlight || document.hidden) return;
+      inFlight = true;
+      let delay = board && board.phase !== "closed" ? 4000 : 12000;
+      async function syncBoard() {
+        // Small revision hints avoid transferring the full history on every check.
+        // Also reread periodically in case a writer stopped after committing board.json.
+        if (board && !stale && !force && ++probes < 10) {
+          const marker = await readFile(p, ".teamlead/v2/revision.txt");
+          if (disposed) return;
+          if (marker === board.history[0].at + "/" + board.revision) return;
+          if (!marker) delay = 12000;
+        }
+        probes = 0;
+        const next = await readBoard(p);
+        if (disposed) return;
+        if (board && next && sameTeam(board, next) && next.revision < board.revision) {
+          setStale(true);
+          return;
+        }
+        setStale(false);
+        if (board && next && sameTeam(board, next) && next.revision === board.revision) return;
+        setError("");
+        setBoard(next);
+        setPending(null);
+      }
+      await syncBoard().catch(() => {
+        if (!disposed) setStale(true);
+        delay = 12000;
+      });
+      inFlight = false;
+      schedule(delay);
+    }
+    function visibility() {
+      clearTimeout(timer);
+      if (!document.hidden) void refresh(true);
+    }
+    document.addEventListener("visibilitychange", visibility);
+    schedule(pending !== null ? 1500 : 4000);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [p, board, canRead, ready, memory, busy, pending, stale]);
   function reload() {
     if (scan) {
       codex.refresh();
@@ -258,31 +331,25 @@ function ProjectPanel({
     setError("");
   }
   async function start(team: boolean) {
-    setBusy(true);
-    try {
+    await runAction(setBusy, setError, async () => {
       const draft = await launch(
         scopeProjectRef(p.environmentId, p.id),
         team ? teamLeadDraft(model) : undefined,
       );
       if (!draft) throw Error(gt`Could not open draft`);
       close();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
-  function openThread(id: ThreadId) {
+  function openThread(id: ThreadId, environmentId?: EnvironmentId) {
     void router.navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(p.environmentId, id)),
+      params: buildThreadRouteParams(scopeThreadRef(environmentId ?? p.environmentId, id)),
     });
     close();
   }
   async function send(action: string, restrict = false) {
-    if (!board || !lead || lead.projectId !== p.id || !operate || busy) return;
-    setBusy(true);
-    try {
+    if (!canRead || !board || !lead || lead.projectId !== p.id || !operate || busy) return;
+    await runAction(setBusy, setError, async () => {
       const latest = await readBoard(p);
       if (
         !latest ||
@@ -290,8 +357,10 @@ function ProjectPanel({
         !sameTeam(latest, board) ||
         latest.lead !== lead.id ||
         (!restrict && latest.revision !== board.revision)
-      )
+      ) {
+        setStale(true);
         throw Error(gt`Board changed. Refresh before continuing.`);
+      }
       const result = await turn({
         environmentId: p.environmentId,
         input: {
@@ -310,13 +379,9 @@ function ProjectPanel({
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       setPending(latest.revision);
       setError("");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
-  const disabled = !ready || busy || !operate || !installed || lead?.projectId !== p.id;
+  const disabled = !canRead || !ready || busy || !operate || !installed || lead?.projectId !== p.id;
   const active = board && board.phase !== "closed";
   return (
     <div className="space-y-4 text-sm">
@@ -345,7 +410,13 @@ function ProjectPanel({
           </Button>
         )}
         {!memory && (
-          <Button size="icon-sm" variant="ghost" aria-label={gt`Refresh`} onClick={reload}>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label={gt`Refresh`}
+            disabled={busy || state === "loading"}
+            onClick={reload}
+          >
             <RefreshCwIcon />
           </Button>
         )}
@@ -372,8 +443,13 @@ function ProjectPanel({
         </p>
       )}
       {canRead && memory && <Memory project={p} setDirty={setDirty} />}
-      {!memory && (
+      {canRead && !memory && (
         <>
+          {stale && board && (
+            <p role="alert" className="text-warning-foreground">
+              <T>Showing the last known board. Refresh before taking action.</T>
+            </p>
+          )}
           {board && (
             <div className="space-y-3">
               <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
@@ -400,7 +476,7 @@ function ProjectPanel({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={disabled || pending !== null}
+                      disabled={disabled || (board.phase !== "open" && (stale || pending !== null))}
                       onClick={() =>
                         void send(
                           board.phase === "open" ? "pause scheduling." : "Resume this team.",
@@ -428,104 +504,17 @@ function ProjectPanel({
               </div>
               {pending !== null && (
                 <p role="status">
-                  <T>Request sent. Refresh to check the outcome.</T>
+                  <T>Request sent. Waiting for a board update.</T>
                 </p>
               )}
-              {board.tasks.map((t) => {
-                const a = t.attempts.at(-1);
-                return (
-                  <article key={t.id} className="space-y-1 rounded-lg border p-3 wrap-anywhere">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <strong className="min-w-0 flex-1 font-medium">{t.title}</strong>
-                      <span className="rounded bg-muted px-2 py-0.5 text-xs">{t.state}</span>
-                    </div>
-                    {t.question && (
-                      <p className="font-medium text-warning-foreground">{t.question}</p>
-                    )}
-                    {t.hold && (
-                      <p className="text-destructive-foreground">
-                        <T>Gemini assessment required</T>
-                      </p>
-                    )}
-                    {a && (
-                      <div className="text-xs text-muted-foreground">
-                        {a.target.model} · {displayOptions(a.target.options)}{" "}
-                        {a.executedModel &&
-                          a.executedModel !== a.target.model &&
-                          " → " + a.executedModel}
-                      </div>
-                    )}
-                    {!compact && (
-                      <div className="text-xs text-muted-foreground">
-                        {t.deps.length > 0 && (
-                          <p>
-                            <T>Depends on</T> {t.deps.join(", ")}
-                          </p>
-                        )}
-                        <code>
-                          {a?.branch} {t.commit?.slice(0, 12)}
-                        </code>
-                      </div>
-                    )}
-                    {a && (
-                      <details>
-                        <summary className="cursor-pointer text-xs">
-                          <T>Evidence</T>
-                        </summary>
-                        <div className="space-y-1 pt-2 text-xs">
-                          <p>{a.why}</p>
-                          <p>{a.result}</p>
-                          <code>{t.commit}</code>
-                          {[...t.checks, ...t.reviews].map((e) => (
-                            <p key={e.key}>
-                              {e.commit !== t.commit ||
-                              e.attempt !== a.key ||
-                              t.state === "stale" ? (
-                                <T>Stale</T>
-                              ) : e.reject || e.pass === false ? (
-                                "✕"
-                              ) : e.pass ? (
-                                "✓"
-                              ) : (
-                                "○"
-                              )}{" "}
-                              {e.proof}
-                            </p>
-                          ))}
-                          {a.childThreadId && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() => {
-                                if (a.childThreadId) openThread(a.childThreadId);
-                              }}
-                            >
-                              <T>Inspect</T>
-                            </Button>
-                          )}
-                          {["blocked", "cancelled", "failed", "stale"].includes(t.state) && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={disabled || pending !== null || board.phase !== "open"}
-                              onClick={() =>
-                                void send(
-                                  "Retry only task " +
-                                    t.id +
-                                    " within current grants using a changed strategy. " +
-                                    (model.trim() ? "Requested model and effort: " + model : ""),
-                                )
-                              }
-                            >
-                              <T>Retry</T>
-                            </Button>
-                          )}
-                        </div>
-                      </details>
-                    )}
-                  </article>
-                );
-              })}
+              <TeamLeadSupervision
+                key={JSON.stringify([board.history[0].at, board.proposal?.key])}
+                board={board}
+                compact={compact}
+                disabled={disabled || stale || pending !== null}
+                openThread={openThread}
+                send={send}
+              />
               <details>
                 <summary className="cursor-pointer">
                   <T>Decisions</T>
@@ -643,25 +632,19 @@ function Memory({
     };
   }, [p]);
   async function load(path: string) {
-    setBusy(true);
-    try {
+    await runAction(setBusy, report, async () => {
       const original = await readFile(p, path);
       if (original === null) throw Error(path);
       select({ path, original, draft: original });
       setDirty(false);
       setConflict(null);
       report("");
-    } catch (e) {
-      report(String(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
   async function save() {
     if (!selected || !canWrite) return;
     const { path, original, draft } = selected;
-    setBusy(true);
-    try {
+    await runAction(setBusy, report, async () => {
       if (
         path === memoryRoot + "MEMORY.md" &&
         Number(await readFile(p, memoryRoot + ".layout")) >= 2 &&
@@ -712,11 +695,7 @@ function Memory({
       setDirty(false);
       select({ ...selected, original: draft });
       report("");
-    } catch (e) {
-      report(String(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
   const dirty = selected && selected.original !== selected.draft;
   const editable = canWrite && selected && !/\/(archive|sessions)\//.test(selected.path);

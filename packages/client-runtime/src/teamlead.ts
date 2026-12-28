@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 const maybe = Schema.optional(Schema.String);
 const evidence = Schema.Struct({
@@ -7,8 +7,65 @@ const evidence = Schema.Struct({
   attempt: Schema.String,
   commit: Schema.String,
   proof: Schema.String,
+  reviewer: maybe,
+  findings: Schema.optional(Schema.Array(Schema.String)),
   reject: Schema.optional(Schema.Boolean),
   pass: Schema.optional(Schema.Boolean),
+});
+const options = Schema.optional(
+  Schema.Union([
+    Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean])),
+    Schema.Array(
+      Schema.Struct({ id: Schema.String, value: Schema.Union([Schema.String, Schema.Boolean]) }),
+    ),
+  ]),
+);
+const target = Schema.Struct({ model: Schema.String, providerInstanceId: Schema.String, options });
+const textList = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
+const taskId = Schema.String.check(Schema.isPattern(/^[\w-]+$/));
+const assignment = Schema.Struct({
+  id: taskId,
+  title: Schema.String,
+  role: Schema.Literals(["implementation", "review"]),
+  deps: Schema.Array(taskId),
+  host: Schema.String,
+  repository: Schema.String,
+  branch: Schema.String,
+  base: Schema.String,
+  target,
+  scope: textList,
+  checks: textList,
+  why: Schema.String,
+});
+const proposal = Schema.Struct({
+  key: Schema.String,
+  status: Schema.Literals(["pending", "approved", "rejected"]),
+  tasks: Schema.Array(assignment),
+  reason: maybe,
+});
+const checkout = {
+  repo: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  commit: Schema.String,
+  head: Schema.String,
+  clean: Schema.NullOr(Schema.Boolean),
+  filesChanged: Schema.NullOr(Schema.Number),
+};
+const delivery = Schema.Struct({
+  attempt: Schema.String,
+  commit: Schema.String,
+  snapshot: Schema.Struct({
+    capturedAt: Schema.String,
+    worker: Schema.NullOr(Schema.Struct(checkout)),
+    integration: Schema.Struct({ ...checkout, containsWorker: Schema.NullOr(Schema.Boolean) }),
+    destination: Schema.NullOr(
+      Schema.Struct({
+        repo: Schema.String,
+        branch: Schema.String,
+        containsIntegration: Schema.NullOr(Schema.Boolean),
+      }),
+    ),
+  }),
 });
 const attempt = Schema.Struct({
   key: Schema.String,
@@ -16,23 +73,12 @@ const attempt = Schema.Struct({
   why: Schema.String,
   branch: maybe,
   executedModel: maybe,
+  actualOptions: options,
   childThreadId: Schema.optional(ThreadId),
+  remoteChild: Schema.optional(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
   result: maybe,
-  target: Schema.Struct({
-    model: Schema.String,
-    providerInstanceId: Schema.String,
-    options: Schema.optional(
-      Schema.Union([
-        Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean])),
-        Schema.Array(
-          Schema.Struct({
-            id: Schema.String,
-            value: Schema.Union([Schema.String, Schema.Boolean]),
-          }),
-        ),
-      ]),
-    ),
-  }),
+  commit: maybe,
+  target,
 });
 const limit = Schema.Union([Schema.Number, Schema.Literal("unlimited")]);
 const board = Schema.Struct({
@@ -41,6 +87,7 @@ const board = Schema.Struct({
   project: Schema.String,
   lead: ThreadId,
   goal: Schema.String,
+  proposal: Schema.optional(proposal),
   revision: Schema.Number,
   phase: Schema.String,
   external: Schema.Number,
@@ -49,7 +96,11 @@ const board = Schema.Struct({
   teamLimit: Schema.NullOr(limit),
   tasks: Schema.Array(
     Schema.Struct({
-      id: Schema.String.check(Schema.isPattern(/^[\w-]+$/)),
+      id: taskId,
+      assignment: Schema.optional(assignment),
+      delivery: Schema.optional(delivery),
+      stale: Schema.optional(Schema.Boolean),
+      resolved: Schema.optional(Schema.Array(Schema.String)),
       title: Schema.String,
       state: Schema.String,
       question: Schema.optional(Schema.NullOr(Schema.String)),
