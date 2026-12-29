@@ -316,7 +316,7 @@ export function acceptTeamVersion(seen: Map<string, TeamVersion>, snapshot: Team
   return true;
 }
 
-export const teamMarker = (data: TeamBoard) => data.history[0].at + "/" + data.revision;
+const teamMarker = (data: TeamBoard) => data.history[0].at + "/" + data.revision;
 export async function teamMarkerMatches(read: ReadFile, snapshot: TeamSnapshot, fresh = false) {
   const marker = await readSmall(read, directory(snapshot.session) + "revision.txt", 64);
   if (marker !== null) return marker === teamMarker(snapshot.board);
@@ -635,11 +635,6 @@ export function teamProviderStatus(
   return grok ? "grokBuild" : "listed";
 }
 
-export function displayOptions(options: typeof attempt.Type.target.options) {
-  return (
-    Array.isArray(options) ? options.map((item) => item.value) : Object.values(options ?? {})
-  ).join(" / ");
-}
 export function sameTeam(a: TeamBoard, b: TeamBoard) {
   return (
     a.lead === b.lead &&
