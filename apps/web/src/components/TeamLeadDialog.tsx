@@ -9,6 +9,7 @@ import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
 import { TeamLeadSupervision } from "./TeamLeadSupervision";
 import { Checkbox } from "./ui/checkbox";
+import { useSidebarMobile } from "./ui/sidebar";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
@@ -245,6 +246,7 @@ function ProjectPanel({
 }) {
   const gt = useGT();
   const router = useRouter();
+  const { isMobile, setOpenMobile } = useSidebarMobile();
   const launch = useNewThreadHandler();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [compact, setCompact] = useLocalStorage(
@@ -404,6 +406,7 @@ function ProjectPanel({
       const ref = scopeProjectRef(p.environmentId, p.id);
       const draft = await launch(ref, team ? teamLeadDraft(ref) : undefined);
       if (!draft) throw Error(gt`Could not open draft`);
+      if (isMobile) setOpenMobile(false);
       close();
     });
   }
@@ -412,6 +415,7 @@ function ProjectPanel({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(scopeThreadRef(environmentId ?? p.environmentId, id)),
     });
+    if (isMobile) setOpenMobile(false);
     close();
   }
   async function send(action: string, restrict = false) {
