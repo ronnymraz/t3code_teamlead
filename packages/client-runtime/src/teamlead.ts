@@ -191,7 +191,12 @@ async function readSmall(read: ReadFile, path: string, max: number) {
   return file.exists === false ? null : file.contents;
 }
 
-async function readIndex(read: ReadFile, p: Project) {
+async function readIndex(
+  read: ReadFile,
+  p: Project,
+  selection?: TeamSession | null,
+  cached?: TeamSnapshot | null,
+) {
   const text = await readSmall(read, indexPath, 256 * 1024);
   if (text === null) return null;
   const rows = parseIndex(text).sessions;
@@ -230,19 +235,21 @@ async function readIndex(read: ReadFile, p: Project) {
     } else if (!second) {
       sessions.push(first);
     } else if (group.length === 2 && first.project !== second.project) {
-      // A lead can move from a workspace path to a project ID. Never infer
-      // which binding is live from index order or a cached board.
-      const phases = await Promise.all(
+      // A lead can move from a workspace path to a project ID. Only closed
+      // boards may be disambiguated by selection or start time.
+      const pair = await Promise.all(
         group.map(async (item) => {
-          const snapshot = await readSnapshot(read, p, item);
-          return snapshot && (await teamMarkerMatches(read, snapshot))
-            ? snapshot.board.phase
-            : null;
+          const snapshot = await loadBoard(read, p, item, cached);
+          return snapshot?.board;
         }),
       ).catch(() => null);
-      if (!phases?.[0] || !phases[1] || (phases[0] === "closed") === (phases[1] === "closed"))
-        invalid = true;
-      else sessions.push(phases[0] === "closed" ? second : first);
+      const [a, b] = pair ?? [];
+      if (!a || !b || (a.phase !== "closed" && b.phase !== "closed")) invalid = true;
+      else if (a.phase !== "closed") sessions.push(first);
+      else if (b.phase !== "closed") sessions.push(second);
+      else if (selection && group.some((item) => sameSession(item, selection)))
+        sessions.push(sameSession(first, selection) ? first : second);
+      else sessions.push(a.history[0].at > b.history[0].at ? first : second);
     } else invalid = true;
   }
   return { sessions, invalid };
@@ -278,9 +285,14 @@ export function acceptTeamVersion(seen: Map<string, TeamVersion>, snapshot: Team
 }
 
 export const teamMarker = (data: TeamBoard) => data.history[0].at + "/" + data.revision;
-export async function teamMarkerMatches(read: ReadFile, snapshot: TeamSnapshot, preIndex = false) {
+export async function teamMarkerMatches(read: ReadFile, snapshot: TeamSnapshot, fresh = false) {
   const marker = await readSmall(read, directory(snapshot.session) + "revision.txt", 64);
-  return marker === teamMarker(snapshot.board) || (preIndex && marker === null);
+  if (marker !== null) return marker === teamMarker(snapshot.board);
+  // Starting another team indexes the original board without rewriting it.
+  // Only a fresh, stable, single-file legacy board can predate markers.
+  if (!fresh || snapshot.session.id !== "legacy") return false;
+  const body = await readSmall(read, root + "board.json", 1024 * 1024);
+  return body !== null && fileContentRevision(body) === snapshot.hash;
 }
 
 async function readSnapshot(
@@ -331,26 +343,32 @@ export interface TeamDashboard {
   unavailable: boolean;
 }
 
+async function loadBoard(
+  read: ReadFile,
+  p: Project,
+  row: TeamSession | null,
+  cached?: TeamSnapshot | null,
+) {
+  if (
+    cached &&
+    (row ? sameSession(row, cached.session) : cached.session.id === "legacy") &&
+    (await teamMarkerMatches(read, cached))
+  )
+    return cached;
+  const snapshot = await readSnapshot(read, p, row);
+  if (snapshot && !(await teamMarkerMatches(read, snapshot, true))) throw Error(indexPath);
+  return snapshot;
+}
+
 export async function readTeamDashboard(
   read: ReadFile,
   p: Project,
   selection?: TeamSession | null,
   cached?: TeamSnapshot | null,
 ): Promise<TeamDashboard> {
-  const index = await readIndex(read, p);
-  async function load(row: TeamSession | null) {
-    if (
-      cached &&
-      (row ? sameSession(row, cached.session) : cached.session.id === "legacy") &&
-      (await teamMarkerMatches(read, cached))
-    )
-      return cached;
-    const snapshot = await readSnapshot(read, p, row);
-    if (snapshot && !(await teamMarkerMatches(read, snapshot, !index))) throw Error(indexPath);
-    return snapshot;
-  }
+  const index = await readIndex(read, p, selection, cached);
   if (!index) {
-    const snapshot = await load(null);
+    const snapshot = await loadBoard(read, p, null, cached);
     const row = snapshot?.session;
     const selected =
       row && (selection === undefined || (selection && sameSession(selection, row))) ? row : null;
@@ -367,7 +385,7 @@ export async function readTeamDashboard(
       ? (index.sessions[0] ?? null)
       : (index.sessions.find((item) => selection && sameSession(item, selection)) ?? null);
   // The index and marker can be published before the board commit. Keep the other rows usable.
-  const snapshot = selected ? await load(selected).catch(() => null) : null;
+  const snapshot = selected ? await loadBoard(read, p, selected, cached).catch(() => null) : null;
   return {
     ...index,
     selected,
@@ -394,7 +412,7 @@ export async function verifyTeamAction(
       : shown.session.id !== "legacy"
   )
     return null;
-  return (await teamMarkerMatches(read, latest, !index)) ? latest.board : null;
+  return (await teamMarkerMatches(read, latest, true)) ? latest.board : null;
 }
 
 const note = Schema.decodeUnknownOption(

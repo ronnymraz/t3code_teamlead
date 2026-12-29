@@ -166,9 +166,15 @@ it("recovers a lead that switched from a path to a project ID only after closing
   expect(await verifyTeamAction(read, project, snapshot, true)).toEqual(snapshot.board);
   files.set(root + "revision.txt", started + "/2");
   expect(await verifyTeamAction(read, project, snapshot, true)).toBeNull();
+  files.set(root + "revision.txt", started + "/1");
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta, phase: "closed" }));
+  const closed = await readTeamDashboard(read, project, snapshot.session);
+  expect(closed.snapshot?.session.id).toBe(beta.id);
+  expect(closed.snapshot?.board.phase).toBe("closed");
+  expect(await verifyTeamAction(read, project, snapshot, true)).toBeNull();
 });
 
-it("reads a pre-index board without a marker afresh, without trusting a missing indexed marker", async () => {
+it("checks a markerless legacy board afresh even after another team creates an index", async () => {
   const { files, read, list } = fixture();
   files.delete(root + "revision.txt");
   const { snapshot } = await readTeamDashboard(read, project);
@@ -178,6 +184,19 @@ it("reads a pre-index board without a marker afresh, without trusting a missing 
     (await readTeamDashboard(read, project, snapshot.session, snapshot)).snapshot?.board.goal,
   ).toBe("Updated");
   expect(await verifyTeamAction(read, project, snapshot, false)).toBeNull();
-  list(alpha);
-  expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
+  list(alpha, beta);
+  const indexed = await readTeamDashboard(read, project, snapshot.session, snapshot);
+  expect(indexed.snapshot?.board.goal).toBe("Updated");
+  if (!indexed.snapshot) throw Error("Legacy board disappeared");
+  expect(await verifyTeamAction(read, project, indexed.snapshot, false)).toEqual(
+    indexed.snapshot.board,
+  );
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta }));
+  expect((await readTeamDashboard(read, project, indexed.sessions[1])).snapshot).toBeNull();
+  let calls = 0;
+  const changing = async (path: string) => {
+    if (path === root + "board.json" && ++calls === 2) files.set(path, JSON.stringify(board));
+    return read(path);
+  };
+  expect(await verifyTeamAction(changing, project, indexed.snapshot, false)).toBeNull();
 });
