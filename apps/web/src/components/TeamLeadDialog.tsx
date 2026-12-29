@@ -356,10 +356,8 @@ function ProjectPanel({
   }
   async function start(team: boolean) {
     await runAction(setBusy, setError, async () => {
-      const draft = await launch(
-        scopeProjectRef(p.environmentId, p.id),
-        team ? teamLeadDraft(model) : undefined,
-      );
+      const ref = scopeProjectRef(p.environmentId, p.id);
+      const draft = await launch(ref, team ? teamLeadDraft(ref) : undefined);
       if (!draft) throw Error(gt`Could not open draft`);
       close();
     });

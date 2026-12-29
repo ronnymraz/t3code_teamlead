@@ -1,3 +1,4 @@
+import { teamLeadDraft } from "../lib/teamLeadDraft";
 import { TeamLeadDialog } from "./TeamLeadDialog";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
@@ -1109,7 +1110,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
   const groupTintEnabled = useClientSettings((settings) => settings.sidebarThreadGroupTint);
   const storedRowLayout = useClientSettings((settings) => settings.sidebarRowLayout);
-  const [teamLeadOpen, setTeamLeadOpen] = useState(false);
+  const [teamLeadBoardOpen, setTeamLeadBoardOpen] = useState(false);
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
@@ -3746,18 +3747,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopeGroups.length,
     projectGroups.length,
   );
+  const scopedProjectRef = resolveScopedNewThreadProjectRef({
+    shiftKey: false,
+    scopedProjectGroups:
+      hasEnvironmentFilter && scopeGroups.length === 1
+        ? scopeGroups
+        : boringSidebarEnabled
+          ? []
+          : scopedProjectGroups,
+    viewed,
+  });
+  const teamLeadProject = scopedProjectRef ?? viewed ?? newThreadContext.defaultProjectRef;
+  const handleNewTeamLead = () => {
+    if (!teamLeadProject) return;
+    if (isMobile) setOpenMobile(false);
+    const ref = scopeProjectRef(teamLeadProject.environmentId, teamLeadProject.projectId);
+    void handleNewThread(ref, teamLeadDraft(ref));
+  };
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
-    const scopedProjectRef = resolveScopedNewThreadProjectRef({
-      shiftKey: event?.shiftKey ?? false,
-      scopedProjectGroups:
-        hasEnvironmentFilter && scopeGroups.length === 1
-          ? scopeGroups
-          : boringSidebarEnabled
-            ? []
-            : scopedProjectGroups,
-      viewed,
-    });
-    if (scopedProjectRef) {
+    if (!event?.shiftKey && scopedProjectRef) {
       if (isMobile) setOpenMobile(false);
       void handleNewThread(readNewThreadProjectRef(scopedProjectRef));
       return;
@@ -3814,11 +3822,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             }}
           >
             <>
-              {teamLeadOpen && (
+              {teamLeadBoardOpen && (
                 <TeamLeadDialog
-                  initial={viewed ?? newThreadContext.defaultProjectRef}
+                  initial={teamLeadProject}
                   projects={projects}
-                  close={() => setTeamLeadOpen(false)}
+                  close={() => setTeamLeadBoardOpen(false)}
                 />
               )}
               <SidebarThreadHeader
@@ -3842,7 +3850,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     onOpenAddProject={openAddProjectCommandPalette}
                   />
                 }
-                onTeamLead={() => setTeamLeadOpen(true)}
+                onOpenTeamLeadBoard={() => setTeamLeadBoardOpen(true)}
+                onNewTeamLead={teamLeadProject ? handleNewTeamLead : null}
                 onNewThread={handleNewThreadClick}
                 newThreadDisabled={projects.length === 0}
                 newThreadShortcutLabel={newThreadShortcutLabel}

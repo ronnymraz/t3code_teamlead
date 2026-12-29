@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { NetworkIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { Columns3Icon, NetworkIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -23,7 +23,8 @@ import {
 export interface SidebarThreadHeaderProps {
   hasProjects: boolean;
   projectScope: ReactNode;
-  onTeamLead: () => void;
+  onOpenTeamLeadBoard: () => void;
+  onNewTeamLead: (() => void) | null;
   onNewThread: (event: ReactMouseEvent) => void;
   newThreadDisabled: boolean;
   newThreadShortcutLabel: string | null | undefined;
@@ -43,7 +44,8 @@ export interface SidebarThreadHeaderProps {
 export function SidebarThreadHeader({
   hasProjects,
   projectScope,
-  onTeamLead,
+  onOpenTeamLeadBoard,
+  onNewTeamLead,
   onNewThread,
   newThreadDisabled,
   newThreadShortcutLabel,
@@ -97,10 +99,16 @@ export function SidebarThreadHeader({
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
         <SidebarHeaderIconButton
-          label={gt`New TeamLead`}
-          tooltip={gt`New TeamLead`}
+          label={gt`TeamLead board`}
           disabled={newThreadDisabled}
-          onClick={onTeamLead}
+          onClick={onOpenTeamLeadBoard}
+        >
+          <Columns3Icon />
+        </SidebarHeaderIconButton>
+        <SidebarHeaderIconButton
+          label={gt`New TeamLead`}
+          disabled={newThreadDisabled || !onNewTeamLead}
+          onClick={onNewTeamLead ?? undefined}
         >
           <NetworkIcon />
         </SidebarHeaderIconButton>

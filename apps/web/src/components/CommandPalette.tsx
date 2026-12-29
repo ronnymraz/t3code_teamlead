@@ -81,6 +81,7 @@ import {
   RotateCcwIcon,
   SettingsIcon,
   MonitorIcon,
+  NetworkIcon,
   PinIcon,
   PinOffIcon,
   PlugIcon,
@@ -171,6 +172,7 @@ import {
   startNewThreadFromContext,
   threadHasStarted,
 } from "../lib/chatThreadActions";
+import { teamLeadDraft } from "../lib/teamLeadDraft";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import {
   appendBrowsePathSegment,
@@ -1642,6 +1644,20 @@ function OpenCommandPaletteDialog(props: {
             defaultProjectRef,
             handleNewThread: (ref) => handleNewThread(readNewThreadProjectRef(ref)),
           });
+        },
+      });
+    }
+
+    if (activeProjectTitle && contextualProjectRef) {
+      actionItems.push({
+        kind: "action",
+        value: "action:new-teamlead",
+        searchTerms: ["teamlead", "team lead", "new teamlead"],
+        title: gt`New TeamLead`,
+        description: activeProjectTitle,
+        icon: <NetworkIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await handleNewThread(contextualProjectRef, teamLeadDraft(contextualProjectRef));
         },
       });
     }
