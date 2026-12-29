@@ -1,9 +1,13 @@
+import type { ProjectReadFileResult } from "@t3tools/contracts/project";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { isAbsolutePath } from "@t3tools/shared/path";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 const maybe = Schema.optional(Schema.String);
 const evidence = Schema.Struct({
+  rev: Schema.optional(Schema.Number),
   key: Schema.String,
   attempt: Schema.String,
   commit: Schema.String,
@@ -35,6 +39,7 @@ const assignment = Schema.Struct({
   base: Schema.String,
   target,
   scope: textList,
+  writePaths: Schema.optional(Schema.Array(Schema.String)),
   checks: textList,
   why: Schema.String,
 });
@@ -74,6 +79,7 @@ const delivery = Schema.Struct({
   }),
 });
 const attempt = Schema.Struct({
+  resultRev: Schema.optional(Schema.Number),
   key: Schema.String,
   state: Schema.String,
   why: Schema.String,
@@ -87,15 +93,21 @@ const attempt = Schema.Struct({
   target,
 });
 const limit = Schema.Union([Schema.Number, Schema.Literal("unlimited")]);
+const identifier = Schema.String.check(Schema.isTrimmed(), Schema.isPattern(/^[^\x00-\x1f\x7f]+$/));
+const binding = {
+  environment: identifier,
+  project: identifier,
+  lead: identifier.pipe(Schema.decodeTo(ThreadId)),
+};
 const board = Schema.Struct({
   version: Schema.Literal(2),
-  environment: Schema.String,
-  project: Schema.String,
-  lead: ThreadId,
+  // The reader strips the exact verified prefix. Any remaining hash is malformed or duplicated.
+  pageHash: Schema.optional(Schema.Never),
+  ...binding,
   goal: Schema.String,
   proposal: Schema.optional(proposal),
   revision: Schema.Number,
-  phase: Schema.String,
+  phase: Schema.Literals(["open", "pause", "halt", "closed"]),
   external: Schema.Number,
   cap: Schema.Number,
   limit,
@@ -126,6 +138,238 @@ const board = Schema.Struct({
 });
 export type TeamBoard = typeof board.Type;
 export const decodeBoard = Schema.decodeUnknownSync(Schema.fromJsonString(board));
+const root = ".teamlead/v2/";
+const indexPath = root + "sessions.json";
+const session = Schema.Struct({ id: Schema.String, ...binding });
+export type TeamSession = typeof session.Type;
+type Project = { environmentId: string; id: string; workspaceRoot: string };
+type ReadFile = (path: string) => Promise<ProjectReadFileResult>;
+const parseIndex = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({ version: Schema.Literal(2), sessions: Schema.Array(Schema.Unknown) }),
+  ),
+);
+const parseRow = Schema.decodeUnknownOption(session);
+const digest = (value: string) => fileContentRevision(value).split(":")[1];
+const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+function matchesProject(p: Project, row: TeamSession) {
+  return (
+    row.environment === p.environmentId && (row.project === p.id || row.project === p.workspaceRoot)
+  );
+}
+function sameSession(a: TeamSession, b: TeamSession) {
+  return (
+    a.id === b.id && a.lead === b.lead && a.environment === b.environment && a.project === b.project
+  );
+}
+
+function bindingId({ environment, project, lead }: TeamSession) {
+  return digest(JSON.stringify([environment, project, lead]));
+}
+
+function directory(row: TeamSession) {
+  const { id } = row;
+  if (id === "legacy") return root;
+  if (id !== bindingId(row)) throw Error(indexPath);
+  return root + "sessions/" + id + "/";
+}
+
+async function readSmall(read: ReadFile, path: string, max: number) {
+  const file = await read(path);
+  if (
+    file.readOnly ||
+    file.truncated ||
+    file.byteLength > max ||
+    file.byteLength !== bytes(file.contents)
+  )
+    throw Error(path);
+  return file.exists === false ? null : file.contents;
+}
+
+async function readIndex(read: ReadFile, p: Project) {
+  const text = await readSmall(read, indexPath, 256 * 1024);
+  if (text === null) return null;
+  const rows = parseIndex(text).sessions;
+  const ids = new Set<string>();
+  const leads = new Set<string>();
+  const conflicts = new Set<string>();
+  const candidates: TeamSession[] = [];
+  let invalid = false;
+  for (const row of rows) {
+    // Even an incomplete row can make another location or lead ambiguous.
+    if (typeof row === "object" && row) {
+      if ("id" in row && typeof row.id === "string") {
+        if (ids.has(row.id)) conflicts.add("id:" + row.id);
+        ids.add(row.id);
+      }
+      if ("lead" in row && typeof row.lead === "string") {
+        if (leads.has(row.lead)) conflicts.add("lead:" + row.lead);
+        leads.add(row.lead);
+      }
+    }
+    const entry = parseRow(row);
+    if (entry._tag === "None") invalid = true;
+    else if (matchesProject(p, entry.value)) candidates.push(entry.value);
+  }
+  const sessions = candidates.filter((item) => {
+    if (conflicts.has("id:" + item.id) || conflicts.has("lead:" + item.lead)) return false;
+    return item.id === "legacy" || item.id === bindingId(item);
+  });
+  return { sessions, invalid: invalid || sessions.length !== candidates.length };
+}
+
+export interface TeamSnapshot {
+  session: TeamSession;
+  board: TeamBoard;
+  hash: string;
+}
+
+export interface TeamVersion {
+  started: string;
+  revision: number;
+  hash: string;
+}
+
+// Remember only the latest version per lead, never the full boards of inactive sessions.
+export function acceptTeamVersion(seen: Map<string, TeamVersion>, snapshot: TeamSnapshot) {
+  const { board, hash } = snapshot;
+  const started = board.history[0].at;
+  const previous = seen.get(board.lead);
+  if (
+    previous &&
+    (started < previous.started ||
+      (started === previous.started &&
+        (board.revision < previous.revision ||
+          (board.revision === previous.revision && hash !== previous.hash))))
+  )
+    return false;
+  seen.set(board.lead, { started, revision: board.revision, hash });
+  return true;
+}
+
+export const teamMarker = (data: TeamBoard) => data.history[0].at + "/" + data.revision;
+export async function teamMarkerMatches(read: ReadFile, snapshot: TeamSnapshot) {
+  return (
+    (await readSmall(read, directory(snapshot.session) + "revision.txt", 64)) ===
+    teamMarker(snapshot.board)
+  );
+}
+
+async function readSnapshot(
+  read: ReadFile,
+  p: Project,
+  selected: TeamSession | null,
+): Promise<TeamSnapshot | null> {
+  const dir = selected ? directory(selected) : root;
+  const path = dir + "board.json";
+  const file = await read(path);
+  if (file.readOnly || file.byteLength > 8 * 1024 * 1024) throw Error(path);
+  if (file.exists === false) return null;
+  let text = file.contents;
+  let length = bytes(text);
+  const header = /^\{"pageHash":"([a-f0-9]{64})",/.exec(text);
+  if (file.truncated) {
+    if (!header) throw Error(path);
+    for (let page = 1; length < file.byteLength && page <= 8; page++) {
+      const part = await readSmall(read, dir + "board-" + page + ".txt", 1024 * 1024);
+      if (!part) throw Error(path);
+      length += bytes(part);
+      text += part;
+    }
+  }
+  if (length !== file.byteLength) throw Error(path);
+  const body = header ? "{" + text.slice(header[0].length) : text;
+  const hash = fileContentRevision(body);
+  if (header && hash.split(":")[1] !== header[1]) throw Error(path);
+  const board = decodeBoard(body);
+  const { environment, project, lead, history, revision } = board;
+  const row = { id: selected?.id ?? "legacy", environment, project, lead };
+  if (
+    !matchesProject(p, row) ||
+    (selected && !sameSession(row, selected)) ||
+    history.length !== revision ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(history[0].at) ||
+    DateTime.formatIso(DateTime.makeUnsafe(history[0].at)) !== history[0].at
+  )
+    throw Error(path);
+  return { session: row, board, hash };
+}
+
+export interface TeamDashboard {
+  sessions: readonly TeamSession[];
+  selected: TeamSession | null;
+  snapshot: TeamSnapshot | null;
+  invalid: boolean;
+  unavailable: boolean;
+}
+
+export async function readTeamDashboard(
+  read: ReadFile,
+  p: Project,
+  selection?: TeamSession | null,
+  cached?: TeamSnapshot | null,
+): Promise<TeamDashboard> {
+  const index = await readIndex(read, p);
+  async function load(row: TeamSession | null) {
+    if (
+      cached &&
+      (row ? sameSession(row, cached.session) : cached.session.id === "legacy") &&
+      (await teamMarkerMatches(read, cached))
+    )
+      return cached;
+    const snapshot = await readSnapshot(read, p, row);
+    if (snapshot && !(await teamMarkerMatches(read, snapshot))) throw Error(indexPath);
+    return snapshot;
+  }
+  if (!index) {
+    const snapshot = await load(null);
+    const row = snapshot?.session;
+    const selected =
+      row && (selection === undefined || (selection && sameSession(selection, row))) ? row : null;
+    return {
+      sessions: row ? [row] : [],
+      selected,
+      snapshot: selected ? snapshot : null,
+      invalid: false,
+      unavailable: Boolean(selection && !selected),
+    };
+  }
+  const selected =
+    selection === undefined && index.sessions.length === 1
+      ? (index.sessions[0] ?? null)
+      : (index.sessions.find((item) => selection && sameSession(item, selection)) ?? null);
+  // The index and marker can be published before the board commit. Keep the other rows usable.
+  const snapshot = selected ? await load(selected).catch(() => null) : null;
+  return {
+    ...index,
+    selected,
+    snapshot,
+    unavailable: Boolean((selected || selection) && !snapshot),
+  };
+}
+
+export async function verifyTeamAction(
+  read: ReadFile,
+  p: Project,
+  shown: TeamSnapshot,
+  restrict: boolean,
+) {
+  const latest = await readSnapshot(read, p, shown.session);
+  if (!latest || latest.board.phase === "closed" || !sameTeam(shown.board, latest.board))
+    return null;
+  if (shown.hash !== latest.hash && (!restrict || latest.board.revision <= shown.board.revision))
+    return null;
+  const index = await readIndex(read, p);
+  if (
+    index
+      ? !index.sessions.some((item) => sameSession(item, shown.session))
+      : shown.session.id !== "legacy"
+  )
+    return null;
+  return (await teamMarkerMatches(read, latest)) ? latest.board : null;
+}
+
 const note = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ reason: Schema.String })),
 );

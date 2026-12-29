@@ -321,7 +321,8 @@ function TaskCard({
     !stale &&
     a?.commit === t.commit &&
     e.commit === t.commit &&
-    (e.attempt === a?.key || (e.reject === true && !t.resolved?.includes(e.key)));
+    ((e.attempt === a?.key && (a.resultRev == null || (e.rev != null && e.rev > a.resultRev))) ||
+      (e.reject === true && !t.resolved?.includes(e.key)));
   const evidence = [...t.checks, ...t.reviews];
   const failedCheck = t.checks.findLast(isCurrent);
   // A later passing check replaces a failed one. A rejection stands until its reviewer withdraws it.
@@ -553,10 +554,12 @@ function WorkerThread({
         <T>Open worker</T>
         <ArrowUpRightIcon />
       </Button>
-      <T>
-        Remote worker <Var>{<code>{remoteChild.threadId}</code>}</Var> on{" "}
-        <Var>{<code>{remoteChild.environmentId}</code>}</Var>
-      </T>
+      <span className="min-w-0">
+        <T>
+          Remote worker <Var>{<code>{remoteChild.threadId}</code>}</Var> on{" "}
+          <Var>{<code>{remoteChild.environmentId}</code>}</Var>
+        </T>
+      </span>
     </div>
   );
 }
@@ -750,6 +753,13 @@ function Purpose({ assignment: a }: { assignment: Assignment }) {
 function Placement({ assignment: a }: { assignment: Assignment }) {
   return (
     <>
+      {a.writePaths && (
+        <Field label={<T>Write paths</T>}>
+          <code dir="ltr" className="block whitespace-pre-wrap">
+            {a.writePaths.join("\n") || <T>None</T>}
+          </code>
+        </Field>
+      )}
       <Field label={<T>Checks</T>}>
         <Prose text={a.checks} />
       </Field>
@@ -781,8 +791,8 @@ function TaskHeading({
   children: ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-2">
-      <div className="min-w-0 flex-1 wrap-anywhere">
+    <div className="flex flex-wrap items-start justify-between gap-2">
+      <div className="min-w-0 flex-[1_1_9rem] wrap-anywhere">
         <strong className="block font-medium" dir={textDirection(title)}>
           {title}
         </strong>
@@ -791,7 +801,7 @@ function TaskHeading({
           {role && " · " + role}
         </span>
       </div>
-      <div className="flex shrink-0 gap-1">{children}</div>
+      <div className="flex flex-wrap gap-1">{children}</div>
     </div>
   );
 }

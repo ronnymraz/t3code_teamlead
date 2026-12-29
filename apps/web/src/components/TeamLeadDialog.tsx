@@ -9,12 +9,13 @@ import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
 import { TeamLeadSupervision } from "./TeamLeadSupervision";
 import { Checkbox } from "./ui/checkbox";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { T, useGT, Var } from "gt-react";
 import {
   BookOpenIcon,
+  CheckIcon,
   ChevronDownIcon,
   NetworkIcon,
   RefreshCwIcon,
@@ -41,10 +42,17 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   boardNotes,
   controlMessage,
+  acceptTeamVersion,
+  readTeamDashboard,
+  verifyTeamAction,
+  teamMarker,
+  teamMarkerMatches,
   sameTeam,
-  decodeBoard,
   seatCount,
-  type TeamBoard,
+  type TeamDashboard,
+  type TeamSession,
+  type TeamVersion,
+  type TeamSnapshot,
 } from "@t3tools/client-runtime/teamlead";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -54,6 +62,9 @@ import { threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
 import { useQuietThreadShell } from "~/state/entities";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import { useClientSettings } from "~/hooks/useSettings";
+import { formatDateTimeTimestamp } from "~/timestampFormat";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { newMessageId } from "~/lib/utils";
@@ -63,11 +74,10 @@ import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
 
 const isWriteError = Schema.is(ProjectWriteFileError);
-const boardPath = ".teamlead/v2/board.json";
 const memoryRoot = ".teamlead/memory/";
 const keyOf = (p: EnvironmentProject) => scopedProjectKey(scopeProjectRef(p.environmentId, p.id));
 const queryOptions = { label: "Read TeamLead project", reportFailure: false, refresh: true };
-async function readFile(p: EnvironmentProject, relativePath: string): Promise<string | null> {
+async function readProjectFile(p: EnvironmentProject, relativePath: string) {
   const result = await executeAtomQuery(
     appAtomRegistry,
     projectEnvironment.readFile({
@@ -77,43 +87,12 @@ async function readFile(p: EnvironmentProject, relativePath: string): Promise<st
     queryOptions,
   );
   if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-  if (result.value.readOnly) throw Error(relativePath);
-  if (result.value.truncated) {
-    const { contents, byteLength } = result.value;
-    const header = /^\{"pageHash":"([a-f0-9]{64})",/.exec(contents);
-    if (relativePath !== boardPath || !header || byteLength > 8 * 1024 * 1024)
-      throw Error(relativePath);
-    // The stock file API streams a UTF-8 prefix. A digest prevents mixing different writes.
-    const encoder = new TextEncoder();
-    let text = contents;
-    let bytes = encoder.encode(contents).length;
-    for (let page = 1; bytes < byteLength && page <= 8; page++) {
-      const part = await readFile(p, ".teamlead/v2/board-" + page + ".txt");
-      if (!part) throw Error(boardPath);
-      bytes += encoder.encode(part).length;
-      text += part;
-    }
-    const body = "{" + text.slice(header[0].length);
-    if (bytes !== byteLength || fileContentRevision(body).split(":")[1] !== header[1])
-      throw Error(boardPath);
-    return body;
-  }
-  return result.value.exists === false ? null : result.value.contents;
+  return result.value;
 }
-async function readBoard(p: EnvironmentProject) {
-  const text = await readFile(p, boardPath);
-  if (text === null) return null;
-  const data = decodeBoard(text);
-  if (
-    data.environment !== p.environmentId ||
-    (data.project !== p.id && data.project !== p.workspaceRoot)
-  )
-    throw Error("TeamLead: " + data.project + " / " + data.environment);
-  return data;
-}
-function sameRevision(a: TeamBoard, b: TeamBoard) {
-  // A restored backup can reuse the session, event key and revision for different work.
-  return a.revision === b.revision && JSON.stringify(a) === JSON.stringify(b);
+async function readFile(p: EnvironmentProject, relativePath: string) {
+  const file = await readProjectFile(p, relativePath);
+  if (file.readOnly || file.truncated) throw Error(relativePath);
+  return file.exists === false ? null : file.contents;
 }
 async function runAction(
   setBusy: (value: boolean) => void,
@@ -157,7 +136,7 @@ export function TeamLeadDialog({
               TeamLead
               {project && (
                 <Button size="sm" variant="ghost" disabled={dirty} onClick={() => select(null)}>
-                  <span className="max-w-44 truncate">{project.title}</span>
+                  <span className="max-w-[min(11rem,30vw)] truncate">{project.title}</span>
                   <ChevronDownIcon />
                 </Button>
               )}
@@ -167,7 +146,7 @@ export function TeamLeadDialog({
         <DialogPanel>
           {project ? (
             <ProjectPanel
-              key={keyOf(project)}
+              key={JSON.stringify([keyOf(project), project.workspaceRoot])}
               project={project}
               close={close}
               dirty={dirty}
@@ -214,6 +193,45 @@ function useLeadProvider(p: EnvironmentProject, driver: string, scan: boolean) {
   return { ...probe, available: current !== undefined };
 }
 
+function SessionRow({
+  session,
+  project,
+  current,
+  busy,
+  choose,
+}: {
+  session: TeamSession;
+  project: EnvironmentProject;
+  current: boolean;
+  busy: boolean;
+  choose: (session: TeamSession) => void;
+}) {
+  const lead = useQuietThreadShell(scopeThreadRef(project.environmentId, session.lead));
+  const title = lead?.projectId === project.id ? lead.title : null;
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      aria-pressed={current}
+      onClick={() => choose(session)}
+      className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default aria-pressed:bg-primary/10"
+    >
+      <span dir="auto" className="min-w-0 flex-1 truncate text-sm font-medium">
+        {title || session.lead}
+      </span>
+      {title && (
+        <code dir="ltr" className="text-xs text-muted-foreground">
+          {session.lead.slice(-8)}
+        </code>
+      )}
+      <CheckIcon
+        aria-hidden
+        className={current ? "size-4 shrink-0" : "invisible size-4 shrink-0"}
+      />
+    </button>
+  );
+}
+
 function ProjectPanel({
   project: p,
   close,
@@ -228,6 +246,7 @@ function ProjectPanel({
   const gt = useGT();
   const router = useRouter();
   const launch = useNewThreadHandler();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [compact, setCompact] = useLocalStorage(
     "teamlead:compact:" + keyOf(p),
     false,
@@ -239,17 +258,16 @@ function ProjectPanel({
     false,
     Schema.Boolean,
   );
-  const [board, setBoard] = useState<TeamBoard | null>(null);
+  const [view, setView] = useState<TeamDashboard | null>(null);
   const [error, setError] = useState("");
   const [memory, setMemory] = useState(false);
-  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
-  const ready = state === "ready";
-  const [stale, setStale] = useState(false);
-  const [localSkill, setInstalled] = useState(false);
-
-  const [pending, setPending] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [stale, setStale] = useState<"changed" | "unavailable" | null>(null);
+  const [localSkill, setInstalled] = useState<boolean | null>(null);
+  const [requests, setRequests] = useState(new Map<string, string>());
   const [busy, setBusy] = useState(false);
   const canRead = useEnvironmentScope(p.environmentId, AuthFilesystemReadScope);
+  const ready = localSkill !== null;
   const scan = canRead && ready && !localSkill;
   const codex = useLeadProvider(p, "codex", scan);
   const claude = useLeadProvider(p, "claudeAgent", scan);
@@ -258,101 +276,128 @@ function ProjectPanel({
   const scanning = !installed && (codex.scanning || claude.scanning || gemini.scanning);
   const operate = useEnvironmentScope(p.environmentId, AuthOrchestrationOperateScope);
   const turn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
+  const snapshot = loading || stale ? null : view?.snapshot;
+  const board = snapshot?.board;
+  const pending = !!board && requests.get(board.lead) === teamMarker(board);
   const lead = useQuietThreadShell(board ? scopeThreadRef(p.environmentId, board.lead) : null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Read the external board and skill when this project opens or access returns.
+  const bound =
+    lead &&
+    lead.environmentId === p.environmentId &&
+    lead.id === board?.lead &&
+    lead.projectId === p.id;
+  const allowed = canRead && !memory && operate && installed && bound && !lead?.archivedAt;
+  const disabled = busy || !allowed;
+  const currentLead = useStableCallback((shown: TeamSnapshot) =>
+    allowed && snapshot === shown ? lead : null,
+  );
+  const generation = useRef(0);
+  const probes = useRef(0);
+  const seen = useRef(new Map<string, TeamVersion>());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Invalidate outstanding file reads before an unmounted dialog can dispatch a turn.
+  useLayoutEffect(
+    () => () => {
+      generation.current++;
+    },
+    [],
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Probe project-local skills independently of incomplete board writes.
   useEffect(() => {
-    if (!canRead || state !== "loading") return;
+    if (!canRead || ready) return;
     let ignore = false;
-    void Promise.all([
-      readBoard(p),
-      readFile(p, ".agents/skills/teamlead-v2/SKILL.md").then(
-        (skill) => skill ?? readFile(p, ".claude/skills/teamlead-v2/SKILL.md"),
-      ),
-    ])
-      .then(([data, skill]) => {
-        if (ignore) return;
-        setBoard(data);
-        setStale(false);
-        setInstalled(Boolean(skill));
-        setState("ready");
-        setError("");
-        setPending((old) => (old === data?.revision ? old : null));
-      })
-      .catch((e: unknown) => {
-        if (!ignore) {
-          setState("error");
-          setStale(true);
-          setError(String(e));
-        }
+    void readFile(p, ".agents/skills/teamlead-v2/SKILL.md")
+      .then((skill) => skill ?? readFile(p, ".claude/skills/teamlead-v2/SKILL.md"))
+      .catch(() => null)
+      .then((skill) => {
+        if (!ignore) setInstalled(Boolean(skill));
       });
     return () => {
       ignore = true;
     };
-  }, [p, canRead, state]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The external lead updates the board independently of T3 shell events.
+  }, [p, canRead, ready]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Board files are committed independently of T3 shell events.
   useEffect(() => {
-    if (!ready || memory || busy || !canRead) return;
+    if (!canRead || memory || busy) return;
     let disposed = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let probes = 0;
+    const read = (path: string) => readProjectFile(p, path);
     const schedule = (delay: number) => {
       if (!disposed && !document.hidden) timer = setTimeout(() => void refresh(), delay);
     };
     async function refresh(force = false) {
       if (disposed || inFlight || document.hidden) return;
       inFlight = true;
-      let delay = board && board.phase !== "closed" ? 4000 : 12000;
-      async function syncBoard() {
-        // Small revision hints avoid transferring the full history on every check.
-        // Also reread periodically in case a writer stopped after committing board.json.
-        if (board && !stale && !force && ++probes < 10) {
-          const marker = await readFile(p, ".teamlead/v2/revision.txt");
-          if (disposed) return;
-          if (marker === board.history[0].at + "/" + board.revision) return;
-          if (!marker) delay = 12000;
-        }
-        probes = 0;
-        const next = await readBoard(p);
-        if (disposed) return;
-        if (board && next && sameTeam(board, next) && next.revision < board.revision) {
-          setStale(true);
-          return;
-        }
-        setStale(false);
-        if (board && next && sameRevision(board, next)) return;
-        setError("");
-        setBoard(next);
-        setPending(null);
+      const token = generation.current;
+      const current = () => !disposed && token === generation.current;
+      // Periodically verify the board even if a backup restored an unchanged marker.
+      const cached = !force && ++probes.current < 10 ? snapshot : null;
+      if (!cached) probes.current = 0;
+      if (
+        cached &&
+        probes.current % 3 !== 0 &&
+        (await teamMarkerMatches(read, cached).catch(() => false))
+      ) {
+        inFlight = false;
+        if (current()) schedule(cached.board.phase === "closed" ? 12000 : 4000);
+        return;
       }
-      await syncBoard().catch(() => {
-        if (!disposed) setStale(true);
-        delay = 12000;
-      });
+      if (!current()) return;
+      const next = await readTeamDashboard(read, p, view?.selected, cached).catch(() => null);
+      if (!current()) return;
       inFlight = false;
-      schedule(delay);
+      setLoading(false);
+      if (!next || (next.snapshot && !acceptTeamVersion(seen.current, next.snapshot))) {
+        setStale("unavailable");
+        schedule(12000);
+        return;
+      }
+      setStale(null);
+      if (view?.snapshot && next.snapshot && !sameTeam(view.snapshot.board, next.snapshot.board)) {
+        setView({ ...next, selected: null, snapshot: null });
+        return;
+      }
+      if (
+        view?.snapshot !== next.snapshot ||
+        view?.invalid !== next.invalid ||
+        view.unavailable !== next.unavailable ||
+        JSON.stringify(view.sessions) !== JSON.stringify(next.sessions)
+      )
+        setView(next);
+      schedule(!next.snapshot || next.snapshot.board.phase === "closed" ? 12000 : 4000);
     }
     function visibility() {
       clearTimeout(timer);
       if (!document.hidden) void refresh(true);
     }
     document.addEventListener("visibilitychange", visibility);
-    schedule(pending !== null ? 1500 : 4000);
+    if (loading) void refresh(true);
+    else schedule(pending ? 1500 : snapshot && snapshot.board.phase !== "closed" ? 4000 : 12000);
     return () => {
       disposed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [p, board, canRead, ready, memory, busy, pending, stale]);
+  }, [p, view, snapshot, canRead, loading, memory, busy, pending]);
+
+  function selectSession(session: TeamSession | null) {
+    generation.current++;
+    setView(
+      (previous) =>
+        previous && { ...previous, selected: session, snapshot: null, unavailable: false },
+    );
+    setLoading(true);
+    setStale(null);
+    setError("");
+  }
   function reload() {
     if (scan) {
       codex.refresh();
       claude.refresh();
       gemini.refresh();
     }
-    setState("loading");
-    setPending(null);
-    setError("");
+    setInstalled(null);
+    selectSession(view?.selected ?? null);
   }
   async function start(team: boolean) {
     await runAction(setBusy, setError, async () => {
@@ -370,40 +415,43 @@ function ProjectPanel({
     close();
   }
   async function send(action: string, restrict = false) {
-    if (!canRead || !board || !lead || lead.projectId !== p.id || !operate || busy) return;
+    if (!snapshot || !lead || disabled || (!restrict && pending)) return;
+    const token = ++generation.current;
+    setError("");
     await runAction(setBusy, setError, async () => {
-      const latest = await readBoard(p);
-      if (
-        !latest ||
-        latest.phase === "closed" ||
-        !sameTeam(latest, board) ||
-        latest.lead !== lead.id ||
-        (!restrict && !sameRevision(board, latest))
-      ) {
-        setStale(true);
-        throw Error(gt`Board changed. Refresh before continuing.`);
+      const latest = await verifyTeamAction(
+        (path) => readProjectFile(p, path),
+        p,
+        snapshot,
+        restrict,
+      ).catch(() => null);
+      const target = currentLead(snapshot);
+      if (token !== generation.current || !target) return;
+      if (!latest) {
+        setStale("changed");
+        return;
       }
       const result = await turn({
         environmentId: p.environmentId,
         input: {
-          threadId: lead.id,
+          threadId: target.id,
           message: {
             messageId: newMessageId(),
             role: "user",
             text: controlMessage(latest, action, restrict),
             attachments: [],
           },
-          runtimeMode: lead.runtimeMode,
-          interactionMode: lead.interactionMode,
-          dispatchMode: restrict && lead.runtime?.status === "running" ? "steer" : "queue",
+          runtimeMode: target.runtimeMode,
+          interactionMode: target.interactionMode,
+          dispatchMode: restrict && target.runtime?.status === "running" ? "steer" : "queue",
         },
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      setPending(latest.revision);
+      setRequests((previous) => new Map(previous).set(latest.lead, teamMarker(latest)));
+      if (latest.revision !== snapshot.board.revision) selectSession(snapshot.session);
       setError("");
     });
   }
-  const disabled = !canRead || !ready || busy || !operate || !installed || lead?.projectId !== p.id;
   const active = board && board.phase !== "closed";
   return (
     <div className="space-y-4 text-sm">
@@ -412,11 +460,19 @@ function ProjectPanel({
           size="sm"
           disabled={dirty}
           variant={!memory ? "secondary" : "ghost"}
-          onClick={() => setMemory(false)}
+          onClick={() => {
+            if (memory) selectSession(view?.selected ?? null);
+            setMemory(false);
+          }}
         >
           <T>Board</T>
         </Button>
-        <Button size="sm" variant={memory ? "secondary" : "ghost"} onClick={() => setMemory(true)}>
+        <Button
+          size="sm"
+          disabled={busy}
+          variant={memory ? "secondary" : "ghost"}
+          onClick={() => setMemory(true)}
+        >
           <BookOpenIcon />
           <T>Memory</T>
         </Button>
@@ -436,7 +492,7 @@ function ProjectPanel({
             size="icon-sm"
             variant="ghost"
             aria-label={gt`Refresh`}
-            disabled={busy || state === "loading"}
+            disabled={busy || loading}
             onClick={reload}
           >
             <RefreshCwIcon />
@@ -453,7 +509,7 @@ function ProjectPanel({
           {error}
         </p>
       )}
-      {(!ready || scanning) && canRead && !error && (
+      {(!ready || scanning || (loading && !memory)) && canRead && !error && (
         <p role="status">
           <T>Loading…</T>
         </p>
@@ -467,15 +523,57 @@ function ProjectPanel({
       {canRead && memory && <Memory project={p} setDirty={setDirty} />}
       {canRead && !memory && (
         <>
-          {stale && board && (
+          {view && view.sessions.length > 0 && (
+            <section className="space-y-1">
+              <h3 className="text-xs font-medium text-muted-foreground">
+                <T>TeamLead sessions</T>
+              </h3>
+              <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto rounded-lg border p-1">
+                {view.sessions.map((session) => (
+                  <SessionRow
+                    key={session.id}
+                    project={p}
+                    session={session}
+                    current={session.id === view.selected?.id}
+                    choose={selectSession}
+                    busy={busy}
+                  />
+                ))}
+              </div>
+              {!view.selected && !loading && (
+                <p className="text-xs">
+                  <T>Choose a session to view its board.</T>
+                </p>
+              )}
+            </section>
+          )}
+          {view?.invalid && (
             <p role="alert" className="text-warning-foreground">
-              <T>Showing the last known board. Refresh before taking action.</T>
+              <T>Some sessions could not be verified.</T>
+            </p>
+          )}
+          {(stale || view?.unavailable) && !loading && (
+            <p role="alert" className="text-warning-foreground">
+              {stale === "changed" ? (
+                gt`Board changed. Refresh before continuing.`
+              ) : (
+                <T>Session unavailable. Refresh or choose another session.</T>
+              )}
             </p>
           )}
           {board && (
             <div className="space-y-3">
               <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-                <strong className="text-foreground">{board.phase}</strong>
+                <strong className="text-foreground">
+                  {
+                    {
+                      open: <T>Active</T>,
+                      pause: <T>Paused</T>,
+                      halt: <T>Stopped</T>,
+                      closed: <T>Closed</T>,
+                    }[board.phase]
+                  }
+                </strong>
                 <span>
                   <T>
                     <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var> seats
@@ -486,10 +584,18 @@ function ProjectPanel({
                   {board.limit}
                 </span>
                 <span>r{board.revision}</span>
+                <time dateTime={board.history[0].at}>
+                  {formatDateTimeTimestamp(board.history[0].at, timestampFormat)}
+                </time>
               </div>
               <h3 className="text-base font-semibold wrap-anywhere">{board.goal}</h3>
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" onClick={() => openThread(board.lead)}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || Boolean(lead && !bound)}
+                  onClick={() => openThread(board.lead)}
+                >
                   <T>Open lead</T>
                   <ArrowUpRightIcon />
                 </Button>
@@ -498,7 +604,7 @@ function ProjectPanel({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={disabled || (board.phase !== "open" && (stale || pending !== null))}
+                      disabled={disabled || (board.phase !== "open" && pending)}
                       onClick={() =>
                         void send(
                           board.phase === "open" ? "pause scheduling." : "Resume this team.",
@@ -524,16 +630,16 @@ function ProjectPanel({
                   </>
                 )}
               </div>
-              {pending !== null && (
+              {pending && (
                 <p role="status">
                   <T>Request sent. Waiting for a board update.</T>
                 </p>
               )}
               <TeamLeadSupervision
-                key={JSON.stringify([board.history[0].at, board.proposal])}
+                key={snapshot?.hash}
                 board={board}
                 compact={compact}
-                disabled={disabled || stale || pending !== null}
+                disabled={disabled || pending}
                 openThread={openThread}
                 send={send}
               />
@@ -568,15 +674,13 @@ function ProjectPanel({
             <T>Use TeamLead for the new thread shortcut in this project</T>
           </label>
           <div className="flex flex-wrap gap-2">
-            {!active && (
-              <Button
-                disabled={!installed || !ready || !operate || busy}
-                onClick={() => void start(true)}
-              >
-                <NetworkIcon />
-                <T>New TeamLead</T>
-              </Button>
-            )}
+            <Button
+              disabled={!installed || !ready || !operate || busy}
+              onClick={() => void start(true)}
+            >
+              <NetworkIcon />
+              <T>New TeamLead</T>
+            </Button>
             <Button variant="outline" disabled={busy} onClick={() => void start(false)}>
               <T>New thread</T>
             </Button>
