@@ -140,7 +140,11 @@ export type TeamBoard = typeof board.Type;
 export const decodeBoard = Schema.decodeUnknownSync(Schema.fromJsonString(board));
 const root = ".teamlead/v2/";
 const indexPath = root + "sessions.json";
-const session = Schema.Struct({ id: Schema.String, ...binding });
+const session = Schema.Struct({
+  id: Schema.String,
+  ...binding,
+  phase: Schema.optional(board.fields.phase),
+});
 export type TeamSession = typeof session.Type;
 type Project = { environmentId: string; id: string; workspaceRoot: string };
 type ReadFile = (path: string) => Promise<ProjectReadFileResult>;
@@ -192,31 +196,56 @@ async function readIndex(read: ReadFile, p: Project) {
   if (text === null) return null;
   const rows = parseIndex(text).sessions;
   const ids = new Set<string>();
-  const leads = new Set<string>();
-  const conflicts = new Set<string>();
-  const candidates: TeamSession[] = [];
+  const duplicateIds = new Set<string>();
+  const blocked = new Set<string>();
+  const byLead = new Map<string, TeamSession[]>();
   let invalid = false;
   for (const row of rows) {
-    // Even an incomplete row can make another location or lead ambiguous.
-    if (typeof row === "object" && row) {
-      if ("id" in row && typeof row.id === "string") {
-        if (ids.has(row.id)) conflicts.add("id:" + row.id);
-        ids.add(row.id);
-      }
-      if ("lead" in row && typeof row.lead === "string") {
-        if (leads.has(row.lead)) conflicts.add("lead:" + row.lead);
-        leads.add(row.lead);
-      }
+    // An incomplete row can still make a location or lead ambiguous.
+    if (typeof row === "object" && row && "id" in row && typeof row.id === "string") {
+      if (ids.has(row.id)) duplicateIds.add(row.id);
+      ids.add(row.id);
     }
     const entry = parseRow(row);
-    if (entry._tag === "None") invalid = true;
-    else if (matchesProject(p, entry.value)) candidates.push(entry.value);
+    if (
+      entry._tag === "None" ||
+      (entry.value.id !== "legacy" && entry.value.id !== bindingId(entry.value))
+    ) {
+      invalid = true;
+      if (typeof row === "object" && row && "lead" in row && typeof row.lead === "string")
+        blocked.add(row.lead);
+      continue;
+    }
+    const item = entry.value;
+    if (!matchesProject(p, item)) continue;
+    const group = byLead.get(item.lead);
+    if (group) group.push(item);
+    else byLead.set(item.lead, [item]);
   }
-  const sessions = candidates.filter((item) => {
-    if (conflicts.has("id:" + item.id) || conflicts.has("lead:" + item.lead)) return false;
-    return item.id === "legacy" || item.id === bindingId(item);
-  });
-  return { sessions, invalid: invalid || sessions.length !== candidates.length };
+  const sessions: TeamSession[] = [];
+  for (const [lead, group] of byLead) {
+    const [first, second] = group;
+    if (!first || blocked.has(lead) || group.some((item) => duplicateIds.has(item.id))) {
+      invalid = true;
+    } else if (!second) {
+      sessions.push(first);
+    } else if (group.length === 2 && first.project !== second.project) {
+      // A lead can move from a workspace path to a project ID. Never infer
+      // which binding is live from index order or a cached board.
+      const phases = await Promise.all(
+        group.map(async (item) => {
+          const snapshot = await readSnapshot(read, p, item);
+          return snapshot && (await teamMarkerMatches(read, snapshot))
+            ? snapshot.board.phase
+            : null;
+        }),
+      ).catch(() => null);
+      if (!phases?.[0] || !phases[1] || (phases[0] === "closed") === (phases[1] === "closed"))
+        invalid = true;
+      else sessions.push(phases[0] === "closed" ? second : first);
+    } else invalid = true;
+  }
+  return { sessions, invalid };
 }
 
 export interface TeamSnapshot {
@@ -231,11 +260,11 @@ export interface TeamVersion {
   hash: string;
 }
 
-// Remember only the latest version per lead, never the full boards of inactive sessions.
+// Remember only the latest version per binding, never the full boards of inactive sessions.
 export function acceptTeamVersion(seen: Map<string, TeamVersion>, snapshot: TeamSnapshot) {
   const { board, hash } = snapshot;
   const started = board.history[0].at;
-  const previous = seen.get(board.lead);
+  const previous = seen.get(snapshot.session.id);
   if (
     previous &&
     (started < previous.started ||
@@ -244,16 +273,14 @@ export function acceptTeamVersion(seen: Map<string, TeamVersion>, snapshot: Team
           (board.revision === previous.revision && hash !== previous.hash))))
   )
     return false;
-  seen.set(board.lead, { started, revision: board.revision, hash });
+  seen.set(snapshot.session.id, { started, revision: board.revision, hash });
   return true;
 }
 
 export const teamMarker = (data: TeamBoard) => data.history[0].at + "/" + data.revision;
-export async function teamMarkerMatches(read: ReadFile, snapshot: TeamSnapshot) {
-  return (
-    (await readSmall(read, directory(snapshot.session) + "revision.txt", 64)) ===
-    teamMarker(snapshot.board)
-  );
+export async function teamMarkerMatches(read: ReadFile, snapshot: TeamSnapshot, preIndex = false) {
+  const marker = await readSmall(read, directory(snapshot.session) + "revision.txt", 64);
+  return marker === teamMarker(snapshot.board) || (preIndex && marker === null);
 }
 
 async function readSnapshot(
@@ -319,7 +346,7 @@ export async function readTeamDashboard(
     )
       return cached;
     const snapshot = await readSnapshot(read, p, row);
-    if (snapshot && !(await teamMarkerMatches(read, snapshot))) throw Error(indexPath);
+    if (snapshot && !(await teamMarkerMatches(read, snapshot, !index))) throw Error(indexPath);
     return snapshot;
   }
   if (!index) {
@@ -367,7 +394,7 @@ export async function verifyTeamAction(
       : shown.session.id !== "legacy"
   )
     return null;
-  return (await teamMarkerMatches(read, latest)) ? latest.board : null;
+  return (await teamMarkerMatches(read, latest, !index)) ? latest.board : null;
 }
 
 const note = Schema.decodeUnknownOption(

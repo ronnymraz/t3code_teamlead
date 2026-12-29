@@ -150,3 +150,34 @@ it("reads only the selected session's UTF-8 pages and rejects a mixed commit", a
   files.set(dir + "board-1.txt", page.replace("🧩", "🚀"));
   expect((await readTeamDashboard(read, project, sessions[1])).snapshot).toBeNull();
 });
+
+it("recovers a lead that switched from a path to a project ID only after closing the old board", async () => {
+  const { files, read, list } = fixture();
+  const previous = { ...alpha, project: project.workspaceRoot, lead: beta.lead };
+  files.set(root + "board.json", JSON.stringify({ ...board, ...previous }));
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta }));
+  files.set(dir + "revision.txt", started + "/1");
+  list(previous, beta);
+  expect((await readTeamDashboard(read, project)).sessions).toEqual([]);
+  files.set(root + "board.json", JSON.stringify({ ...board, ...previous, phase: "closed" }));
+  const { sessions, snapshot } = await readTeamDashboard(read, project);
+  expect(sessions).toEqual([beta]);
+  if (!snapshot) throw Error("Missing active board");
+  expect(await verifyTeamAction(read, project, snapshot, true)).toEqual(snapshot.board);
+  files.set(root + "revision.txt", started + "/2");
+  expect(await verifyTeamAction(read, project, snapshot, true)).toBeNull();
+});
+
+it("reads a pre-index board without a marker afresh, without trusting a missing indexed marker", async () => {
+  const { files, read, list } = fixture();
+  files.delete(root + "revision.txt");
+  const { snapshot } = await readTeamDashboard(read, project);
+  if (!snapshot) throw Error("Missing pre-index board");
+  files.set(root + "board.json", JSON.stringify({ ...board, goal: "Updated" }));
+  expect(
+    (await readTeamDashboard(read, project, snapshot.session, snapshot)).snapshot?.board.goal,
+  ).toBe("Updated");
+  expect(await verifyTeamAction(read, project, snapshot, false)).toBeNull();
+  list(alpha);
+  expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
+});

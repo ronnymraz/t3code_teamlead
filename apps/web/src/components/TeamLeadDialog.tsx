@@ -194,6 +194,19 @@ function useLeadProvider(p: EnvironmentProject, driver: string, scan: boolean) {
   return { ...probe, available: current !== undefined };
 }
 
+function SessionPhase({ phase }: { phase: NonNullable<TeamSession["phase"]> }) {
+  switch (phase) {
+    case "open":
+      return <T>Active</T>;
+    case "pause":
+      return <T>Paused</T>;
+    case "halt":
+      return <T>Stopped</T>;
+    case "closed":
+      return <T>Closed</T>;
+  }
+}
+
 function SessionRow({
   session,
   project,
@@ -220,6 +233,11 @@ function SessionRow({
       <span dir="auto" className="min-w-0 flex-1 truncate text-sm font-medium">
         {title || session.lead}
       </span>
+      {session.phase && (
+        <span className="shrink-0 text-xs text-muted-foreground">
+          <SessionPhase phase={session.phase} />
+        </span>
+      )}
       {title && (
         <code dir="ltr" className="text-xs text-muted-foreground">
           {session.lead.slice(-8)}
@@ -278,16 +296,17 @@ function ProjectPanel({
   const scanning = !installed && (codex.scanning || claude.scanning || gemini.scanning);
   const operate = useEnvironmentScope(p.environmentId, AuthOrchestrationOperateScope);
   const turn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
-  const snapshot = loading || stale ? null : view?.snapshot;
+  const snapshot = view?.snapshot;
   const board = snapshot?.board;
-  const pending = !!board && requests.get(board.lead) === teamMarker(board);
+  const pending = !!board && requests.get(snapshot.session.id) === teamMarker(board);
   const lead = useQuietThreadShell(board ? scopeThreadRef(p.environmentId, board.lead) : null);
   const bound =
     lead &&
     lead.environmentId === p.environmentId &&
     lead.id === board?.lead &&
     lead.projectId === p.id;
-  const allowed = canRead && !memory && operate && installed && bound && !lead?.archivedAt;
+  const allowed =
+    !loading && !stale && canRead && !memory && operate && installed && bound && !lead?.archivedAt;
   const disabled = busy || !allowed;
   const currentLead = useStableCallback((shown: TeamSnapshot) =>
     allowed && snapshot === shown ? lead : null,
@@ -319,7 +338,7 @@ function ProjectPanel({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Board files are committed independently of T3 shell events.
   useEffect(() => {
-    if (!canRead || memory || busy) return;
+    if (!canRead || memory || busy || stale === "changed") return;
     let disposed = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -333,7 +352,7 @@ function ProjectPanel({
       const token = generation.current;
       const current = () => !disposed && token === generation.current;
       // Periodically verify the board even if a backup restored an unchanged marker.
-      const cached = !force && ++probes.current < 10 ? snapshot : null;
+      const cached = !force && !stale && ++probes.current < 10 ? snapshot : null;
       if (!cached) probes.current = 0;
       if (
         cached &&
@@ -345,13 +364,23 @@ function ProjectPanel({
         return;
       }
       if (!current()) return;
-      const next = await readTeamDashboard(read, p, view?.selected, cached).catch(() => null);
+      const selection =
+        view && (view.selected || view.sessions.length || view.unavailable)
+          ? view.selected
+          : undefined;
+      const next = await readTeamDashboard(read, p, selection, cached).catch(() => null);
       if (!current()) return;
       inFlight = false;
       setLoading(false);
-      if (!next || (next.snapshot && !acceptTeamVersion(seen.current, next.snapshot))) {
+      if (
+        !next ||
+        (next.unavailable && snapshot) ||
+        (next.snapshot && !acceptTeamVersion(seen.current, next.snapshot))
+      ) {
+        if (next && view && JSON.stringify(view.sessions) !== JSON.stringify(next.sessions))
+          setView({ ...view, sessions: next.sessions, invalid: next.invalid });
         setStale("unavailable");
-        schedule(12000);
+        schedule(4000);
         return;
       }
       setStale(null);
@@ -366,7 +395,11 @@ function ProjectPanel({
         JSON.stringify(view.sessions) !== JSON.stringify(next.sessions)
       )
         setView(next);
-      schedule(!next.snapshot || next.snapshot.board.phase === "closed" ? 12000 : 4000);
+      schedule(
+        next.unavailable || (next.snapshot && next.snapshot.board.phase !== "closed")
+          ? 4000
+          : 12000,
+      );
     }
     function visibility() {
       clearTimeout(timer);
@@ -374,19 +407,31 @@ function ProjectPanel({
     }
     document.addEventListener("visibilitychange", visibility);
     if (loading) void refresh(true);
-    else schedule(pending ? 1500 : snapshot && snapshot.board.phase !== "closed" ? 4000 : 12000);
+    else
+      schedule(
+        pending || stale || view?.unavailable
+          ? 1500
+          : snapshot && snapshot.board.phase !== "closed"
+            ? 4000
+            : 12000,
+      );
     return () => {
       disposed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [p, view, snapshot, canRead, loading, memory, busy, pending]);
+  }, [p, view, snapshot, canRead, loading, memory, busy, pending, stale]);
 
   function selectSession(session: TeamSession | null) {
     generation.current++;
     setView(
       (previous) =>
-        previous && { ...previous, selected: session, snapshot: null, unavailable: false },
+        previous && {
+          ...previous,
+          selected: session,
+          snapshot: session && session.id === previous.selected?.id ? previous.snapshot : null,
+          unavailable: false,
+        },
     );
     setLoading(true);
     setStale(null);
@@ -399,6 +444,7 @@ function ProjectPanel({
       gemini.refresh();
     }
     setInstalled(null);
+    if (view?.selected) seen.current.delete(view.selected.id);
     selectSession(view?.selected ?? null);
   }
   async function start(team: boolean) {
@@ -451,7 +497,7 @@ function ProjectPanel({
         },
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      setRequests((previous) => new Map(previous).set(latest.lead, teamMarker(latest)));
+      setRequests((previous) => new Map(previous).set(snapshot.session.id, teamMarker(latest)));
       if (latest.revision !== snapshot.board.revision) selectSession(snapshot.session);
       setError("");
     });
@@ -537,7 +583,11 @@ function ProjectPanel({
                   <SessionRow
                     key={session.id}
                     project={p}
-                    session={session}
+                    session={
+                      session.id === snapshot?.session.id
+                        ? { ...session, phase: snapshot.board.phase }
+                        : session
+                    }
                     current={session.id === view.selected?.id}
                     choose={selectSession}
                     busy={busy}
@@ -569,14 +619,7 @@ function ProjectPanel({
             <div className="space-y-3">
               <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
                 <strong className="text-foreground">
-                  {
-                    {
-                      open: <T>Active</T>,
-                      pause: <T>Paused</T>,
-                      halt: <T>Stopped</T>,
-                      closed: <T>Closed</T>,
-                    }[board.phase]
-                  }
+                  <SessionPhase phase={board.phase} />
                 </strong>
                 <span>
                   <T>
@@ -597,7 +640,7 @@ function ProjectPanel({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy || Boolean(lead && !bound)}
+                  disabled={busy || loading || Boolean(stale) || Boolean(lead && !bound)}
                   onClick={() => openThread(board.lead)}
                 >
                   <T>Open lead</T>
@@ -640,7 +683,13 @@ function ProjectPanel({
                 </p>
               )}
               <TeamLeadSupervision
-                key={snapshot?.hash}
+                key={JSON.stringify([
+                  view?.selected?.id,
+                  board.history[0].at,
+                  board.history[0].key,
+                  board.proposal?.key,
+                  board.proposal?.digest,
+                ])}
                 board={board}
                 compact={compact}
                 disabled={disabled || pending}
