@@ -7,7 +7,8 @@ import { serverEnvironment, EMPTY_SERVER_PROVIDERS } from "~/state/server";
 import { useProviderWorkspaceSnapshotRefresh } from "./chat/useProviderWorkspaceSnapshotRefresh";
 import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
-import { TeamLeadSupervision } from "./TeamLeadSupervision";
+import { useEnvironmentConnectedWithConfig } from "~/state/environments";
+import { ProviderStatus, TeamLeadSupervision } from "./TeamLeadSupervision";
 import { Checkbox } from "./ui/checkbox";
 import { useSidebarMobile } from "./ui/sidebar";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -46,7 +47,11 @@ import {
   acceptTeamVersion,
   readTeamDashboard,
   verifyTeamAction,
-  teamMarker,
+  pendingTeamRequest,
+  teamControl,
+  teamFeedbackKey,
+  teamSessionKey,
+  type TeamRequest,
   teamMarkerMatches,
   sameTeam,
   seatCount,
@@ -120,6 +125,7 @@ export function TeamLeadDialog({
   close: () => void;
 }) {
   const [dirty, setDirty] = useState(false);
+  const [drafts, setDrafts] = useState(new Map<string, string>());
   const [selected, select] = useState(initial ? scopedProjectKey(initial) : null);
   const project = projects.find((p) => keyOf(p) === selected);
   return (
@@ -152,6 +158,16 @@ export function TeamLeadDialog({
               close={close}
               dirty={dirty}
               setDirty={setDirty}
+              drafts={drafts}
+              changeDraft={(key, text, expected) =>
+                setDrafts((previous) => {
+                  if (expected !== undefined && previous.get(key) !== expected) return previous;
+                  const next = new Map(previous);
+                  if (text === null) next.delete(key);
+                  else next.set(key, text);
+                  return next;
+                })
+              }
             />
           ) : (
             <div className="grid gap-2">
@@ -199,9 +215,9 @@ function SessionPhase({ phase }: { phase: NonNullable<TeamSession["phase"]> }) {
     case "open":
       return <T>Active</T>;
     case "pause":
-      return <T>Paused</T>;
+      return <T>Scheduling paused</T>;
     case "halt":
-      return <T>Stopped</T>;
+      return <T>Scheduling halted</T>;
     case "closed":
       return <T>Closed</T>;
   }
@@ -256,10 +272,14 @@ function ProjectPanel({
   close,
   dirty,
   setDirty,
+  drafts,
+  changeDraft,
 }: {
   project: EnvironmentProject;
   close: () => void;
   dirty: boolean;
+  drafts: ReadonlyMap<string, string>;
+  changeDraft: (key: string, text: string | null, expected?: string) => void;
   setDirty: (v: boolean) => void;
 }) {
   const gt = useGT();
@@ -284,29 +304,51 @@ function ProjectPanel({
   const [loading, setLoading] = useState(true);
   const [stale, setStale] = useState<"changed" | "unavailable" | null>(null);
   const [localSkill, setInstalled] = useState<boolean | null>(null);
-  const [requests, setRequests] = useState(new Map<string, string>());
+  const [requests, setRequests] = useState(new Map<string, TeamRequest>());
+  const connected = useEnvironmentConnectedWithConfig(p.environmentId);
+  const live = useAtomValue(
+    serverEnvironment.configProjection({ environmentId: p.environmentId, input: {} }),
+    (result) => result._tag === "Success" && result.value.source === "live",
+  );
+  const providers = useAtomValue(serverEnvironment.providersValueAtom(p.environmentId));
   const [busy, setBusy] = useState(false);
   const canRead = useEnvironmentScope(p.environmentId, AuthFilesystemReadScope);
   const ready = localSkill !== null;
-  const scan = canRead && ready && !localSkill;
+  if ((!connected || !canRead) && ((!loading && stale !== "changed") || ready)) {
+    setLoading(stale !== "changed");
+    setInstalled(null);
+  }
+  const scan = canRead && connected && ready && !localSkill;
   const codex = useLeadProvider(p, "codex", scan);
   const claude = useLeadProvider(p, "claudeAgent", scan);
   const gemini = useLeadProvider(p, "antigravity", scan);
-  const installed = localSkill || codex.available || claude.available || gemini.available;
-  const scanning = !installed && (codex.scanning || claude.scanning || gemini.scanning);
+  const cursor = useLeadProvider(p, "cursor", scan);
+  const installed =
+    localSkill || codex.available || claude.available || gemini.available || cursor.available;
+  const scanning =
+    !installed && (codex.scanning || claude.scanning || gemini.scanning || cursor.scanning);
   const operate = useEnvironmentScope(p.environmentId, AuthOrchestrationOperateScope);
   const turn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const snapshot = view?.snapshot;
   const board = snapshot?.board;
-  const pending = !!board && requests.get(snapshot.session.id) === teamMarker(board);
+  const request = board ? pendingTeamRequest(board, requests.get(teamSessionKey(board))) : null;
+  const pending = request !== null;
+  const control = board ? teamControl(board) : null;
+  const feedbackKey = board
+    ? JSON.stringify([p.id, p.workspaceRoot, snapshot.session.id, teamFeedbackKey(board)])
+    : "";
+  const fresh = connected && !loading && !stale;
+  const catalog = {
+    environment: p.environmentId,
+    providers: fresh && live && providers ? providers : EMPTY_SERVER_PROVIDERS,
+  };
   const lead = useQuietThreadShell(board ? scopeThreadRef(p.environmentId, board.lead) : null);
   const bound =
     lead &&
     lead.environmentId === p.environmentId &&
     lead.id === board?.lead &&
     lead.projectId === p.id;
-  const allowed =
-    !loading && !stale && canRead && !memory && operate && installed && bound && !lead?.archivedAt;
+  const allowed = fresh && canRead && !memory && operate && installed && bound && !lead?.archivedAt;
   const disabled = busy || !allowed;
   const currentLead = useStableCallback((shown: TeamSnapshot) =>
     allowed && snapshot === shown ? lead : null,
@@ -314,16 +356,17 @@ function ProjectPanel({
   const generation = useRef(0);
   const probes = useRef(0);
   const seen = useRef(new Map<string, TeamVersion>());
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Invalidate outstanding file reads before an unmounted dialog can dispatch a turn.
-  useLayoutEffect(
-    () => () => {
-      generation.current++;
-    },
-    [],
-  );
+  const access = useRef(0);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Revoke in-flight sends on access loss without interrupting read-only polling.
+  useLayoutEffect(() => {
+    if (!connected || !canRead || !operate) return;
+    return () => {
+      access.current++;
+    };
+  }, [connected, canRead, operate]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Probe project-local skills independently of incomplete board writes.
   useEffect(() => {
-    if (!canRead || ready) return;
+    if (!canRead || !connected || ready) return;
     let ignore = false;
     void readFile(p, ".agents/skills/teamlead-v2/SKILL.md")
       .then((skill) => skill ?? readFile(p, ".claude/skills/teamlead-v2/SKILL.md"))
@@ -334,11 +377,11 @@ function ProjectPanel({
     return () => {
       ignore = true;
     };
-  }, [p, canRead, ready]);
+  }, [p, canRead, connected, ready]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Board files are committed independently of T3 shell events.
   useEffect(() => {
-    if (!canRead || memory || busy || stale === "changed") return;
+    if (!canRead || !connected || memory || busy || stale === "changed") return;
     let disposed = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -384,12 +427,24 @@ function ProjectPanel({
         return;
       }
       setStale(null);
+      if (next.snapshot && requests.size > 0) {
+        const currentBoard = next.snapshot.board;
+        const key = teamSessionKey(currentBoard);
+        setRequests((previous) => {
+          if (!previous.has(key) || pendingTeamRequest(currentBoard, previous.get(key)))
+            return previous;
+          const remaining = new Map(previous);
+          remaining.delete(key);
+          return remaining;
+        });
+      }
       if (view?.snapshot && next.snapshot && !sameTeam(view.snapshot.board, next.snapshot.board)) {
-        setView({ ...next, selected: null, snapshot: null });
+        setView({ ...next, selected: null, snapshot: null, summary: null });
         return;
       }
       if (
         view?.snapshot !== next.snapshot ||
+        JSON.stringify(view?.summary) !== JSON.stringify(next.summary) ||
         view?.invalid !== next.invalid ||
         view.unavailable !== next.unavailable ||
         JSON.stringify(view.sessions) !== JSON.stringify(next.sessions)
@@ -420,7 +475,7 @@ function ProjectPanel({
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [p, view, snapshot, canRead, loading, memory, busy, pending, stale]);
+  }, [p, view, snapshot, canRead, connected, loading, memory, busy, pending, requests, stale]);
 
   function selectSession(session: TeamSession | null) {
     generation.current++;
@@ -429,6 +484,7 @@ function ProjectPanel({
         previous && {
           ...previous,
           selected: session,
+          summary: null,
           snapshot: session && session.id === previous.selected?.id ? previous.snapshot : null,
           unavailable: false,
         },
@@ -438,13 +494,15 @@ function ProjectPanel({
     setError("");
   }
   function reload() {
+    // Only an explicit refresh can accept a restored version of this session.
+    if (view?.selected) seen.current.delete(view.selected.id);
     if (scan) {
       codex.refresh();
       claude.refresh();
       gemini.refresh();
+      cursor.refresh();
     }
     setInstalled(null);
-    if (view?.selected) seen.current.delete(view.selected.id);
     selectSession(view?.selected ?? null);
   }
   async function start(team: boolean) {
@@ -464,8 +522,10 @@ function ProjectPanel({
     if (isMobile) setOpenMobile(false);
     close();
   }
-  async function send(action: string, restrict = false) {
+  async function send(action: string, kind: TeamRequest["kind"] = "update", submitted?: string) {
+    const restrict = kind === "pause" || kind === "halt";
     if (!snapshot || !lead || disabled || (!restrict && pending)) return;
+    const permission = access.current;
     const token = ++generation.current;
     setError("");
     await runAction(setBusy, setError, async () => {
@@ -476,7 +536,7 @@ function ProjectPanel({
         restrict,
       ).catch(() => null);
       const target = currentLead(snapshot);
-      if (token !== generation.current || !target) return;
+      if (token !== generation.current || permission !== access.current || !target) return;
       if (!latest) {
         setStale("changed");
         return;
@@ -497,7 +557,10 @@ function ProjectPanel({
         },
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      setRequests((previous) => new Map(previous).set(snapshot.session.id, teamMarker(latest)));
+      if (submitted !== undefined) changeDraft(feedbackKey, null, submitted);
+      setRequests((previous) =>
+        new Map(previous).set(teamSessionKey(latest), { kind, revision: latest.revision }),
+      );
       if (latest.revision !== snapshot.board.revision) selectSession(snapshot.session);
       setError("");
     });
@@ -542,7 +605,7 @@ function ProjectPanel({
             size="icon-sm"
             variant="ghost"
             aria-label={gt`Refresh`}
-            disabled={busy || loading}
+            disabled={busy || !connected || (loading && stale !== "changed")}
             onClick={reload}
           >
             <RefreshCwIcon />
@@ -559,12 +622,17 @@ function ProjectPanel({
           {error}
         </p>
       )}
-      {(!ready || scanning || (loading && !memory)) && canRead && !error && (
+      {!connected && (
+        <p role="alert" className="text-warning-foreground">
+          <T>Disconnected. Board details may be out of date.</T>
+        </p>
+      )}
+      {(!ready || scanning || (loading && !memory)) && connected && canRead && !error && (
         <p role="status">
           <T>Loading…</T>
         </p>
       )}
-      {ready && !installed && !scanning && (
+      {connected && ready && !installed && !scanning && (
         <p role="alert" className="rounded-lg border p-3">
           <T>Install TeamLead globally or in this project</T>
           <code className="mt-1 block break-all text-xs">node install.mjs --global</code>
@@ -651,11 +719,16 @@ function ProjectPanel({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={disabled || (board.phase !== "open" && pending)}
+                      disabled={
+                        disabled ||
+                        (board.phase === "open"
+                          ? request === "halt"
+                          : pending || !control?.canResume)
+                      }
                       onClick={() =>
                         void send(
                           board.phase === "open" ? "pause scheduling." : "Resume this team.",
-                          board.phase === "open",
+                          board.phase === "open" ? "pause" : "resume",
                         )
                       }
                     >
@@ -668,7 +741,7 @@ function ProjectPanel({
                       onClick={() =>
                         void send(
                           "halt this team, request cancellation of active assignments and summarize remaining work.",
-                          true,
+                          "halt",
                         )
                       }
                     >
@@ -677,24 +750,110 @@ function ProjectPanel({
                   </>
                 )}
               </div>
-              {pending && (
-                <p role="status">
-                  <T>Request sent. Waiting for a board update.</T>
+              {request && (
+                <p role="status" className="text-xs text-warning-foreground">
+                  {request === "halt" ? (
+                    <T>Stop requested. Waiting for the lead to halt scheduling.</T>
+                  ) : request === "pause" ? (
+                    <T>Pause requested. Waiting for the lead.</T>
+                  ) : request === "resume" ? (
+                    <T>Resume requested. Waiting for the lead.</T>
+                  ) : (
+                    <T>Request sent. Waiting for a board update.</T>
+                  )}
                 </p>
               )}
+              {control && (control.pending > 0 || board.phase === "halt") && (
+                <p role="status" className="text-xs wrap-anywhere">
+                  {control.pending === 0 ? (
+                    <T>No outstanding runs recorded.</T>
+                  ) : board.phase === "halt" ? (
+                    <T>
+                      Stopping · Pending outcomes: <Var>{control.pending}</Var>
+                    </T>
+                  ) : board.phase === "pause" ? (
+                    <T>
+                      Work may continue · Pending outcomes: <Var>{control.pending}</Var>
+                    </T>
+                  ) : (
+                    <T>
+                      Pending outcomes: <Var>{control.pending}</Var>
+                    </T>
+                  )}
+                </p>
+              )}
+              <div className="space-y-1 text-xs text-muted-foreground wrap-anywhere">
+                {bound && (
+                  <dl className="flex flex-wrap gap-x-2">
+                    <dt className="text-foreground">
+                      <T>Lead</T>
+                    </dt>
+                    <dd>
+                      {lead.modelSelection.instanceId} / {lead.modelSelection.model}
+                    </dd>
+                    <ProviderStatus
+                      catalog={catalog}
+                      host={board.environment}
+                      target={{
+                        providerInstanceId: lead.modelSelection.instanceId,
+                        model: lead.modelSelection.model,
+                        options: lead.modelSelection.options,
+                      }}
+                    />
+                  </dl>
+                )}
+                {!compact && (
+                  <p>
+                    <T>Catalog matches do not confirm delegation or automatic recovery.</T>
+                  </p>
+                )}
+                {fresh && view?.summary ? (
+                  <details open={!compact}>
+                    <summary className="cursor-pointer">
+                      <T>
+                        Session incidents: <Var>{view.summary.incidents.total}</Var> · Unresolved:{" "}
+                        <Var>{view.summary.incidents.unresolved}</Var>
+                      </T>
+                      {" · "}
+                      <time dateTime={view.summary.capturedAt}>
+                        <T>
+                          Snapshot:{" "}
+                          <Var>
+                            {formatDateTimeTimestamp(view.summary.capturedAt, timestampFormat)}
+                          </Var>
+                        </T>
+                      </time>
+                    </summary>
+                    <p>
+                      <T>
+                        Missed regressions: <Var>{view.summary.incidents.missed}</Var>
+                      </T>
+                    </p>
+                    <p>
+                      <T>
+                        Incident tests: <Var>{view.summary.tests.passed}</Var> passed,{" "}
+                        <Var>{view.summary.tests.failed}</Var> failed
+                      </T>
+                    </p>
+                  </details>
+                ) : (
+                  <p>
+                    <T>Incident and test summary unavailable</T>
+                  </p>
+                )}
+              </div>
               <TeamLeadSupervision
-                key={JSON.stringify([
-                  view?.selected?.id,
-                  board.history[0].at,
-                  board.history[0].key,
-                  board.proposal?.key,
-                  board.proposal?.digest,
-                ])}
+                key={feedbackKey}
+                catalog={catalog}
+                feedback={{
+                  changes: drafts.get(feedbackKey) ?? null,
+                  setChanges: (text) => changeDraft(feedbackKey, text),
+                }}
                 board={board}
                 compact={compact}
                 disabled={disabled || pending}
                 openThread={openThread}
-                send={send}
+                send={(action, submitted) => send(action, "update", submitted)}
               />
               <details>
                 <summary className="cursor-pointer">
@@ -728,7 +887,7 @@ function ProjectPanel({
           </label>
           <div className="flex flex-wrap gap-2">
             <Button
-              disabled={!installed || !ready || !operate || busy}
+              disabled={!connected || !installed || !ready || !operate || busy}
               onClick={() => void start(true)}
             >
               <NetworkIcon />

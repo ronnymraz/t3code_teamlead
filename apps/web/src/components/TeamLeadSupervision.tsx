@@ -1,9 +1,16 @@
-import { currentDelivery, type TeamBoard } from "@t3tools/client-runtime/teamlead";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import {
+  currentDelivery,
+  isTeamAttemptActive,
+  nativeRuns,
+  teamProviderStatus,
+  type TeamBoard,
+} from "@t3tools/client-runtime/teamlead";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { textDirection } from "@t3tools/shared/textDirection";
 import { Plural, T, useGT, Var } from "gt-react";
 import { ArrowUpRightIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { formatDateTimeTimestamp } from "~/timestampFormat";
@@ -19,9 +26,10 @@ type Snapshot = NonNullable<Task["delivery"]>["snapshot"];
 type Checkout = NonNullable<Snapshot["worker"]>;
 type Proposal = NonNullable<TeamBoard["proposal"]>;
 type OpenThread = (id: ThreadId, environmentId?: EnvironmentId) => void;
-type Send = (action: string) => Promise<void>;
+type Send = (action: string, submitted?: string) => Promise<void>;
+type Catalog = { environment: string; providers: readonly ServerProvider[] };
+type Feedback = { changes: string | null; setChanges: (text: string | null) => void };
 
-const ACTIVE = ["reserved", "running", "waiting", "unknown", "stopping"];
 const RETRYABLE = ["blocked", "cancelled", "failed", "stale"];
 const ATTENTION = ["blocked", "failed", "stale", "unknown", "waiting"];
 
@@ -33,7 +41,7 @@ function stateVariant(state: string) {
   if (state === "accepted") return "success";
   if (state === "blocked" || state === "failed") return "error";
   if (ATTENTION.includes(state)) return "warning";
-  return ACTIVE.includes(state) ? "info" : "secondary";
+  return isTeamAttemptActive(state) ? "info" : "secondary";
 }
 
 // Boards store options either as T3's id/value list or as a record.
@@ -51,12 +59,16 @@ function settingsText(model: string, options: Attempt["target"]["options"]) {
 
 export function TeamLeadSupervision({
   board,
+  catalog,
+  feedback,
   compact,
   disabled,
   openThread,
   send,
 }: {
   board: TeamBoard;
+  catalog: Catalog;
+  feedback: Feedback;
   compact: boolean;
   disabled: boolean;
   openThread: OpenThread;
@@ -69,6 +81,8 @@ export function TeamLeadSupervision({
         <ProposalReview
           key={board.proposal.key}
           proposal={board.proposal}
+          catalog={catalog}
+          feedback={feedback}
           tasks={board.tasks}
           compact={compact}
           locked={locked}
@@ -80,6 +94,8 @@ export function TeamLeadSupervision({
         <TaskCard
           key={t.id}
           task={t}
+          halted={board.phase === "halt"}
+          catalog={catalog}
           tasks={board.tasks}
           compact={compact}
           locked={locked}
@@ -93,7 +109,7 @@ export function TeamLeadSupervision({
 
 function Progress({ tasks }: { tasks: readonly Task[] }) {
   const accepted = tasks.filter((t) => t.state === "accepted" && !isStale(t)).length;
-  const active = tasks.filter((t) => ACTIVE.includes(t.attempts.at(-1)?.state ?? "")).length;
+  const active = tasks.filter((t) => isTeamAttemptActive(t.attempts.at(-1)?.state ?? "")).length;
   const attention = tasks.filter(needsAttention).length;
   return (
     <div className="space-y-1.5">
@@ -128,32 +144,35 @@ function Progress({ tasks }: { tasks: readonly Task[] }) {
 
 function ProposalReview({
   proposal: p,
+  catalog,
+  feedback: { changes, setChanges },
   tasks,
   compact,
   locked,
   send,
 }: {
   proposal: Proposal;
+  catalog: Catalog;
+  feedback: Feedback;
   tasks: readonly Task[];
   compact: boolean;
   locked: boolean;
   send: Send;
 }) {
   const gt = useGT();
-  // null while the change request form is closed.
-  const [changes, setChanges] = useState<string | null>(null);
   const pending = p.status === "pending";
   const proposed = new Set(p.tasks.map((a) => a.id));
   // Approval replaces the unstarted queue, so tasks missing from the proposal are dropped.
   const removed = pending
     ? tasks.filter((t) => t.state === "planned" && !t.attempts.length && !proposed.has(t.id))
     : [];
-  function decide(decision: string) {
+  function decide(decision: string, submitted?: string) {
     const digest = p.digest
       ? " Include proposalDigest " + JSON.stringify(p.digest) + " unchanged in the decision event."
       : "";
     void send(
       `Owner decision for proposal ${JSON.stringify(p.key)} only: ${decision} If that exact proposal is no longer pending, report it and do nothing.${digest}`,
+      submitted,
     );
   }
   return (
@@ -191,6 +210,7 @@ function ProposalReview({
             <ProposedAssignment
               key={a.id}
               assignment={a}
+              catalog={catalog}
               started={tasks.find((t) => t.id === a.id && t.attempts.length > 0)?.state}
               compact={compact}
             />
@@ -249,6 +269,7 @@ function ProposalReview({
               onClick={() =>
                 decide(
                   `this is not an approval. Start nothing from it. Record a revised proposal with a new key and wait for my decision. Requested changes: ${JSON.stringify(changes.trim())}.`,
+                  changes,
                 )
               }
             >
@@ -266,10 +287,12 @@ function ProposalReview({
 
 function ProposedAssignment({
   assignment: a,
+  catalog,
   started,
   compact,
 }: {
   assignment: Assignment;
+  catalog: Catalog;
   started: string | undefined;
   compact: boolean;
 }) {
@@ -282,6 +305,7 @@ function ProposedAssignment({
         <Field label={<T>Requested</T>}>
           {a.target.providerInstanceId} / {settingsText(a.target.model, a.target.options)}
         </Field>
+        <ProviderStatus catalog={catalog} host={a.host} target={a.target} />
         {a.deps.length > 0 && <Field label={<T>Depends on</T>}>{a.deps.join(", ")}</Field>}
         {!compact && <Purpose assignment={a} />}
       </Fields>
@@ -300,8 +324,116 @@ function ProposedAssignment({
   );
 }
 
+export function ProviderStatus({
+  catalog,
+  host,
+  target,
+  driver,
+}: {
+  catalog: Catalog;
+  host: string | undefined;
+  target: Attempt["target"];
+  driver?: string | undefined;
+}) {
+  const status =
+    host === catalog.environment
+      ? teamProviderStatus(catalog.providers, target, driver)
+      : "unavailable";
+  return (
+    <Field label={<T>Catalog</T>}>
+      {status === "grokBuild" ? (
+        <T>Grok Build via Cursor · Exact match</T>
+      ) : status === "grokUnknownAuth" ? (
+        <T>Grok Build via Cursor · Sign-in unknown</T>
+      ) : status === "listed" ? (
+        <T>Exact match</T>
+      ) : status === "unknownAuth" ? (
+        <T>Exact match · Sign-in unknown</T>
+      ) : status === "disabled" ? (
+        <T>Provider disabled or missing</T>
+      ) : status === "signedOut" ? (
+        <T>Sign-in required</T>
+      ) : status === "unverified" ? (
+        <T>Model or options unverified</T>
+      ) : (
+        <T>Unavailable</T>
+      )}
+    </Field>
+  );
+}
+
+function RunStatus({
+  attempt,
+  halted,
+  compact,
+}: {
+  attempt: Attempt;
+  halted: boolean;
+  compact?: boolean;
+}) {
+  const runs = nativeRuns(attempt);
+  if (!runs.some((run) => run.taskId || run.pending || run.outcome || run.cancellation))
+    return null;
+  return (
+    <ul className="space-y-1 text-xs wrap-anywhere">
+      {runs.map(({ index, taskId, runId, outcome, cancellation, pending }) => (
+        <li key={index} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span className="text-muted-foreground">
+            {index === 0 ? (
+              <T>Original run</T>
+            ) : (
+              <T>
+                Follow-up <Var>{index}</Var>
+              </T>
+            )}
+          </span>
+          {outcome ? (
+            <span>
+              {outcome.status === "completed" ? (
+                <T>Completed</T>
+              ) : outcome.status === "cancelled" ? (
+                <T>Cancelled</T>
+              ) : outcome.status === "interrupted" ? (
+                <T>Interrupted</T>
+              ) : (
+                <T>Failed</T>
+              )}
+            </span>
+          ) : pending ? (
+            <span className={cn((halted || cancellation) && "text-warning-foreground")}>
+              {!taskId && attempt.state === "reserved" ? (
+                <T>Reserved</T>
+              ) : !taskId ? (
+                <T>Task ID unknown · Recovery needed</T>
+              ) : cancellation === "failed" ? (
+                <T>Cancellation failed</T>
+              ) : cancellation === "requested" ? (
+                <T>Cancellation requested</T>
+              ) : cancellation === "acknowledged" || cancellation === "cancel_requested" ? (
+                <T>Cancellation acknowledged · Outcome pending</T>
+              ) : halted ? (
+                <T>Cancellation needed</T>
+              ) : attempt.state === "unknown" ? (
+                <T>Recovery needed</T>
+              ) : (
+                <T>Outcome pending</T>
+              )}
+            </span>
+          ) : (
+            <T>Outcome unavailable</T>
+          )}
+          {outcome?.source === "recovery" && <T>Verified during recovery</T>}
+          {!compact && runId && <code className="min-w-0 text-muted-foreground">{runId}</code>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function TaskCard({
   task: t,
+  halted,
+  catalog,
   tasks,
   compact,
   locked,
@@ -309,6 +441,8 @@ function TaskCard({
   send,
 }: {
   task: Task;
+  halted: boolean;
+  catalog: Catalog;
   tasks: readonly Task[];
   compact: boolean;
   locked: boolean;
@@ -380,9 +514,18 @@ function TaskCard({
             {target.providerInstanceId} / {settingsText(target.model, target.options)}
           </Field>
         )}
+        {target && (
+          <ProviderStatus
+            catalog={catalog}
+            target={target}
+            host={a?.host ?? a?.remoteChild?.environmentId ?? t.assignment?.host}
+            driver={a?.driverKind}
+          />
+        )}
         {a && <ActualSettings attempt={a} onlyDifferent={compact} />}
         {!compact && facts}
       </Fields>
+      {a && <RunStatus attempt={a} halted={halted} compact={compact} />}
       {!compact && blockers.length > 0 && (
         <EvidenceList task={t} items={blockers} isCurrent={isCurrent} />
       )}
@@ -524,6 +667,7 @@ function AttemptItem({
           </Field>
         )}
       </Fields>
+      {!latest && <RunStatus attempt={a} halted={false} />}
       {!latest && <WorkerThread attempt={a} openThread={openThread} />}
     </li>
   );

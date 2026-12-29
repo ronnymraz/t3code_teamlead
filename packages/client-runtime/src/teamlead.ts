@@ -1,3 +1,4 @@
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProjectReadFileResult } from "@t3tools/contracts/project";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { isAbsolutePath } from "@t3tools/shared/path";
@@ -78,7 +79,25 @@ const delivery = Schema.Struct({
     ),
   }),
 });
+const nativeRun = {
+  taskId: maybe,
+  runId: maybe,
+  cancellation: Schema.optional(Schema.Struct({ status: Schema.String })),
+  outcome: Schema.optional(
+    Schema.Struct({
+      status: Schema.Literals(["completed", "failed", "interrupted", "cancelled"]),
+      source: Schema.Literals(["wake", "recovery", "reply"]),
+      key: Schema.NonEmptyString,
+    }),
+  ),
+};
 const attempt = Schema.Struct({
+  ...nativeRun,
+  followups: Schema.optional(Schema.Array(Schema.Struct(nativeRun))),
+  host: maybe,
+  driverKind: maybe,
+  launch: maybe,
+  clientRequestId: maybe,
   resultRev: Schema.optional(Schema.Number),
   key: Schema.String,
   state: Schema.String,
@@ -99,6 +118,19 @@ const binding = {
   project: identifier,
   lead: identifier.pipe(Schema.decodeTo(ThreadId)),
 };
+const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const summary = Schema.Struct({
+  version: Schema.Literal(1),
+  ...binding,
+  session: Schema.String,
+  revision: count,
+  capturedAt: Schema.String,
+  incidents: Schema.Struct({ total: count, unresolved: count, missed: count }),
+  tests: Schema.Struct({ passed: count, failed: count }),
+});
+const parseSummary = Schema.decodeUnknownSync(Schema.fromJsonString(summary), {
+  onExcessProperty: "error",
+});
 const board = Schema.Struct({
   version: Schema.Literal(2),
   // The reader strips the exact verified prefix. Any remaining hash is malformed or duplicated.
@@ -335,7 +367,28 @@ async function readSnapshot(
   return { session: row, board, hash };
 }
 
+async function readSummary(read: ReadFile, snapshot: TeamSnapshot | null) {
+  if (!snapshot) return null;
+  const { board, session } = snapshot;
+  const text = await readSmall(read, directory(session) + "supervision.json", 4096);
+  if (!text) return null;
+  const data = parseSummary(text);
+  if (
+    data.environment !== board.environment ||
+    data.project !== board.project ||
+    data.lead !== board.lead ||
+    data.session !== board.history[0].at ||
+    data.revision !== board.revision ||
+    data.incidents.unresolved > data.incidents.total ||
+    data.capturedAt < data.session ||
+    DateTime.formatIso(DateTime.makeUnsafe(data.capturedAt)) !== data.capturedAt
+  )
+    return null;
+  return data;
+}
+
 export interface TeamDashboard {
+  summary: typeof summary.Type | null;
   sessions: readonly TeamSession[];
   selected: TeamSession | null;
   snapshot: TeamSnapshot | null;
@@ -351,6 +404,7 @@ async function loadBoard(
 ) {
   if (
     cached &&
+    matchesProject(p, cached.session) &&
     (row ? sameSession(row, cached.session) : cached.session.id === "legacy") &&
     (await teamMarkerMatches(read, cached))
   )
@@ -376,6 +430,7 @@ export async function readTeamDashboard(
       sessions: row ? [row] : [],
       selected,
       snapshot: selected ? snapshot : null,
+      summary: selected ? await readSummary(read, snapshot).catch(() => null) : null,
       invalid: false,
       unavailable: Boolean(selection && !selected),
     };
@@ -388,6 +443,7 @@ export async function readTeamDashboard(
   const snapshot = selected ? await loadBoard(read, p, selected, cached).catch(() => null) : null;
   return {
     ...index,
+    summary: await readSummary(read, snapshot).catch(() => null),
     selected,
     snapshot,
     unavailable: Boolean((selected || selection) && !snapshot),
@@ -424,17 +480,161 @@ export function boardNotes(data: TeamBoard) {
     return parsed._tag === "Some" ? [{ key: h.key, reason: parsed.value.reason }] : [];
   });
 }
+type Attempt = typeof attempt.Type;
+export const isTeamAttemptActive = (state: string) =>
+  ["reserved", "running", "unknown", "stopping", "waiting"].includes(state);
+
+export function nativeRuns(a: Attempt) {
+  return [a, ...(a.followups ?? [])].map((run, index) => ({
+    index,
+    taskId: run.taskId,
+    runId: run.runId,
+    outcome: run.taskId ? run.outcome : undefined,
+    cancellation: run.cancellation?.status,
+    pending: isTeamAttemptActive(a.state) && !(run.taskId && run.outcome),
+  }));
+}
+
+export function teamControl(board: TeamBoard) {
+  let pending = 0;
+  let canResume = board.phase === "pause" || board.phase === "halt";
+  for (const task of board.tasks) {
+    const a = task.attempts.at(-1);
+    if (!a || !isTeamAttemptActive(a.state)) continue;
+    pending += nativeRuns(a).filter((r) => r.pending).length;
+    const unused =
+      a.state === "reserved" &&
+      !a.taskId &&
+      !a.launch &&
+      a.clientRequestId ===
+        digest(
+          JSON.stringify([
+            board.environment,
+            board.project,
+            board.lead,
+            board.history[0].at,
+            a.key,
+          ]),
+        );
+    if (board.phase === "halt" || (!unused && a.state !== "running" && a.state !== "waiting"))
+      canResume = false;
+  }
+  return { pending, canResume };
+}
+
+export type TeamRequest = { kind: "pause" | "halt" | "resume" | "update"; revision: number };
+
+export function teamSessionKey(board: TeamBoard) {
+  return JSON.stringify([
+    board.environment,
+    board.project,
+    board.lead,
+    board.history[0].at,
+    board.history[0].key,
+  ]);
+}
+
+export function teamFeedbackKey(board: TeamBoard) {
+  const p = board.proposal;
+  return JSON.stringify([
+    teamSessionKey(board),
+    p?.key,
+    p && (p.digest ?? digest(JSON.stringify(p.tasks))),
+  ]);
+}
+
+const phaseEvent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ op: Schema.Literals(["pause", "halt", "resume"]) })),
+);
+export function pendingTeamRequest(board: TeamBoard, request?: TeamRequest) {
+  if (!request || board.phase === "closed") return null;
+
+  // A progress event does not acknowledge a scheduling directive.
+  if (request.kind === "pause" && board.phase !== "open") return null;
+  if (request.kind === "halt" && board.phase === "halt") return null;
+  if (request.kind === "resume" && board.phase === "open") return null;
+  if (request.revision === board.revision) return request.kind;
+  // Resume and proposal decisions only apply to the displayed revision.
+  if (request.kind === "update" || request.kind === "resume") return null;
+  if (request.revision > board.revision) return request.kind;
+  // The board might already have resumed after a stop while this dialog was offline.
+  for (let i = request.revision; i < board.history.length; i++) {
+    const event = phaseEvent(board.history[i]!.payload);
+    if (
+      event._tag === "Some" &&
+      (event.value.op === request.kind || (event.value.op === "halt" && request.kind !== "halt"))
+    )
+      return null;
+  }
+  return request.kind;
+}
+
 export function seatCount(data: TeamBoard) {
   return (
     1 +
     data.external +
-    data.tasks.filter((t) =>
-      ["reserved", "running", "unknown", "stopping", "waiting"].includes(
-        t.attempts.at(-1)?.state ?? "",
-      ),
-    ).length
+    data.tasks.filter((t) => {
+      const a = t.attempts.at(-1);
+      return a && isTeamAttemptActive(a.state);
+    }).length
   );
 }
+function isGrokBuildModel(slug: string) {
+  return /^grok(?:$|[-_.]|\d)/i.test(slug.slice(slug.lastIndexOf("/") + 1));
+}
+
+export function teamProviderStatus(
+  providers: readonly ServerProvider[],
+  requested: typeof target.Type,
+  driver?: string,
+) {
+  const matches = providers.filter((p) => p.instanceId === requested.providerInstanceId);
+  const provider = matches[0];
+  if (!provider || matches.length !== 1 || (driver && provider.driver !== driver))
+    return "unavailable";
+  if (!provider.enabled || !provider.installed || provider.status === "disabled") return "disabled";
+  if (provider.auth.status === "unauthenticated") return "signedOut";
+  if (
+    provider.status !== "ready" ||
+    provider.modelsRetained ||
+    provider.modelsIncomplete ||
+    provider.availability === "unavailable"
+  )
+    return "unavailable";
+  const models = provider.models.filter((m) => m.slug === requested.model);
+  const model = models[0];
+  if (
+    !model ||
+    models.length !== 1 ||
+    model.isLegacy ||
+    model.isCustom ||
+    provider.driver === "grok"
+  )
+    return "unverified";
+  const descriptors = model.capabilities?.optionDescriptors ?? [];
+  const entries = Array.isArray(requested.options)
+    ? requested.options
+    : Object.entries(requested.options ?? {}).map(([id, value]) => ({ id, value }));
+  const seen = new Set<string>();
+  for (const { id, value } of entries) {
+    const options = descriptors.filter((o) => o.id === id);
+    const option = options[0];
+    if (
+      !option ||
+      options.length !== 1 ||
+      seen.has(id) ||
+      (option.type === "boolean"
+        ? typeof value !== "boolean"
+        : !option.options.some((o) => o.id === value))
+    )
+      return "unverified";
+    seen.add(id);
+  }
+  const grok = provider.driver === "cursor" && isGrokBuildModel(model.slug);
+  if (provider.auth.status !== "authenticated") return grok ? "grokUnknownAuth" : "unknownAuth";
+  return grok ? "grokBuild" : "listed";
+}
+
 export function displayOptions(options: typeof attempt.Type.target.options) {
   return (
     Array.isArray(options) ? options.map((item) => item.value) : Object.values(options ?? {})

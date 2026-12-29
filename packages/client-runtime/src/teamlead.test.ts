@@ -1,13 +1,23 @@
+import { ServerProvider } from "@t3tools/contracts/server";
+import * as Schema from "effect/Schema";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { expect, it } from "vite-plus/test";
 
 import {
   acceptTeamVersion,
+  decodeBoard,
+  nativeRuns,
+  pendingTeamRequest,
+  seatCount,
+  teamControl,
+  teamFeedbackKey,
+  teamProviderStatus,
   readTeamDashboard,
   verifyTeamAction,
   type TeamVersion,
 } from "./teamlead.ts";
 
+const decodeServerProvider = Schema.decodeSync(ServerProvider);
 const project = { environmentId: "host", id: "project", workspaceRoot: "/repo" };
 const root = ".teamlead/v2/";
 const index = root + "sessions.json";
@@ -75,7 +85,7 @@ it("keeps a pre-index board usable while a second board is being published", asy
   reads.length = 0;
   const unchanged = await readTeamDashboard(read, project, legacy.selected, legacy.snapshot);
   expect(unchanged.snapshot).toBe(legacy.snapshot);
-  expect(reads).toEqual([index, root + "revision.txt"]);
+  expect(reads).toEqual([index, root + "revision.txt", root + "supervision.json"]);
 });
 
 it("does not silently retarget a missing, ambiguous or mismatched session", async () => {
@@ -199,4 +209,170 @@ it("checks a markerless legacy board afresh even after another team creates an i
     return read(path);
   };
   expect(await verifyTeamAction(changing, project, indexed.snapshot, false)).toBeNull();
+});
+
+it("keeps halt pending until the original and every follow-up settle", () => {
+  const target = { providerInstanceId: "work", model: "grok-4.7" };
+  const original = {
+    key: "try",
+    state: "stopping",
+    why: "run",
+    target,
+    taskId: "one",
+    cancellation: { status: "acknowledged" },
+  };
+  const followup = { taskId: "two", runId: "follow", cancellation: { status: "failed" } };
+  const outcome = { status: "cancelled", source: "recovery", key: "verified" };
+  function halted(state: string, first: object, second: object) {
+    return decodeBoard(
+      JSON.stringify({
+        ...board,
+        phase: "halt",
+        tasks: [
+          {
+            id: "T",
+            title: "Test",
+            state,
+            deps: [],
+            corrections: 0,
+            rejections: 0,
+            checks: [],
+            reviews: [],
+            attempts: [{ ...original, state, ...first, followups: [{ ...followup, ...second }] }],
+          },
+        ],
+      }),
+    );
+  }
+  const stopping = halted("stopping", {}, {});
+  expect(teamControl(stopping)).toEqual({ pending: 2, canResume: false });
+  const partial = halted("stopping", {}, { outcome });
+  expect(teamControl(partial)).toEqual({ pending: 1, canResume: false });
+  expect(seatCount(partial)).toBe(2);
+  expect(nativeRuns(partial.tasks[0]!.attempts[0]!)).toMatchObject([
+    { pending: true, cancellation: "acknowledged" },
+    { pending: false, outcome },
+  ]);
+  const done = halted("cancelled", { outcome: { ...outcome, source: "wake" } }, { outcome });
+  expect(teamControl(done)).toEqual({ pending: 0, canResume: true });
+  expect(seatCount(done)).toBe(1);
+  expect(teamControl({ ...partial, phase: "pause" }).canResume).toBe(false);
+});
+
+it("keeps feedback scoped to the proposal and distinguishes progress from control confirmation", () => {
+  const proposal = { key: "p", status: "pending", tasks: [], digest: "one" };
+  const shown = decodeBoard(JSON.stringify({ ...board, proposal }));
+  const progress = { ...shown, revision: 2 };
+  expect(teamFeedbackKey(shown)).toBe(teamFeedbackKey(progress));
+  expect(teamFeedbackKey(shown)).not.toBe(teamFeedbackKey({ ...shown, environment: "other" }));
+  expect(teamFeedbackKey(shown)).not.toBe(
+    teamFeedbackKey({ ...shown, proposal: { ...shown.proposal!, digest: "two" } }),
+  );
+  const paused = { ...progress, phase: "pause" as const };
+  expect(pendingTeamRequest(paused, { kind: "pause", revision: 2 })).toBeNull();
+  expect(
+    pendingTeamRequest({ ...progress, phase: "halt" }, { kind: "halt", revision: 2 }),
+  ).toBeNull();
+  expect(pendingTeamRequest(paused, { kind: "resume", revision: 2 })).toBe("resume");
+  expect(
+    pendingTeamRequest({ ...paused, revision: 4 }, { kind: "resume", revision: 2 }),
+  ).toBeNull();
+  const request = { kind: "halt", revision: 1 } as const;
+  expect(pendingTeamRequest(progress, request)).toBe("halt");
+  expect(pendingTeamRequest({ ...progress, phase: "pause" }, request)).toBe("halt");
+  expect(pendingTeamRequest({ ...progress, phase: "halt" }, request)).toBeNull();
+  const resumed = decodeBoard(
+    JSON.stringify({
+      ...board,
+      revision: 3,
+      history: [
+        ...shown.history,
+        { at: started, key: "stop", payload: JSON.stringify({ op: "halt" }) },
+        { at: started, key: "resume", payload: JSON.stringify({ op: "resume" }) },
+      ],
+    }),
+  );
+  expect(pendingTeamRequest(resumed, request)).toBeNull();
+});
+
+it("accepts only bounded counts from the selected session at the displayed revision", async () => {
+  const { files, read, reads, list } = fixture();
+  list(alpha, beta);
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta }));
+  files.set(dir + "revision.txt", started + "/1");
+  const { sessions } = await readTeamDashboard(read, project);
+  const counts = {
+    version: 1,
+    environment: beta.environment,
+    project: beta.project,
+    lead: beta.lead,
+    session: started,
+    revision: 1,
+    capturedAt: started,
+    incidents: { total: 3, unresolved: 2, missed: 1 },
+    tests: { passed: 1, failed: 1 },
+  };
+  files.set(dir + "supervision.json", JSON.stringify(counts));
+  const selected = await readTeamDashboard(read, project, sessions[1]);
+  expect(selected.summary).toEqual(counts);
+  for (const change of [
+    { environment: "other" },
+    { lead: "alpha" },
+    { project: "/repo" },
+    { session: "old" },
+    { revision: 2 },
+    { capturedAt: "invalid" },
+    { tests: { passed: 0, failed: -1 } },
+    { tests: { passed: Number.MAX_SAFE_INTEGER + 1, failed: 0 } },
+    { private: "hidden" },
+  ]) {
+    files.set(dir + "supervision.json", JSON.stringify({ ...counts, ...change }));
+    const next = await readTeamDashboard(read, project, selected.selected, selected.snapshot);
+    expect(next.summary).toBeNull();
+    expect(next.snapshot).toBe(selected.snapshot);
+  }
+  files.set(dir + "supervision.json", " ".repeat(4096) + JSON.stringify(counts));
+  expect((await readTeamDashboard(read, project, selected.selected)).summary).toBeNull();
+  expect(new Set(reads)).toEqual(
+    new Set([index, dir + "board.json", dir + "revision.txt", dir + "supervision.json"]),
+  );
+});
+
+it("requires the exact advertised Cursor instance, model and typed options for Grok Build", () => {
+  const provider = decodeServerProvider({
+    instanceId: "work",
+    driver: "cursor",
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    checkedAt: started,
+    auth: { status: "authenticated" },
+    models: [
+      {
+        slug: "grok-4.7",
+        name: "Grok",
+        isCustom: false,
+        aliases: ["grok"],
+        capabilities: {
+          optionDescriptors: [{ type: "boolean", id: "fast", label: "Fast" }],
+        },
+      },
+    ],
+  });
+  const target = { providerInstanceId: "work", model: "grok-4.7", options: { fast: false } };
+  expect(teamProviderStatus([provider], target)).toBe("grokBuild");
+  expect(teamProviderStatus([provider], target, "grok")).toBe("unavailable");
+  expect(teamProviderStatus([provider, provider], target)).toBe("unavailable");
+  expect(teamProviderStatus([{ ...provider, auth: { status: "unknown" } }], target)).toBe(
+    "grokUnknownAuth",
+  );
+  expect(teamProviderStatus([{ ...provider, modelsRetained: true }], target)).toBe("unavailable");
+  expect(teamProviderStatus([provider], { ...target, model: "grok" })).toBe("unverified");
+  expect(teamProviderStatus([provider], { ...target, options: { fast: "false" } })).toBe(
+    "unverified",
+  );
+  expect(teamProviderStatus([provider], { ...target, providerInstanceId: "other" })).toBe(
+    "unavailable",
+  );
 });
