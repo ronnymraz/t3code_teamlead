@@ -1,11 +1,18 @@
 import "~/index.css";
 
 import { useState } from "react";
-import type { TeamBoard } from "@t3tools/client-runtime/teamlead";
+import {
+  readTeamDashboard,
+  teamLimitsDigest,
+  teamProposalDigest,
+  type TeamBoard,
+  type TeamSupervisionSummary,
+} from "@t3tools/client-runtime/teamlead";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ServerProvider } from "@t3tools/contracts/server";
 import * as Schema from "effect/Schema";
 import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../test/render";
 import { TeamLeadSupervision } from "./TeamLeadSupervision";
 
@@ -16,6 +23,7 @@ const attempt = {
   state: "completed",
   target: { model: "gpt-5", providerInstanceId: "codex" },
   why: "Implement the plan",
+  result: "SHA 93531ab9 files=16",
   commit,
   resultRev: 5,
 };
@@ -64,6 +72,7 @@ it("keeps current check failures and outstanding objections visible in Compact a
     rev: 3,
     reject: true,
     proof: "Missing migration",
+    findings: [{ id: "F-104", detail: "add migration up.sql" }],
   };
   const remoteChild = {
     threadId: ThreadId.make("worker"),
@@ -144,36 +153,44 @@ it("keeps current check failures and outstanding objections visible in Compact a
   }
   await using screen = await render(view(true, false));
   const visible = () => screen.container.innerText;
-  expect(visible()).toContain("Search times out");
-  expect(visible()).toContain("Missing migration");
+  expect(visible()).toContain("2 tasks are currently in progress.");
+  expect(visible()).toContain("1 task is waiting on an open question shown below.");
+  expect(visible()).toContain("Verification check failed.");
+  expect(visible()).toContain("Review requested changes (1 finding in Details).");
+  expect(visible()).toContain("Open question");
   expect(visible()).toContain("Which database?");
   expect(visible()).toContain("Needs attention: 4");
   expect(visible()).toContain("Accepted locally: 1 of 6");
   expect(visible()).toContain("Delivery unverified");
   expect(visible()).toContain("Active: 2");
+  expect(visible()).not.toMatch(
+    /SHA 93531ab9|F-104|Search times out|Missing migration|Before new result|Previous commit|Stale ranking/,
+  );
   const sync = screen.getByRole("article", { name: "Sync index" });
-  await expect.element(sync.getByText("Stale", { exact: true })).toBeVisible();
+  await expect.element(sync.getByText("Outdated", { exact: true })).toBeVisible();
   expect(visible()).toContain("Running");
   await expect.element(sync.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   const audit = screen.getByRole("article", { name: "Audit ranking" });
   await expect.element(audit.getByRole("button", { name: "Retry" })).toBeEnabled();
-  expect(visible()).not.toMatch(/Before new result|Previous commit|Stale ranking/);
   await screen.getByRole("button", { name: "Open worker" }).click();
   expect(openThread).toHaveBeenCalledWith(remoteChild.threadId, remoteChild.environmentId);
 
   await screen.rerender(view(false, true));
-  expect(visible()).not.toContain("Search times out");
-  expect(visible()).toContain("Missing migration");
+  expect(visible()).not.toContain("Verification check failed.");
+  expect(visible()).toContain("Review requested changes (1 finding in Details).");
+  expect(visible()).not.toMatch(/SHA 93531ab9|F-104|Search times out|Missing migration/);
   expect(visible()).toContain("Needs attention: 4");
   await screen.rerender(view(true, true, true));
   expect(visible()).toContain("Needs attention: 3");
   expect(visible()).not.toMatch(
-    /Search times out|Missing migration|Before new result|Previous commit/,
+    /Verification check failed|Review requested changes|SHA 93531ab9|F-104|Search times out|Missing migration|Before new result|Previous commit/,
   );
   await screen
     .getByRole("article", { name: task.title })
     .getByText("Details", { exact: true })
     .click();
+  expect(visible()).toContain("SHA 93531ab9");
+  expect(visible()).toContain("F-104");
   expect(visible()).toContain("Rejection withdrawn");
   const evidence = (proof: string) =>
     screen
@@ -307,5 +324,727 @@ it("keeps a proposal revision draft through a locked refresh without turning it 
       /"work-1".*not an approval.*"Keep the index task".*proposalDigest "digest-1"/,
     ),
     "Keep the index task",
+  );
+});
+
+it("requires visible confirmation of exact proposed limits before bounded decisions and fails closed when unverifiable", async () => {
+  const send = vi.fn();
+  const tasks = [
+    {
+      id: "api",
+      title: "Tune the search API",
+      role: "implementation" as const,
+      deps: [],
+      host: "local",
+      repository: "/repo",
+      branch: "search",
+      base: commit,
+      target: attempt.target,
+      scope: "Query planner",
+      checks: "Run API tests",
+      why: "Reduce latency",
+    },
+  ];
+  const digest = teamProposalDigest(tasks);
+  const limits = { deadline: "2026-12-30T08:00:00.000Z", maxLaunches: 3 };
+  const limitsDigest = teamLimitsDigest(board, { key: "bounded-1", digest, limits });
+  if (!limitsDigest) throw Error("Missing limitsDigest");
+  const proposal = {
+    key: "bounded-1",
+    digest,
+    limits,
+    limitsDigest,
+    status: "pending",
+    tasks,
+  } satisfies TeamBoard["proposal"];
+
+  function View({ current }: { current: TeamBoard["proposal"] }) {
+    const [changes, setChanges] = useState<string | null>(null);
+    return (
+      <TeamLeadSupervision
+        board={{ ...board, proposal: current }}
+        catalog={catalog}
+        compact={false}
+        disabled={false}
+        feedback={{ changes, setChanges }}
+        openThread={vi.fn()}
+        send={send}
+      />
+    );
+  }
+
+  await using screen = await render(<View current={proposal} />);
+  const visible = () => screen.container.innerText;
+  expect(visible()).toContain("Proposed session limits");
+  expect(visible()).toContain("2026-12-30T08:00:00.000Z");
+  expect(visible()).toContain("3");
+  expect(visible()).toContain(limitsDigest);
+
+  const approve = screen.getByRole("button", { name: "Approve and start" });
+  const reject = screen.getByRole("button", { name: "Reject" });
+  const confirm = screen.getByRole("checkbox", {
+    name: "Confirm exact proposed limits before deciding",
+  });
+  await expect.element(approve).toBeDisabled();
+  await expect.element(reject).toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: "Request changes" })).toBeEnabled();
+
+  (confirm.element() as HTMLElement).focus();
+  await userEvent.keyboard(" ");
+  await expect.element(approve).toBeEnabled();
+  await expect.element(reject).toBeEnabled();
+  (approve.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(send).toHaveBeenLastCalledWith(
+    expect.stringMatching(
+      new RegExp(
+        `session "${board.history[0].at}".*proposalDigest "${digest}".*limitsDigest "${limitsDigest}"`,
+      ),
+    ),
+  );
+
+  // Changing limits resets confirmation; tampered digests fail closed.
+  const updatedLimits = { ...limits, maxLaunches: 2 };
+  const updatedDigest = teamLimitsDigest(board, {
+    key: "bounded-2",
+    digest,
+    limits: updatedLimits,
+  })!;
+  await screen.rerender(
+    <View
+      current={{
+        ...proposal,
+        key: "bounded-2",
+        limits: updatedLimits,
+        limitsDigest: updatedDigest,
+      }}
+    />,
+  );
+  await expect.element(screen.getByRole("button", { name: "Approve and start" })).toBeDisabled();
+  await screen
+    .getByRole("checkbox", { name: "Confirm exact proposed limits before deciding" })
+    .click();
+  await screen.getByRole("button", { name: "Reject" }).click();
+  expect(send).toHaveBeenLastCalledWith(
+    expect.stringMatching(
+      new RegExp(
+        `session "${board.history[0].at}".*proposalDigest "${digest}".*limitsDigest "${updatedDigest}".*reject`,
+      ),
+    ),
+  );
+
+  send.mockClear();
+  await screen.rerender(<View current={{ ...proposal, limitsDigest: "tampered" }} />);
+  expect(visible()).toContain("Proposed session limits could not be verified");
+  await expect.element(screen.getByRole("button", { name: "Approve and start" })).toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("surfaces blocked dependencies, advisory recovery snapshots, and unknown limits instead of unlimited", async () => {
+  const runningApi = {
+    ...task,
+    id: "api",
+    title: "Run API migration",
+    state: "running",
+    attempts: [{ ...attempt, state: "running", taskId: "api-1" }],
+  };
+  const dependent = {
+    ...task,
+    id: "ui",
+    title: "Wire dashboard UI",
+    state: "planned",
+    deps: ["api"],
+    attempts: [],
+  };
+  const blockedSeed = {
+    ...task,
+    id: "seed",
+    title: "Seed fixture rows",
+    state: "blocked",
+    attempts: [{ ...attempt, state: "blocked" }],
+  };
+  const boundedBoard: TeamBoard = {
+    ...board,
+    budget: {
+      key: "p1",
+      limits: { maxLaunches: 4, deadline: "2026-12-28T02:00:00.000Z" },
+      limitsDigest: "d1",
+    },
+    tasks: [runningApi, dependent, blockedSeed],
+  };
+  const baseSummary: TeamSupervisionSummary = {
+    version: 1,
+    environment: board.environment,
+    project: board.project,
+    lead: board.lead,
+    session: board.history[0].at,
+    revision: board.revision,
+    capturedAt: "2026-12-28T00:30:00.000Z",
+    incidents: { total: 0, unresolved: 0, missed: 0 },
+    tests: { passed: 0, failed: 0 },
+    recovery: { active: 1, overdue: 1, stalled: 2, waiting: 0, unknown: 1, missed: 1 },
+    budget: {
+      deadline: "2026-12-28T02:00:00.000Z",
+      remainingMs: 5_400_000,
+      expired: false,
+      maxLaunches: 4,
+      launchesUsed: 1,
+      launchesReserved: 1,
+      launchesRemaining: 2,
+      seatsOccupied: 2,
+      seatCap: 4,
+      seatsFree: 2,
+      providerCapacity: null,
+      cost: null,
+    },
+  };
+
+  function View({ summary }: { summary: TeamSupervisionSummary | null }) {
+    return (
+      <TeamLeadSupervision
+        board={boundedBoard}
+        summary={summary}
+        catalog={catalog}
+        compact
+        disabled={false}
+        feedback={{ changes: null, setChanges: vi.fn() }}
+        openThread={vi.fn()}
+        send={vi.fn()}
+      />
+    );
+  }
+
+  await page.viewport(360, 780);
+  await using _restoreViewport = {
+    async [Symbol.asyncDispose]() {
+      await page.viewport(1280, 800);
+    },
+  };
+  await using screen = await render(<View summary={baseSummary} />);
+  const visible = () => screen.container.innerText;
+  expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
+  expect(visible()).toContain("1 task is currently in progress.");
+  expect(visible()).toContain("1 task is waiting for earlier tasks to be accepted first.");
+  expect(visible()).toContain("Waiting on earlier tasks: 1");
+  expect(visible()).toContain("Waiting on earlier tasks:");
+  expect(visible()).toContain("Run API migration (Running)");
+  expect(visible()).not.toContain("api (Running)");
+  expect(visible()).toContain("Recorded as blocked. No owner action is assumed");
+  expect(visible()).not.toMatch(/Waiting on you|Action required/i);
+  expect(visible()).toContain("Launches: 1 used, 1 reserved, 2 remaining of 4");
+  expect(visible()).toContain("90 min left at snapshot");
+  expect(visible()).toContain("Cost: Unknown");
+  expect(visible()).toContain("Provider quota: Unknown");
+  expect(visible()).toContain("Advisory");
+  expect(visible()).toContain("Stalled: 2");
+  expect(visible()).toContain("Overdue: 1");
+  expect(visible()).toContain("Missed signals: 1");
+  expect(visible()).not.toContain("Unattributed waits");
+  expect(visible()).toContain("not live worker status");
+
+  await screen
+    .getByRole("article", { name: "Wire dashboard UI" })
+    .getByText("Details", { exact: true })
+    .click();
+  expect(visible()).toContain("Run API migration (api: running)");
+
+  // Unattributed attempt waits render alongside run waits without double-counting or implying operator action.
+  await page.viewport(1280, 800);
+  await screen.rerender(
+    <View
+      summary={{
+        ...baseSummary,
+        recovery: {
+          active: 2,
+          overdue: 0,
+          stalled: 0,
+          waiting: 1,
+          waitingAttempts: 1,
+          unknown: 0,
+          missed: 0,
+        },
+      }}
+    />,
+  );
+  expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
+  expect(visible()).toContain("Waiting: 1");
+  expect(visible()).toContain("Unattributed waits: 1");
+  expect(visible()).toContain("Active: 2");
+  expect(visible()).not.toMatch(/Waiting: 2|Active: 3/);
+  const recoveryCard = screen
+    .getByText("Unattributed waits: 1", { exact: true })
+    .element()
+    .closest("div.rounded-xl");
+  expect(recoveryCard?.className).not.toContain("border-warning");
+  expect(recoveryCard?.querySelectorAll("button").length ?? 0).toBe(0);
+
+  await page.viewport(360, 780);
+  await screen.rerender(
+    <View
+      summary={{
+        ...baseSummary,
+        recovery: {
+          active: 0,
+          overdue: 0,
+          stalled: 0,
+          waiting: 0,
+          waitingAttempts: 2,
+          unknown: 0,
+          missed: 0,
+        },
+      }}
+    />,
+  );
+  expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
+  expect(visible()).toContain("Unattributed waits: 2");
+  expect(visible()).not.toContain("Waiting: ");
+
+  // Absent or unverifiable budget summary on a bounded board shows Unknown, never unlimited.
+  for (const degraded of [
+    null,
+    { ...baseSummary, budget: undefined, budgetUnavailable: true },
+  ] satisfies Array<TeamSupervisionSummary | null>) {
+    await screen.rerender(<View summary={degraded} />);
+    expect(visible()).toContain("Session limits: Unknown");
+    expect(visible()).not.toMatch(/unlimited/i);
+  }
+});
+
+it("announces planned tasks as ready only under an explicitly approved plan within open session limits", async () => {
+  const assignmentA = {
+    id: "a",
+    title: "Migrate schema",
+    role: "implementation" as const,
+    deps: [] as string[],
+    host: "local",
+    repository: "/repo",
+    branch: "main",
+    base: commit,
+    target: attempt.target,
+    scope: "db",
+    checks: "vp test",
+    why: "Add columns",
+    driverKind: "codex",
+    writePaths: ["db"],
+  };
+  const assignmentB = {
+    ...assignmentA,
+    id: "b",
+    title: "Backfill rows",
+    deps: ["a"],
+    scope: "jobs",
+    why: "Populate columns",
+    writePaths: ["jobs"],
+  };
+  const assignmentC = {
+    ...assignmentA,
+    id: "c",
+    title: "Drop legacy table",
+    scope: "cleanup",
+    why: "Remove old schema",
+    writePaths: ["cleanup"],
+  };
+  const legacyA = {
+    ...task,
+    id: "a",
+    title: assignmentA.title,
+    state: "planned",
+    deps: [],
+    commit: undefined,
+    attempts: [],
+  };
+  const legacyB = {
+    ...task,
+    id: "b",
+    title: assignmentB.title,
+    state: "planned",
+    deps: ["a"],
+    commit: undefined,
+    attempts: [],
+  };
+  const plannedA = { ...legacyA, assignment: assignmentA };
+  const plannedB = { ...legacyB, assignment: assignmentB };
+  const approvedDigest = teamProposalDigest([assignmentA, assignmentB]);
+  const approvedProposal = {
+    key: "propose-3",
+    status: "approved" as const,
+    tasks: [assignmentA, assignmentB],
+    digest: approvedDigest,
+    decisionKey: "approve-4",
+    reason: "Owner approved",
+  };
+  const amendmentTasks = [assignmentA, assignmentB, assignmentC];
+  const amendmentDigest = teamProposalDigest(amendmentTasks);
+  const readyOverview = "Next: 1 ready task is queued for the lead to start within session limits.";
+  const readyCard = "Ready for the lead to start next within session limits.";
+  const unproposedOverview =
+    "No approved plan is on this board yet. Next: the lead needs to submit the plan for your approval before work can start.";
+  const unproposedCard =
+    "No approved plan yet. The lead needs to submit the plan for your approval before work can start.";
+  const declinedOverview =
+    "The proposed plan was declined. Next: the lead needs to revise the plan for your approval before starting tasks.";
+  const declinedCard =
+    "Plan was declined. Waiting for the lead to revise the plan for your approval before starting.";
+
+  const startedAt = board.history[0].at;
+  const legacyHistory = [
+    { key: "old-init1", at: startedAt, payload: JSON.stringify({ op: "init", goal: board.goal }) },
+    {
+      key: "old-plan2",
+      at: startedAt,
+      payload: JSON.stringify({
+        op: "plan",
+        tasks: [
+          { id: "a", title: assignmentA.title },
+          { id: "b", title: assignmentB.title, deps: ["a"] },
+        ],
+      }),
+    },
+  ] as const;
+  const loadFixture = (rawBoard: object, revision: number) => {
+    const files = new Map<string, string>([
+      [".teamlead/v2/board.json", JSON.stringify(rawBoard)],
+      [".teamlead/v2/revision.txt", `${startedAt}/${revision}`],
+    ]);
+    return readTeamDashboard(
+      async (relativePath) => {
+        const contents = files.get(relativePath) ?? "";
+        return {
+          relativePath,
+          exists: files.has(relativePath),
+          readOnly: false,
+          truncated: false,
+          contents,
+          byteLength: new TextEncoder().encode(contents).length,
+        };
+      },
+      { environmentId: board.environment, id: board.project, workspaceRoot: "/repo" },
+    );
+  };
+  const legacyDashboard = await loadFixture(
+    { ...board, revision: 2, tasks: [legacyA, legacyB], history: legacyHistory },
+    2,
+  );
+  const approvedDashboard = await loadFixture(
+    {
+      ...board,
+      revision: 4,
+      tasks: [plannedA, plannedB],
+      proposal: approvedProposal,
+      history: [
+        ...legacyHistory,
+        { key: "propose-3", at: startedAt, payload: JSON.stringify({ op: "propose" }) },
+        {
+          key: "approve-4",
+          at: startedAt,
+          payload: JSON.stringify({
+            op: "approve",
+            proposal: "propose-3",
+            proposalDigest: approvedDigest,
+          }),
+        },
+      ],
+    },
+    4,
+  );
+  if (!legacyDashboard.snapshot || !approvedDashboard.snapshot) {
+    throw Error("Expected decoded legacy and approved fixtures");
+  }
+  expect(legacyDashboard.snapshot.board.proposal).toBeUndefined();
+  expect(approvedDashboard.snapshot.board.proposal?.status).toBe("approved");
+
+  function View({
+    currentBoard,
+    summary = null,
+  }: {
+    currentBoard: TeamBoard;
+    summary?: TeamSupervisionSummary | null;
+  }) {
+    return (
+      <TeamLeadSupervision
+        board={currentBoard}
+        summary={summary}
+        catalog={catalog}
+        compact={false}
+        disabled={false}
+        feedback={{ changes: null, setChanges: vi.fn() }}
+        openThread={vi.fn()}
+        send={vi.fn()}
+      />
+    );
+  }
+
+  await page.viewport(360, 780);
+  await using _restoreViewport = {
+    async [Symbol.asyncDispose]() {
+      await page.viewport(1280, 800);
+    },
+  };
+
+  // Legacy f8a9cc1 board without a proposal explains that the lead must submit the plan for approval.
+  await using screen = await render(<View currentBoard={legacyDashboard.snapshot.board} />);
+  const visible = () => screen.container.innerText;
+  const cardText = (title: string) => {
+    const el = screen.getByRole("article", { name: title }).element();
+    return el instanceof HTMLElement ? el.innerText : "";
+  };
+
+  expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
+  expect(visible()).toContain(unproposedOverview);
+  expect(visible()).toContain("1 task is waiting for earlier tasks to be accepted first.");
+  expect(visible()).not.toMatch(/ready tasks? (is|are) queued|Ready for the lead to start/);
+  expect(cardText(plannedA.title)).toContain(unproposedCard);
+  expect(cardText(plannedB.title)).toContain("Waiting on earlier tasks:");
+  expect(cardText(plannedB.title)).toContain(`${plannedA.title} (Planned)`);
+  expect(cardText(plannedB.title)).toContain(unproposedCard);
+  expect(cardText(plannedB.title)).not.toContain("Queued to start");
+
+  const detailsSummary = screen
+    .getByRole("article", { name: plannedA.title })
+    .getByText("Details", { exact: true })
+    .element()
+    .closest("summary");
+  if (!detailsSummary) throw Error("Missing task Details summary");
+  detailsSummary.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(detailsSummary.closest("details")?.open).toBe(true);
+
+  await page.viewport(1280, 800);
+  expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
+
+  // Positive control: genuinely approved board announces ready work while preserving prerequisite wait.
+  await screen.rerender(<View currentBoard={approvedDashboard.snapshot.board} />);
+  expect(document.activeElement).toBe(detailsSummary);
+  expect(detailsSummary.closest("details")?.open).toBe(true);
+  expect(visible()).toContain(readyOverview);
+  expect(visible()).not.toContain(unproposedOverview);
+  expect(cardText(plannedA.title)).toContain(readyCard);
+  expect(cardText(plannedB.title)).toContain("Waiting on earlier tasks:");
+  expect(cardText(plannedB.title)).toContain(
+    "Queued to start after those earlier tasks are accepted locally.",
+  );
+
+  // Legacy board with running, paused, and halted states preserves those states without promising readiness.
+  const runningA = {
+    ...plannedA,
+    state: "running",
+    attempts: [{ ...attempt, state: "running", taskId: "run-a" }],
+  };
+  await screen.rerender(<View currentBoard={{ ...board, tasks: [runningA, legacyB] }} />);
+  expect(visible()).toContain("1 task is currently in progress.");
+  expect(visible()).toContain(unproposedOverview);
+  expect(visible()).not.toContain(readyOverview);
+  expect(cardText(plannedA.title)).toContain(
+    "Worker is running. Next: verification checks when it finishes.",
+  );
+  expect(cardText(plannedB.title)).toContain(unproposedCard);
+
+  await screen.rerender(
+    <View currentBoard={{ ...legacyDashboard.snapshot.board, phase: "pause" }} />,
+  );
+  expect(visible()).toContain("New task starts are paused. No tasks are running right now.");
+  expect(visible()).toContain(unproposedOverview);
+  expect(cardText(plannedA.title)).toContain(unproposedCard);
+  expect(cardText(plannedA.title)).not.toContain("Ready, but waiting");
+
+  await screen.rerender(
+    <View currentBoard={{ ...approvedDashboard.snapshot.board, phase: "pause" }} />,
+  );
+  expect(visible()).toContain("New task starts are paused. No tasks are running right now.");
+  expect(visible()).not.toContain(unproposedOverview);
+  expect(cardText(plannedA.title)).toContain(
+    "Ready, but waiting because new task starts are paused.",
+  );
+
+  await screen.rerender(
+    <View currentBoard={{ ...legacyDashboard.snapshot.board, phase: "halt" }} />,
+  );
+  expect(visible()).toContain("Team is stopped. No worker runs are active.");
+  expect(visible()).not.toContain(unproposedOverview);
+  expect(cardText(plannedA.title)).toContain("Not started because the team is stopped.");
+
+  // Declined amended plan: neither overview nor cards promise a ready start; both explain revision + approval.
+  await screen.rerender(
+    <View
+      currentBoard={{
+        ...board,
+        tasks: [plannedA, plannedB],
+        proposal: {
+          key: "propose-4",
+          status: "rejected",
+          tasks: amendmentTasks,
+          digest: amendmentDigest,
+          reason: "Keep cleanup separate",
+        },
+      }}
+    />,
+  );
+  expect(visible()).toContain(declinedOverview);
+  expect(visible()).not.toContain(readyOverview);
+  expect(visible()).not.toContain(readyCard);
+  expect(cardText(plannedA.title)).toContain(declinedCard);
+  expect(cardText(plannedB.title)).toContain(declinedCard);
+
+  // Declined amendment while an earlier task is already running keeps active count and suppresses ready queue.
+  const independentC = {
+    ...plannedA,
+    id: "c",
+    title: assignmentC.title,
+    assignment: assignmentC,
+  };
+  await screen.rerender(
+    <View
+      currentBoard={{
+        ...board,
+        tasks: [runningA, independentC],
+        proposal: {
+          key: "propose-4",
+          status: "rejected",
+          tasks: amendmentTasks,
+          digest: amendmentDigest,
+        },
+      }}
+    />,
+  );
+  expect(visible()).toContain("1 task is currently in progress.");
+  expect(visible()).toContain(declinedOverview);
+  expect(visible()).not.toContain(readyOverview);
+  expect(cardText(independentC.title)).toContain(declinedCard);
+
+  // Pending amendment, closed session, exhausted launch budget, and expired deadline never claim cards are Ready.
+  await screen.rerender(
+    <View
+      currentBoard={{
+        ...board,
+        tasks: [plannedA, plannedB],
+        proposal: {
+          key: "propose-4",
+          status: "pending",
+          tasks: amendmentTasks,
+          digest: amendmentDigest,
+        },
+      }}
+    />,
+  );
+  expect(visible()).toContain(
+    "Waiting on your review of the proposed plan below before its tasks can start.",
+  );
+  expect(visible()).not.toContain(readyOverview);
+  expect(visible()).not.toContain(readyCard);
+  expect(cardText(plannedA.title)).toContain(
+    "Waiting for your review of the proposed plan before starting.",
+  );
+
+  await screen.rerender(
+    <View
+      currentBoard={{
+        ...board,
+        phase: "closed",
+        tasks: [plannedA, plannedB],
+        proposal: approvedProposal,
+      }}
+    />,
+  );
+  expect(visible()).toContain("This session is closed.");
+  expect(visible()).not.toContain(readyCard);
+  expect(cardText(plannedA.title)).toContain("Not started because this session is closed.");
+  expect(cardText(plannedB.title)).toContain("Not started because this session is closed.");
+
+  const summaryBase: TeamSupervisionSummary = {
+    version: 1,
+    environment: board.environment,
+    project: board.project,
+    lead: board.lead,
+    session: board.history[0].at,
+    revision: board.revision,
+    capturedAt: "2026-12-28T00:30:00.000Z",
+    incidents: { total: 0, unresolved: 0, missed: 0 },
+    tests: { passed: 0, failed: 0 },
+  };
+  await screen.rerender(
+    <View
+      currentBoard={{
+        ...board,
+        tasks: [runningA, independentC],
+        proposal: approvedProposal,
+      }}
+      summary={{
+        ...summaryBase,
+        budget: {
+          deadline: null,
+          remainingMs: null,
+          expired: false,
+          maxLaunches: 1,
+          launchesUsed: 1,
+          launchesReserved: 0,
+          launchesRemaining: 0,
+          seatsOccupied: 2,
+          seatCap: 4,
+          seatsFree: 2,
+          providerCapacity: null,
+          cost: null,
+        },
+      }}
+    />,
+  );
+  expect(visible()).toContain(
+    "No new launches can start because all approved launches have been used.",
+  );
+  expect(visible()).not.toContain(readyCard);
+  expect(cardText(independentC.title)).toContain(
+    "Cannot start because all approved launches have been used.",
+  );
+
+  await screen.rerender(
+    <View
+      currentBoard={{
+        ...board,
+        tasks: [plannedA],
+        proposal: approvedProposal,
+      }}
+      summary={{
+        ...summaryBase,
+        budget: {
+          deadline: "2026-12-28T00:30:00.000Z",
+          remainingMs: 0,
+          expired: true,
+          maxLaunches: null,
+          launchesUsed: 0,
+          launchesReserved: 0,
+          launchesRemaining: null,
+          seatsOccupied: 1,
+          seatCap: 4,
+          seatsFree: 3,
+          providerCapacity: null,
+          cost: null,
+        },
+      }}
+    />,
+  );
+  expect(visible()).toContain(
+    "No new launches can start because the approved session deadline has passed.",
+  );
+  expect(visible()).not.toContain(readyCard);
+  expect(cardText(plannedA.title)).toContain(
+    "Cannot start because the approved session deadline has passed.",
+  );
+
+  await page.viewport(360, 780);
+  await using localizedScreen = await render(
+    <View currentBoard={legacyDashboard.snapshot.board} />,
+    { locale: "de" },
+  );
+  expect(localizedScreen.container.scrollWidth).toBeLessThanOrEqual(
+    localizedScreen.container.clientWidth,
+  );
+  expect(localizedScreen.container.innerText).toContain(
+    "Auf diesem Board liegt noch kein genehmigter Plan vor.",
+  );
+  expect(localizedScreen.container.innerText).toContain(
+    "Noch kein genehmigter Plan. Der Lead muss den Plan zur Genehmigung vorlegen, bevor die Arbeit beginnen kann.",
+  );
+  expect(localizedScreen.container.innerText).not.toMatch(
+    /No approved plan|ready task|Ready for the lead/,
   );
 });

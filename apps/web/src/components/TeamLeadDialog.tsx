@@ -14,7 +14,7 @@ import { useSidebarMobile } from "./ui/sidebar";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
-import { T, useGT, Var } from "gt-react";
+import { Plural, T, useGT, Var } from "gt-react";
 import {
   ArrowUpRightIcon,
   BookOpenIcon,
@@ -55,6 +55,7 @@ import {
   boardNotes,
   controlMessage,
   acceptTeamVersion,
+  lastTeamConfirmation,
   readTeamDashboard,
   verifyTeamAction,
   pendingTeamRequest,
@@ -251,6 +252,21 @@ function SessionPhase({ phase }: { phase: NonNullable<TeamSession["phase"]> }) {
   }
 }
 
+function ConfirmedDirective({ op }: { op: "approve" | "reject" | "pause" | "halt" | "resume" }) {
+  switch (op) {
+    case "approve":
+      return <T>Proposal approved</T>;
+    case "reject":
+      return <T>Proposal rejected</T>;
+    case "pause":
+      return <T>Scheduling paused</T>;
+    case "halt":
+      return <T>Scheduling halted</T>;
+    case "resume":
+      return <T>Team resumed</T>;
+  }
+}
+
 function SessionRow({
   session,
   project,
@@ -367,6 +383,7 @@ function ProjectPanel({
   const request = board ? pendingTeamRequest(board, requests.get(teamSessionKey(board))) : null;
   const pending = request !== null;
   const control = board ? teamControl(board) : null;
+  const confirmation = board ? lastTeamConfirmation(board) : null;
   const feedbackKey = board
     ? JSON.stringify([p.id, p.workspaceRoot, snapshot.session.id, teamFeedbackKey(board)])
     : "";
@@ -770,6 +787,23 @@ function ProjectPanel({
                         <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var> seats
                       </T>
                     </span>
+                    {confirmation && (
+                      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
+                        <span>
+                          <T>
+                            Last confirmed: r<Var>{confirmation.revision}</Var> (
+                            <Var>{formatDateTimeTimestamp(confirmation.at, timestampFormat)}</Var>)
+                          </T>
+                        </span>
+                        {confirmation.directive && (
+                          <span>
+                            {"· "}
+                            <ConfirmedDirective op={confirmation.directive.op} /> (r
+                            {confirmation.directive.revision})
+                          </span>
+                        )}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -832,31 +866,66 @@ function ProjectPanel({
               {request && (
                 <p role="status" className="text-xs text-warning-foreground">
                   {request === "halt" ? (
-                    <T>Stop requested. Waiting for the lead to halt scheduling.</T>
+                    <T>
+                      Stop requested. Waiting for the lead to halt scheduling; active runs are not
+                      stopped yet.
+                    </T>
                   ) : request === "pause" ? (
-                    <T>Pause requested. Waiting for the lead.</T>
+                    <T>Pause requested. Waiting for the lead to confirm on the board.</T>
                   ) : request === "resume" ? (
-                    <T>Resume requested. Waiting for the lead.</T>
+                    <T>Resume requested. Waiting for the lead to confirm on the board.</T>
                   ) : (
                     <T>Request sent. Waiting for a board update.</T>
                   )}
                 </p>
               )}
               {control && (control.pending > 0 || board.phase === "halt") && (
-                <p role="status" className="text-xs wrap-anywhere">
+                <p role="status" className="text-xs text-muted-foreground wrap-anywhere">
                   {control.pending === 0 ? (
-                    <T>No outstanding runs recorded.</T>
+                    <T>Stopped. No worker runs are still open.</T>
                   ) : board.phase === "halt" ? (
                     <T>
-                      Stopping · Pending outcomes: <Var>{control.pending}</Var>
+                      Stopping: waiting for{" "}
+                      <Plural
+                        n={control.pending}
+                        one={
+                          <>
+                            <Var>{control.pending}</Var> worker run
+                          </>
+                        }
+                      >
+                        <Var>{control.pending}</Var> worker runs
+                      </Plural>{" "}
+                      to finish or cancel before the team can resume.
                     </T>
                   ) : board.phase === "pause" ? (
                     <T>
-                      Work may continue · Pending outcomes: <Var>{control.pending}</Var>
+                      New task starts are paused.{" "}
+                      <Plural
+                        n={control.pending}
+                        one={
+                          <>
+                            <Var>{control.pending}</Var> already-started worker run is
+                          </>
+                        }
+                      >
+                        <Var>{control.pending}</Var> already-started worker runs are
+                      </Plural>{" "}
+                      still finishing.
                     </T>
                   ) : (
                     <T>
-                      Pending outcomes: <Var>{control.pending}</Var>
+                      <Plural
+                        n={control.pending}
+                        one={
+                          <>
+                            <Var>{control.pending}</Var> worker run in flight.
+                          </>
+                        }
+                      >
+                        <Var>{control.pending}</Var> worker runs in flight.
+                      </Plural>{" "}
+                      The lead updates this board as runs report back.
                     </T>
                   )}
                 </p>
@@ -864,6 +933,7 @@ function ProjectPanel({
               <TeamLeadSupervision
                 key={feedbackKey}
                 catalog={catalog}
+                summary={fresh ? (view?.summary ?? null) : null}
                 feedback={{
                   changes: drafts.get(feedbackKey) ?? null,
                   setChanges: (text) => changeDraft(feedbackKey, text),

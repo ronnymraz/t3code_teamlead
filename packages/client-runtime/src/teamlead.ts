@@ -40,12 +40,23 @@ const assignment = Schema.Struct({
   base: Schema.String,
   target,
   scope: textList,
+  driverKind: maybe,
   writePaths: Schema.optional(Schema.Array(Schema.String)),
   checks: textList,
   why: Schema.String,
 });
+const proposalLimits = Schema.StructWithRest(
+  Schema.Struct({
+    deadline: maybe,
+    maxLaunches: Schema.optional(Schema.Number),
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+);
 const proposal = Schema.Struct({
   digest: maybe,
+  decisionKey: maybe,
+  limits: Schema.optional(Schema.NullOr(proposalLimits)),
+  limitsDigest: maybe,
   key: Schema.String,
   status: Schema.Literals(["pending", "approved", "rejected"]),
   tasks: Schema.Array(assignment),
@@ -96,6 +107,8 @@ const attempt = Schema.Struct({
   followups: Schema.optional(Schema.Array(Schema.Struct(nativeRun))),
   host: maybe,
   driverKind: maybe,
+  proposal: maybe,
+  limitsDigest: maybe,
   launch: maybe,
   clientRequestId: maybe,
   resultRev: Schema.optional(Schema.Number),
@@ -119,6 +132,29 @@ const binding = {
   lead: identifier.pipe(Schema.decodeTo(ThreadId)),
 };
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const recoveryCounts = Schema.Struct({
+  active: count,
+  overdue: count,
+  stalled: count,
+  waiting: count,
+  waitingAttempts: Schema.optional(count),
+  unknown: count,
+  missed: count,
+});
+const budgetSnapshot = Schema.Struct({
+  deadline: Schema.NullOr(Schema.String),
+  remainingMs: Schema.NullOr(count),
+  expired: Schema.Boolean,
+  maxLaunches: Schema.NullOr(count),
+  launchesUsed: count,
+  launchesReserved: count,
+  launchesRemaining: Schema.NullOr(count),
+  seatsOccupied: count,
+  seatCap: count,
+  seatsFree: count,
+  providerCapacity: Schema.Null,
+  cost: Schema.Null,
+});
 const summary = Schema.Struct({
   version: Schema.Literal(1),
   ...binding,
@@ -127,10 +163,24 @@ const summary = Schema.Struct({
   capturedAt: Schema.String,
   incidents: Schema.Struct({ total: count, unresolved: count, missed: count }),
   tests: Schema.Struct({ passed: count, failed: count }),
+  recovery: Schema.optional(recoveryCounts),
+  budget: Schema.optional(budgetSnapshot),
+  budgetUnavailable: Schema.optional(Schema.Boolean),
 });
+export type TeamSupervisionSummary = typeof summary.Type;
 const parseSummary = Schema.decodeUnknownSync(Schema.fromJsonString(summary), {
   onExcessProperty: "error",
 });
+const boardBudget = Schema.StructWithRest(
+  Schema.Struct({
+    key: maybe,
+    decisionKey: maybe,
+    digest: maybe,
+    limitsDigest: maybe,
+    limits: Schema.optional(Schema.NullOr(proposalLimits)),
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+);
 const board = Schema.Struct({
   version: Schema.Literal(2),
   // The reader strips the exact verified prefix. Any remaining hash is malformed or duplicated.
@@ -138,6 +188,7 @@ const board = Schema.Struct({
   ...binding,
   goal: Schema.String,
   proposal: Schema.optional(proposal),
+  budget: Schema.optional(Schema.NullOr(boardBudget)),
   revision: Schema.Number,
   phase: Schema.Literals(["open", "pause", "halt", "closed"]),
   external: Schema.Number,
@@ -169,7 +220,22 @@ const board = Schema.Struct({
   ),
 });
 export type TeamBoard = typeof board.Type;
-export const decodeBoard = Schema.decodeUnknownSync(Schema.fromJsonString(board));
+const digest = (value: string) => fileContentRevision(value).split(":")[1] ?? "";
+const decodeBoardJson = Schema.decodeUnknownSync(Schema.fromJsonString(board));
+// Schema decoding reorders struct keys; retain the raw JSON task array hash for Core digest checks.
+const rawProposalTaskDigests = new WeakMap<readonly unknown[], string>();
+export function decodeBoard(input: unknown): TeamBoard {
+  const decoded = decodeBoardJson(input);
+  if (decoded.proposal && typeof input === "string") {
+    const raw = JSON.parse(input) as { proposal?: { tasks?: unknown } };
+    if (Array.isArray(raw.proposal?.tasks))
+      rawProposalTaskDigests.set(
+        decoded.proposal.tasks,
+        digest(JSON.stringify(raw.proposal.tasks)),
+      );
+  }
+  return decoded;
+}
 const root = ".teamlead/v2/";
 const indexPath = root + "sessions.json";
 const session = Schema.Struct({
@@ -186,8 +252,18 @@ const parseIndex = Schema.decodeUnknownSync(
   ),
 );
 const parseRow = Schema.decodeUnknownOption(session);
-const digest = (value: string) => fileContentRevision(value).split(":")[1];
 const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+function isUtcIsoMillis(value: string) {
+  try {
+    return (
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) &&
+      DateTime.formatIso(DateTime.makeUnsafe(value)) === value
+    );
+  } catch {
+    return false;
+  }
+}
 
 function matchesProject(p: Project, row: TeamSession) {
   return (
@@ -360,11 +436,36 @@ async function readSnapshot(
     !matchesProject(p, row) ||
     (selected && !sameSession(row, selected)) ||
     history.length !== revision ||
-    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(history[0].at) ||
-    DateTime.formatIso(DateTime.makeUnsafe(history[0].at)) !== history[0].at
+    !isUtcIsoMillis(history[0].at)
   )
     throw Error(path);
   return { session: row, board, hash };
+}
+
+function validSummaryBudget(
+  data: TeamBoard,
+  capturedAt: string,
+  b: NonNullable<TeamSupervisionSummary["budget"]>,
+) {
+  if (b.deadline === null && b.maxLaunches === null) return false;
+  if (b.deadline === null) {
+    if (b.remainingMs !== null || b.expired) return false;
+  } else {
+    if (!isUtcIsoMillis(b.deadline)) return false;
+    const expectedRemaining = Math.max(0, Date.parse(b.deadline) - Date.parse(capturedAt));
+    if (b.remainingMs !== expectedRemaining || b.expired !== (expectedRemaining === 0))
+      return false;
+  }
+  if (b.maxLaunches === null) {
+    if (b.launchesRemaining !== null) return false;
+  } else {
+    const expectedLaunches = Math.max(0, b.maxLaunches - b.launchesUsed - b.launchesReserved);
+    if (b.launchesRemaining !== expectedLaunches) return false;
+  }
+  if (b.seatCap < 1 || b.seatCap > 10 || b.seatCap !== data.cap) return false;
+  if (data.phase === "closed" && b.seatsOccupied !== 0) return false;
+  const expectedFree = data.phase === "open" ? Math.max(0, b.seatCap - b.seatsOccupied) : 0;
+  return b.seatsFree === expectedFree;
 }
 
 async function readSummary(read: ReadFile, snapshot: TeamSnapshot | null) {
@@ -380,15 +481,18 @@ async function readSummary(read: ReadFile, snapshot: TeamSnapshot | null) {
     data.session !== board.history[0].at ||
     data.revision !== board.revision ||
     data.incidents.unresolved > data.incidents.total ||
+    data.incidents.missed > data.incidents.total ||
     data.capturedAt < data.session ||
-    DateTime.formatIso(DateTime.makeUnsafe(data.capturedAt)) !== data.capturedAt
+    !isUtcIsoMillis(data.capturedAt) ||
+    Boolean(data.budgetUnavailable && data.budget) ||
+    (data.budget !== undefined && !validSummaryBudget(board, data.capturedAt, data.budget))
   )
     return null;
   return data;
 }
 
 export interface TeamDashboard {
-  summary: typeof summary.Type | null;
+  summary: TeamSupervisionSummary | null;
   sessions: readonly TeamSession[];
   selected: TeamSession | null;
   snapshot: TeamSnapshot | null;
@@ -539,8 +643,203 @@ export function teamFeedbackKey(board: TeamBoard) {
   return JSON.stringify([
     teamSessionKey(board),
     p?.key,
-    p && (p.digest ?? digest(JSON.stringify(p.tasks))),
+    p && (p.digest ?? teamProposalDigest(p.tasks)),
+    ...(p?.limitsDigest !== undefined || p?.limits !== undefined
+      ? [p.limitsDigest ?? JSON.stringify(p.limits)]
+      : []),
   ]);
+}
+
+export interface TeamLimits {
+  readonly deadline?: string;
+  readonly maxLaunches?: number;
+}
+
+export function normalizeTeamLimits(input: unknown): TeamLimits | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const keys = Object.keys(input);
+  if (!keys.length || !keys.every((k) => k === "deadline" || k === "maxLaunches")) return null;
+  const record = input as Record<string, unknown>;
+  const limits: { deadline?: string; maxLaunches?: number } = {};
+  if (Object.hasOwn(record, "deadline")) {
+    const value = record.deadline;
+    if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value))
+      return null;
+    const expected = value.length === 20 ? value.slice(0, -1) + ".000Z" : value;
+    if (!isUtcIsoMillis(expected)) return null;
+    limits.deadline = expected;
+  }
+  if (Object.hasOwn(record, "maxLaunches")) {
+    const value = record.maxLaunches;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+    limits.maxLaunches = value;
+  }
+  return limits;
+}
+
+export function teamProposalDigest(tasks: readonly unknown[]) {
+  return rawProposalTaskDigests.get(tasks) ?? digest(JSON.stringify(tasks));
+}
+
+export function teamLimitsDigest(
+  data: {
+    readonly environment: string;
+    readonly project: string;
+    readonly lead: string;
+    readonly history: ReadonlyArray<{ readonly at: string }>;
+  },
+  proposalInput: { key: string; digest?: string | undefined; limits?: unknown },
+) {
+  const session = data.history[0]?.at;
+  const limits = normalizeTeamLimits(proposalInput.limits);
+  if (
+    !session ||
+    !isUtcIsoMillis(session) ||
+    !data.environment.trim() ||
+    !data.project.trim() ||
+    !data.lead.trim() ||
+    !proposalInput.key.trim() ||
+    !proposalInput.digest?.trim() ||
+    !limits
+  )
+    return null;
+  return digest(
+    JSON.stringify([
+      data.environment,
+      data.project,
+      data.lead,
+      session,
+      proposalInput.key,
+      proposalInput.digest,
+      limits,
+    ]),
+  );
+}
+
+const approvedLimitsEvent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      op: Schema.Literal("approve"),
+      limits: Schema.optional(Schema.Unknown),
+      limitsDigest: Schema.optional(Schema.Unknown),
+    }),
+  ),
+);
+
+export function isTeamBoardBounded(data: TeamBoard) {
+  if (data.budget !== undefined) return true;
+  if (
+    data.proposal?.status === "approved" &&
+    (data.proposal.limits !== undefined || data.proposal.limitsDigest !== undefined)
+  )
+    return true;
+  if (data.tasks.some((t) => t.attempts.some((a) => a.limitsDigest !== undefined))) return true;
+  return data.history.some((entry) => {
+    const parsed = approvedLimitsEvent(entry.payload);
+    return (
+      parsed._tag === "Some" &&
+      (parsed.value.limits !== undefined || parsed.value.limitsDigest !== undefined)
+    );
+  });
+}
+
+export type TeamProposalVerification =
+  | { readonly kind: "unbounded"; readonly proposalDigest: string | undefined }
+  | {
+      readonly kind: "bounded";
+      readonly session: string;
+      readonly proposalDigest: string;
+      readonly limitsDigest: string;
+      readonly limits: TeamLimits;
+    }
+  | { readonly kind: "unverifiable" };
+
+export function verifyTeamProposal(
+  data: TeamBoard,
+  summaryData?: Pick<TeamSupervisionSummary, "budget" | "budgetUnavailable"> | null,
+): TeamProposalVerification | null {
+  const p = data.proposal;
+  if (!p) return null;
+  const bounded =
+    p.limits !== undefined ||
+    p.limitsDigest !== undefined ||
+    isTeamBoardBounded(data) ||
+    Boolean(summaryData?.budget || summaryData?.budgetUnavailable);
+  if (!bounded) return { kind: "unbounded", proposalDigest: p.digest };
+  const session = data.history[0].at;
+  const tasksDigest = teamProposalDigest(p.tasks);
+  const limits = normalizeTeamLimits(p.limits);
+  const expectedLimitsDigest =
+    p.digest && p.digest === tasksDigest && limits
+      ? teamLimitsDigest(data, { key: p.key, digest: p.digest, limits })
+      : null;
+  if (!p.digest || !limits || !expectedLimitsDigest || p.limitsDigest !== expectedLimitsDigest)
+    return { kind: "unverifiable" };
+  return {
+    kind: "bounded",
+    session,
+    proposalDigest: p.digest,
+    limitsDigest: p.limitsDigest,
+    limits,
+  };
+}
+
+export function proposalDecisionMessage(
+  data: TeamBoard,
+  op: "approve" | "reject",
+  summaryData?: Pick<TeamSupervisionSummary, "budget" | "budgetUnavailable"> | null,
+) {
+  const p = data.proposal;
+  if (!p || p.status !== "pending" || data.phase === "closed") return null;
+  if (op === "approve" && data.phase !== "open") return null;
+  const verified = verifyTeamProposal(data, summaryData);
+  if (!verified || verified.kind === "unverifiable") return null;
+  if (verified.kind === "bounded") {
+    const action =
+      op === "approve"
+        ? `approve it exactly as recorded with confirmed limits ${JSON.stringify(verified.limits)} and start its ready assignments within current grants.`
+        : `reject it (proposed limits ${JSON.stringify(verified.limits)}) and start nothing from it.`;
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Sent to the agent as an instruction.
+    return `Owner decision for proposal ${JSON.stringify(p.key)} in session ${JSON.stringify(verified.session)} only: ${action} If that exact proposal or its limits changed or it is no longer pending, report it and do nothing. Include session ${JSON.stringify(verified.session)}, proposalDigest ${JSON.stringify(verified.proposalDigest)} and limitsDigest ${JSON.stringify(verified.limitsDigest)} unchanged in the ${op} decision event (do not set limits or tasks on the decision event).`;
+  }
+  const action =
+    op === "approve"
+      ? "approve it exactly as recorded and start its ready assignments within current grants."
+      : "reject it and start nothing from it.";
+  const digestClause = verified.proposalDigest
+    ? ` Include proposalDigest ${JSON.stringify(verified.proposalDigest)} unchanged in the decision event.`
+    : "";
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- Sent to the agent as an instruction.
+  return `Owner decision for proposal ${JSON.stringify(p.key)} only: ${action} If that exact proposal is no longer pending, report it and do nothing.${digestClause}`;
+}
+
+const confirmedDirective = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      op: Schema.Literals(["approve", "reject", "pause", "halt", "resume"]),
+    }),
+  ),
+);
+
+export function lastTeamConfirmation(data: TeamBoard) {
+  const latest = data.history.at(-1) ?? data.history[0];
+  const at = isUtcIsoMillis(latest.at) ? latest.at : data.history[0].at;
+  for (let index = data.history.length - 1; index >= 0; index--) {
+    const entry = data.history[index]!;
+    const parsed = confirmedDirective(entry.payload);
+    if (parsed._tag === "Some") {
+      return {
+        revision: data.revision,
+        at,
+        directive: {
+          op: parsed.value.op,
+          revision: index + 1,
+          at: isUtcIsoMillis(entry.at) ? entry.at : data.history[0].at,
+        },
+      };
+    }
+  }
+  return { revision: data.revision, at, directive: null };
 }
 
 const phaseEvent = Schema.decodeUnknownOption(

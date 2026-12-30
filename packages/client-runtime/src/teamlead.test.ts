@@ -6,14 +6,20 @@ import { expect, it } from "vite-plus/test";
 import {
   acceptTeamVersion,
   decodeBoard,
+  isTeamBoardBounded,
+  lastTeamConfirmation,
   nativeRuns,
   pendingTeamRequest,
+  proposalDecisionMessage,
   seatCount,
   teamControl,
   teamFeedbackKey,
+  teamLimitsDigest,
+  teamProposalDigest,
   teamProviderStatus,
   readTeamDashboard,
   verifyTeamAction,
+  verifyTeamProposal,
   type TeamVersion,
 } from "./teamlead.ts";
 
@@ -209,6 +215,113 @@ it("checks a markerless legacy board afresh even after another team creates an i
     return read(path);
   };
   expect(await verifyTeamAction(changing, project, indexed.snapshot, false)).toBeNull();
+
+  const legacyTasks = [
+    {
+      id: "a",
+      title: "Draft report",
+      deps: [],
+      state: "planned",
+      attempts: [],
+      reviews: [],
+      checks: [],
+      corrections: 0,
+      rejections: 0,
+      stale: false,
+    },
+    {
+      id: "b",
+      title: "Publish report",
+      deps: ["a"],
+      state: "planned",
+      attempts: [],
+      reviews: [],
+      checks: [],
+      corrections: 0,
+      rejections: 0,
+      stale: false,
+    },
+  ];
+  const legacyHistory = [
+    { key: "old-init1", at: started, payload: JSON.stringify({ op: "init", goal: "Legacy" }) },
+    { key: "old-plan2", at: started, payload: JSON.stringify({ op: "plan", tasks: legacyTasks }) },
+  ];
+  files.set(
+    root + "board.json",
+    JSON.stringify({ ...board, revision: 2, tasks: legacyTasks, history: legacyHistory }),
+  );
+  files.set(root + "revision.txt", started + "/2");
+  const legacyPlanned = await readTeamDashboard(read, project, indexed.snapshot.session);
+  expect(legacyPlanned.snapshot?.board.proposal).toBeUndefined();
+  expect(legacyPlanned.snapshot && verifyTeamProposal(legacyPlanned.snapshot.board)).toBeNull();
+
+  const approvedTasks = [
+    {
+      id: "a",
+      title: "Draft report",
+      deps: [] as string[],
+      role: "implementation" as const,
+      scope: "a",
+      checks: "vp test",
+      base: "a".repeat(40),
+      repository: "/repo",
+      branch: "main",
+      host: "host",
+      target: { providerInstanceId: "work", model: "gpt-5", options: {} },
+      why: "Prepare draft",
+      driverKind: "codex",
+      writePaths: ["a"],
+    },
+    {
+      id: "b",
+      title: "Publish report",
+      deps: ["a"],
+      role: "implementation" as const,
+      scope: "b",
+      checks: "vp test",
+      base: "a".repeat(40),
+      repository: "/repo",
+      branch: "main",
+      host: "host",
+      target: { providerInstanceId: "work", model: "gpt-5", options: {} },
+      why: "Publish draft",
+      driverKind: "codex",
+      writePaths: ["b"],
+    },
+  ];
+  const approvedDigest = teamProposalDigest(approvedTasks);
+  files.set(
+    root + "board.json",
+    JSON.stringify({
+      ...board,
+      revision: 4,
+      tasks: legacyTasks.map((t, index) => ({ ...t, assignment: approvedTasks[index] })),
+      proposal: {
+        key: "propose-3",
+        status: "approved",
+        tasks: approvedTasks,
+        digest: approvedDigest,
+        decisionKey: "approve-4",
+        reason: "Owner approved",
+      },
+      history: [
+        ...legacyHistory,
+        { key: "propose-3", at: started, payload: JSON.stringify({ op: "propose" }) },
+        {
+          key: "approve-4",
+          at: started,
+          payload: JSON.stringify({ op: "approve", proposal: "propose-3" }),
+        },
+      ],
+    }),
+  );
+  files.set(root + "revision.txt", started + "/4");
+  const reapproved = await readTeamDashboard(read, project, indexed.snapshot.session);
+  expect(reapproved.snapshot?.board.proposal?.status).toBe("approved");
+  expect(reapproved.snapshot && verifyTeamProposal(reapproved.snapshot.board)).toEqual({
+    kind: "unbounded",
+    proposalDigest: approvedDigest,
+  });
 });
 
 it("keeps halt pending until the original and every follow-up settle", () => {
@@ -315,6 +428,63 @@ it("accepts only bounded counts from the selected session at the displayed revis
   files.set(dir + "supervision.json", JSON.stringify(counts));
   const selected = await readTeamDashboard(read, project, sessions[1]);
   expect(selected.summary).toEqual(counts);
+  const legacyRecovery = { active: 1, overdue: 1, stalled: 1, waiting: 1, unknown: 1, missed: 0 };
+  const recovery = { ...legacyRecovery, waitingAttempts: 2 };
+  const budget = {
+    deadline: "2026-12-28T01:00:00.000Z",
+    remainingMs: 3_600_000,
+    expired: false,
+    maxLaunches: 4,
+    launchesUsed: 1,
+    launchesReserved: 1,
+    launchesRemaining: 2,
+    seatsOccupied: 2,
+    seatCap: 4,
+    seatsFree: 2,
+    providerCapacity: null,
+    cost: null,
+  };
+  files.set(
+    dir + "supervision.json",
+    JSON.stringify({ ...counts, recovery: legacyRecovery, budget }),
+  );
+  expect(
+    (await readTeamDashboard(read, project, selected.selected, selected.snapshot)).summary,
+  ).toEqual({
+    ...counts,
+    recovery: legacyRecovery,
+    budget,
+  });
+  files.set(
+    dir + "supervision.json",
+    JSON.stringify({ ...counts, recovery: { ...legacyRecovery, waitingAttempts: 0 }, budget }),
+  );
+  expect(
+    (await readTeamDashboard(read, project, selected.selected, selected.snapshot)).summary,
+  ).toEqual({
+    ...counts,
+    recovery: { ...legacyRecovery, waitingAttempts: 0 },
+    budget,
+  });
+  files.set(dir + "supervision.json", JSON.stringify({ ...counts, recovery, budget }));
+  expect(
+    (await readTeamDashboard(read, project, selected.selected, selected.snapshot)).summary,
+  ).toEqual({
+    ...counts,
+    recovery,
+    budget,
+  });
+  files.set(
+    dir + "supervision.json",
+    JSON.stringify({ ...counts, recovery, budgetUnavailable: true }),
+  );
+  expect(
+    (await readTeamDashboard(read, project, selected.selected, selected.snapshot)).summary,
+  ).toEqual({
+    ...counts,
+    recovery,
+    budgetUnavailable: true,
+  });
   for (const change of [
     { environment: "other" },
     { lead: "alpha" },
@@ -322,8 +492,33 @@ it("accepts only bounded counts from the selected session at the displayed revis
     { session: "old" },
     { revision: 2 },
     { capturedAt: "invalid" },
+    { incidents: { total: 1, unresolved: 0, missed: 2 } },
     { tests: { passed: 0, failed: -1 } },
     { tests: { passed: Number.MAX_SAFE_INTEGER + 1, failed: 0 } },
+    { recovery: { ...recovery, stalled: -1 } },
+    { recovery: { ...recovery, waitingAttempts: -1 } },
+    { recovery: { ...recovery, waitingAttempts: 1.5 } },
+    { recovery: { ...recovery, waitingAttempts: null } },
+    { recovery: { ...recovery, waitingAttempts: "1" } },
+    { recovery: { ...recovery, waitingAttempts: [{ id: "u", attempt: "try" }] } },
+    { recovery: { ...recovery, waitingAttempts: Number.MAX_SAFE_INTEGER + 1 } },
+    { recovery: { ...recovery, extra: 0 } },
+    { budget: { ...budget, cost: 0 } },
+    { budget: { ...budget, providerCapacity: 4 } },
+    { budget: { ...budget, remainingMs: 1000 } },
+    { budget: { ...budget, expired: true } },
+    {
+      budget: {
+        ...budget,
+        deadline: null,
+        remainingMs: null,
+        maxLaunches: null,
+        launchesRemaining: null,
+      },
+    },
+    { budget: { ...budget, launchesRemaining: 3 } },
+    { budget: { ...budget, seatCap: 5, seatsFree: 3 } },
+    { budget, budgetUnavailable: true },
     { private: "hidden" },
   ]) {
     files.set(dir + "supervision.json", JSON.stringify({ ...counts, ...change }));
@@ -331,6 +526,22 @@ it("accepts only bounded counts from the selected session at the displayed revis
     expect(next.summary).toBeNull();
     expect(next.snapshot).toBe(selected.snapshot);
   }
+  files.set(dir + "supervision.json", JSON.stringify({ ...counts, recovery, budget }));
+  files.set(
+    dir + "board.json",
+    JSON.stringify({
+      ...board,
+      ...beta,
+      revision: 2,
+      history: [...board.history, { key: "progress", at: started, payload: "{}" }],
+    }),
+  );
+  files.set(dir + "revision.txt", started + "/2");
+  const advanced = await readTeamDashboard(read, project, selected.selected, selected.snapshot);
+  expect(advanced.snapshot?.board.revision).toBe(2);
+  expect(advanced.summary).toBeNull();
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta }));
+  files.set(dir + "revision.txt", started + "/1");
   files.set(dir + "supervision.json", " ".repeat(4096) + JSON.stringify(counts));
   expect((await readTeamDashboard(read, project, selected.selected)).summary).toBeNull();
   expect(new Set(reads)).toEqual(
@@ -375,4 +586,120 @@ it("requires the exact advertised Cursor instance, model and typed options for G
   expect(teamProviderStatus([provider], { ...target, providerInstanceId: "other" })).toBe(
     "unavailable",
   );
+});
+
+it("pins session, proposalDigest and limitsDigest on bounded decisions and fails closed when unverifiable", () => {
+  // Core serializes assignment keys with providerInstanceId before model; preserve raw digest across decodeBoard.
+  const coreAssignment = {
+    id: "u",
+    title: "Supervision UI",
+    deps: [],
+    role: "implementation" as const,
+    scope: ["apps/web"],
+    checks: ["vp test"],
+    base: "a".repeat(40),
+    repository: "/repo",
+    branch: "main",
+    host: "host",
+    target: { providerInstanceId: "work", model: "gpt-5", options: { fast: true } },
+    why: "Implement dashboard limits",
+    driverKind: "codex",
+  };
+  const tasks = [coreAssignment];
+  const proposalDigest = teamProposalDigest(tasks);
+  const rawLimits = { deadline: "2028-02-29T06:00:00Z", maxLaunches: 3 };
+  const normalizedLimits = { deadline: "2028-02-29T06:00:00.000Z", maxLaunches: 3 };
+  const limitsDigest = teamLimitsDigest(board, {
+    key: "p1",
+    digest: proposalDigest,
+    limits: rawLimits,
+  });
+  if (!limitsDigest) throw Error("Expected limitsDigest");
+  const bounded = decodeBoard(
+    JSON.stringify({
+      ...board,
+      revision: 2,
+      proposal: {
+        key: "p1",
+        status: "pending",
+        tasks,
+        digest: proposalDigest,
+        limits: rawLimits,
+        limitsDigest,
+      },
+      history: [
+        ...board.history,
+        { key: "p1", at: "2026-12-28T00:05:00.000Z", payload: JSON.stringify({ op: "propose" }) },
+      ],
+    }),
+  );
+  expect(isTeamBoardBounded(bounded)).toBe(false);
+  expect(verifyTeamProposal(bounded)).toEqual({
+    kind: "bounded",
+    session: started,
+    proposalDigest,
+    limitsDigest,
+    limits: normalizedLimits,
+  });
+  for (const op of ["approve", "reject"] as const) {
+    const message = proposalDecisionMessage(bounded, op);
+    expect(message).toContain(`session ${JSON.stringify(started)}`);
+    expect(message).toContain(`proposalDigest ${JSON.stringify(proposalDigest)}`);
+    expect(message).toContain(`limitsDigest ${JSON.stringify(limitsDigest)}`);
+  }
+  expect(proposalDecisionMessage({ ...bounded, phase: "pause" }, "approve")).toBeNull();
+  expect(proposalDecisionMessage({ ...bounded, phase: "pause" }, "reject")).toContain(limitsDigest);
+
+  for (const invalid of [
+    { ...bounded, environment: "other" },
+    { ...bounded, proposal: { ...bounded.proposal!, limitsDigest: undefined } },
+    { ...bounded, proposal: { ...bounded.proposal!, limits: undefined } },
+    { ...bounded, proposal: { ...bounded.proposal!, limitsDigest: "tampered" } },
+    { ...bounded, proposal: { ...bounded.proposal!, limits: { maxLaunches: 4 } } },
+    { ...bounded, proposal: { ...bounded.proposal!, limits: { maxLaunches: 3, extra: 1 } } },
+    { ...bounded, proposal: { ...bounded.proposal!, tasks: [] } },
+    decodeBoard(
+      JSON.stringify({
+        ...board,
+        budget: { key: "p0", limits: normalizedLimits, limitsDigest },
+        proposal: { key: "p2", status: "pending", tasks, digest: proposalDigest },
+      }),
+    ),
+  ]) {
+    expect(verifyTeamProposal(invalid)).toEqual({ kind: "unverifiable" });
+    expect(proposalDecisionMessage(invalid, "approve")).toBeNull();
+    expect(proposalDecisionMessage(invalid, "reject")).toBeNull();
+  }
+
+  const unfundedUnbounded = decodeBoard(
+    JSON.stringify({
+      ...board,
+      proposal: { key: "p3", status: "pending", tasks, digest: proposalDigest },
+    }),
+  );
+  expect(
+    proposalDecisionMessage(unfundedUnbounded, "approve", { budgetUnavailable: true }),
+  ).toBeNull();
+
+  const approvedBoard = decodeBoard(
+    JSON.stringify({
+      ...board,
+      revision: 3,
+      proposal: { ...bounded.proposal, status: "approved", decisionKey: "d1" },
+      history: [
+        ...bounded.history,
+        {
+          key: "d1",
+          at: "2026-12-28T00:06:00.000Z",
+          payload: JSON.stringify({ op: "approve", proposal: "p1", limitsDigest }),
+        },
+      ],
+    }),
+  );
+  expect(isTeamBoardBounded(approvedBoard)).toBe(true);
+  expect(lastTeamConfirmation(approvedBoard)).toEqual({
+    revision: 3,
+    at: "2026-12-28T00:06:00.000Z",
+    directive: { op: "approve", revision: 3, at: "2026-12-28T00:06:00.000Z" },
+  });
 });
