@@ -59,7 +59,8 @@ function taskSummary(task: Task) {
     item.attempt === attempt?.key &&
     (attempt.resultRev == null || (item.rev != null && item.rev > attempt.resultRev));
   // A later check replaces an earlier verdict. An objection follows the commit across attempts.
-  const check = task.checks.findLast((item) => matchesResult(item) && afterResult(item));
+  const checks = task.checks.filter((item) => matchesResult(item) && afterResult(item));
+  const check = checks.at(-1);
   const resolved = new Set(task.resolved);
   const reviews = task.reviews.filter(
     (item) => matchesResult(item) && (item.reject ? !resolved.has(item.key) : afterResult(item)),
@@ -67,7 +68,9 @@ function taskSummary(task: Task) {
   const objections = reviews.filter((item) => item.reject);
   const reviewed = reviews.some((item) => !item.reject);
   const current = new Set(reviews);
-  if (check) current.add(check);
+  for (const item of checks) {
+    if (item.pass || item === check) current.add(item);
+  }
   const decision =
     Boolean(task.question || task.hold) || check?.pass === false || objections.length > 0;
   const attention = decision || stale || ATTENTION.includes(task.state);
@@ -469,6 +472,17 @@ function ProposedAssignment({
   );
 }
 
+function providerStatus(
+  catalog: Catalog,
+  host: string | undefined,
+  target: Attempt["target"],
+  driver?: string,
+) {
+  return host === catalog.environment
+    ? teamProviderStatus(catalog.providers, target, driver)
+    : "unavailable";
+}
+
 export function ProviderStatus({
   catalog,
   host,
@@ -480,10 +494,10 @@ export function ProviderStatus({
   target: Attempt["target"];
   driver?: string | undefined;
 }) {
-  const status =
-    host === catalog.environment
-      ? teamProviderStatus(catalog.providers, target, driver)
-      : "unavailable";
+  return <ProviderField status={providerStatus(catalog, host, target, driver)} />;
+}
+
+function ProviderField({ status }: { status: ReturnType<typeof providerStatus> }) {
   return (
     <Field label={<T>Catalog</T>}>
       {status === "grokBuild" ? (
@@ -600,6 +614,16 @@ function TaskCard({
   const evidence = [...t.checks, ...t.reviews];
   const snapshot = currentDelivery(t);
   const target = a?.target ?? t.assignment?.target;
+  const status =
+    target &&
+    providerStatus(
+      catalog,
+      a?.host ?? a?.remoteChild?.environmentId ?? t.assignment?.host,
+      target,
+      a?.driverKind,
+    );
+  const retryable = !row.active && RETRYABLE.includes(t.state);
+  const needsProvider = retryable || t.state === "planned" || t.state === "reserved";
   const facts = (
     <>
       {t.deps.length > 0 && (
@@ -633,27 +657,44 @@ function TaskCard({
             >
               {t.title}
             </h5>
-            <Badge variant={stale ? "warning" : stateVariant(t.state)}>
-              <TaskState state={stale ? "stale" : t.state} />
-            </Badge>
+            {stale && (
+              <Badge variant="warning">
+                <T>Stale</T>
+              </Badge>
+            )}
+            {(!stale || row.active) && (
+              <Badge variant={stateVariant(t.state)}>
+                <TaskState state={t.state} />
+              </Badge>
+            )}
           </div>
           {target && (
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground wrap-anywhere">
               {t.assignment && (
                 <span className="font-medium">
-                  {t.assignment.role === "review" ? <T>Review</T> : <T>Implementation</T>}
+                  <TaskRole role={t.assignment.role} />
                 </span>
               )}
               <span>
                 <T>Requested</T> {target.providerInstanceId} / {target.model}
               </span>
+              {needsProvider && (status === "disabled" || status === "signedOut") && (
+                <span className="flex items-center gap-1 font-medium text-warning-foreground">
+                  <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0" />
+                  {status === "disabled" ? (
+                    <T>Provider disabled or missing</T>
+                  ) : (
+                    <T>Sign-in required</T>
+                  )}
+                </span>
+              )}
             </div>
           )}
         </div>
-        {a && (a.childThreadId || a.remoteChild || RETRYABLE.includes(t.state)) && (
+        {a && (a.childThreadId || a.remoteChild || retryable) && (
           <div className="flex flex-wrap items-center gap-2">
             <WorkerThread attempt={a} openThread={openThread} />
-            {RETRYABLE.includes(t.state) && (
+            {retryable && (
               <Button
                 size="sm"
                 variant="outline"
@@ -741,12 +782,7 @@ function TaskCard({
                 <Field label={<T>Requested</T>}>
                   {target.providerInstanceId} / {settingsText(target.model, target.options)}
                 </Field>
-                <ProviderStatus
-                  catalog={catalog}
-                  target={target}
-                  host={a?.host ?? a?.remoteChild?.environmentId ?? t.assignment?.host}
-                  driver={a?.driverKind}
-                />
+                {status && <ProviderField status={status} />}
               </>
             )}
             {a && <ActualSettings attempt={a} />}
@@ -1197,6 +1233,14 @@ function Placement({ assignment: a }: { assignment: Assignment }) {
   );
 }
 
+function TaskRole({ role }: { role: Assignment["role"] }) {
+  return role === "review" ? (
+    <T context="noun, code review assignment role">Review</T>
+  ) : (
+    <T>Implementation</T>
+  );
+}
+
 function TaskHeading({
   title,
   id,
@@ -1217,7 +1261,7 @@ function TaskHeading({
         <span className="text-xs text-muted-foreground">
           <code>{id}</code>
           {" · "}
-          {role === "review" ? <T>Review</T> : <T>Implementation</T>}
+          <TaskRole role={role} />
         </span>
       </div>
       <div className="flex flex-wrap gap-1">{children}</div>

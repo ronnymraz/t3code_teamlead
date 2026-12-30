@@ -7424,6 +7424,7 @@
   "b9ef8b708adba03c": "Use local SSH config, agent, and tunnels for the backend.",
   "e147ee6a5a38e6cd": "Host",
   "3b9a097053fd120b": "Base",
+  "60f99ab7e1414250": "Review",
   "5e11277c0af743da": "Paste a full pairing URL here to fill both fields automatically.",
   "4573320c3e8ab4b7": "This machine is on your T3 Connect account. Use it as a fallback route.",
   "7a790e431eace2aa": "Add T3 Connect",

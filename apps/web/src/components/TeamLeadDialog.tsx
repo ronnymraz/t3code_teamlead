@@ -330,6 +330,8 @@ function ProjectPanel({
     Schema.Boolean,
   );
   const [view, setView] = useState<TeamDashboard | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState<boolean | null>(null);
+  const sessionPicker = useRef<HTMLDetailsElement>(null);
   const [error, setError] = useState("");
   const [memory, setMemory] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -597,6 +599,7 @@ function ProjectPanel({
     });
   }
   const active = board && board.phase !== "closed";
+  const showSettings = settingsOpen ?? (view !== null && !loading && !board);
   const notes = board ? boardNotes(board) : [];
   return (
     <div className="space-y-3 text-sm">
@@ -677,7 +680,7 @@ function ProjectPanel({
       {canRead && !memory && (
         <>
           {view && view.sessions.length > 0 && (
-            <details key={view.selected?.id} open={!view.selected}>
+            <details ref={sessionPicker} open={!view.selected}>
               <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md py-1 text-xs text-muted-foreground hover:text-foreground">
                 <ChevronsUpDownIcon className="size-4 shrink-0" />
                 <span className="shrink-0 font-medium">
@@ -704,7 +707,14 @@ function ProjectPanel({
                         : session
                     }
                     current={session.id === view.selected?.id}
-                    choose={selectSession}
+                    choose={(selected) => {
+                      const picker = sessionPicker.current;
+                      if (picker) {
+                        picker.open = false;
+                        picker.querySelector("summary")?.focus();
+                      }
+                      selectSession(selected);
+                    }}
                     busy={busy}
                   />
                 ))}
@@ -969,8 +979,14 @@ function ProjectPanel({
             </div>
           )}
           <div className="space-y-3 border-t pt-4">
-            <details open={!board} className="group/settings">
-              <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium">
+            <details open={showSettings} className="group/settings">
+              <summary
+                className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium"
+                onClick={(event) => {
+                  event.preventDefault();
+                  setSettingsOpen(!showSettings);
+                }}
+              >
                 <ChevronRightIcon className="size-4 text-muted-foreground group-open/settings:rotate-90" />
                 <T>New thread settings</T>
               </summary>

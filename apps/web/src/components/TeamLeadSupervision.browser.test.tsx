@@ -3,10 +3,13 @@ import "~/index.css";
 import { useState } from "react";
 import type { TeamBoard } from "@t3tools/client-runtime/teamlead";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ServerProvider } from "@t3tools/contracts/server";
+import * as Schema from "effect/Schema";
 import { expect, it, vi } from "vite-plus/test";
 import { render } from "../../test/render";
 import { TeamLeadSupervision } from "./TeamLeadSupervision";
 
+const decodeProvider = Schema.decodeSync(ServerProvider);
 const commit = "a".repeat(40);
 const attempt = {
   key: "build-2",
@@ -73,13 +76,14 @@ it("keeps current check failures and outstanding objections visible in Compact a
       id: "audit",
       title: "Audit ranking",
       stale: true,
-      state: "accepted",
+      state: "stale",
       checks: [{ ...failure, proof: "Stale ranking" }],
     },
     {
       ...task,
       id: "sync",
       title: "Sync index",
+      stale: true,
       state: "running",
       attempts: [{ ...attempt, state: "running", taskId: "sync-1" }],
     },
@@ -121,6 +125,7 @@ it("keeps current check failures and outstanding objections visible in Compact a
                 ? [
                     failure,
                     { ...failure, key: "passed", pass: true, rev: 7, proof: "Rerun passed" },
+                    { ...failure, key: "browser", pass: true, rev: 8, proof: "Browser passed" },
                   ]
                 : [failure],
               reviews: [rejection],
@@ -142,10 +147,16 @@ it("keeps current check failures and outstanding objections visible in Compact a
   expect(visible()).toContain("Search times out");
   expect(visible()).toContain("Missing migration");
   expect(visible()).toContain("Which database?");
-  expect(visible()).toContain("Needs attention: 3");
+  expect(visible()).toContain("Needs attention: 4");
   expect(visible()).toContain("Accepted locally: 1 of 6");
   expect(visible()).toContain("Delivery unverified");
   expect(visible()).toContain("Active: 2");
+  const sync = screen.getByRole("article", { name: "Sync index" });
+  await expect.element(sync.getByText("Stale", { exact: true })).toBeVisible();
+  expect(visible()).toContain("Running");
+  await expect.element(sync.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  const audit = screen.getByRole("article", { name: "Audit ranking" });
+  await expect.element(audit.getByRole("button", { name: "Retry" })).toBeEnabled();
   expect(visible()).not.toMatch(/Before new result|Previous commit|Stale ranking/);
   await screen.getByRole("button", { name: "Open worker" }).click();
   expect(openThread).toHaveBeenCalledWith(remoteChild.threadId, remoteChild.environmentId);
@@ -153,9 +164,9 @@ it("keeps current check failures and outstanding objections visible in Compact a
   await screen.rerender(view(false, true));
   expect(visible()).not.toContain("Search times out");
   expect(visible()).toContain("Missing migration");
-  expect(visible()).toContain("Needs attention: 3");
+  expect(visible()).toContain("Needs attention: 4");
   await screen.rerender(view(true, true, true));
-  expect(visible()).toContain("Needs attention: 2");
+  expect(visible()).toContain("Needs attention: 3");
   expect(visible()).not.toMatch(
     /Search times out|Missing migration|Before new result|Previous commit/,
   );
@@ -164,7 +175,80 @@ it("keeps current check failures and outstanding objections visible in Compact a
     .getByText("Details", { exact: true })
     .click();
   expect(visible()).toContain("Rejection withdrawn");
-  expect(visible()).toContain("Rerun passed");
+  const evidence = (proof: string) =>
+    screen
+      .getByRole("article", { name: task.title })
+      .getByText(proof, { exact: true })
+      .element()
+      .closest("li")?.innerText;
+  expect(evidence("Rerun passed")).toContain("Passed");
+  expect(evidence("Rerun passed")).not.toContain("Stale");
+  expect(evidence("Browser passed")).toContain("Passed");
+  expect(evidence("Search times out")).toContain("Stale");
+});
+
+it("shows local provider blockers only for work that can still be dispatched", async () => {
+  const provider = decodeProvider({
+    instanceId: "codex",
+    driver: "codex",
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    checkedAt: board.history[0].at,
+    auth: { status: "unauthenticated" },
+    models: [],
+  });
+  const assignment = {
+    id: task.id,
+    title: task.title,
+    role: "review",
+    deps: [],
+    host: "local",
+    repository: "/repo",
+    branch: "search",
+    base: commit,
+    target: attempt.target,
+    scope: "Search results",
+    checks: "Run API tests",
+    why: "Verify changes",
+  } as const;
+  const planned = { ...task, assignment, state: "planned", attempts: [] };
+  function view(providers: readonly ServerProvider[], compact: boolean) {
+    return (
+      <TeamLeadSupervision
+        board={{
+          ...board,
+          tasks: [
+            planned,
+            {
+              ...planned,
+              id: "remote",
+              title: "Remote",
+              assignment: { ...assignment, host: "remote" },
+            },
+            { ...task, assignment, id: "done", title: "Done", state: "accepted" },
+          ],
+        }}
+        catalog={{ ...catalog, providers }}
+        compact={compact}
+        disabled={false}
+        feedback={{ changes: null, setChanges: vi.fn() }}
+        openThread={vi.fn()}
+        send={vi.fn()}
+      />
+    );
+  }
+  await using screen = await render(view([provider], true));
+
+  expect(screen.container.innerText.match(/Sign-in required/g)).toHaveLength(1);
+  await screen.rerender(view([{ ...provider, enabled: false }], false));
+  expect(screen.container.innerText.match(/Provider disabled or missing/g)).toHaveLength(1);
+  expect(screen.container.innerText).not.toContain("Unavailable");
+  await screen.rerender(view([], true));
+  expect(screen.container.innerText).not.toMatch(
+    /Sign-in required|Provider disabled or missing|Unavailable/,
+  );
 });
 
 it("keeps a proposal revision draft through a locked refresh without turning it into approval", async () => {
