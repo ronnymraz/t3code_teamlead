@@ -655,7 +655,7 @@ export interface TeamLimits {
   readonly maxLaunches?: number;
 }
 
-export function normalizeTeamLimits(input: unknown): TeamLimits | null {
+function normalizeTeamLimits(input: unknown): TeamLimits | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const keys = Object.keys(input);
   if (!keys.length || !keys.every((k) => k === "deadline" || k === "maxLaunches")) return null;
