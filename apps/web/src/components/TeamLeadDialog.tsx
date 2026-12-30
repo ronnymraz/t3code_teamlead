@@ -16,12 +16,22 @@ import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { T, useGT, Var } from "gt-react";
 import {
+  ArrowUpRightIcon,
   BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
+  ChevronsUpDownIcon,
+  FolderIcon,
+  LayoutListIcon,
+  ListCollapseIcon,
   NetworkIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
   RefreshCwIcon,
-  ArrowUpRightIcon,
+  SquareIcon,
+  UsersIcon,
 } from "lucide-react";
 import {
   AuthFilesystemReadScope,
@@ -60,6 +70,7 @@ import {
   type TeamVersion,
   type TeamSnapshot,
 } from "@t3tools/client-runtime/teamlead";
+import { textDirection } from "@t3tools/shared/textDirection";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
@@ -75,6 +86,7 @@ import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { newMessageId } from "~/lib/utils";
 import { Dialog, DialogPopup, DialogHeader, DialogTitle, DialogPanel } from "./ui/dialog";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
@@ -135,15 +147,19 @@ export function TeamLeadDialog({
         if (!open && !dirty) close();
       }}
     >
-      <DialogPopup showCloseButton={!dirty} className="max-w-2xl">
+      <DialogPopup showCloseButton={!dirty} className="max-w-4xl">
         <DialogHeader>
           <DialogTitle>
-            <span className="flex items-center gap-2">
-              <NetworkIcon className="size-4" />
+            <span className="flex flex-wrap items-center gap-2 pe-5">
+              <span className="rounded-lg bg-info/10 p-1.5 text-info-foreground">
+                <NetworkIcon className="size-5" />
+              </span>
               TeamLead
               {project && (
                 <Button size="sm" variant="ghost" disabled={dirty} onClick={() => select(null)}>
-                  <span className="max-w-[min(11rem,30vw)] truncate">{project.title}</span>
+                  <span className="max-w-[min(20rem,28vw)] truncate" dir="auto">
+                    {project.title}
+                  </span>
                   <ChevronDownIcon />
                 </Button>
               )}
@@ -177,14 +193,26 @@ export function TeamLeadDialog({
               {projects
                 .filter((p) => !p.isScratch)
                 .map((p) => (
-                  <div key={keyOf(p)}>
-                    <Button size="sm" variant="outline" onClick={() => select(keyOf(p))}>
-                      {p.title}
-                    </Button>
-                    <p className="mt-1 truncate font-mono text-xs text-muted-foreground" dir="ltr">
-                      {p.workspaceRoot}
-                    </p>
-                  </div>
+                  <button
+                    key={keyOf(p)}
+                    type="button"
+                    onClick={() => select(keyOf(p))}
+                    className="flex min-w-0 cursor-pointer items-center gap-3 rounded-lg border p-3 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium" dir="auto">
+                        {p.title}
+                      </span>
+                      <span
+                        className="mt-0.5 block truncate font-mono text-xs text-muted-foreground"
+                        dir="ltr"
+                      >
+                        {p.workspaceRoot}
+                      </span>
+                    </span>
+                    <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+                  </button>
                 ))}
             </div>
           )}
@@ -244,9 +272,12 @@ function SessionRow({
       disabled={busy}
       aria-pressed={current}
       onClick={() => choose(session)}
-      className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default aria-pressed:bg-primary/10"
+      className="flex min-w-0 cursor-pointer flex-wrap items-center gap-2 rounded-md px-2 py-1.5 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default aria-pressed:bg-primary/10"
     >
-      <span dir="auto" className="min-w-0 flex-1 truncate text-sm font-medium">
+      <span
+        dir={title ? textDirection(title) : "ltr"}
+        className="min-w-0 flex-[1_1_8rem] truncate text-sm font-medium"
+      >
         {title || session.lead}
       </span>
       {session.phase && (
@@ -566,50 +597,54 @@ function ProjectPanel({
     });
   }
   const active = board && board.phase !== "closed";
+  const notes = board ? boardNotes(board) : [];
   return (
-    <div className="space-y-4 text-sm">
-      <div className="flex flex-wrap items-center gap-1">
+    <div className="space-y-3 text-sm">
+      <div className="flex flex-wrap items-center gap-1 border-b pb-2">
         <Button
           size="sm"
           disabled={dirty}
+          aria-pressed={!memory}
           variant={!memory ? "secondary" : "ghost"}
           onClick={() => {
             if (memory) selectSession(view?.selected ?? null);
             setMemory(false);
           }}
         >
+          <LayoutListIcon className="max-sm:hidden" />
           <T>Board</T>
         </Button>
         <Button
           size="sm"
           disabled={busy}
+          aria-pressed={memory}
           variant={memory ? "secondary" : "ghost"}
           onClick={() => setMemory(true)}
         >
-          <BookOpenIcon />
+          <BookOpenIcon className="max-sm:hidden" />
           <T>Memory</T>
         </Button>
-        <div className="flex-1" />
         {!memory && (
-          <Button
-            size="sm"
-            variant={compact ? "secondary" : "ghost"}
-            aria-pressed={compact}
-            onClick={() => setCompact(!compact)}
-          >
-            <T>Compact</T>
-          </Button>
-        )}
-        {!memory && (
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label={gt`Refresh`}
-            disabled={busy || !connected || (loading && stale !== "changed")}
-            onClick={reload}
-          >
-            <RefreshCwIcon />
-          </Button>
+          <div className="ms-auto flex items-center gap-1">
+            <Button
+              size="sm"
+              variant={compact ? "secondary" : "ghost"}
+              aria-pressed={compact}
+              onClick={() => setCompact(!compact)}
+            >
+              <ListCollapseIcon className="max-sm:hidden" />
+              <T>Compact</T>
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={gt`Refresh`}
+              disabled={busy || !connected || (loading && stale !== "changed")}
+              onClick={reload}
+            >
+              <RefreshCwIcon />
+            </Button>
+          </div>
         )}
       </div>
       {!canRead && (
@@ -642,11 +677,23 @@ function ProjectPanel({
       {canRead && !memory && (
         <>
           {view && view.sessions.length > 0 && (
-            <section className="space-y-1">
-              <h3 className="text-xs font-medium text-muted-foreground">
-                <T>TeamLead sessions</T>
-              </h3>
-              <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto rounded-lg border p-1">
+            <details key={view.selected?.id} open={!view.selected}>
+              <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md py-1 text-xs text-muted-foreground hover:text-foreground">
+                <ChevronsUpDownIcon className="size-4 shrink-0" />
+                <span className="shrink-0 font-medium">
+                  <T>TeamLead sessions</T>
+                </span>
+                <Badge variant="secondary">{view.sessions.length}</Badge>
+                {view.selected && (
+                  <span
+                    className="min-w-0 truncate text-foreground"
+                    dir={bound ? textDirection(lead.title) : "ltr"}
+                  >
+                    {(bound && lead.title) || view.selected.lead}
+                  </span>
+                )}
+              </summary>
+              <div className="mt-1 grid max-h-52 grid-cols-1 gap-1 overflow-y-auto rounded-lg border p-1">
                 {view.sessions.map((session) => (
                   <SessionRow
                     key={session.id}
@@ -663,11 +710,11 @@ function ProjectPanel({
                 ))}
               </div>
               {!view.selected && !loading && (
-                <p className="text-xs">
+                <p className="mt-2 text-xs text-muted-foreground">
                   <T>Choose a session to view its board.</T>
                 </p>
               )}
-            </section>
+            </details>
           )}
           {view?.invalid && (
             <p role="alert" className="text-warning-foreground">
@@ -684,71 +731,93 @@ function ProjectPanel({
             </p>
           )}
           {board && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-                <strong className="text-foreground">
-                  <SessionPhase phase={board.phase} />
-                </strong>
-                <span>
-                  <T>
-                    <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var> seats
-                  </T>
-                </span>
-                <span>
-                  <T>Correction limit</T> {board.teamLimit ?? board.limit} · <T>Project</T>{" "}
-                  {board.limit}
-                </span>
-                <span>r{board.revision}</span>
-                <time dateTime={board.history[0].at}>
-                  {formatDateTimeTimestamp(board.history[0].at, timestampFormat)}
-                </time>
-              </div>
-              <h3 className="text-base font-semibold wrap-anywhere">{board.goal}</h3>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || loading || Boolean(stale) || Boolean(lead && !bound)}
-                  onClick={() => openThread(board.lead)}
-                >
-                  <T>Open lead</T>
-                  <ArrowUpRightIcon />
-                </Button>
-                {active && (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={
-                        disabled ||
-                        (board.phase === "open"
-                          ? request === "halt"
-                          : pending || !control?.canResume)
-                      }
-                      onClick={() =>
-                        void send(
-                          board.phase === "open" ? "pause scheduling." : "Resume this team.",
-                          board.phase === "open" ? "pause" : "resume",
-                        )
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-[1_1_22rem] space-y-2">
+                  <h3
+                    dir={textDirection(board.goal)}
+                    className="text-lg leading-snug font-semibold tracking-tight wrap-anywhere sm:text-xl"
+                  >
+                    {board.goal}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+                    <Badge
+                      variant={
+                        board.phase === "open"
+                          ? "info"
+                          : board.phase === "halt"
+                            ? "error"
+                            : board.phase === "pause"
+                              ? "warning"
+                              : "secondary"
                       }
                     >
-                      {board.phase === "open" ? <T>Pause</T> : <T>Resume</T>}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="destructive-outline"
-                      disabled={disabled || board.phase === "halt"}
-                      onClick={() =>
-                        void send(
-                          "halt this team, request cancellation of active assignments and summarize remaining work.",
-                          "halt",
-                        )
-                      }
-                    >
-                      <T>Stop</T>
-                    </Button>
-                  </>
-                )}
+                      <SessionPhase phase={board.phase} />
+                    </Badge>
+                    <span className="flex items-center gap-1.5 tabular-nums">
+                      <UsersIcon className="size-3.5" />
+                      <T>
+                        <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var> seats
+                      </T>
+                    </span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    disabled={busy || loading || Boolean(stale) || Boolean(lead && !bound)}
+                    onClick={() => openThread(board.lead)}
+                  >
+                    <T>Open lead</T>
+                    <ArrowUpRightIcon />
+                  </Button>
+                  {active && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={
+                          disabled ||
+                          (board.phase === "open"
+                            ? request === "halt"
+                            : pending || !control?.canResume)
+                        }
+                        onClick={() =>
+                          void send(
+                            board.phase === "open" ? "pause scheduling." : "Resume this team.",
+                            board.phase === "open" ? "pause" : "resume",
+                          )
+                        }
+                      >
+                        {board.phase === "open" ? (
+                          <>
+                            <PauseIcon />
+                            <T>Pause</T>
+                          </>
+                        ) : (
+                          <>
+                            <PlayIcon />
+                            <T>Resume</T>
+                          </>
+                        )}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="destructive-outline"
+                        disabled={disabled || board.phase === "halt"}
+                        onClick={() =>
+                          void send(
+                            "halt this team, request cancellation of active assignments and summarize remaining work.",
+                            "halt",
+                          )
+                        }
+                      >
+                        <SquareIcon />
+                        <T>Stop</T>
+                      </Button>
+                    </>
+                  )}
+                </div>
               </div>
               {request && (
                 <p role="status" className="text-xs text-warning-foreground">
@@ -782,66 +851,6 @@ function ProjectPanel({
                   )}
                 </p>
               )}
-              <div className="space-y-1 text-xs text-muted-foreground wrap-anywhere">
-                {bound && (
-                  <dl className="flex flex-wrap gap-x-2">
-                    <dt className="text-foreground">
-                      <T>Lead</T>
-                    </dt>
-                    <dd>
-                      {lead.modelSelection.instanceId} / {lead.modelSelection.model}
-                    </dd>
-                    <ProviderStatus
-                      catalog={catalog}
-                      host={board.environment}
-                      target={{
-                        providerInstanceId: lead.modelSelection.instanceId,
-                        model: lead.modelSelection.model,
-                        options: lead.modelSelection.options,
-                      }}
-                    />
-                  </dl>
-                )}
-                {!compact && (
-                  <p>
-                    <T>Catalog matches do not confirm delegation or automatic recovery.</T>
-                  </p>
-                )}
-                {fresh && view?.summary ? (
-                  <details open={!compact}>
-                    <summary className="cursor-pointer">
-                      <T>
-                        Session incidents: <Var>{view.summary.incidents.total}</Var> · Unresolved:{" "}
-                        <Var>{view.summary.incidents.unresolved}</Var>
-                      </T>
-                      {" · "}
-                      <time dateTime={view.summary.capturedAt}>
-                        <T>
-                          Snapshot:{" "}
-                          <Var>
-                            {formatDateTimeTimestamp(view.summary.capturedAt, timestampFormat)}
-                          </Var>
-                        </T>
-                      </time>
-                    </summary>
-                    <p>
-                      <T>
-                        Missed regressions: <Var>{view.summary.incidents.missed}</Var>
-                      </T>
-                    </p>
-                    <p>
-                      <T>
-                        Incident tests: <Var>{view.summary.tests.passed}</Var> passed,{" "}
-                        <Var>{view.summary.tests.failed}</Var> failed
-                      </T>
-                    </p>
-                  </details>
-                ) : (
-                  <p>
-                    <T>Incident and test summary unavailable</T>
-                  </p>
-                )}
-              </div>
               <TeamLeadSupervision
                 key={feedbackKey}
                 catalog={catalog}
@@ -855,47 +864,150 @@ function ProjectPanel({
                 openThread={openThread}
                 send={(action, submitted) => send(action, "update", submitted)}
               />
-              <details>
-                <summary className="cursor-pointer">
-                  <T>Decisions</T>
+              <details className="group/session border-t pt-3">
+                <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium">
+                  <ChevronRightIcon className="size-4 text-muted-foreground group-open/session:rotate-90" />
+                  <T>Session details</T>
                 </summary>
-                {boardNotes(board).map((note) => (
-                  <p key={note.key} className="mt-2 text-xs wrap-anywhere">
-                    {note.reason}
+                <div className="mt-2 space-y-2 rounded-lg bg-muted/45 p-3 text-xs leading-relaxed text-muted-foreground wrap-anywhere">
+                  <div className="flex flex-wrap gap-x-4 gap-y-1">
+                    <span>
+                      <T>Correction limit</T> {board.teamLimit ?? board.limit} · <T>Project</T>{" "}
+                      {board.limit}
+                    </span>
+                    <span>r{board.revision}</span>
+                    <time dateTime={board.history[0].at}>
+                      {formatDateTimeTimestamp(board.history[0].at, timestampFormat)}
+                    </time>
+                  </div>
+                  {bound && (
+                    <dl className="flex flex-wrap gap-x-2">
+                      <dt className="text-foreground">
+                        <T>Lead</T>
+                      </dt>
+                      <dd>
+                        {lead.modelSelection.instanceId} / {lead.modelSelection.model}
+                      </dd>
+                      <ProviderStatus
+                        catalog={catalog}
+                        host={board.environment}
+                        target={{
+                          providerInstanceId: lead.modelSelection.instanceId,
+                          model: lead.modelSelection.model,
+                          options: lead.modelSelection.options,
+                        }}
+                      />
+                    </dl>
+                  )}
+                  <p>
+                    <T>Catalog matches do not confirm delegation or automatic recovery.</T>
                   </p>
-                ))}
+                </div>
               </details>
+              {fresh && view?.summary ? (
+                <details className="group/incidents space-y-1.5 text-xs text-muted-foreground">
+                  <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 hover:text-foreground">
+                    <ChevronRightIcon className="size-4 group-open/incidents:rotate-90" />
+                    <span
+                      className={
+                        view.summary.incidents.unresolved
+                          ? "font-medium text-warning-foreground"
+                          : undefined
+                      }
+                    >
+                      <T>
+                        Session incidents: <Var>{view.summary.incidents.total}</Var> · Unresolved:{" "}
+                        <Var>{view.summary.incidents.unresolved}</Var>
+                      </T>
+                    </span>
+                    <time dateTime={view.summary.capturedAt}>
+                      <T>
+                        Snapshot:{" "}
+                        <Var>
+                          {formatDateTimeTimestamp(view.summary.capturedAt, timestampFormat)}
+                        </Var>
+                      </T>
+                    </time>
+                  </summary>
+                  <p>
+                    <T>
+                      Missed regressions: <Var>{view.summary.incidents.missed}</Var>
+                    </T>
+                  </p>
+                  <p>
+                    <T>
+                      Incident tests: <Var>{view.summary.tests.passed}</Var> passed,{" "}
+                      <Var>{view.summary.tests.failed}</Var> failed
+                    </T>
+                  </p>
+                </details>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  <T>Incident and test summary unavailable</T>
+                </p>
+              )}
+              {notes.length > 0 && (
+                <details className="group/notes">
+                  <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium">
+                    <ChevronRightIcon className="size-4 text-muted-foreground group-open/notes:rotate-90" />
+                    <T>Decisions</T>
+                    <span className="text-xs text-muted-foreground">{notes.length}</span>
+                  </summary>
+                  <ol className="mt-2 space-y-2 border-s ps-4">
+                    {notes.map((note) => (
+                      <li
+                        key={note.key}
+                        dir={textDirection(note.reason)}
+                        className="text-sm wrap-anywhere"
+                      >
+                        {note.reason}
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              )}
             </div>
           )}
-          <label className="block space-y-1">
-            <span className="text-xs text-muted-foreground">
-              <T>Worker model and effort</T>
-            </span>
-            <Input
-              placeholder={gt`Automatic`}
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-            />
-          </label>
-          <label className="flex items-center gap-2 text-xs">
-            <Checkbox
-              checked={shortcut}
-              disabled={!shortcut && !installed}
-              onCheckedChange={(value) => setShortcut(value)}
-            />
-            <T>Use TeamLead for the new thread shortcut in this project</T>
-          </label>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              disabled={!connected || !installed || !ready || !operate || busy}
-              onClick={() => void start(true)}
-            >
-              <NetworkIcon />
-              <T>New TeamLead</T>
-            </Button>
-            <Button variant="outline" disabled={busy} onClick={() => void start(false)}>
-              <T>New thread</T>
-            </Button>
+          <div className="space-y-3 border-t pt-4">
+            <details open={!board} className="group/settings">
+              <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium">
+                <ChevronRightIcon className="size-4 text-muted-foreground group-open/settings:rotate-90" />
+                <T>New thread settings</T>
+              </summary>
+              <div className="space-y-3 pt-3">
+                <label className="block space-y-1">
+                  <span className="text-xs text-muted-foreground">
+                    <T>Worker model and effort</T>
+                  </span>
+                  <Input
+                    placeholder={gt`Automatic`}
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-xs">
+                  <Checkbox
+                    checked={shortcut}
+                    disabled={!shortcut && !installed}
+                    onCheckedChange={(value) => setShortcut(value)}
+                  />
+                  <T>Use TeamLead for the new thread shortcut in this project</T>
+                </label>
+              </div>
+            </details>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                disabled={!connected || !installed || !ready || !operate || busy}
+                onClick={() => void start(true)}
+              >
+                <NetworkIcon />
+                <T>New TeamLead</T>
+              </Button>
+              <Button variant="outline" disabled={busy} onClick={() => void start(false)}>
+                <PlusIcon />
+                <T>New thread</T>
+              </Button>
+            </div>
           </div>
         </>
       )}
