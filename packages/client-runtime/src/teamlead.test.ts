@@ -14,6 +14,9 @@ import {
   seatCount,
   teamControl,
   teamTaskOutcome,
+  teamEvaluation,
+  correctionLimit,
+  reviewAssignments,
   teamFeedbackKey,
   teamLimitsDigest,
   teamProposalDigest,
@@ -889,4 +892,119 @@ it("pins session, proposalDigest and limitsDigest on bounded decisions and fails
     at: "2026-12-28T00:06:00.000Z",
     directive: { op: "approve", revision: 3, at: "2026-12-28T00:06:00.000Z" },
   });
+});
+
+it("displays only complete evaluation decisions for the current independent attempts and findings", () => {
+  const adaptive = { limit: "unlimited", teamLimit: null } as const;
+  expect(correctionLimit(adaptive)).toBe("unlimited");
+  expect(correctionLimit({ ...adaptive, teamLimit: 0 })).toBe(0);
+  expect(correctionLimit({ limit: 2, teamLimit: "unlimited" })).toBe(2);
+  expect(correctionLimit({ limit: 2, teamLimit: "unlimited" }, 5)).toBe(5);
+  const commit = "e".repeat(40);
+  const task = (
+    id: string,
+    role: string,
+    driverKind: string,
+    deps: string[],
+    resultRev: number,
+  ) => {
+    const target = { providerInstanceId: driverKind, model: "model" };
+    const assignment = {
+      id,
+      title: id,
+      role,
+      driverKind,
+      target,
+      deps,
+      host: "host",
+      repository: "/repo",
+      branch: "main",
+      base: commit,
+      scope: "index",
+      checks: "test",
+      why: "index",
+    };
+    return {
+      id,
+      title: id,
+      assignment,
+      deps,
+      commit,
+      state: "accepted",
+      checks: [],
+      reviews: [],
+      corrections: 0,
+      rejections: 0,
+      pins: Object.fromEntries(deps.map((dep) => [dep, commit])),
+      attempts: [
+        { state: "completed", key: id + "-1", target, driverKind, commit, resultRev, why: "index" },
+      ],
+    };
+  };
+  const author = {
+    ...task("build", "implementation", "codex", [], 2),
+    reviews: [
+      {
+        key: "verdict",
+        commit,
+        rev: 5,
+        attempt: "build-1",
+        reviewerAttempt: "check-1",
+        reject: true,
+        proof: "Reproduced",
+        findings: ["a"],
+        reviewEvidence: { version: 1, items: [{ id: "a" }, { id: "b" }] },
+      },
+    ],
+  };
+  const review = task("check", "review", "claudeAgent", ["build"], 4);
+  const evaluator = task("weigh", "evaluation", "antigravity", ["check"], 6);
+  const decisions = [
+    { id: "a", decision: "fix-now", reason: "No recovery" },
+    { id: "b", decision: "dismiss", reason: "No impact" },
+  ];
+  const complete = {
+    commit,
+    status: "complete",
+    reviewerAttempt: "check-1",
+    evaluatorAttempt: "weigh-1",
+    decisions,
+  };
+  function result(evaluation: unknown, overrides: object = {}) {
+    const data = decodeBoard(
+      JSON.stringify({
+        ...board,
+        revision: 7,
+        tasks: [author, { ...review, evaluation }, { ...evaluator, ...overrides }],
+      }),
+    );
+    const assignments = data.tasks.map((t) => t.assignment!);
+    expect(reviewAssignments(assignments[0]!, assignments)[0]?.evaluators).toEqual([
+      assignments[2],
+    ]);
+    expect(teamTaskOutcome(data.tasks[2]!).group).toBe("reviews");
+    return teamEvaluation(data.tasks[1]!, data.tasks);
+  }
+  expect(result(complete)).toMatchObject({ status: "complete", decisions });
+  expect(result({ ...complete, status: "pending" })).toMatchObject({
+    status: "pending",
+    decisions: [],
+  });
+  for (const invalid of [
+    { commit: "a".repeat(40) },
+    { reviewerAttempt: "old" },
+    { evaluatorAttempt: "old" },
+    { decisions: decisions.slice(0, 1) },
+    { decisions: [decisions[0], decisions[0]] },
+    { decisions: [decisions[0], { ...decisions[1], reason: " " }] },
+  ])
+    expect(result({ ...complete, ...invalid })).toMatchObject({
+      status: "unavailable",
+      decisions: [],
+    });
+  expect(result(complete, { stale: true })?.status).toBe("unavailable");
+  expect(result(complete, { pins: { check: "b".repeat(40) } })?.status).toBe("unavailable");
+  expect(
+    result(complete, { attempts: [{ ...evaluator.attempts[0], driverKind: "codex" }] })?.status,
+  ).toBe("unavailable");
 });
