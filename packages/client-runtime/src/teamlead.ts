@@ -42,6 +42,7 @@ const assignment = Schema.Struct({
   scope: textList,
   driverKind: maybe,
   writePaths: Schema.optional(Schema.Array(Schema.String)),
+  deliveryGroup: maybe,
   reviewWorkflow: Schema.optional(Schema.Literals(["project", "pull-request", "teamlead"])),
   checks: textList,
   why: Schema.String,
@@ -1155,7 +1156,14 @@ export function teamTaskOutcome(task: TeamTask) {
     task.stale ||
     ["planned", "blocked", "cancelled", "failed", "stale"].includes(task.state) ||
     increment?.status === "blocked";
-  const group = published ? "delivered" : deferred ? "deferred" : "unverified";
+  const group =
+    task.assignment?.role === "review"
+      ? "reviews"
+      : published
+        ? "delivered"
+        : deferred
+          ? "deferred"
+          : "unverified";
   return { group, snapshot, integrated, published, increment, retirement } as const;
 }
 

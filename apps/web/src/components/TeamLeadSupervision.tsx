@@ -189,6 +189,12 @@ export function TeamLeadSupervision({
           Icon: CircleDashedIcon,
           tone: "text-muted-foreground",
         },
+        {
+          id: "reviews",
+          title: <T>Review history</T>,
+          Icon: HistoryIcon,
+          tone: "text-muted-foreground",
+        },
       ]
     : [
         {
@@ -260,17 +266,19 @@ export function TeamLeadSupervision({
         const items = rows.filter((row) => row.group === id);
         if (id === "attention") items.sort((a, b) => Number(b.decision) - Number(a.decision));
         if (!items.length) return null;
-        return (
-          <section key={id} className="space-y-2">
-            <h4 className="flex items-center gap-2 text-sm font-semibold">
-              <Icon aria-hidden className={cn("size-4", tone)} />
-              {title}
-              {id !== "active" && (
-                <span className="text-xs font-medium text-muted-foreground tabular-nums">
-                  {items.length}
-                </span>
-              )}
-            </h4>
+        const content = (
+          <div className="space-y-2">
+            {id !== "reviews" && (
+              <h4 className="flex items-center gap-2 text-sm font-semibold">
+                <Icon aria-hidden className={cn("size-4", tone)} />
+                {title}
+                {id !== "active" && (
+                  <span className="text-xs font-medium text-muted-foreground tabular-nums">
+                    {items.length}
+                  </span>
+                )}
+              </h4>
+            )}
             <div
               className={cn(
                 "divide-y rounded-xl border bg-background/35",
@@ -293,7 +301,20 @@ export function TeamLeadSupervision({
                 />
               ))}
             </div>
-          </section>
+          </div>
+        );
+        if (id !== "reviews") return <section key={id}>{content}</section>;
+        return (
+          <details key={id} className="group/reviews space-y-2 border-t pt-3">
+            <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold">
+              <ChevronRightIcon className="size-4 text-muted-foreground group-open/reviews:rotate-90" />
+              {title}
+              <span className="text-xs font-medium text-muted-foreground tabular-nums">
+                {items.length}
+              </span>
+            </summary>
+            {content}
+          </details>
         );
       })}
       {board.proposal && (closed || board.proposal.status !== "pending") && (
@@ -1104,6 +1125,11 @@ function ProposedAssignment({
         <Fields>
           <Field label={<T>Model</T>}>{settingsText(a.target.model, a.target.options)}</Field>
           <ReviewWorkflow assignment={a} />
+          {a.deliveryGroup && (
+            <Field label={<T>Group</T>}>
+              <bdi>{a.deliveryGroup}</bdi>
+            </Field>
+          )}
           {!closed && <ProviderStatus catalog={catalog} host={a.host} target={a.target} />}
           {a.deps.length > 0 && (
             <Field label={closed ? <T>Depends on</T> : <T>Waiting on</T>}>
@@ -1658,7 +1684,8 @@ function TaskCard({
           {snapshot ? (
             <DeliveryStatus outcome={row.outcome} />
           ) : (
-            accepted && (
+            accepted &&
+            t.assignment?.role !== "review" && (
               <span className="text-muted-foreground">
                 <T>Delivery unverified</T>
               </span>

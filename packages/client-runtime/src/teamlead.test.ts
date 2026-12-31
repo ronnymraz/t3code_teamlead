@@ -213,6 +213,22 @@ it("requires current Git evidence for delivery and binds cleanup and PR status t
     return teamTaskOutcome(decodeBoard(JSON.stringify({ ...board, tasks: [task] })).tasks[0]!);
   }
   expect(outcome({}).group).toBe("unverified");
+  const review = {
+    id: "build",
+    title: "Review",
+    role: "review",
+    deps: [],
+    host: "local",
+    repository: "/checkout",
+    branch: "main",
+    base: commit,
+    scope: "review",
+    checks: "review",
+    why: "Inspect",
+    target: attempt.target,
+  };
+  expect(outcome({ assignment: review }).group).toBe("reviews");
+  expect(outcome({ assignment: review, state: "planned" }).group).toBe("reviews");
   expect(outcome({ delivery, increment, retirement })).toMatchObject({
     group: "delivered",
     increment,
