@@ -45,6 +45,7 @@ const assignment = Schema.Struct({
   driverKind: maybe,
   writePaths: Schema.optional(Schema.Array(Schema.String)),
   deliveryGroup: maybe,
+  leadIntegration: Schema.optional(Schema.Boolean),
   reviewWorkflow: Schema.optional(TeamLeadWorkflow),
   checks: textList,
   why: Schema.String,
@@ -121,7 +122,8 @@ const attempt = Schema.Struct({
   base: Schema.optional(Schema.NullOr(Schema.String)),
   key: Schema.String,
   state: Schema.String,
-  why: Schema.String,
+  why: maybe,
+  lead: maybe,
   branch: maybe,
   executedModel: maybe,
   actualOptions: options,
@@ -239,6 +241,20 @@ const decodeBoardJson = Schema.decodeUnknownSync(Schema.fromJsonString(board));
 const rawProposalTaskDigests = new WeakMap<readonly unknown[], string>();
 export function decodeBoard(input: unknown): TeamBoard {
   const decoded = decodeBoardJson(input);
+  // Core records a lead integration directly, without a worker reservation reason.
+  for (const task of decoded.tasks) {
+    for (const run of task.attempts) {
+      if (
+        run.why === undefined &&
+        !(
+          task.assignment?.leadIntegration &&
+          task.assignment.role === "implementation" &&
+          run.lead === decoded.lead
+        )
+      )
+        throw new Error("Missing TeamLead worker attempt reason");
+    }
+  }
   if (decoded.proposal && typeof input === "string") {
     const raw = JSON.parse(input) as { proposal?: { tasks?: unknown } };
     if (Array.isArray(raw.proposal?.tasks))

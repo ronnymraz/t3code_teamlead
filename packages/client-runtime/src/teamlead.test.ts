@@ -77,6 +77,63 @@ function fixture() {
   return { files, read, reads, list };
 }
 
+it("keeps a lead integration readable on refresh and reopen without relaxing worker checks", async () => {
+  const { files, read } = fixture();
+  const initial = await readTeamDashboard(read, project);
+  const target = { providerInstanceId: "codex", model: "model" };
+  const assignment = {
+    id: "build",
+    title: "Build",
+    role: "implementation",
+    leadIntegration: true,
+    deps: [],
+    target,
+    host: "host",
+    repository: "/repo",
+    branch: "main",
+    base: "a".repeat(40),
+    scope: "index",
+    checks: "test",
+    why: "Combine approved changes",
+  };
+  const attempt = {
+    key: "combined",
+    lead: board.lead,
+    state: "completed",
+    target,
+    commit: "b".repeat(40),
+    result: "Combined",
+  };
+  function snapshot(taskFields: object = {}, attemptFields: object = {}) {
+    const task = {
+      id: assignment.id,
+      title: assignment.title,
+      assignment: { ...assignment, ...taskFields },
+      deps: [],
+      state: "completed",
+      attempts: [{ ...attempt, ...attemptFields }],
+      checks: [],
+      reviews: [],
+      corrections: 0,
+      rejections: 0,
+    };
+    const history = [...board.history, { key: attempt.key, at: started, payload: "{}" }];
+    return JSON.stringify({ ...board, revision: 2, history, tasks: [task] });
+  }
+  files.set(root + "board.json", snapshot());
+  files.set(root + "revision.txt", started + "/2");
+  const refresh = await readTeamDashboard(read, project, initial.selected, initial.snapshot);
+  const reopen = await readTeamDashboard(read, project);
+  for (const view of [refresh, reopen]) {
+    expect(view.unavailable).toBe(false);
+    expect(view.snapshot?.board.tasks[0]?.attempts[0]?.result).toBe("Combined");
+  }
+  expect(() => decodeBoard(snapshot({ leadIntegration: undefined }))).toThrow();
+  expect(() => decodeBoard(snapshot({}, { lead: "another" }))).toThrow();
+  expect(() => decodeBoard(snapshot({ why: undefined }))).toThrow();
+  expect(() => decodeBoard(snapshot({}, { why: null }))).toThrow();
+});
+
 it("keeps a pre-index board usable while a second board is being published", async () => {
   const { files, read, reads, list } = fixture();
   const legacy = await readTeamDashboard(read, project);

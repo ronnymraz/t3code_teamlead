@@ -1925,9 +1925,11 @@ function AttemptItem({
             )}
           </>
         )}
-        <Field label={<T>Reason</T>}>
-          <Prose text={a.why} />
-        </Field>
+        {a.why !== undefined && (
+          <Field label={<T>Reason</T>}>
+            <Prose text={a.why} />
+          </Field>
+        )}
         {a.result && (
           <Field label={<T>Result</T>}>
             <Prose text={a.result} />
