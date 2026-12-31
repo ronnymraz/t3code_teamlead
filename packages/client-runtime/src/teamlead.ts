@@ -72,6 +72,7 @@ const checkout = {
   filesChanged: Schema.NullOr(Schema.Number),
 };
 const delivery = Schema.Struct({
+  rev: Schema.optional(Schema.Number),
   op: maybe,
   id: maybe,
   attempt: Schema.String,
@@ -79,6 +80,7 @@ const delivery = Schema.Struct({
   snapshot: Schema.Struct({
     commit: maybe,
     capturedAt: Schema.String,
+    transfer: Schema.optional(Schema.Unknown),
     worker: Schema.NullOr(Schema.Struct(checkout)),
     integration: Schema.Struct({ ...checkout, containsWorker: Schema.NullOr(Schema.Boolean) }),
     destination: Schema.NullOr(
@@ -113,6 +115,7 @@ const attempt = Schema.Struct({
   launch: maybe,
   clientRequestId: maybe,
   resultRev: Schema.optional(Schema.Number),
+  base: Schema.optional(Schema.NullOr(Schema.String)),
   key: Schema.String,
   state: Schema.String,
   why: Schema.String,
@@ -201,6 +204,8 @@ const board = Schema.Struct({
       id: taskId,
       assignment: Schema.optional(assignment),
       delivery: Schema.optional(delivery),
+      increment: Schema.optional(Schema.Unknown),
+      retirement: Schema.optional(Schema.Unknown),
       stale: Schema.optional(Schema.Boolean),
       resolved: Schema.optional(Schema.Array(Schema.String)),
       title: Schema.String,
@@ -300,12 +305,7 @@ async function readSmall(read: ReadFile, path: string, max: number) {
   return file.exists === false ? null : file.contents;
 }
 
-async function readIndex(
-  read: ReadFile,
-  p: Project,
-  selection?: TeamSession | null,
-  cached?: TeamSnapshot | null,
-) {
+async function readIndex(read: ReadFile, p: Project, cached?: TeamSnapshot | null) {
   const text = await readSmall(read, indexPath, 256 * 1024);
   if (text === null) return null;
   const rows = parseIndex(text).sessions;
@@ -345,7 +345,7 @@ async function readIndex(
       sessions.push(first);
     } else if (group.length === 2 && first.project !== second.project) {
       // A lead can move from a workspace path to a project ID. Only closed
-      // boards may be disambiguated by selection or start time.
+      // boards may share the lead with another selectable board.
       const pair = await Promise.all(
         group.map(async (item) => {
           const snapshot = await loadBoard(read, p, item, cached);
@@ -354,14 +354,29 @@ async function readIndex(
       ).catch(() => null);
       const [a, b] = pair ?? [];
       if (!a || !b || (a.phase !== "closed" && b.phase !== "closed")) invalid = true;
-      else if (a.phase !== "closed") sessions.push(first);
-      else if (b.phase !== "closed") sessions.push(second);
-      else if (selection && group.some((item) => sameSession(item, selection)))
-        sessions.push(sameSession(first, selection) ? first : second);
-      else sessions.push(a.history[0].at > b.history[0].at ? first : second);
+      else sessions.push({ ...first, phase: a.phase }, { ...second, phase: b.phase });
     } else invalid = true;
   }
   return { sessions, invalid };
+}
+
+async function defaultSession(read: ReadFile, p: Project, sessions: TeamSession[]) {
+  if (sessions.length === 1) return sessions[0] ?? null;
+  const candidates = sessions.filter((item) => item.phase !== "closed");
+  const candidate = candidates[0];
+  if (!candidate?.phase || candidates.length !== 1) return null;
+  // Only on initial auto-selection: a stale closed hint could hide a second live team.
+  // Check one peer at a time so we never retain a project full of historical boards.
+  for (const [index, peer] of sessions.entries()) {
+    if (peer === candidate) continue;
+    const history = await loadBoard(read, p, peer).catch(() => null);
+    if (!history) return null;
+    if (history.board.phase !== "closed") {
+      sessions[index] = { ...peer, phase: history.board.phase };
+      return null;
+    }
+  }
+  return candidate;
 }
 
 export interface TeamSnapshot {
@@ -525,12 +540,21 @@ export async function readTeamDashboard(
   selection?: TeamSession | null,
   cached?: TeamSnapshot | null,
 ): Promise<TeamDashboard> {
-  const index = await readIndex(read, p, selection, cached);
+  const index = await readIndex(read, p, cached);
   if (!index) {
     const snapshot = await loadBoard(read, p, null, cached);
-    const row = snapshot?.session;
+    const row =
+      snapshot?.board.phase === "closed"
+        ? { ...snapshot.session, phase: snapshot.board.phase }
+        : snapshot?.session;
     const selected =
-      row && (selection === undefined || (selection && sameSession(selection, row))) ? row : null;
+      row &&
+      (selection === undefined ||
+        (selection &&
+          sameSession(selection, row) &&
+          (selection.phase !== "closed" || row.phase === "closed")))
+        ? row
+        : null;
     return {
       sessions: row ? [row] : [],
       selected,
@@ -540,12 +564,28 @@ export async function readTeamDashboard(
       unavailable: Boolean(selection && !selected),
     };
   }
-  const selected =
-    selection === undefined && index.sessions.length === 1
-      ? (index.sessions[0] ?? null)
-      : (index.sessions.find((item) => selection && sameSession(item, selection)) ?? null);
+  const { sessions, invalid } = index;
+  const candidate =
+    selection === undefined
+      ? invalid
+        ? null
+        : await defaultSession(read, p, sessions)
+      : (sessions.find((item) => selection && sameSession(item, selection)) ?? null);
   // The index and marker can be published before the board commit. Keep the other rows usable.
-  const snapshot = selected ? await loadBoard(read, p, selected, cached).catch(() => null) : null;
+  const loaded = candidate ? await loadBoard(read, p, candidate, cached).catch(() => null) : null;
+  const auto = selection === undefined && sessions.length > 1;
+  // A stale history entry must never open controls for a replacement team.
+  const mismatch =
+    (auto && loaded?.board.phase !== candidate?.phase) ||
+    ((selection ?? candidate)?.phase === "closed" && loaded && loaded.board.phase !== "closed");
+  const snapshot = mismatch ? null : loaded;
+  const observed =
+    loaded && candidate && (candidate.phase !== undefined || loaded.board.phase === "closed")
+      ? { ...candidate, phase: loaded.board.phase }
+      : candidate;
+  if (candidate && observed) sessions[sessions.indexOf(candidate)] = observed;
+  const selected = mismatch ? null : observed;
+  sessions.sort((a, b) => Number(a.phase === "closed") - Number(b.phase === "closed"));
   return {
     ...index,
     summary: await readSummary(read, snapshot).catch(() => null),
@@ -562,7 +602,12 @@ export async function verifyTeamAction(
   restrict: boolean,
 ) {
   const latest = await readSnapshot(read, p, shown.session);
-  if (!latest || latest.board.phase === "closed" || !sameTeam(shown.board, latest.board))
+  if (
+    !latest ||
+    shown.board.phase === "closed" ||
+    latest.board.phase === "closed" ||
+    !sameTeam(shown.board, latest.board)
+  )
     return null;
   if (shown.hash !== latest.hash && (!restrict || latest.board.revision <= shown.board.revision))
     return null;
@@ -601,6 +646,7 @@ export function nativeRuns(a: Attempt) {
 }
 
 export function teamControl(board: TeamBoard) {
+  if (board.phase === "closed") return { pending: 0, canResume: false };
   let pending = 0;
   let canResume = board.phase === "pause" || board.phase === "halt";
   for (const task of board.tasks) {
@@ -870,6 +916,7 @@ export function pendingTeamRequest(board: TeamBoard, request?: TeamRequest) {
 }
 
 export function seatCount(data: TeamBoard) {
+  if (data.phase === "closed") return 0;
   return (
     1 +
     data.external +
@@ -944,23 +991,71 @@ export function sameTeam(a: TeamBoard, b: TeamBoard) {
     a.history[0].key === b.history[0].key
   );
 }
-export function currentDelivery(task: TeamBoard["tasks"][number]) {
+const sha = (s: string | null | undefined) => s != null && /^[a-f0-9]{40}$/.test(s);
+type TeamTask = TeamBoard["tasks"][number];
+const resultBinding = {
+  id: maybe,
+  attempt: Schema.NonEmptyString,
+  commit: Schema.String,
+  rev: Schema.optional(count),
+  reason: maybe,
+};
+const parseIncrement = Schema.decodeUnknownOption(
+  Schema.Struct({
+    ...resultBinding,
+    status: Schema.Literals([
+      "ready",
+      "intent",
+      "pr-open",
+      "merged",
+      "published",
+      "integrated",
+      "blocked",
+      "recheck",
+      "unknown",
+    ]),
+    resultRev: Schema.optional(Schema.NullOr(count)),
+    group: Schema.optional(Schema.NullOr(Schema.String)),
+    prUrl: Schema.optional(Schema.NullOr(Schema.String)),
+    integrationCommit: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+const parseRetirement = Schema.decodeUnknownOption(
+  Schema.Struct({
+    ...resultBinding,
+    status: Schema.Literals(["authorized", "ready", "pending", "retained", "removed"]),
+  }),
+);
+
+function matchesResult(
+  task: TeamTask,
+  value: { id?: string | undefined; attempt: string; commit: string; rev?: number | undefined },
+) {
   const a = task.attempts.at(-1);
+  return (
+    !task.stale &&
+    task.state !== "stale" &&
+    a?.state === "completed" &&
+    (value.id === undefined || value.id === task.id) &&
+    value.attempt === a.key &&
+    sha(value.commit) &&
+    value.commit === a.commit &&
+    value.commit === task.commit &&
+    (value.rev === undefined || a.resultRev === undefined || value.rev > a.resultRev)
+  );
+}
+
+export function currentDelivery(task: TeamTask) {
   const d = task.delivery;
   if (
     !d ||
     d.op !== "delivery" ||
     d.id !== task.id ||
-    task.stale ||
-    task.state === "stale" ||
-    a?.state !== "completed" ||
-    d.attempt !== a.key ||
-    d.commit !== a.commit ||
-    d.commit !== task.commit
+    !matchesResult(task, d) ||
+    (task.attempts.at(-1)?.resultRev !== undefined && d.rev === undefined)
   )
     return null;
   const { worker, integration, destination, capturedAt, commit } = d.snapshot;
-  const sha = (s: string | null | undefined) => s != null && /^[a-f0-9]{40}$/.test(s);
   const local = (path: string) => isAbsolutePath(path) && !/[\x00-\x1f]|^[\\/]{2}|:\/\//.test(path);
   const valid = (c: typeof integration | NonNullable<typeof worker>) =>
     local(c.repo) && sha(c.head) && sha(c.commit);
@@ -977,6 +1072,91 @@ export function currentDelivery(task: TeamBoard["tasks"][number]) {
   )
     return null;
   return d.snapshot;
+}
+
+const parseTransfer = Schema.decodeUnknownOption(
+  Schema.Struct({
+    base: Schema.String,
+    expectedHead: Schema.String,
+    commit: Schema.String,
+    tree: Schema.String,
+    actualTree: Schema.String,
+  }),
+);
+
+function linkedTransfer(task: TeamTask, snapshot: typeof delivery.Type.snapshot) {
+  const parsed = parseTransfer(snapshot.transfer);
+  if (
+    parsed._tag === "None" ||
+    !snapshot.worker ||
+    snapshot.worker.repo === snapshot.integration.repo
+  )
+    return false;
+  const transfer = parsed.value;
+  return (
+    transfer.commit === snapshot.integration.commit &&
+    sha(transfer.base) &&
+    transfer.base === task.attempts.at(-1)?.base &&
+    (!task.assignment || task.assignment.base === transfer.base) &&
+    sha(transfer.expectedHead) &&
+    sha(transfer.tree) &&
+    transfer.tree === transfer.actualTree
+  );
+}
+
+function currentIncrement(task: TeamTask, integrationCommit: string | null, published: boolean) {
+  const parsed = parseIncrement(task.increment);
+  if (parsed._tag === "None") return null;
+  const change = parsed.value;
+  if (
+    !matchesResult(task, change) ||
+    (change.resultRev !== undefined &&
+      change.resultRev !== (task.attempts.at(-1)?.resultRev ?? null)) ||
+    (change.integrationCommit != null && change.integrationCommit !== integrationCommit)
+  )
+    return null;
+  if (change.prUrl != null) {
+    const url = URL.parse(change.prUrl);
+    if (
+      !url ||
+      !/^https:\/\//.test(change.prUrl) ||
+      /[\\\s?#]/.test(change.prUrl) ||
+      url.username ||
+      url.password ||
+      url.pathname === "/"
+    )
+      return null;
+  }
+  if ((change.status === "pr-open" || change.status === "merged") && !change.prUrl) return null;
+  if (change.status === "merged" || change.status === "published") {
+    if (!published || !change.integrationCommit) return null;
+  }
+  if (change.status === "integrated" && !change.integrationCommit) return null;
+  return change;
+}
+
+export function teamTaskOutcome(task: TeamTask) {
+  const snapshot = currentDelivery(task);
+  const integrated =
+    !!snapshot && (snapshot.integration.containsWorker === true || linkedTransfer(task, snapshot));
+  const published =
+    integrated &&
+    snapshot.destination?.containsIntegration === true &&
+    (!task.assignment || task.assignment.branch === snapshot.destination.branch);
+  const increment = currentIncrement(
+    task,
+    integrated ? snapshot.integration.commit : null,
+    published,
+  );
+  const cleanup = parseRetirement(task.retirement);
+  const retirement =
+    cleanup._tag === "Some" && matchesResult(task, cleanup.value) ? cleanup.value : null;
+  const deferred =
+    task.stale ||
+    ["planned", "blocked", "cancelled", "failed", "stale"].includes(task.state) ||
+    increment?.status === "blocked";
+  const group = published ? "delivered" : deferred ? "deferred" : "unverified";
+  return { group, snapshot, integrated, published, increment, retirement } as const;
 }
 
 export function controlMessage(data: TeamBoard, action: string, restrict: boolean) {

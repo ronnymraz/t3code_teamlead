@@ -951,8 +951,8 @@ it("announces planned tasks as ready only under an explicitly approved plan with
   );
   expect(visible()).toContain("This session is closed.");
   expect(visible()).not.toContain(readyCard);
-  expect(cardText(plannedA.title)).toContain("Not started because this session is closed.");
-  expect(cardText(plannedB.title)).toContain("Not started because this session is closed.");
+  expect(cardText(plannedA.title)).toContain("Not started");
+  expect(cardText(plannedB.title)).toContain("Not started");
 
   const summaryBase: TeamSupervisionSummary = {
     version: 1,
@@ -1050,4 +1050,153 @@ it("announces planned tasks as ready only under an explicitly approved plan with
   expect(localizedScreen.container.innerText).not.toMatch(
     /No approved plan|ready task|Ready for the lead/,
   );
+});
+
+it("keeps closed assignments readable without offering actions or claiming local acceptance is delivery", async () => {
+  const binding = { attempt: attempt.key, commit };
+  const integration = {
+    commit,
+    head: commit,
+    repo: "/checkout",
+    branch: "main",
+    clean: true,
+    filesChanged: 0,
+    containsWorker: true,
+  };
+  const delivery = {
+    ...binding,
+    id: "search",
+    op: "delivery",
+    rev: 6,
+    snapshot: {
+      commit,
+      capturedAt: board.history[0].at,
+      worker: null,
+      integration,
+      destination: { repo: "/origin", branch: "main", head: commit, containsIntegration: true },
+    },
+  };
+  const increment = {
+    ...binding,
+    status: "merged",
+    reason: "Verified on main",
+    group: "search-ui",
+    prUrl: "https://example.org/pull/7",
+    integrationCommit: commit,
+  };
+  const retirement = { ...binding, status: "removed", reason: "Branch preserved" };
+  const data = {
+    ...board,
+    phase: "closed",
+    proposal: { key: "P", status: "pending", tasks: [] },
+    tasks: [
+      {
+        ...task,
+        state: "accepted",
+        retirement: { ...retirement, status: "retained", reason: "Local changes" },
+      },
+      {
+        ...task,
+        id: "audit",
+        title: "Audit ranking",
+        state: "stale",
+        stale: true,
+        retirement,
+        increment,
+      },
+      { ...task, id: "sync", title: "Sync index", state: "blocked", question: "Which dataset?" },
+      { ...task, id: "docs", title: "Update docs", state: "planned", attempts: [] },
+      {
+        ...task,
+        id: "search",
+        title: "Publish search",
+        state: "accepted",
+        delivery,
+        increment,
+        retirement,
+      },
+    ],
+  } as const;
+  const other = {
+    id: "a21ca1d0251bfd1062d4039359b7ebdd691a3ca152f8f3abca34ff59b9f750da",
+    environment: "host",
+    project: "project",
+    lead: "beta",
+    phase: "open",
+  };
+  const history = { ...other, id: "legacy", lead: "alpha", phase: "closed" };
+  const root = ".teamlead/v2/";
+  const dir = root + "sessions/" + other.id + "/";
+  const files = new Map([
+    [root + "board.json", JSON.stringify({ ...data, ...history })],
+    [root + "revision.txt", board.history[0].at + "/1"],
+    [
+      dir + "board.json",
+      JSON.stringify({ ...board, ...other, tasks: [{ ...task, state: "blocked" }] }),
+    ],
+    [dir + "revision.txt", board.history[0].at + "/1"],
+  ]);
+  async function read(relativePath: string) {
+    const contents = files.get(relativePath) ?? "";
+    return {
+      relativePath,
+      exists: files.has(relativePath),
+      truncated: false,
+      contents,
+      byteLength: new TextEncoder().encode(contents).length,
+    };
+  }
+  const project = { environmentId: "host", id: "project", workspaceRoot: "/repo" };
+  const legacy = await readTeamDashboard(read, project);
+  const send = vi.fn();
+  function view(current: typeof legacy, compact: boolean) {
+    if (!current.snapshot) throw Error("Missing board");
+    return (
+      <TeamLeadSupervision
+        board={current.snapshot.board}
+        catalog={catalog}
+        compact={compact}
+        disabled={false}
+        openThread={vi.fn()}
+        send={send}
+        feedback={{ changes: null, setChanges: vi.fn() }}
+      />
+    );
+  }
+  await using screen = await render(view(legacy, false));
+  const visible = () => screen.container.innerText;
+  const noPrompts = () =>
+    expect(visible()).not.toMatch(
+      /Needs attention|Retry|Planned|Open question|can retry|Active:|Waiting for|Approve and start/,
+    );
+  noPrompts();
+  const delivered = screen.getByRole("article", { name: "Publish search" });
+  await expect.element(delivered.getByText("Merged")).toBeVisible();
+  await expect.element(delivered.getByText("Worktree removed")).toBeVisible();
+  await delivered.getByText("Details", { exact: true }).click();
+  expect(visible()).toContain("Branch preserved");
+  expect(visible()).toContain(increment.prUrl);
+  expect(visible()).toContain("search-ui");
+  expect(visible()).toContain("Worktree retained");
+  expect(visible().match(/Worktree removed/g)).toHaveLength(1);
+  await screen.getByText("No decision", { exact: true }).click();
+  noPrompts();
+  expect(send).not.toHaveBeenCalled();
+  files.set(root + "sessions.json", JSON.stringify({ version: 2, sessions: [history, other] }));
+  const mixed = await readTeamDashboard(read, project);
+  await screen.rerender(view(mixed, true));
+  await screen.getByRole("button", { name: "Retry" }).click();
+  expect(send).toHaveBeenCalledOnce();
+  const selected = await readTeamDashboard(read, project, mixed.sessions[1]);
+  await screen.rerender(view(selected, true));
+  noPrompts();
+  expect(visible()).toContain("Session history");
+  await screen
+    .getByRole("article", { name: "Sync index" })
+    .getByText("Details", { exact: true })
+    .click();
+  expect(visible()).toContain("Which dataset?");
+  await expect.element(screen.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  files.set(dir + "revision.txt", board.history[0].at + "/2");
+  expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
 });

@@ -13,6 +13,7 @@ import {
   proposalDecisionMessage,
   seatCount,
   teamControl,
+  teamTaskOutcome,
   teamFeedbackKey,
   teamLimitsDigest,
   teamProposalDigest,
@@ -115,6 +116,166 @@ it("does not silently retarget a missing, ambiguous or mismatched session", asyn
   await expect(readTeamDashboard(read, project)).rejects.toThrow(index);
 });
 
+it("prefers one active binding but never replaces a manual choice or trusts a stale phase", async () => {
+  const { files, read, list } = fixture();
+  const history = { ...alpha, phase: "closed" };
+  const paused = { ...beta, phase: "pause" };
+  files.set(root + "board.json", JSON.stringify({ ...board, ...history }));
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...paused }));
+  files.set(dir + "revision.txt", started + "/1");
+  list(history, paused);
+  const current = await readTeamDashboard(read, project);
+  expect(current.sessions).toEqual([paused, history]);
+  expect(current.snapshot?.board.lead).toBe(beta.lead);
+  expect((await readTeamDashboard(read, project, null)).snapshot).toBeNull();
+  const chosen = await readTeamDashboard(read, project, current.sessions[1]);
+  if (!chosen.snapshot) throw Error("Missing history");
+  expect(chosen.snapshot.board.phase).toBe("closed");
+  expect(await verifyTeamAction(read, project, chosen.snapshot, true)).toBeNull();
+  list(paused);
+  expect((await readTeamDashboard(read, project, chosen.selected)).snapshot).toBeNull();
+  list({ ...alpha, phase: "open" }, paused);
+  expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
+  list(alpha, paused);
+  expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
+  list(history, paused);
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta, phase: "closed" }));
+  expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
+  files.set(root + "board.json", JSON.stringify(board));
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...paused }));
+  const stale = await readTeamDashboard(read, project);
+  expect(stale.snapshot).toBeNull();
+  expect((await readTeamDashboard(read, project, chosen.selected)).snapshot).toBeNull();
+  const explicit = await readTeamDashboard(
+    read,
+    project,
+    stale.sessions.find((s) => s.id === alpha.id),
+  );
+  expect(explicit.snapshot?.board.lead).toBe(alpha.lead);
+  files.delete(index);
+  expect((await readTeamDashboard(read, project, chosen.selected)).snapshot).toBeNull();
+});
+
+it("requires current Git evidence for delivery and binds cleanup and PR status to the result", () => {
+  const commit = "a".repeat(40);
+  const integrationCommit = "b".repeat(40);
+  const base = "c".repeat(40);
+  const attempt = {
+    key: "run",
+    state: "completed",
+    why: "Build",
+    base,
+    commit,
+    resultRev: 2,
+    target: { model: "model", providerInstanceId: "provider" },
+  };
+  const binding = { attempt: attempt.key, commit };
+  const integration = {
+    commit: integrationCommit,
+    head: integrationCommit,
+    repo: "/checkout",
+    branch: "main",
+    clean: true,
+    filesChanged: 0,
+    containsWorker: true,
+  };
+  const destination = {
+    repo: "/origin",
+    branch: "main",
+    head: integrationCommit,
+    containsIntegration: true,
+  };
+  const snapshot = { commit, capturedAt: started, worker: null, integration, destination };
+  const delivery = { ...binding, id: "build", op: "delivery", rev: 3, snapshot };
+  const increment = {
+    ...binding,
+    resultRev: 2,
+    status: "merged",
+    group: null,
+    integrationCommit,
+    prUrl: "https://example.org/pull/1",
+  };
+  const retirement = { ...binding, id: "build", status: "removed", reason: "Clean" };
+  function outcome(fields: object) {
+    const task = {
+      id: "build",
+      title: "Build",
+      state: "accepted",
+      commit,
+      attempts: [attempt],
+      deps: [],
+      checks: [],
+      reviews: [],
+      corrections: 0,
+      rejections: 0,
+      ...fields,
+    };
+    return teamTaskOutcome(decodeBoard(JSON.stringify({ ...board, tasks: [task] })).tasks[0]!);
+  }
+  expect(outcome({}).group).toBe("unverified");
+  expect(outcome({ delivery, increment, retirement })).toMatchObject({
+    group: "delivered",
+    increment,
+    retirement,
+  });
+  expect(outcome({ increment, retirement })).toMatchObject({
+    group: "unverified",
+    increment: null,
+    retirement,
+  });
+  expect(outcome({ delivery: { ...delivery, rev: 2 } }).group).toBe("unverified");
+  expect(
+    outcome({ delivery: { ...delivery, snapshot: { ...snapshot, destination: null } } }).group,
+  ).toBe("unverified");
+  const unlinked = { ...snapshot, integration: { ...integration, containsWorker: false } };
+  expect(outcome({ delivery: { ...delivery, snapshot: unlinked } }).group).toBe("unverified");
+  const transfer = {
+    base,
+    expectedHead: base,
+    commit: integrationCommit,
+    tree: commit,
+    actualTree: commit,
+  };
+  const transferred = {
+    ...unlinked,
+    worker: { ...integration, repo: "/worker", commit },
+    transfer,
+  };
+  expect(outcome({ delivery: { ...delivery, snapshot: transferred } }).group).toBe("delivered");
+  expect(
+    outcome({
+      delivery: {
+        ...delivery,
+        snapshot: { ...transferred, transfer: { ...transfer, actualTree: base } },
+      },
+    }).group,
+  ).toBe("unverified");
+  for (const fields of [{ attempt: "prior" }, { commit: base }]) {
+    expect(
+      outcome({
+        delivery: { ...delivery, ...fields },
+        increment: { ...increment, ...fields },
+        retirement: { ...retirement, ...fields },
+      }),
+    ).toMatchObject({ group: "unverified", increment: null, retirement: null });
+  }
+  expect(outcome({ delivery, increment, retirement, stale: true })).toMatchObject({
+    group: "deferred",
+    increment: null,
+    retirement: null,
+  });
+  expect(
+    outcome({ delivery, increment: { ...increment, resultRev: 1 }, retirement: false }).increment,
+  ).toBeNull();
+  expect(
+    outcome({
+      delivery,
+      increment: { ...increment, prUrl: "javascript:alert(1)" },
+      retirement: { status: "removed" },
+    }),
+  ).toMatchObject({ increment: null, retirement: null });
+});
+
 it("revalidates authority, allowing only restrictions across progress in the same session", async () => {
   const { files, read, list } = fixture();
   const { snapshot } = await readTeamDashboard(read, project);
@@ -177,7 +338,12 @@ it("recovers a lead that switched from a path to a project ID only after closing
   expect((await readTeamDashboard(read, project)).sessions).toEqual([]);
   files.set(root + "board.json", JSON.stringify({ ...board, ...previous, phase: "closed" }));
   const { sessions, snapshot } = await readTeamDashboard(read, project);
-  expect(sessions).toEqual([beta]);
+  expect(sessions).toEqual([
+    { ...beta, phase: "open" },
+    { ...previous, phase: "closed" },
+  ]);
+  const history = await readTeamDashboard(read, project, sessions[1]);
+  expect(history.snapshot?.board.phase).toBe("closed");
   if (!snapshot) throw Error("Missing active board");
   expect(await verifyTeamAction(read, project, snapshot, true)).toEqual(snapshot.board);
   files.set(root + "revision.txt", started + "/2");
@@ -371,6 +537,9 @@ it("keeps halt pending until the original and every follow-up settle", () => {
   const done = halted("cancelled", { outcome: { ...outcome, source: "wake" } }, { outcome });
   expect(teamControl(done)).toEqual({ pending: 0, canResume: true });
   expect(seatCount(done)).toBe(1);
+  const closed = { ...partial, phase: "closed" as const, external: 2 };
+  expect(seatCount(closed)).toBe(0);
+  expect(teamControl(closed)).toEqual({ pending: 0, canResume: false });
   expect(teamControl({ ...partial, phase: "pause" }).canResume).toBe(false);
 });
 

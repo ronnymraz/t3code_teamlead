@@ -11,7 +11,7 @@ import { useEnvironmentConnectedWithConfig } from "~/state/environments";
 import { ProviderStatus, TeamLeadSupervision } from "./TeamLeadSupervision";
 import { Checkbox } from "./ui/checkbox";
 import { useSidebarMobile } from "./ui/sidebar";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { Plural, T, useGT, Var } from "gt-react";
@@ -398,7 +398,15 @@ function ProjectPanel({
     lead.environmentId === p.environmentId &&
     lead.id === board?.lead &&
     lead.projectId === p.id;
-  const allowed = fresh && canRead && !memory && operate && installed && bound && !lead?.archivedAt;
+  const allowed =
+    board?.phase !== "closed" &&
+    fresh &&
+    canRead &&
+    !memory &&
+    operate &&
+    installed &&
+    bound &&
+    !lead?.archivedAt;
   const disabled = busy || !allowed;
   const currentLead = useStableCallback((shown: TeamSnapshot) =>
     allowed && snapshot === shown ? lead : null,
@@ -714,26 +722,32 @@ function ProjectPanel({
                 )}
               </summary>
               <div className="mt-1 grid max-h-52 grid-cols-1 gap-1 overflow-y-auto rounded-lg border p-1">
-                {view.sessions.map((session) => (
-                  <SessionRow
-                    key={session.id}
-                    project={p}
-                    session={
-                      session.id === snapshot?.session.id
-                        ? { ...session, phase: snapshot.board.phase }
-                        : session
-                    }
-                    current={session.id === view.selected?.id}
-                    choose={(selected) => {
-                      const picker = sessionPicker.current;
-                      if (picker) {
-                        picker.open = false;
-                        picker.querySelector("summary")?.focus();
+                {view.sessions.map((session, index) => (
+                  <Fragment key={session.id}>
+                    {session.phase === "closed" && view.sessions[index - 1]?.phase !== "closed" && (
+                      <h4 className="px-2 pt-1.5 text-xs font-medium text-muted-foreground">
+                        <T>Session history</T>
+                      </h4>
+                    )}
+                    <SessionRow
+                      project={p}
+                      session={
+                        session.id === snapshot?.session.id
+                          ? { ...session, phase: snapshot.board.phase }
+                          : session
                       }
-                      selectSession(selected);
-                    }}
-                    busy={busy}
-                  />
+                      current={session.id === view.selected?.id}
+                      choose={(selected) => {
+                        const picker = sessionPicker.current;
+                        if (picker) {
+                          picker.open = false;
+                          picker.querySelector("summary")?.focus();
+                        }
+                        selectSession(selected);
+                      }}
+                      busy={busy}
+                    />
+                  </Fragment>
                 ))}
               </div>
               {!view.selected && !loading && (
@@ -968,20 +982,24 @@ function ProjectPanel({
                       <dd>
                         {lead.modelSelection.instanceId} / {lead.modelSelection.model}
                       </dd>
-                      <ProviderStatus
-                        catalog={catalog}
-                        host={board.environment}
-                        target={{
-                          providerInstanceId: lead.modelSelection.instanceId,
-                          model: lead.modelSelection.model,
-                          options: lead.modelSelection.options,
-                        }}
-                      />
+                      {active && (
+                        <ProviderStatus
+                          catalog={catalog}
+                          host={board.environment}
+                          target={{
+                            providerInstanceId: lead.modelSelection.instanceId,
+                            model: lead.modelSelection.model,
+                            options: lead.modelSelection.options,
+                          }}
+                        />
+                      )}
                     </dl>
                   )}
-                  <p>
-                    <T>Catalog matches do not confirm delegation or automatic recovery.</T>
-                  </p>
+                  {active && (
+                    <p>
+                      <T>Catalog matches do not confirm delegation or automatic recovery.</T>
+                    </p>
+                  )}
                 </div>
               </details>
               {fresh && view?.summary ? (
@@ -990,7 +1008,7 @@ function ProjectPanel({
                     <ChevronRightIcon className="size-4 group-open/incidents:rotate-90" />
                     <span
                       className={
-                        view.summary.incidents.unresolved
+                        active && view.summary.incidents.unresolved
                           ? "font-medium text-warning-foreground"
                           : undefined
                       }

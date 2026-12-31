@@ -1,6 +1,6 @@
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
-  currentDelivery,
+  teamTaskOutcome,
   isTeamAttemptActive,
   isTeamBoardBounded,
   nativeRuns,
@@ -26,6 +26,8 @@ import {
   CircleXIcon,
   ClipboardListIcon,
   GlobeIcon,
+  HistoryIcon,
+  CircleDashedIcon,
   ListTodoIcon,
   MessageSquareWarningIcon,
   RotateCcwIcon,
@@ -158,21 +160,57 @@ export function TeamLeadSupervision({
   openThread: OpenThread;
   send: Send;
 }) {
+  const closed = board.phase === "closed";
   const locked = disabled || board.phase !== "open";
   const budget = summary && !summary.budgetUnavailable ? summary.budget : undefined;
   const byId = new Map(board.tasks.map((task) => [task.id, task]));
-  const rows = board.tasks.map((task) => taskSummary(task, byId));
-  const groups = [
-    {
-      id: "attention",
-      title: <T>Needs attention</T>,
-      Icon: CircleAlertIcon,
-      tone: "text-warning-foreground",
-    },
-    { id: "active", title: <T>Active work</T>, Icon: ActivityIcon, tone: "text-info-foreground" },
-    { id: "planned", title: <T>Planned</T>, Icon: ListTodoIcon, tone: "text-muted-foreground" },
-    { id: "outcomes", title: <T>Outcomes</T>, Icon: CheckCheckIcon, tone: "text-muted-foreground" },
-  ];
+  const rows = board.tasks.map((task) => {
+    const row = taskSummary(task, byId);
+    const outcome = teamTaskOutcome(task);
+    return { ...row, outcome, group: closed ? outcome.group : row.group };
+  });
+  const groups = closed
+    ? [
+        {
+          id: "delivered",
+          title: <T>Delivered</T>,
+          Icon: CheckCheckIcon,
+          tone: "text-success-foreground",
+        },
+        {
+          id: "deferred",
+          title: <T>Deferred</T>,
+          Icon: HistoryIcon,
+          tone: "text-muted-foreground",
+        },
+        {
+          id: "unverified",
+          title: <T>Delivery unverified</T>,
+          Icon: CircleDashedIcon,
+          tone: "text-muted-foreground",
+        },
+      ]
+    : [
+        {
+          id: "attention",
+          title: <T>Needs attention</T>,
+          Icon: CircleAlertIcon,
+          tone: "text-warning-foreground",
+        },
+        {
+          id: "active",
+          title: <T>Active work</T>,
+          Icon: ActivityIcon,
+          tone: "text-info-foreground",
+        },
+        { id: "planned", title: <T>Planned</T>, Icon: ListTodoIcon, tone: "text-muted-foreground" },
+        {
+          id: "outcomes",
+          title: <T>Outcomes</T>,
+          Icon: CheckCheckIcon,
+          tone: "text-muted-foreground",
+        },
+      ];
   const proposal = board.proposal && (
     <ProposalReview
       key={`${board.proposal.key}:${board.proposal.digest ?? ""}:${board.proposal.limitsDigest ?? ""}`}
@@ -188,12 +226,36 @@ export function TeamLeadSupervision({
   );
   return (
     <div className={cn("empty:hidden", compact ? "space-y-3" : "space-y-5")}>
-      {(rows.length > 0 || Boolean(board.proposal) || board.phase !== "open") && (
-        <BoardOverview board={board} rows={rows} summary={summary} />
+      {closed ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border bg-muted/35 p-3 text-xs text-muted-foreground">
+          <h4 className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+            <HistoryIcon aria-hidden className="size-4" />
+            <T>Session history</T>
+          </h4>
+          <T>This session is closed.</T>
+          {rows.length > 0 && (
+            <div className="flex w-full flex-wrap gap-x-4 gap-y-1 pt-1">
+              {groups.map(({ id, title }) => (
+                <span key={id} className="flex items-baseline gap-1.5">
+                  {title}
+                  <span className="font-medium text-foreground tabular-nums">
+                    {rows.filter((row) => row.group === id).length}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {(rows.length > 0 || Boolean(board.proposal) || board.phase !== "open") && (
+            <BoardOverview board={board} rows={rows} summary={summary} />
+          )}
+          {rows.length > 0 && <Progress rows={rows} />}
+          <SupervisionStatus board={board} summary={summary} />
+          {board.proposal?.status === "pending" && proposal}
+        </>
       )}
-      {rows.length > 0 && <Progress rows={rows} />}
-      <SupervisionStatus board={board} summary={summary} />
-      {board.proposal?.status === "pending" && proposal}
       {groups.map(({ id, title, Icon, tone }) => {
         const items = rows.filter((row) => row.group === id);
         if (id === "attention") items.sort((a, b) => Number(b.decision) - Number(a.decision));
@@ -234,7 +296,7 @@ export function TeamLeadSupervision({
           </section>
         );
       })}
-      {board.proposal && board.proposal.status !== "pending" && (
+      {board.proposal && (closed || board.proposal.status !== "pending") && (
         <details className="group/history">
           <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium">
             <ChevronRightIcon className="size-4 text-muted-foreground group-open/history:rotate-90" />
@@ -242,6 +304,10 @@ export function TeamLeadSupervision({
             {board.proposal.status === "approved" ? (
               <Badge variant="success">
                 <T>Approved</T>
+              </Badge>
+            ) : board.proposal.status === "pending" ? (
+              <Badge variant="secondary">
+                <T>No decision</T>
               </Badge>
             ) : (
               <Badge variant="secondary">
@@ -314,9 +380,7 @@ function BoardOverview({
   return (
     <div className="space-y-1 rounded-xl border bg-background/35 p-3 text-xs leading-relaxed">
       <p className="font-medium text-foreground">
-        {board.phase === "closed" ? (
-          <T>This session is closed.</T>
-        ) : board.phase === "halt" ? (
+        {board.phase === "halt" ? (
           active > 0 ? (
             <T>Team is stopping. Active worker runs are being cancelled or finishing up.</T>
           ) : (
@@ -427,7 +491,7 @@ function BoardOverview({
           </T>
         </p>
       )}
-      {issueCount > 0 && board.phase !== "closed" && (
+      {issueCount > 0 && (
         <p className="text-muted-foreground">
           <T>
             The lead reviews failed checks, review feedback, outdated results, and blockers to retry
@@ -810,7 +874,8 @@ function ProposalReview({
   const gt = useGT();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [limitsConfirmed, setLimitsConfirmed] = useState(false);
-  const pending = p.status === "pending";
+  const closed = board.phase === "closed";
+  const pending = !closed && p.status === "pending";
   const verification = verifyTeamProposal(board, summary);
   const tasks = board.tasks;
   const titleById = new Map([
@@ -882,6 +947,7 @@ function ProposalReview({
             <ProposedAssignment
               key={a.id}
               assignment={a}
+              closed={closed}
               titleById={titleById}
               catalog={catalog}
               started={tasks.find((t) => t.id === a.id && t.attempts.length > 0)?.state}
@@ -898,7 +964,7 @@ function ProposalReview({
           </T>
         </p>
       )}
-      {verification?.kind === "unverifiable" && (
+      {!closed && verification?.kind === "unverifiable" && (
         <div
           role="alert"
           className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive-foreground"
@@ -1012,12 +1078,14 @@ function ProposalReview({
 
 function ProposedAssignment({
   assignment: a,
+  closed,
   titleById,
   catalog,
   started,
   compact,
 }: {
   assignment: Assignment;
+  closed: boolean;
   titleById: ReadonlyMap<string, string>;
   catalog: Catalog;
   started: string | undefined;
@@ -1026,7 +1094,7 @@ function ProposedAssignment({
   return (
     <li className="space-y-2 py-3 text-sm last:pb-0">
       <TaskHeading title={a.title} role={a.role}>
-        {started && (
+        {started && !closed && (
           <Badge variant={stateVariant(started)}>
             <TaskState state={started} />
           </Badge>
@@ -1036,9 +1104,9 @@ function ProposedAssignment({
         <Fields>
           <Field label={<T>Model</T>}>{settingsText(a.target.model, a.target.options)}</Field>
           <ReviewWorkflow assignment={a} />
-          <ProviderStatus catalog={catalog} host={a.host} target={a.target} />
+          {!closed && <ProviderStatus catalog={catalog} host={a.host} target={a.target} />}
           {a.deps.length > 0 && (
-            <Field label={<T>Waiting on</T>}>
+            <Field label={closed ? <T>Depends on</T> : <T>Waiting on</T>}>
               {a.deps.map((id) => titleById.get(id) ?? id).join(", ")}
             </Field>
           )}
@@ -1125,7 +1193,15 @@ function ProviderField({ status }: { status: ReturnType<typeof providerStatus> }
   );
 }
 
-function RunStatus({ attempt, halted }: { attempt: Attempt; halted: boolean }) {
+function RunStatus({
+  attempt,
+  halted,
+  closed,
+}: {
+  attempt: Attempt;
+  halted: boolean;
+  closed: boolean;
+}) {
   const runs = nativeRuns(attempt);
   if (!runs.some((run) => run.taskId || run.pending || run.outcome || run.cancellation))
     return null;
@@ -1154,7 +1230,7 @@ function RunStatus({ attempt, halted }: { attempt: Attempt; halted: boolean }) {
                 <T>Failed</T>
               )}
             </span>
-          ) : pending ? (
+          ) : pending && !closed ? (
             <span className={cn((halted || cancellation) && "text-warning-foreground")}>
               {!taskId && attempt.state === "reserved" ? (
                 <T>Reserved</T>
@@ -1269,9 +1345,7 @@ function TaskNextStep({
         t.state === "planned" ? (
           t.hold ? null : (
             <p>
-              {phase === "closed" ? (
-                <T>Not started because this session is closed.</T>
-              ) : phase === "halt" ? (
+              {phase === "halt" ? (
                 <T>Not started because the team is stopped.</T>
               ) : proposalStatus === "rejected" ? (
                 <T>
@@ -1338,7 +1412,7 @@ function TaskCard({
   openThread,
   send,
 }: {
-  row: TaskSummary;
+  row: TaskSummary & { outcome: ReturnType<typeof teamTaskOutcome> };
   phase: TeamBoard["phase"];
   proposalStatus: Proposal["status"] | undefined;
   budget: TeamSupervisionSummary["budget"] | undefined;
@@ -1354,9 +1428,11 @@ function TaskCard({
   const a = t.attempts.at(-1);
   const stale = isStale(t);
   const evidence = [...t.checks, ...t.reviews];
-  const snapshot = currentDelivery(t);
+  const closed = phase === "closed";
+  const { snapshot, increment, retirement } = row.outcome;
   const target = a?.target ?? t.assignment?.target;
   const status =
+    !closed &&
     target &&
     providerStatus(
       catalog,
@@ -1364,7 +1440,7 @@ function TaskCard({
       target,
       a?.driverKind,
     );
-  const retryable = !row.active && RETRYABLE.includes(t.state);
+  const retryable = !closed && !row.active && RETRYABLE.includes(t.state);
   const needsProvider = retryable || t.state === "planned" || t.state === "reserved";
   const findingCount = objections.reduce((sum, item) => sum + (item.findings?.length ?? 0), 0);
   const facts = (
@@ -1405,12 +1481,26 @@ function TaskCard({
             >
               {t.title}
             </h5>
-            {stale && (
-              <Badge variant="warning">
-                <T>Outdated</T>
+            {closed ? (
+              <Badge variant="secondary">
+                {stale ? (
+                  <T>Outdated</T>
+                ) : t.state === "planned" ? (
+                  <T>Not started</T>
+                ) : isTeamAttemptActive(t.state) ? (
+                  <T>Outcome unavailable</T>
+                ) : (
+                  <TaskState state={t.state} />
+                )}
               </Badge>
+            ) : (
+              stale && (
+                <Badge variant="warning">
+                  <T>Outdated</T>
+                </Badge>
+              )
             )}
-            {(!stale || row.active) && (
+            {!closed && (!stale || row.active) && (
               <Badge variant={stateVariant(t.state)}>
                 <TaskState state={t.state} />
               </Badge>
@@ -1458,93 +1548,101 @@ function TaskCard({
           </div>
         )}
       </div>
-      {t.question && (
-        <div className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/8 p-2.5 text-sm">
-          <CircleHelpIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
-          <div className="min-w-0 space-y-0.5">
-            <div className="text-xs font-semibold text-warning-foreground">
-              <T>Open question</T>
+      {!closed && (
+        <>
+          {t.question && (
+            <div className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning/8 p-2.5 text-sm">
+              <CircleHelpIcon
+                aria-hidden
+                className="mt-0.5 size-4 shrink-0 text-warning-foreground"
+              />
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-xs font-semibold text-warning-foreground">
+                  <T>Open question</T>
+                </div>
+                <Prose text={t.question} />
+              </div>
             </div>
-            <Prose text={t.question} />
-          </div>
-        </div>
+          )}
+          {!accepted && !row.active && row.blockingDeps.length > 0 && (
+            <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-warning-foreground wrap-anywhere">
+              <span className="font-medium">
+                <T>Waiting on earlier tasks:</T>
+              </span>
+              {row.blockingDeps.map((dep, index) => (
+                <span key={dep.id}>
+                  <bdi dir={textDirection(dep.title)} className="font-medium">
+                    {dep.title}
+                  </bdi>{" "}
+                  (<TaskState state={dep.state} />){index < row.blockingDeps.length - 1 ? "," : ""}
+                </span>
+              ))}
+            </p>
+          )}
+          {t.hold && (
+            <p className="text-xs font-medium text-destructive-foreground">
+              <T>Gemini assessment required before this task can proceed.</T>
+            </p>
+          )}
+          {check?.pass === false && (
+            <p className="flex items-start gap-1.5 text-xs font-medium text-destructive-foreground wrap-anywhere">
+              <CircleXIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                <T>
+                  Verification check failed. Needs fixes and a passing check before acceptance
+                  (technical output in Details).
+                </T>
+              </span>
+            </p>
+          )}
+          {objections.length > 0 && (
+            <p className="flex items-start gap-1.5 text-xs font-medium text-destructive-foreground wrap-anywhere">
+              <MessageSquareWarningIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                {findingCount > 0 ? (
+                  <T>
+                    Review requested changes (
+                    <Plural
+                      n={findingCount}
+                      one={
+                        <>
+                          <Var>{findingCount}</Var> finding
+                        </>
+                      }
+                    >
+                      <Var>{findingCount}</Var> findings
+                    </Plural>{" "}
+                    in Details). Needs updates and re-review before acceptance.
+                  </T>
+                ) : (
+                  <T>
+                    Review requested changes (
+                    <Plural
+                      n={objections.length}
+                      one={
+                        <>
+                          <Var>{objections.length}</Var> open objection
+                        </>
+                      }
+                    >
+                      <Var>{objections.length}</Var> open objections
+                    </Plural>{" "}
+                    in Details). Needs updates and re-review before acceptance.
+                  </T>
+                )}
+              </span>
+            </p>
+          )}
+          <TaskNextStep row={row} phase={phase} proposalStatus={proposalStatus} budget={budget} />
+        </>
       )}
-      {!accepted && !row.active && row.blockingDeps.length > 0 && (
-        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-warning-foreground wrap-anywhere">
-          <span className="font-medium">
-            <T>Waiting on earlier tasks:</T>
-          </span>
-          {row.blockingDeps.map((dep, index) => (
-            <span key={dep.id}>
-              <bdi dir={textDirection(dep.title)} className="font-medium">
-                {dep.title}
-              </bdi>{" "}
-              (<TaskState state={dep.state} />){index < row.blockingDeps.length - 1 ? "," : ""}
-            </span>
-          ))}
-        </p>
-      )}
-      {t.hold && (
-        <p className="text-xs font-medium text-destructive-foreground">
-          <T>Gemini assessment required before this task can proceed.</T>
-        </p>
-      )}
-      {check?.pass === false && (
-        <p className="flex items-start gap-1.5 text-xs font-medium text-destructive-foreground wrap-anywhere">
-          <CircleXIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-          <span>
-            <T>
-              Verification check failed. Needs fixes and a passing check before acceptance
-              (technical output in Details).
-            </T>
-          </span>
-        </p>
-      )}
-      {objections.length > 0 && (
-        <p className="flex items-start gap-1.5 text-xs font-medium text-destructive-foreground wrap-anywhere">
-          <MessageSquareWarningIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-          <span>
-            {findingCount > 0 ? (
-              <T>
-                Review requested changes (
-                <Plural
-                  n={findingCount}
-                  one={
-                    <>
-                      <Var>{findingCount}</Var> finding
-                    </>
-                  }
-                >
-                  <Var>{findingCount}</Var> findings
-                </Plural>{" "}
-                in Details). Needs updates and re-review before acceptance.
-              </T>
-            ) : (
-              <T>
-                Review requested changes (
-                <Plural
-                  n={objections.length}
-                  one={
-                    <>
-                      <Var>{objections.length}</Var> open objection
-                    </>
-                  }
-                >
-                  <Var>{objections.length}</Var> open objections
-                </Plural>{" "}
-                in Details). Needs updates and re-review before acceptance.
-              </T>
-            )}
-          </span>
-        </p>
-      )}
-      <TaskNextStep row={row} phase={phase} proposalStatus={proposalStatus} budget={budget} />
+      <RecordedOutcome outcome={row.outcome} closed={closed} />
       {a && (
         <Fields>
           <ActualSettings attempt={a} onlyDifferent />
         </Fields>
       )}
-      {(check?.pass || reviewed || snapshot || accepted) && (
+      {(check?.pass || reviewed || snapshot || (!closed && accepted)) && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
           {check?.pass && (
             <span className="flex items-center gap-1 text-success-foreground">
@@ -1558,7 +1656,7 @@ function TaskCard({
             </Badge>
           )}
           {snapshot ? (
-            <DeliveryStatus snapshot={snapshot} />
+            <DeliveryStatus outcome={row.outcome} />
           ) : (
             accepted && (
               <span className="text-muted-foreground">
@@ -1593,6 +1691,36 @@ function TaskCard({
               </Field>
             )}
             {facts}
+            {closed && t.question && (
+              <Field label={<T>Question</T>}>
+                <Prose text={t.question} />
+              </Field>
+            )}
+            {increment?.group && (
+              <Field label={<T>Group</T>}>
+                <bdi>{increment.group}</bdi>
+              </Field>
+            )}
+            {increment?.prUrl && (
+              <Field label={<T>Pull request</T>}>
+                <code dir="ltr">{increment.prUrl}</code>
+              </Field>
+            )}
+            {increment?.integrationCommit && (
+              <Field label={<T>Integration</T>}>
+                <code>{increment.integrationCommit}</code>
+              </Field>
+            )}
+            {increment?.reason && (
+              <Field label={<T>Delivery</T>}>
+                <Prose text={increment.reason} />
+              </Field>
+            )}
+            {retirement?.reason && (
+              <Field label={<T>Cleanup</T>}>
+                <Prose text={retirement.reason} />
+              </Field>
+            )}
             {t.assignment && (
               <>
                 <ReviewWorkflow assignment={t.assignment} />
@@ -1619,6 +1747,7 @@ function TaskCard({
                     key={item.key}
                     attempt={item}
                     latest={item === a}
+                    closed={closed}
                     halted={halted}
                     openThread={openThread}
                   />
@@ -1693,11 +1822,13 @@ function ActualSettings({
 function AttemptItem({
   attempt: a,
   latest,
+  closed,
   halted,
   openThread,
 }: {
   attempt: Attempt;
   latest: boolean;
+  closed: boolean;
   halted: boolean;
   openThread: OpenThread;
 }) {
@@ -1706,7 +1837,11 @@ function AttemptItem({
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <code className="min-w-0 wrap-anywhere">{a.key}</code>
         <Badge variant={latest ? stateVariant(a.state) : "outline"}>
-          <TaskState state={a.state} />
+          {closed && isTeamAttemptActive(a.state) ? (
+            <T>Outcome unavailable</T>
+          ) : (
+            <TaskState state={a.state} />
+          )}
         </Badge>
       </div>
       <Fields>
@@ -1738,7 +1873,7 @@ function AttemptItem({
           </Field>
         )}
       </Fields>
-      <RunStatus attempt={a} halted={latest && halted} />
+      <RunStatus attempt={a} halted={latest && halted} closed={closed} />
       {!latest && <WorkerThread showIdentity attempt={a} openThread={openThread} />}
     </li>
   );
@@ -1867,10 +2002,69 @@ function Findings({ item }: { item: Evidence }) {
   );
 }
 
-function DeliveryStatus({ snapshot: { integration, destination } }: { snapshot: Snapshot }) {
-  const integrated = integration.containsWorker || null;
-  // The destination is only evidence for this task once the integration commit contains its work.
-  const published = integrated === true ? destination?.containsIntegration || null : null;
+type Outcome = ReturnType<typeof teamTaskOutcome>;
+
+function RecordedOutcome({
+  outcome: { increment, retirement },
+  closed,
+}: {
+  outcome: Outcome;
+  closed: boolean;
+}) {
+  if (!increment && !retirement) return null;
+  return (
+    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      {increment && (
+        <span className="flex items-center gap-1.5">
+          <T>Delivery</T>
+          <Badge variant="outline">
+            {increment.status === "merged" ? (
+              <T>Merged</T>
+            ) : increment.status === "published" ? (
+              <T>Published</T>
+            ) : increment.status === "integrated" ? (
+              <T>Integrated locally</T>
+            ) : increment.status === "pr-open" ? (
+              <T>PR opened</T>
+            ) : increment.status === "intent" ? (
+              <T>PR unconfirmed</T>
+            ) : increment.status === "blocked" ? (
+              <T>Blocked</T>
+            ) : !closed && increment.status === "ready" ? (
+              <T>Ready</T>
+            ) : !closed && increment.status === "recheck" ? (
+              <T>Recheck required</T>
+            ) : (
+              <T>Unknown</T>
+            )}
+          </Badge>
+        </span>
+      )}
+      {retirement && (
+        <span className="flex items-center gap-1.5">
+          <T>Cleanup</T>
+          <Badge variant="outline">
+            {retirement.status === "removed" ? (
+              <T>Worktree removed</T>
+            ) : retirement.status === "retained" ? (
+              <T>Worktree retained</T>
+            ) : retirement.status === "authorized" ? (
+              <T>Approved</T>
+            ) : retirement.status === "ready" && !closed ? (
+              <T>Ready</T>
+            ) : closed ? (
+              <T>Unconfirmed</T>
+            ) : (
+              <T>Pending</T>
+            )}
+          </Badge>
+        </span>
+      )}
+    </div>
+  );
+}
+
+function DeliveryStatus({ outcome: { integrated, published } }: { outcome: Outcome }) {
   return (
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
       <span className="flex items-center gap-1.5">
