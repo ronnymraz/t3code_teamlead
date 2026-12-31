@@ -42,6 +42,7 @@ const assignment = Schema.Struct({
   scope: textList,
   driverKind: maybe,
   writePaths: Schema.optional(Schema.Array(Schema.String)),
+  reviewWorkflow: Schema.optional(Schema.Literals(["project", "pull-request", "teamlead"])),
   checks: textList,
   why: Schema.String,
 });

@@ -1035,6 +1035,7 @@ function ProposedAssignment({
       <div className={cn("grid gap-x-6 gap-y-1.5", !compact && "md:grid-cols-2")}>
         <Fields>
           <Field label={<T>Model</T>}>{settingsText(a.target.model, a.target.options)}</Field>
+          <ReviewWorkflow assignment={a} />
           <ProviderStatus catalog={catalog} host={a.host} target={a.target} />
           {a.deps.length > 0 && (
             <Field label={<T>Waiting on</T>}>
@@ -1594,6 +1595,7 @@ function TaskCard({
             {facts}
             {t.assignment && (
               <>
+                <ReviewWorkflow assignment={t.assignment} />
                 <Purpose assignment={t.assignment} />
                 <Placement assignment={t.assignment} />
               </>
@@ -1963,6 +1965,21 @@ function CheckoutState({ checkout: c }: { checkout: Checkout }) {
         )}
       </span>
     </>
+  );
+}
+
+function ReviewWorkflow({ assignment }: { assignment: Assignment }) {
+  if (assignment.role !== "implementation" || !assignment.reviewWorkflow) return null;
+  return (
+    <Field label={<T context="noun, code review assignment role">Review</T>}>
+      {assignment.reviewWorkflow === "pull-request" ? (
+        <T>Pull requests</T>
+      ) : assignment.reviewWorkflow === "teamlead" ? (
+        "TeamLead"
+      ) : (
+        <T>Project</T>
+      )}
+    </Field>
   );
 }
 

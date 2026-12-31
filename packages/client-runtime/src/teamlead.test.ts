@@ -271,6 +271,7 @@ it("checks a markerless legacy board afresh even after another team creates an i
       why: "Prepare draft",
       driverKind: "codex",
       writePaths: ["a"],
+      reviewWorkflow: "pull-request" as const,
     },
     {
       id: "b",
@@ -318,6 +319,7 @@ it("checks a markerless legacy board afresh even after another team creates an i
   files.set(root + "revision.txt", started + "/4");
   const reapproved = await readTeamDashboard(read, project, indexed.snapshot.session);
   expect(reapproved.snapshot?.board.proposal?.status).toBe("approved");
+  expect(reapproved.snapshot?.board.proposal?.tasks[0]?.reviewWorkflow).toBe("pull-request");
   expect(reapproved.snapshot && verifyTeamProposal(reapproved.snapshot.board)).toEqual({
     kind: "unbounded",
     proposalDigest: approvedDigest,

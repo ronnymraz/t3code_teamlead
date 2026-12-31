@@ -289,6 +289,7 @@ it("keeps a proposal revision draft through a locked refresh without turning it 
         scope: "Query planner",
         checks: "Run API tests",
         why: "Reduce latency",
+        reviewWorkflow: "pull-request",
       },
     ],
   } satisfies TeamBoard["proposal"];
@@ -307,6 +308,7 @@ it("keeps a proposal revision draft through a locked refresh without turning it 
     );
   }
   await using screen = await render(<Proposal disabled={false} />);
+  await expect.element(screen.getByText("Pull requests")).toBeVisible();
   await expect
     .element(screen.getByText("Approval removes these planned tasks: Build the index"))
     .toBeVisible();
@@ -314,6 +316,7 @@ it("keeps a proposal revision draft through a locked refresh without turning it 
   const draft = screen.getByRole("textbox", { name: "Request changes" });
   await draft.fill("Keep the index task");
   await screen.rerender(<Proposal disabled />);
+  await expect.element(screen.getByText("Pull requests")).toBeVisible();
   await expect.element(draft).toHaveValue("Keep the index task");
   const submit = screen.getByRole("button", { name: "Send" });
   await expect.element(submit).toBeDisabled();
