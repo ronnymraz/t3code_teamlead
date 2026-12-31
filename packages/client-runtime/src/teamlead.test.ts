@@ -145,7 +145,9 @@ it("prefers one active binding but never replaces a manual choice or trusts a st
   files.set(dir + "board.json", JSON.stringify({ ...board, ...paused }));
   const stale = await readTeamDashboard(read, project);
   expect(stale.snapshot).toBeNull();
-  expect((await readTeamDashboard(read, project, chosen.selected)).snapshot).toBeNull();
+  const replaced = await readTeamDashboard(read, project, chosen.selected);
+  expect(replaced).toMatchObject({ selected: null, snapshot: null, unavailable: false });
+  expect(replaced.sessions.find((s) => s.id === alpha.id)?.phase).toBe("open");
   const explicit = await readTeamDashboard(
     read,
     project,
@@ -153,7 +155,11 @@ it("prefers one active binding but never replaces a manual choice or trusts a st
   );
   expect(explicit.snapshot?.board.lead).toBe(alpha.lead);
   files.delete(index);
-  expect((await readTeamDashboard(read, project, chosen.selected)).snapshot).toBeNull();
+  expect(await readTeamDashboard(read, project, chosen.selected)).toMatchObject({
+    selected: null,
+    snapshot: null,
+    unavailable: false,
+  });
 });
 
 it("requires current Git evidence for delivery and binds cleanup and PR status to the result", () => {

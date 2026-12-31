@@ -562,7 +562,7 @@ export async function readTeamDashboard(
       snapshot: selected ? snapshot : null,
       summary: selected ? await readSummary(read, snapshot).catch(() => null) : null,
       invalid: false,
-      unavailable: Boolean(selection && !selected),
+      unavailable: Boolean(selection && (!row || !sameSession(selection, row))),
     };
   }
   const { sessions, invalid } = index;
@@ -576,6 +576,9 @@ export async function readTeamDashboard(
   const loaded = candidate ? await loadBoard(read, p, candidate, cached).catch(() => null) : null;
   const auto = selection === undefined && sessions.length > 1;
   // A stale history entry must never open controls for a replacement team.
+  // Once the board confirms a live replacement, drop the old closed snapshot.
+  // Return to the picker so the owner must select the new team explicitly.
+  const replacement = selection?.phase === "closed" && loaded && loaded.board.phase !== "closed";
   const mismatch =
     (auto && loaded?.board.phase !== candidate?.phase) ||
     ((selection ?? candidate)?.phase === "closed" && loaded && loaded.board.phase !== "closed");
@@ -592,7 +595,7 @@ export async function readTeamDashboard(
     summary: await readSummary(read, snapshot).catch(() => null),
     selected,
     snapshot,
-    unavailable: Boolean((selected || selection) && !snapshot),
+    unavailable: Boolean((selected || selection) && !snapshot && !replacement),
   };
 }
 
