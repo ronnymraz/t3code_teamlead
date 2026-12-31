@@ -1251,3 +1251,44 @@ it("requires explicit host saves without a board and scopes evaluator suggestion
   expect(screen.container.innerText).not.toContain("Effective workflow");
   localStorage.removeItem(evaluatorKey(project));
 });
+
+it("compares reported Antigravity model names with the requested thought level in Compact", async () => {
+  const view = (executedModel: string, level = "high", driverKind = "antigravity") => {
+    const run = {
+      ...attempt,
+      driverKind,
+      target: {
+        providerInstanceId: driverKind,
+        model: "gemini-4-neon",
+        options: { thought_level: "high" },
+      },
+      executedModel,
+      actualOptions: [{ id: "thought_level", value: level }],
+    };
+    return (
+      <TeamLeadSupervision
+        board={{ ...board, tasks: [{ ...task, attempts: [run] }] }}
+        catalog={catalog}
+        compact
+        disabled={false}
+        openThread={vi.fn()}
+        send={vi.fn()}
+        feedback={{ changes: null, setChanges: vi.fn() }}
+      />
+    );
+  };
+  await using screen = await render(view("gemini-4-neon-high"));
+  const visible = () => screen.container.innerText;
+  expect(visible()).not.toContain("Actual");
+  await screen.rerender(view("gemini-4-neon"));
+  expect(visible()).not.toContain("Actual");
+  for (const mismatch of [
+    view("gemini-4-neon-low"),
+    view("gemini-4-neon-high", "low"),
+    view("gemini-4-pro-high"),
+    view("gemini-4-neon-high", "high", "other"),
+  ]) {
+    await screen.rerender(mismatch);
+    expect(visible()).toContain("Actual");
+  }
+});

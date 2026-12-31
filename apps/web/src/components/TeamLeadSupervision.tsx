@@ -3,6 +3,7 @@ import {
   teamTaskOutcome,
   reviewAssignments,
   teamEvaluation,
+  teamModelMatches,
   correctionLimit,
   isTeamAttemptActive,
   isTeamBoardBounded,
@@ -1863,7 +1864,7 @@ function ActualSettings({
   const requested = new Map(optionEntries(a.target.options));
   // T3 can report defaults that were never requested. Those are not a mismatch.
   const different =
-    (a.executedModel !== undefined && a.executedModel !== a.target.model) ||
+    (a.executedModel !== undefined && !teamModelMatches(a)) ||
     optionEntries(a.actualOptions).some(
       ([id, value]) => requested.has(id) && requested.get(id) !== value,
     );

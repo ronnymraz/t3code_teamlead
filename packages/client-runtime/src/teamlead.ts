@@ -657,6 +657,41 @@ export function boardNotes(data: TeamBoard) {
   });
 }
 type Attempt = typeof attempt.Type;
+// Core compares the original reported ID with the approved model and effort.
+// Keep the provider's raw ID for display even when the suffix is expected.
+const effortKeys = new Set([
+  "reasoningEffort",
+  "effort",
+  "reasoning",
+  "variant",
+  "reasoning_effort",
+  "thinking_level",
+  "thought_level",
+  "thinking",
+]);
+const thoughtLevels = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function reportedEfforts(options: Attempt["actualOptions"]) {
+  const entries = Array.isArray(options)
+    ? options.map(({ id, value }) => [id, value] as const)
+    : Object.entries(options ?? {});
+  return entries.filter(([id]) => effortKeys.has(id)).map(([, value]) => value);
+}
+
+export function teamModelMatches({ driverKind, target, executedModel, actualOptions }: Attempt) {
+  if (executedModel === target.model) return true;
+  if (driverKind !== "antigravity") return false;
+  const requested = reportedEfforts(target.options);
+  const [level] = requested;
+  return (
+    typeof level === "string" &&
+    thoughtLevels.has(level) &&
+    executedModel === target.model + "-" + level &&
+    requested.every((v) => v === level) &&
+    reportedEfforts(actualOptions).every((v) => v === level)
+  );
+}
+
 export const isTeamAttemptActive = (state: string) =>
   ["reserved", "running", "unknown", "stopping", "waiting"].includes(state);
 
