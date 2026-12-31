@@ -5,7 +5,8 @@ import {
 } from "@t3tools/client-runtime/providerSkills";
 import { serverEnvironment, EMPTY_SERVER_PROVIDERS } from "~/state/server";
 import { useProviderWorkspaceSnapshotRefresh } from "./chat/useProviderWorkspaceSnapshotRefresh";
-import { ProjectWriteFileError } from "@t3tools/contracts/project";
+import { TeamLeadReviewPreferences } from "./TeamLeadReviewPreferences";
+import { ProjectWriteFileError, type SaveTeamLeadReview } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
 import { useEnvironmentConnectedWithConfig } from "~/state/environments";
 import { ProviderStatus, TeamLeadSupervision } from "./TeamLeadSupervision";
@@ -359,6 +360,34 @@ function ProjectPanel({
     serverEnvironment.configProjection({ environmentId: p.environmentId, input: {} }),
     (result) => result._tag === "Success" && result.value.source === "live",
   );
+  const host = useAtomValue(
+    serverEnvironment.configValueAtom(p.environmentId),
+    (config) => config?.environment,
+  );
+  const canSaveReviews = useAtomValue(
+    projectEnvironment.saveTeamLeadReview.permissionAtom(p.environmentId),
+  );
+  const requestReviews = useStableCallback(
+    async (change?: Pick<SaveTeamLeadReview, "scope" | "revision" | "value">) => {
+      const input = { projectId: p.id, expectedRoot: p.workspaceRoot };
+      const options = { label: "TeamLead review settings", reportFailure: false };
+      const result = change
+        ? await runAtomCommand(
+            appAtomRegistry,
+            projectEnvironment.saveTeamLeadReview,
+            { environmentId: p.environmentId, input: { ...input, ...change } },
+            options,
+          )
+        : await runAtomCommand(
+            appAtomRegistry,
+            projectEnvironment.readTeamLeadReview,
+            { environmentId: p.environmentId, input },
+            options,
+          );
+      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      return result.value;
+    },
+  );
   const providers = useAtomValue(serverEnvironment.providersValueAtom(p.environmentId));
   const [busy, setBusy] = useState(false);
   const canRead = useEnvironmentScope(p.environmentId, AuthFilesystemReadScope);
@@ -701,6 +730,23 @@ function ProjectPanel({
           <code className="mt-1 block break-all text-xs">node install.mjs --global</code>
         </p>
       )}
+      {!memory && !p.isScratch && (
+        <TeamLeadReviewPreferences
+          project={scopeProjectRef(p.environmentId, p.id)}
+          root={p.workspaceRoot}
+          host={host?.label ?? p.environmentId}
+          canSave={canSaveReviews}
+          request={
+            connected &&
+            live &&
+            canRead &&
+            host?.environmentId === p.environmentId &&
+            host.capabilities.teamLeadReview
+              ? requestReviews
+              : null
+          }
+        />
+      )}
       {canRead && memory && <Memory project={p} setDirty={setDirty} />}
       {canRead && !memory && (
         <>
@@ -965,10 +1011,6 @@ function ProjectPanel({
                 </summary>
                 <div className="mt-2 space-y-2 rounded-lg bg-muted/45 p-3 text-xs leading-relaxed text-muted-foreground wrap-anywhere">
                   <div className="flex flex-wrap gap-x-4 gap-y-1">
-                    <span>
-                      <T>Correction limit</T> {board.teamLimit ?? board.limit} · <T>Project</T>{" "}
-                      {board.limit}
-                    </span>
                     <span>r{board.revision}</span>
                     <time dateTime={board.history[0].at}>
                       {formatDateTimeTimestamp(board.history[0].at, timestampFormat)}

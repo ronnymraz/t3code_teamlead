@@ -8,12 +8,16 @@ import {
   type TeamBoard,
   type TeamSupervisionSummary,
 } from "@t3tools/client-runtime/teamlead";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ServerProvider } from "@t3tools/contracts/server";
 import * as Schema from "effect/Schema";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../test/render";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { TeamLeadReviewError, type TeamLeadReviewSettings } from "@t3tools/contracts/project";
+import { evaluatorKey, teamLeadDraft } from "~/lib/teamLeadDraft";
+import { TeamLeadReviewPreferences } from "./TeamLeadReviewPreferences";
 import { TeamLeadSupervision } from "./TeamLeadSupervision";
 
 const decodeProvider = Schema.decodeSync(ServerProvider);
@@ -1199,4 +1203,51 @@ it("keeps closed assignments readable without offering actions or claiming local
   await expect.element(screen.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   files.set(dir + "revision.txt", board.history[0].at + "/2");
   expect((await readTeamDashboard(read, project)).snapshot).toBeNull();
+});
+
+it("requires explicit host saves without a board and scopes evaluator suggestions to new drafts", async () => {
+  const project = scopeProjectRef(EnvironmentId.make("host-a"), ProjectId.make("app"));
+  const other = scopeProjectRef(EnvironmentId.make("host-b"), project.projectId);
+  const initial: TeamLeadReviewSettings = {
+    revision: "1",
+    source: "global",
+    effective: "pull-request",
+    global: "pull-request",
+    local: null,
+    readOnly: false,
+  };
+  const request = vi.fn(async (change?: unknown) => {
+    if (change) throw new TeamLeadReviewError({ reason: "stale" });
+    return initial;
+  });
+  const props = { project, root: "/repo", host: "Laptop", canSave: true, request };
+  await using screen = await render(<TeamLeadReviewPreferences {...props} />);
+  expect(request).not.toHaveBeenCalled();
+  await screen.getByText("Review settings").click();
+  const local = screen.getByRole("radiogroup", { name: "Project", exact: true });
+  await expect.element(local.getByRole("radio", { name: "Inherit" })).toBeChecked();
+  await local.getByRole("radio", { name: "TeamLead (cross-provider review)" }).click();
+  expect(request).toHaveBeenCalledTimes(1);
+  await screen.getByRole("button", { name: "Save for project" }).click();
+  expect(request).toHaveBeenLastCalledWith({ revision: "1", scope: "local", value: "teamlead" });
+  await expect.element(screen.getByText("Settings changed. Reload before saving.")).toBeVisible();
+  await screen.getByRole("button", { name: "Reload" }).click();
+  await expect.element(local.getByRole("radio", { name: "Inherit" })).toBeChecked();
+  await screen.rerender(<TeamLeadReviewPreferences {...props} canSave={false} />);
+  await expect.element(local.getByRole("radio", { name: "Inherit" })).toBeDisabled();
+  await screen.getByRole("radio", { name: "Prefer Gemini via Antigravity" }).click();
+  expect(teamLeadDraft(project).prompt).toContain("third provider");
+  await screen.getByRole("button", { name: "Save", exact: true }).click();
+  expect(teamLeadDraft(project).prompt).toContain("Prefer Gemini via Antigravity");
+  expect(teamLeadDraft(project).prompt).toContain("grants no approval");
+  expect(teamLeadDraft(other).prompt).toContain("third provider");
+  await screen.rerender(
+    <TeamLeadReviewPreferences {...props} project={other} host="Other" request={null} />,
+  );
+  await expect.element(screen.getByText("Review settings unavailable on this host.")).toBeVisible();
+  await expect
+    .element(screen.getByRole("radio", { name: "Automatic (third provider)" }))
+    .toBeChecked();
+  expect(screen.container.innerText).not.toContain("Effective workflow");
+  localStorage.removeItem(evaluatorKey(project));
 });

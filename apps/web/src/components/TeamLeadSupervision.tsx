@@ -1,6 +1,9 @@
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   teamTaskOutcome,
+  reviewAssignments,
+  teamEvaluation,
+  correctionLimit,
   isTeamAttemptActive,
   isTeamBoardBounded,
   nativeRuns,
@@ -33,7 +36,7 @@ import {
   RotateCcwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { formatDateTimeTimestamp } from "~/timestampFormat";
@@ -58,7 +61,7 @@ const RETRYABLE = ["blocked", "cancelled", "failed", "stale"];
 const ATTENTION = ["blocked", "failed", "stale", "unknown", "waiting"];
 
 const isStale = (t: Task) => t.stale === true || t.state === "stale";
-function taskSummary(task: Task, byId: ReadonlyMap<string, Task>) {
+function taskSummary(task: Task, byId: ReadonlyMap<string, Task>, tasks: readonly Task[]) {
   const attempt = task.attempts.at(-1);
   const stale = isStale(task);
   const blockingDeps = task.deps.flatMap((id) => {
@@ -87,7 +90,7 @@ function taskSummary(task: Task, byId: ReadonlyMap<string, Task>) {
     (item) => matchesResult(item) && (item.reject ? !resolved.has(item.key) : afterResult(item)),
   );
   const objections = reviews.filter((item) => item.reject);
-  const reviewed = reviews.some((item) => !item.reject);
+  const reviewed = reviews.some((item) => item.reject === false && item.proof.trim());
   const current = new Set(reviews);
   for (const item of checks) {
     if (item.pass || item === check) current.add(item);
@@ -96,7 +99,7 @@ function taskSummary(task: Task, byId: ReadonlyMap<string, Task>) {
     Boolean(task.question || task.hold) || check?.pass === false || objections.length > 0;
   const attention = decision || stale || ATTENTION.includes(task.state);
   const active = isTeamAttemptActive(attempt?.state ?? "");
-  const accepted = !stale && task.state === "accepted";
+  const accepted = !stale && !decision && task.state === "accepted";
   const group = attention
     ? "attention"
     : active
@@ -110,6 +113,7 @@ function taskSummary(task: Task, byId: ReadonlyMap<string, Task>) {
     check,
     objections,
     reviewed,
+    evaluation: teamEvaluation(task, tasks),
     current,
     resolved,
     active,
@@ -165,7 +169,7 @@ export function TeamLeadSupervision({
   const budget = summary && !summary.budgetUnavailable ? summary.budget : undefined;
   const byId = new Map(board.tasks.map((task) => [task.id, task]));
   const rows = board.tasks.map((task) => {
-    const row = taskSummary(task, byId);
+    const row = taskSummary(task, byId, board.tasks);
     const outcome = teamTaskOutcome(task);
     return { ...row, outcome, group: closed ? outcome.group : row.group };
   });
@@ -232,6 +236,7 @@ export function TeamLeadSupervision({
   );
   return (
     <div className={cn("empty:hidden", compact ? "space-y-3" : "space-y-5")}>
+      <CorrectionPolicy board={board} />
       {closed ? (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border bg-muted/35 p-3 text-xs text-muted-foreground">
           <h4 className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
@@ -289,6 +294,7 @@ export function TeamLeadSupervision({
                 <TaskCard
                   key={row.task.id}
                   row={row}
+                  allowance={correctionLimit(board, row.task.allowance)}
                   phase={board.phase}
                   proposalStatus={board.proposal?.status}
                   budget={budget}
@@ -364,6 +370,12 @@ function BoardOverview({
       !row.task.hold &&
       row.blockingDeps.length === 0,
   ).length;
+  const outstanding = rows.filter(
+    ({ evaluation, task }) =>
+      evaluation &&
+      evaluation.status !== "complete" &&
+      (evaluation.evaluator || task.evaluation !== undefined),
+  ).length;
   const questionCount = rows.filter((row) => !row.accepted && Boolean(row.task.question)).length;
   const silentWaitCount = rows.filter(
     (row) => !row.accepted && row.task.state === "waiting" && !row.task.question,
@@ -427,7 +439,7 @@ function BoardOverview({
           </T>
         ) : rows.length === 0 ? (
           <T>No tasks are on the board yet.</T>
-        ) : accepted === rows.length ? (
+        ) : accepted === rows.length && !outstanding ? (
           <T>All tasks on this board are accepted locally.</T>
         ) : active > 0 ? (
           <T>
@@ -494,6 +506,11 @@ function BoardOverview({
               before taking further action.
             </Plural>
           </T>
+        </p>
+      )}
+      {outstanding > 0 && (
+        <p className="text-warning-foreground">
+          <T>Outstanding evaluations</T> · {outstanding}
         </p>
       )}
       {waitingOnDeps > 0 && (
@@ -968,6 +985,7 @@ function ProposalReview({
             <ProposedAssignment
               key={a.id}
               assignment={a}
+              assignments={p.tasks}
               closed={closed}
               titleById={titleById}
               catalog={catalog}
@@ -1099,6 +1117,7 @@ function ProposalReview({
 
 function ProposedAssignment({
   assignment: a,
+  assignments,
   closed,
   titleById,
   catalog,
@@ -1106,6 +1125,7 @@ function ProposedAssignment({
   compact,
 }: {
   assignment: Assignment;
+  assignments: readonly Assignment[];
   closed: boolean;
   titleById: ReadonlyMap<string, string>;
   catalog: Catalog;
@@ -1124,7 +1144,7 @@ function ProposedAssignment({
       <div className={cn("grid gap-x-6 gap-y-1.5", !compact && "md:grid-cols-2")}>
         <Fields>
           <Field label={<T>Model</T>}>{settingsText(a.target.model, a.target.options)}</Field>
-          <ReviewWorkflow assignment={a} />
+          <ReviewWorkflow assignment={a} assignments={assignments} />
           {a.deliveryGroup && (
             <Field label={<T>Group</T>}>
               <bdi>{a.deliveryGroup}</bdi>
@@ -1428,6 +1448,7 @@ function TaskNextStep({
 
 function TaskCard({
   row,
+  allowance,
   phase,
   proposalStatus,
   budget,
@@ -1439,6 +1460,7 @@ function TaskCard({
   send,
 }: {
   row: TaskSummary & { outcome: ReturnType<typeof teamTaskOutcome> };
+  allowance: TeamBoard["limit"];
   phase: TeamBoard["phase"];
   proposalStatus: Proposal["status"] | undefined;
   budget: TeamSupervisionSummary["budget"] | undefined;
@@ -1574,6 +1596,12 @@ function TaskCard({
           </div>
         )}
       </div>
+      <Evaluation review={t} evaluation={row.evaluation} />
+      {t.allowance !== undefined && (
+        <div className="text-xs">
+          <T>Task allowance</T> · <Limit value={allowance} />
+        </div>
+      )}
       {!closed && (
         <>
           {t.question && (
@@ -1607,7 +1635,7 @@ function TaskCard({
           )}
           {t.hold && (
             <p className="text-xs font-medium text-destructive-foreground">
-              <T>Gemini assessment required before this task can proceed.</T>
+              <T>This task is on hold until the required assessment is resolved.</T>
             </p>
           )}
           {check?.pass === false && (
@@ -1659,7 +1687,9 @@ function TaskCard({
               </span>
             </p>
           )}
-          <TaskNextStep row={row} phase={phase} proposalStatus={proposalStatus} budget={budget} />
+          {!t.hold && (
+            <TaskNextStep row={row} phase={phase} proposalStatus={proposalStatus} budget={budget} />
+          )}
         </>
       )}
       <RecordedOutcome outcome={row.outcome} closed={closed} />
@@ -1685,7 +1715,8 @@ function TaskCard({
             <DeliveryStatus outcome={row.outcome} />
           ) : (
             accepted &&
-            t.assignment?.role !== "review" && (
+            t.assignment?.role !== "review" &&
+            t.assignment?.role !== "evaluation" && (
               <span className="text-muted-foreground">
                 <T>Delivery unverified</T>
               </span>
@@ -1750,7 +1781,10 @@ function TaskCard({
             )}
             {t.assignment && (
               <>
-                <ReviewWorkflow assignment={t.assignment} />
+                <ReviewWorkflow
+                  assignment={t.assignment}
+                  assignments={tasks.flatMap((item) => item.assignment ?? [])}
+                />
                 <Purpose assignment={t.assignment} />
                 <Placement assignment={t.assignment} />
               </>
@@ -2189,18 +2223,160 @@ function CheckoutState({ checkout: c }: { checkout: Checkout }) {
   );
 }
 
-function ReviewWorkflow({ assignment }: { assignment: Assignment }) {
-  if (assignment.role !== "implementation" || !assignment.reviewWorkflow) return null;
+function Limit({ value }: { value: TeamBoard["limit"] }) {
+  return value === "unlimited" ? <T>Adaptive</T> : <span className="tabular-nums">{value}</span>;
+}
+
+function CorrectionPolicy({ board }: { board: TeamBoard }) {
   return (
-    <Field label={<T context="noun, code review assignment role">Review</T>}>
-      {assignment.reviewWorkflow === "pull-request" ? (
-        <T>Pull requests</T>
-      ) : assignment.reviewWorkflow === "teamlead" ? (
-        "TeamLead"
-      ) : (
-        <T>Project</T>
+    <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
+      <div className="flex flex-wrap gap-x-3 font-medium">
+        <span>
+          <T>Correction limit</T> · <Limit value={correctionLimit(board)} />
+        </span>
+        {board.teamLimit !== null && (
+          <span>
+            <T>Project</T> <Limit value={board.limit} /> · <T>Team override</T>{" "}
+            <Limit value={board.teamLimit} />
+          </span>
+        )}
+      </div>
+      {(correctionLimit(board) === "unlimited" ||
+        board.tasks.some((t) => correctionLimit(board, t.allowance) === "unlimited")) && (
+        <p>
+          <T>
+            Adaptive corrections have no fixed count. Weigh impact, recovery, benefit and the next
+            approach. Recheck each change independently within approved scope. Stop when resolved or
+            no credible improvement remains. Holds and owner limits apply.
+          </T>
+        </p>
       )}
-    </Field>
+    </div>
+  );
+}
+
+function ReviewTarget({
+  assignment,
+  attempt,
+}: {
+  assignment: Assignment;
+  attempt?: Attempt | undefined;
+}) {
+  const target = attempt?.target ?? assignment.target;
+  return (
+    <bdi>
+      {target.providerInstanceId} / {attempt?.executedModel ?? target.model} ·{" "}
+      {attempt?.host ?? assignment.host}
+    </bdi>
+  );
+}
+
+function ReviewWorkflow({
+  assignment,
+  assignments,
+}: {
+  assignment: Assignment;
+  assignments: readonly Assignment[];
+}) {
+  if (assignment.role !== "implementation") return null;
+  const reviews = reviewAssignments(assignment, assignments);
+  return (
+    <>
+      <Field label={<T context="noun, code review assignment role">Review</T>}>
+        {assignment.reviewWorkflow === "pull-request" ? (
+          <T>Pull requests</T>
+        ) : assignment.reviewWorkflow === "project" ? (
+          <T>Project</T>
+        ) : (
+          "TeamLead"
+        )}
+      </Field>
+      {!reviews.length && (
+        <Field label={<T>Reviewer</T>}>
+          {assignment.reviewWorkflow === "pull-request" ? (
+            <T>PR reviewers</T>
+          ) : assignment.reviewWorkflow === "project" ? (
+            <T>Follow project rules</T>
+          ) : (
+            <span className="text-warning-foreground">
+              <T>No reviewer assigned</T>
+            </span>
+          )}
+        </Field>
+      )}
+      {reviews.map(({ review, evaluators }) => (
+        <Fragment key={review.id}>
+          <Field label={<T>Reviewer</T>}>
+            <ReviewTarget assignment={review} />
+          </Field>
+          <Field label={<T>Independent evaluator</T>}>
+            {evaluators.length === 1 && evaluators[0] ? (
+              <ReviewTarget assignment={evaluators[0]} />
+            ) : (
+              <span className="text-warning-foreground">
+                <T>Evaluation unavailable</T>
+              </span>
+            )}
+          </Field>
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function Evaluation({
+  review,
+  evaluation,
+}: {
+  review: Task;
+  evaluation: TaskSummary["evaluation"];
+}) {
+  const gt = useGT();
+  if (!evaluation || !review.assignment) return null;
+  const { status, decisions, evaluator } = evaluation;
+  const labels = {
+    "fix-now": gt`Fix now`,
+    investigate: gt`Investigate`,
+    defer: gt`Defer`,
+    dismiss: gt`Dismiss`,
+  };
+  return (
+    <div className="space-y-2 rounded-lg bg-muted/45 p-3 text-xs wrap-anywhere">
+      <div className={cn("font-medium", status !== "complete" && "text-warning-foreground")}>
+        {status === "complete" ? (
+          <T>Evaluation complete</T>
+        ) : status === "pending" ? (
+          <T>Evaluation pending</T>
+        ) : (
+          <T>Evaluation unavailable</T>
+        )}
+      </div>
+      <Fields>
+        <Field label={<T>Reviewer</T>}>
+          <ReviewTarget assignment={review.assignment} attempt={review.attempts.at(-1)} />
+        </Field>
+        {evaluator?.assignment && (
+          <Field label={<T>Independent evaluator</T>}>
+            <ReviewTarget assignment={evaluator.assignment} attempt={evaluator.attempts.at(-1)} />
+          </Field>
+        )}
+        {review.commit && (
+          <Field label={<T>Commit</T>}>
+            <code>{review.commit.slice(0, 12)}</code>
+          </Field>
+        )}
+      </Fields>
+      {decisions.length > 0 && (
+        <ul className="space-y-1 border-t pt-2">
+          {decisions.map((item) => (
+            <li key={item.id}>
+              <code>{item.id}</code> · <strong>{labels[item.decision]}</strong> ·{" "}
+              <bdi>{item.reason}</bdi>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -2247,6 +2423,7 @@ function Placement({ assignment: a }: { assignment: Assignment }) {
 }
 
 function TaskRole({ role }: { role: Assignment["role"] }) {
+  if (role === "evaluation") return <T>Evaluation</T>;
   return role === "review" ? (
     <T context="noun, code review assignment role">Review</T>
   ) : (

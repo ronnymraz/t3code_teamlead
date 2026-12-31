@@ -1,5 +1,5 @@
 import type { ServerProvider } from "@t3tools/contracts/server";
-import type { ProjectReadFileResult } from "@t3tools/contracts/project";
+import { TeamLeadWorkflow, type ProjectReadFileResult } from "@t3tools/contracts/project";
 import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { isAbsolutePath } from "@t3tools/shared/path";
 import * as DateTime from "effect/DateTime";
@@ -14,7 +14,9 @@ const evidence = Schema.Struct({
   commit: Schema.String,
   proof: Schema.String,
   reviewer: maybe,
+  reviewerAttempt: maybe,
   findings: Schema.optional(Schema.Array(Schema.Unknown)),
+  reviewEvidence: Schema.optional(Schema.Unknown),
   reject: Schema.optional(Schema.Boolean),
   pass: Schema.optional(Schema.Boolean),
 });
@@ -32,7 +34,7 @@ const taskId = Schema.String.check(Schema.isPattern(/^[\w-]+$/));
 const assignment = Schema.Struct({
   id: taskId,
   title: Schema.String,
-  role: Schema.Literals(["implementation", "review"]),
+  role: Schema.Literals(["implementation", "review", "evaluation"]),
   deps: Schema.Array(taskId),
   host: Schema.String,
   repository: Schema.String,
@@ -43,7 +45,7 @@ const assignment = Schema.Struct({
   driverKind: maybe,
   writePaths: Schema.optional(Schema.Array(Schema.String)),
   deliveryGroup: maybe,
-  reviewWorkflow: Schema.optional(Schema.Literals(["project", "pull-request", "teamlead"])),
+  reviewWorkflow: Schema.optional(TeamLeadWorkflow),
   checks: textList,
   why: Schema.String,
 });
@@ -215,11 +217,15 @@ const board = Schema.Struct({
       deps: Schema.Array(Schema.String),
       commit: maybe,
       hold: Schema.optional(Schema.Boolean),
+      allowance: Schema.optional(limit),
+      pins: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+      evaluation: Schema.optional(Schema.Unknown),
       corrections: Schema.Number,
       rejections: Schema.Number,
       attempts: Schema.Array(attempt),
       checks: Schema.Array(evidence),
       reviews: Schema.Array(evidence),
+      clarifications: Schema.optional(Schema.Array(evidence)),
     }),
   ),
   history: Schema.NonEmptyArray(
@@ -1160,7 +1166,7 @@ export function teamTaskOutcome(task: TeamTask) {
     ["planned", "blocked", "cancelled", "failed", "stale"].includes(task.state) ||
     increment?.status === "blocked";
   const group =
-    task.assignment?.role === "review"
+    task.assignment?.role === "review" || task.assignment?.role === "evaluation"
       ? "reviews"
       : published
         ? "delivered"
@@ -1179,4 +1185,183 @@ export function controlMessage(data: TeamBoard, action: string, restrict: boolea
   }
   // oxlint-disable-next-line t3code/no-untranslated-copy -- Sent to the agent as an instruction.
   return `$teamlead-v2 Owner request for this lead only for session ${started} at board revision ${data.revision}. Reconcile first. If the revision or target changed, report it before acting. ${action} Report the actual outcome and update the board. No publication.`;
+}
+
+export function correctionLimit(
+  board: Pick<TeamBoard, "limit" | "teamLimit">,
+  allowance = board.limit,
+) {
+  const ceiling = board.teamLimit ?? board.limit;
+  return allowance === "unlimited"
+    ? ceiling
+    : ceiling === "unlimited"
+      ? allowance
+      : Math.min(allowance, ceiling);
+}
+
+export const evaluatorPreference = Schema.Literals(["automatic", "gemini"]);
+export function teamLeadPrompt(model: string, preference: typeof evaluatorPreference.Type) {
+  const evaluator =
+    preference === "gemini"
+      ? "Prefer Gemini via Antigravity for independent evaluation."
+      : "Automatically choose an independent third provider for evaluation.";
+  return (
+    "$teamlead-v2 " +
+    (model ? "Preferred worker model and effort: " + model + ". " : "") +
+    evaluator +
+    " Advisory only. Resolve and record approved catalog targets distinct from the author and reviewer. Follow the host Git review workflow and repository rules unless I explicitly override the workflow. This preference grants no approval. "
+  );
+}
+
+type Assignment = typeof assignment.Type;
+export function reviewAssignments(implementation: Assignment, assignments: readonly Assignment[]) {
+  return assignments
+    .filter((a) => a.role === "review" && a.deps.includes(implementation.id))
+    .map((review) => ({
+      review,
+      evaluators: assignments.filter(
+        (a) => a.role === "evaluation" && a.deps.length === 1 && a.deps[0] === review.id,
+      ),
+    }));
+}
+
+const decision = Schema.Struct({
+  id: identifier,
+  decision: Schema.Literals(["fix-now", "investigate", "defer", "dismiss"]),
+  reason: Schema.NonEmptyString,
+});
+const parseEvaluation = Schema.decodeUnknownOption(
+  Schema.Struct({
+    status: Schema.Literals(["pending", "complete", "unavailable"]),
+    commit: Schema.String,
+    reviewerAttempt: identifier,
+    evaluatorAttempt: Schema.optional(identifier),
+    decisions: Schema.optional(Schema.Array(decision)),
+  }),
+);
+const finding = Schema.is(Schema.Struct({ id: identifier }));
+function findingId(item: unknown) {
+  return typeof item === "string" ? item : finding(item) ? item.id : "";
+}
+const reviewItems = Schema.is(
+  Schema.Struct({ version: Schema.Literal(1), items: Schema.Array(Schema.Unknown) }),
+);
+
+function reviewDriver(task: TeamTask) {
+  const latest = task.attempts.at(-1);
+  const driver = latest?.driverKind?.trim().toLowerCase();
+  if (
+    !driver ||
+    !latest ||
+    !task.assignment ||
+    task.assignment.id !== task.id ||
+    !latest.target.providerInstanceId.trim() ||
+    latest.target.providerInstanceId !== task.assignment.target.providerInstanceId ||
+    latest.target.model !== task.assignment.target.model ||
+    (latest.host && latest.host !== task.assignment.host) ||
+    (task.assignment.driverKind && task.assignment.driverKind !== latest.driverKind)
+  )
+    return null;
+  // Core considers Cursor and its legacy Grok adapters the same review provider.
+  return /^(?:cursor|grok(?:[ _-]?build)?(?: \(legacy acp\))?)$/.test(driver) ? "cursor" : driver;
+}
+
+function independent(tasks: readonly TeamTask[]) {
+  const drivers = new Set(tasks.map(reviewDriver));
+  const instances = new Set(tasks.map((t) => t.assignment?.target.providerInstanceId));
+  return !drivers.has(null) && drivers.size === tasks.length && instances.size === tasks.length;
+}
+
+export function teamEvaluation(review: TeamTask, tasks: readonly TeamTask[]) {
+  if (review.assignment?.role !== "review") return null;
+  const candidates = tasks.filter(
+    (t) => t.assignment?.role === "evaluation" && t.deps.length === 1 && t.deps[0] === review.id,
+  );
+  const evaluator = candidates.length === 1 ? candidates[0] : undefined;
+  const incomplete = { status: "unavailable", decisions: [], evaluator } as const;
+  if (
+    review.stale ||
+    review.state === "stale" ||
+    review.hold ||
+    evaluator?.stale ||
+    evaluator?.state === "stale"
+  )
+    return incomplete;
+  if (review.evaluation === undefined)
+    return evaluator ? { ...incomplete, status: "pending" as const } : incomplete;
+  const parsed = parseEvaluation(review.evaluation);
+  if (parsed._tag === "None") return incomplete;
+  const { commit, reviewerAttempt, evaluatorAttempt, decisions, status } = parsed.value;
+  const reviewer = review.attempts.at(-1);
+  if (
+    !matchesResult(review, { commit, attempt: reviewerAttempt }) ||
+    !reviewer ||
+    !["completed", "accepted"].includes(review.state)
+  )
+    return incomplete;
+  if (status !== "complete") return { ...incomplete, status };
+  const evaluated = evaluator?.attempts.at(-1);
+  if (
+    !evaluator ||
+    !evaluatorAttempt ||
+    !decisions ||
+    evaluator.hold ||
+    !matchesResult(evaluator, { commit, attempt: evaluatorAttempt }) ||
+    !["accepted", "completed"].includes(evaluator.state) ||
+    evaluator.pins?.[review.id] !== commit ||
+    evaluator.assignment?.deps.length !== 1 ||
+    evaluator.assignment.deps[0] !== review.id ||
+    evaluatorAttempt === reviewerAttempt ||
+    evaluated?.resultRev === undefined ||
+    reviewer.resultRev === undefined ||
+    evaluated.resultRev <= reviewer.resultRev ||
+    decisions.some((item) => !item.reason.trim())
+  )
+    return incomplete;
+  const reviewRevision = reviewer.resultRev;
+  const verdicts = tasks.flatMap((task) => {
+    if (
+      task.assignment?.role !== "implementation" ||
+      (task.attempts.at(-1)?.resultRev ?? Infinity) >= reviewRevision ||
+      !review.deps.includes(task.id) ||
+      !review.assignment?.deps.includes(task.id) ||
+      review.pins?.[task.id] !== commit ||
+      !independent([task, review, evaluator])
+    )
+      return [];
+    const verdict = [...task.reviews, ...(task.clarifications ?? [])]
+      .filter(
+        (item) =>
+          item.reviewerAttempt === reviewerAttempt &&
+          item.commit === commit &&
+          matchesResult(task, item),
+      )
+      .sort((a, b) => (b.rev ?? 0) - (a.rev ?? 0))[0];
+    return verdict ? [verdict] : [];
+  });
+  if (!verdicts.length) return incomplete;
+  const ids = new Set(decisions.map((item) => item.id));
+  if (ids.size !== decisions.length) return incomplete;
+  for (const verdict of verdicts) {
+    if (
+      !verdict.proof.trim() ||
+      verdict.rev === undefined ||
+      verdict.rev <= reviewer.resultRev ||
+      verdict.rev >= evaluated.resultRev ||
+      !verdict.findings ||
+      typeof verdict.reject !== "boolean" ||
+      (verdict.reject && !verdict.findings.length) ||
+      (verdict.reviewEvidence !== undefined && !reviewItems(verdict.reviewEvidence))
+    )
+      return incomplete;
+    const items = reviewItems(verdict.reviewEvidence)
+      ? verdict.reviewEvidence.items
+      : verdict.findings;
+    if (verdict.findings.some((item) => !ids.has(findingId(item)))) return incomplete;
+    for (const item of items) {
+      if (!ids.delete(findingId(item))) return incomplete;
+    }
+  }
+  if (ids.size) return incomplete;
+  return { status, decisions, evaluator };
 }

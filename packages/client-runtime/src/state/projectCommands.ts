@@ -236,6 +236,16 @@ export function createProjectEnvironmentAtoms<R, E>(
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
     }),
+    readTeamLeadReview: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:read-teamlead-review",
+      tag: WS_METHODS.projectsReadTeamLeadReview,
+    }),
+    saveTeamLeadReview: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:save-teamlead-review",
+      tag: WS_METHODS.projectsSaveTeamLeadReview,
+      scheduler: projectScheduler,
+      concurrency: projectConcurrency,
+    }),
     createNew: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-new",
       tag: WS_METHODS.projectsCreateNew,
