@@ -62,6 +62,9 @@ const proposal = Schema.Struct({
   decisionKey: maybe,
   limits: Schema.optional(Schema.NullOr(proposalLimits)),
   limitsDigest: maybe,
+  // Core hashes settings in JSON insertion order. Validate without rebuilding the digest input.
+  settings: Schema.optional(Schema.Unknown),
+  settingsDigest: maybe,
   key: Schema.String,
   status: Schema.Literals(["pending", "approved", "rejected"]),
   tasks: Schema.Array(assignment),
@@ -141,6 +144,8 @@ const binding = {
   lead: identifier.pipe(Schema.decodeTo(ThreadId)),
 };
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const positiveCount = Schema.Int.check(Schema.isGreaterThan(0));
+const seatCap = Schema.Union([positiveCount, Schema.Literal("unlimited")]);
 const recoveryCounts = Schema.Struct({
   active: count,
   overdue: count,
@@ -159,8 +164,8 @@ const budgetSnapshot = Schema.Struct({
   launchesReserved: count,
   launchesRemaining: Schema.NullOr(count),
   seatsOccupied: count,
-  seatCap: count,
-  seatsFree: count,
+  seatCap,
+  seatsFree: Schema.NullOr(count),
   providerCapacity: Schema.Null,
   cost: Schema.Null,
 });
@@ -197,11 +202,12 @@ const board = Schema.Struct({
   ...binding,
   goal: Schema.String,
   proposal: Schema.optional(proposal),
+  settingsDigest: maybe,
   budget: Schema.optional(Schema.NullOr(boardBudget)),
   revision: Schema.Number,
   phase: Schema.Literals(["open", "pause", "halt", "closed"]),
-  external: Schema.Number,
-  cap: Schema.Number,
+  external: count,
+  cap: seatCap,
   limit,
   teamLimit: Schema.NullOr(limit),
   tasks: Schema.Array(
@@ -501,9 +507,9 @@ function validSummaryBudget(
     const expectedLaunches = Math.max(0, b.maxLaunches - b.launchesUsed - b.launchesReserved);
     if (b.launchesRemaining !== expectedLaunches) return false;
   }
-  if (b.seatCap < 1 || b.seatCap > 10 || b.seatCap !== data.cap) return false;
-  if (data.phase === "closed" && b.seatsOccupied !== 0) return false;
-  const expectedFree = data.phase === "open" ? Math.max(0, b.seatCap - b.seatsOccupied) : 0;
+  if (b.seatCap !== data.cap || b.seatsOccupied !== seatCount(data)) return false;
+  if (data.phase !== "open") return b.seatsFree === 0;
+  const expectedFree = b.seatCap === "unlimited" ? null : Math.max(0, b.seatCap - b.seatsOccupied);
   return b.seatsFree === expectedFree;
 }
 
@@ -752,6 +758,7 @@ export function teamFeedbackKey(board: TeamBoard) {
     teamSessionKey(board),
     p?.key,
     p && (p.digest ?? teamProposalDigest(p.tasks)),
+    p?.settingsDigest,
     ...(p?.limitsDigest !== undefined || p?.limits !== undefined
       ? [p.limitsDigest ?? JSON.stringify(p.limits)]
       : []),
@@ -789,17 +796,19 @@ export function teamProposalDigest(tasks: readonly unknown[]) {
   return rawProposalTaskDigests.get(tasks) ?? digest(JSON.stringify(tasks));
 }
 
-export function teamLimitsDigest(
-  data: {
-    readonly environment: string;
-    readonly project: string;
-    readonly lead: string;
-    readonly history: ReadonlyArray<{ readonly at: string }>;
-  },
-  proposalInput: { key: string; digest?: string | undefined; limits?: unknown },
+interface ProposalSession {
+  readonly environment: string;
+  readonly project: string;
+  readonly lead: string;
+  readonly history: ReadonlyArray<{ readonly at: string }>;
+}
+
+function proposalBindingDigest(
+  data: ProposalSession,
+  proposalInput: { key: string; digest?: string | undefined },
+  value: unknown,
 ) {
   const session = data.history[0]?.at;
-  const limits = normalizeTeamLimits(proposalInput.limits);
   if (
     !session ||
     !isUtcIsoMillis(session) ||
@@ -807,8 +816,7 @@ export function teamLimitsDigest(
     !data.project.trim() ||
     !data.lead.trim() ||
     !proposalInput.key.trim() ||
-    !proposalInput.digest?.trim() ||
-    !limits
+    !proposalInput.digest?.trim()
   )
     return null;
   return digest(
@@ -819,9 +827,17 @@ export function teamLimitsDigest(
       session,
       proposalInput.key,
       proposalInput.digest,
-      limits,
+      value,
     ]),
   );
+}
+
+export function teamLimitsDigest(
+  data: ProposalSession,
+  proposalInput: { key: string; digest?: string | undefined; limits?: unknown },
+) {
+  const limits = normalizeTeamLimits(proposalInput.limits);
+  return limits && proposalBindingDigest(data, proposalInput, limits);
 }
 
 const approvedLimitsEvent = Schema.decodeUnknownOption(
@@ -851,15 +867,79 @@ export function isTeamBoardBounded(data: TeamBoard) {
   });
 }
 
+const policyTime = Schema.optional(Schema.String.check(Schema.makeFilter(isUtcIsoMillis)));
+const excludedIds = Schema.optional(Schema.Array(Schema.String.check(Schema.isPattern(/\S/))));
+const proposalSettings = Schema.Struct({
+  policy: Schema.Struct({
+    mode: Schema.Literals(["adaptive", "bounded", "supervised"]),
+    concurrency: Schema.Union([Schema.Literal("auto"), positiveCount]),
+    maxLaunches: Schema.optional(count),
+    maxAssignments: Schema.optional(count),
+    deadline: policyTime,
+    drainBy: policyTime,
+  }).check(
+    Schema.makeFilter(
+      (policy) =>
+        policy.mode !== "bounded" ||
+        policy.maxLaunches !== undefined ||
+        policy.maxAssignments !== undefined ||
+        policy.deadline !== undefined ||
+        policy.drainBy !== undefined,
+    ),
+  ),
+  unattended: Schema.Boolean,
+  exclude: Schema.Struct({ models: excludedIds, providers: excludedIds }),
+  deliveryMode: Schema.NullOr(
+    Schema.Literals(["local", "pr-only", "iterative-reviewed-pr-landing"]),
+  ),
+  upgrade: Schema.Boolean,
+});
+const parseSettings = Schema.decodeUnknownOption(proposalSettings, { onExcessProperty: "error" });
+const proposedSettingsEvent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      op: Schema.Literal("propose"),
+      policy: Schema.optional(Schema.Unknown),
+      unattended: Schema.optional(Schema.Unknown),
+      exclude: Schema.optional(Schema.Unknown),
+      deliveryMode: Schema.optional(Schema.Unknown),
+      upgrade: Schema.optional(Schema.Unknown),
+    }),
+  ),
+);
+
+function hasProposalSettings(data: TeamBoard, p: NonNullable<TeamBoard["proposal"]>) {
+  if (
+    p.settings !== undefined ||
+    p.settingsDigest !== undefined ||
+    data.settingsDigest !== undefined
+  )
+    return true;
+  const entry = data.history.findLast((h) => h.key === p.key);
+  if (!entry) return false;
+  // If both settings fields disappeared, the original proposal still requires confirmation.
+  const parsed = proposedSettingsEvent(entry.payload);
+  return parsed._tag === "Some" && Object.keys(parsed.value).some((key) => key !== "op");
+}
+
+type VerifiedSettings = {
+  readonly settings: typeof proposalSettings.Type;
+  readonly settingsDigest: string;
+};
 export type TeamProposalVerification =
   | { readonly kind: "unbounded"; readonly proposalDigest: string | undefined }
-  | {
-      readonly kind: "bounded";
+  | ({
       readonly session: string;
       readonly proposalDigest: string;
-      readonly limitsDigest: string;
-      readonly limits: TeamLimits;
-    }
+    } & (
+      | {
+          readonly kind: "bounded";
+          readonly limitsDigest: string;
+          readonly limits: TeamLimits;
+          readonly configured?: VerifiedSettings;
+        }
+      | { readonly kind: "settings"; readonly configured: VerifiedSettings }
+    ))
   | { readonly kind: "unverifiable" };
 
 export function verifyTeamProposal(
@@ -873,20 +953,40 @@ export function verifyTeamProposal(
     p.limitsDigest !== undefined ||
     isTeamBoardBounded(data) ||
     Boolean(summaryData?.budget || summaryData?.budgetUnavailable);
-  if (!bounded) return { kind: "unbounded", proposalDigest: p.digest };
-  const session = data.history[0].at;
-  const tasksDigest = teamProposalDigest(p.tasks);
+  const hasSettings = hasProposalSettings(data, p);
+  if (p.digest !== undefined && p.digest !== teamProposalDigest(p.tasks))
+    return { kind: "unverifiable" };
+  if (!bounded && !hasSettings) return { kind: "unbounded", proposalDigest: p.digest };
+  if (!p.digest) return { kind: "unverifiable" };
+  const binding = { session: data.history[0].at, proposalDigest: p.digest };
+  let configured: VerifiedSettings | undefined;
+  if (hasSettings) {
+    const parsed = parseSettings(p.settings);
+    if (
+      parsed._tag === "None" ||
+      !p.settingsDigest ||
+      p.settingsDigest !== proposalBindingDigest(data, p, p.settings)
+    )
+      return { kind: "unverifiable" };
+    const { exclude } = parsed.value;
+    if (
+      p.tasks.some(
+        ({ target }) =>
+          exclude.providers?.includes(target.providerInstanceId) ||
+          exclude.models?.includes(target.model),
+      )
+    )
+      return { kind: "unverifiable" };
+    configured = { settings: parsed.value, settingsDigest: p.settingsDigest };
+    if (!bounded) return { kind: "settings", ...binding, configured };
+  }
   const limits = normalizeTeamLimits(p.limits);
-  const expectedLimitsDigest =
-    p.digest && p.digest === tasksDigest && limits
-      ? teamLimitsDigest(data, { key: p.key, digest: p.digest, limits })
-      : null;
-  if (!p.digest || !limits || !expectedLimitsDigest || p.limitsDigest !== expectedLimitsDigest)
+  if (!limits || !p.limitsDigest || p.limitsDigest !== proposalBindingDigest(data, p, limits))
     return { kind: "unverifiable" };
   return {
     kind: "bounded",
-    session,
-    proposalDigest: p.digest,
+    ...binding,
+    ...(configured && { configured }),
     limitsDigest: p.limitsDigest,
     limits,
   };
@@ -902,13 +1002,22 @@ export function proposalDecisionMessage(
   if (op === "approve" && data.phase !== "open") return null;
   const verified = verifyTeamProposal(data, summaryData);
   if (!verified || verified.kind === "unverifiable") return null;
-  if (verified.kind === "bounded") {
+  if (verified.kind !== "unbounded") {
+    const limits = verified.kind === "bounded" ? JSON.stringify(verified.limits) : null;
     const action =
       op === "approve"
-        ? `approve it exactly as recorded with confirmed limits ${JSON.stringify(verified.limits)} and start its ready assignments within current grants.`
-        : `reject it (proposed limits ${JSON.stringify(verified.limits)}) and start nothing from it.`;
+        ? `approve it exactly as recorded${limits ? " with confirmed limits " + limits : ""} and start its ready assignments within current grants.`
+        : `reject it${limits ? " (proposed limits " + limits + ")" : ""} and start nothing from it.`;
+    const fields = [
+      `session ${JSON.stringify(verified.session)}`,
+      `proposalDigest ${JSON.stringify(verified.proposalDigest)}`,
+    ];
+    if (verified.kind === "bounded")
+      fields.push(`limitsDigest ${JSON.stringify(verified.limitsDigest)}`);
+    if (verified.configured)
+      fields.push(`settingsDigest ${JSON.stringify(verified.configured.settingsDigest)}`);
     // oxlint-disable-next-line t3code/no-untranslated-copy -- Sent to the agent as an instruction.
-    return `Owner decision for proposal ${JSON.stringify(p.key)} in session ${JSON.stringify(verified.session)} only: ${action} If that exact proposal or its limits changed or it is no longer pending, report it and do nothing. Include session ${JSON.stringify(verified.session)}, proposalDigest ${JSON.stringify(verified.proposalDigest)} and limitsDigest ${JSON.stringify(verified.limitsDigest)} unchanged in the ${op} decision event (do not set limits or tasks on the decision event).`;
+    return `Owner decision for proposal ${JSON.stringify(p.key)} in session ${JSON.stringify(verified.session)} only: ${action} If the proposal, settings or limits changed or it is no longer pending, report it and do nothing. Include ${fields.join(", ")} unchanged in the ${op} decision event (do not set settings, limits or tasks on the decision event).`;
   }
   const action =
     op === "approve"

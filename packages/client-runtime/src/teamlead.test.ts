@@ -664,7 +664,7 @@ it("keeps feedback scoped to the proposal and distinguishes progress from contro
 it("accepts only bounded counts from the selected session at the displayed revision", async () => {
   const { files, read, reads, list } = fixture();
   list(alpha, beta);
-  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta }));
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta, external: 1 }));
   files.set(dir + "revision.txt", started + "/1");
   const { sessions } = await readTeamDashboard(read, project);
   const counts = {
@@ -697,6 +697,30 @@ it("accepts only bounded counts from the selected session at the displayed revis
     providerCapacity: null,
     cost: null,
   };
+  for (const [cap, phase, seatsFree, valid] of [
+    ["unlimited", "open", null, true],
+    ["unlimited", "open", 0, false],
+    ["unlimited", "pause", 0, true],
+    ["unlimited", "halt", null, false],
+    ["unlimited", "closed", 0, true],
+    [25, "open", 23, true],
+    [4, "open", null, false],
+  ] as const) {
+    const current = { ...board, ...beta, cap, phase, external: 1 };
+    const seats = { ...budget, seatCap: cap, seatsOccupied: phase === "closed" ? 0 : 2, seatsFree };
+    files.set(dir + "board.json", JSON.stringify(current));
+    files.set(dir + "supervision.json", JSON.stringify({ ...counts, budget: seats }));
+    const next = await readTeamDashboard(read, project, sessions[1]);
+    expect(next.snapshot?.board.cap).toBe(cap);
+    expect(next.summary).toEqual(valid ? { ...counts, budget: seats } : null);
+  }
+  for (const cap of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "10", "auto", null]) {
+    files.set(dir + "board.json", JSON.stringify({ ...board, ...beta, cap }));
+    const next = await readTeamDashboard(read, project, sessions[1]);
+    expect(next.unavailable).toBe(true);
+    expect(next.snapshot).toBeNull();
+  }
+  files.set(dir + "board.json", JSON.stringify({ ...board, ...beta, external: 1 }));
   files.set(
     dir + "supervision.json",
     JSON.stringify({ ...counts, recovery: legacyRecovery, budget }),
@@ -771,6 +795,7 @@ it("accepts only bounded counts from the selected session at the displayed revis
     },
     { budget: { ...budget, launchesRemaining: 3 } },
     { budget: { ...budget, seatCap: 5, seatsFree: 3 } },
+    { budget: { ...budget, seatsOccupied: 1, seatsFree: 3 } },
     { budget, budgetUnavailable: true },
     { private: "hidden" },
   ]) {
@@ -841,7 +866,7 @@ it("requires the exact advertised Cursor instance, model and typed options for G
   );
 });
 
-it("pins session, proposalDigest and limitsDigest on bounded decisions and fails closed when unverifiable", () => {
+it("binds decisions to the exact session, assignments, settings and limits", () => {
   // Core serializes assignment keys with providerInstanceId before model; preserve raw digest across decodeBoard.
   const coreAssignment = {
     id: "u",
@@ -900,6 +925,82 @@ it("pins session, proposalDigest and limitsDigest on bounded decisions and fails
     expect(message).toContain(`proposalDigest ${JSON.stringify(proposalDigest)}`);
     expect(message).toContain(`limitsDigest ${JSON.stringify(limitsDigest)}`);
   }
+  const settings = {
+    policy: { mode: "adaptive", concurrency: "auto" },
+    unattended: true,
+    exclude: { providers: ["other"], models: ["unused"] },
+    deliveryMode: "pr-only",
+    upgrade: false,
+  };
+  const settingsHash = (value: unknown) =>
+    fileContentRevision(
+      JSON.stringify([
+        board.environment,
+        board.project,
+        board.lead,
+        started,
+        "p1",
+        proposalDigest,
+        value,
+      ]),
+    ).split(":")[1]!;
+  const settingsDigest = settingsHash(settings);
+  const configured = {
+    key: "p1",
+    status: "pending",
+    tasks,
+    digest: proposalDigest,
+    settings,
+    settingsDigest,
+  };
+  const readProposal = (proposal: unknown) => decodeBoard(JSON.stringify({ ...board, proposal }));
+  const settingsOnly = readProposal(configured);
+  const both = readProposal({ ...configured, limits: rawLimits, limitsDigest });
+  expect(teamFeedbackKey(both)).not.toBe(teamFeedbackKey(bounded));
+  for (const op of ["approve", "reject"] as const) {
+    for (const current of [settingsOnly, both]) {
+      const message = proposalDecisionMessage(current, op);
+      expect(message).toContain(`session "${started}"`);
+      expect(message).toContain(`proposalDigest "${proposalDigest}"`);
+      expect(message).toContain(`settingsDigest "${settingsDigest}"`);
+      if (current === both) expect(message).toContain(`limitsDigest "${limitsDigest}"`);
+      else expect(message).not.toContain("limitsDigest");
+    }
+  }
+  const missing = { ...configured, settings: undefined, settingsDigest: undefined };
+  const unknown = { ...settings, policy: { ...settings.policy, maxCost: 0 } };
+  const invalid = { ...settings, policy: { mode: "bounded", concurrency: 1 } };
+  for (const changed of [
+    { ...settingsOnly, environment: "different" },
+    {
+      ...settingsOnly,
+      history: [{ ...board.history[0]!, at: "2026-12-29T00:00:00.000Z" }] as const,
+    },
+    { ...readProposal(missing), settingsDigest },
+    decodeBoard(
+      JSON.stringify({
+        ...board,
+        proposal: missing,
+        history: [
+          ...board.history,
+          { key: "p1", at: started, payload: JSON.stringify({ op: "propose", unattended: true }) },
+        ],
+      }),
+    ),
+    readProposal({ ...configured, key: "p2" }),
+    readProposal({ ...configured, tasks: [] }),
+    readProposal({ ...configured, settings: undefined }),
+    readProposal({ ...configured, settingsDigest: undefined }),
+    readProposal({ ...configured, settings: { ...settings, unattended: false } }),
+    readProposal({ ...configured, settings: unknown, settingsDigest: settingsHash(unknown) }),
+    readProposal({ ...configured, settings: invalid, settingsDigest: settingsHash(invalid) }),
+    readProposal({ ...configured, limits: rawLimits, limitsDigest: "stale" }),
+    readProposal({ ...configured, limits: rawLimits, limitsDigest, settingsDigest: "stale" }),
+  ]) {
+    expect(proposalDecisionMessage(changed, "approve")).toBeNull();
+    expect(proposalDecisionMessage(changed, "reject")).toBeNull();
+  }
+  expect(proposalDecisionMessage(readProposal(missing), "approve")).toContain(proposalDigest);
   expect(proposalDecisionMessage({ ...bounded, phase: "pause" }, "approve")).toBeNull();
   expect(proposalDecisionMessage({ ...bounded, phase: "pause" }, "reject")).toContain(limitsDigest);
 

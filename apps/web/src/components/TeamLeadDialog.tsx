@@ -9,7 +9,7 @@ import { TeamLeadReviewPreferences } from "./TeamLeadReviewPreferences";
 import { ProjectWriteFileError, type SaveTeamLeadReview } from "@t3tools/contracts/project";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
 import { useEnvironmentConnectedWithConfig } from "~/state/environments";
-import { ProviderStatus, TeamLeadSupervision } from "./TeamLeadSupervision";
+import { ProviderStatus, TeamLeadSupervision, UncappedSeats } from "./TeamLeadSupervision";
 import { Checkbox } from "./ui/checkbox";
 import { useSidebarMobile } from "./ui/sidebar";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -843,9 +843,13 @@ function ProjectPanel({
                     </Badge>
                     <span className="flex items-center gap-1.5 tabular-nums">
                       <UsersIcon className="size-3.5" />
-                      <T>
-                        <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var> seats
-                      </T>
+                      {board.cap === "unlimited" ? (
+                        <UncappedSeats occupied={seatCount(board)} />
+                      ) : (
+                        <T>
+                          <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var> seats
+                        </T>
+                      )}
                     </span>
                     {confirmation && (
                       <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">

@@ -11,6 +11,7 @@ import {
   proposalDecisionMessage,
   seatCount,
   teamProviderStatus,
+  teamFeedbackKey,
   verifyTeamProposal,
   type TeamBoard,
   type TeamSupervisionSummary,
@@ -146,6 +147,14 @@ function settingsText(model: string, options: Attempt["target"]["options"]) {
   return [model, ...optionEntries(options).map(([id, value]) => `${id}: ${value}`)].join(" · ");
 }
 
+export function UncappedSeats({ occupied }: { occupied: number }) {
+  return (
+    <T>
+      Seats in use: <Var>{occupied}</Var> (no cap)
+    </T>
+  );
+}
+
 export function TeamLeadSupervision({
   board,
   summary,
@@ -224,7 +233,7 @@ export function TeamLeadSupervision({
       ];
   const proposal = board.proposal && (
     <ProposalReview
-      key={`${board.proposal.key}:${board.proposal.digest ?? ""}:${board.proposal.limitsDigest ?? ""}`}
+      key={teamFeedbackKey(board)}
       board={board}
       proposal={board.proposal}
       summary={summary}
@@ -745,10 +754,20 @@ function SupervisionStatus({
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground tabular-nums">
             <span>
-              <T>
-                Team seats: <Var>{budget.seatsOccupied}</Var> of <Var>{budget.seatCap}</Var> (
-                <Var>{budget.seatsFree}</Var> free)
-              </T>
+              {budget.seatCap === "unlimited" ? (
+                budget.seatsFree === null ? (
+                  <UncappedSeats occupied={budget.seatsOccupied} />
+                ) : (
+                  <T>
+                    Seats in use: <Var>{budget.seatsOccupied}</Var> (no cap, 0 free)
+                  </T>
+                )
+              ) : (
+                <T>
+                  Team seats: <Var>{budget.seatsOccupied}</Var> of <Var>{budget.seatCap}</Var> (
+                  <Var>{budget.seatsFree}</Var> free)
+                </T>
+              )}
             </span>
             <span>
               <T>Cost: Unknown</T>
@@ -774,9 +793,13 @@ function SupervisionStatus({
               <T>Session limits: Unknown</T>
             </span>
             <span className="text-muted-foreground tabular-nums">
-              <T>
-                Team seats: <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var>
-              </T>
+              {board.cap === "unlimited" ? (
+                <UncappedSeats occupied={seatCount(board)} />
+              ) : (
+                <T>
+                  Team seats: <Var>{seatCount(board)}</Var> of <Var>{board.cap}</Var>
+                </T>
+              )}
             </span>
             <span className="text-muted-foreground">
               <T>Cost: Unknown</T>
@@ -912,10 +935,13 @@ function ProposalReview({
 }) {
   const gt = useGT();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
-  const [limitsConfirmed, setLimitsConfirmed] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
   const closed = board.phase === "closed";
   const pending = !closed && p.status === "pending";
   const verification = verifyTeamProposal(board, summary);
+  const bound =
+    verification?.kind === "bounded" || verification?.kind === "settings" ? verification : null;
+  const settings = bound?.configured?.settings;
   const tasks = board.tasks;
   const titleById = new Map([
     ...tasks.map((t) => [t.id, t.title] as const),
@@ -927,8 +953,7 @@ function ProposalReview({
     ? tasks.filter((t) => t.state === "planned" && !t.attempts.length && !proposed.has(t.id))
     : [];
   const canDecide =
-    !locked &&
-    (verification?.kind === "unbounded" || (verification?.kind === "bounded" && limitsConfirmed));
+    !locked && (verification?.kind === "unbounded" || (bound !== null && confirmed));
   function decide(op: "approve" | "reject") {
     if (!canDecide) return;
     const message = proposalDecisionMessage(board, op, summary);
@@ -1011,58 +1036,118 @@ function ProposalReview({
         >
           <TriangleAlertIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
           <p>
-            <T>
-              Proposed session limits could not be verified. Approve and reject are disabled until
-              the board is reconciled.
-            </T>
+            {p.limits !== undefined && p.settings === undefined ? (
+              <T>
+                Proposed session limits could not be verified. Approve and reject are disabled until
+                the board is reconciled.
+              </T>
+            ) : (
+              <T>
+                Proposal verification failed. Approve and reject are disabled until the board is
+                reconciled.
+              </T>
+            )}
           </p>
         </div>
       )}
-      {verification?.kind === "bounded" && (
+      {bound && (
         <div className="space-y-2.5 rounded-lg border border-info/35 bg-info/5 p-3 text-xs">
-          <div className="font-semibold">
-            <T>Proposed session limits</T>
-          </div>
+          {settings && (
+            <>
+              <div className="font-semibold">
+                <T>Proposed session settings</T>
+              </div>
+              <Fields>
+                <Field label={<T>Unattended operation</T>}>
+                  <strong>{settings.unattended ? <T>On</T> : <T>Off</T>}</strong>
+                </Field>
+                <Field label={<T>Delivery mode</T>}>
+                  {settings.deliveryMode ?? <T>Not set</T>}
+                </Field>
+                <Field label={<T>Scheduling mode</T>}>{settings.policy.mode}</Field>
+                <Field label={<T>Concurrency including lead</T>}>
+                  {settings.policy.concurrency}
+                </Field>
+                <Field label={<T>Max launches</T>}>
+                  {settings.policy.maxLaunches ?? <T>Not set</T>}
+                </Field>
+                <Field label={<T>Max assignments</T>}>
+                  {settings.policy.maxAssignments ?? <T>Not set</T>}
+                </Field>
+                <Field label={<T>Deadline (UTC)</T>}>
+                  {settings.policy.deadline ?? <T>Not set</T>}
+                </Field>
+                <Field label={<T>Advisory drain target (UTC)</T>}>
+                  {settings.policy.drainBy ?? <T>Not set</T>}
+                </Field>
+                <Field label={<T>Excluded providers</T>}>
+                  <code dir="ltr">{JSON.stringify(settings.exclude.providers ?? [])}</code>
+                </Field>
+                <Field label={<T>Excluded models</T>}>
+                  <code dir="ltr">{JSON.stringify(settings.exclude.models ?? [])}</code>
+                </Field>
+                <Field label={<T>Protocol upgrade</T>}>
+                  {settings.upgrade ? <T>On</T> : <T>Off</T>}
+                </Field>
+                <Field label={<T>Settings digest</T>}>
+                  <code dir="ltr">{bound.configured?.settingsDigest}</code>
+                </Field>
+              </Fields>
+            </>
+          )}
+          {bound.kind === "bounded" && (
+            <>
+              <div className="font-semibold">
+                <T>Proposed session limits</T>
+              </div>
+              <Fields>
+                {bound.limits.maxLaunches !== undefined && (
+                  <Field label={<T>Max launches</T>}>
+                    <span className="font-semibold tabular-nums">{bound.limits.maxLaunches}</span>
+                  </Field>
+                )}
+                {bound.limits.deadline !== undefined && (
+                  <Field label={<T>Deadline (UTC)</T>}>
+                    <span className="font-semibold">
+                      {formatDateTimeTimestamp(bound.limits.deadline, timestampFormat)}
+                    </span>{" "}
+                    <code dir="ltr" className="text-muted-foreground">
+                      {bound.limits.deadline}
+                    </code>
+                  </Field>
+                )}
+                <Field label={<T>Limits digest</T>}>
+                  <code dir="ltr">{bound.limitsDigest}</code>
+                </Field>
+              </Fields>
+            </>
+          )}
           <Fields>
-            {verification.limits.maxLaunches !== undefined && (
-              <Field label={<T>Max launches</T>}>
-                <span className="font-semibold tabular-nums">
-                  {verification.limits.maxLaunches}
-                </span>
-              </Field>
-            )}
-            {verification.limits.deadline !== undefined && (
-              <Field label={<T>Deadline (UTC)</T>}>
-                <span className="font-semibold">
-                  {formatDateTimeTimestamp(verification.limits.deadline, timestampFormat)}
-                </span>{" "}
-                <code dir="ltr" className="text-muted-foreground">
-                  {verification.limits.deadline}
-                </code>
-              </Field>
-            )}
             <Field label={<T>Team seat cap</T>}>
-              <span className="tabular-nums">{board.cap}</span>
+              <span className="tabular-nums">
+                {board.cap === "unlimited" ? <T>No cap</T> : board.cap}
+              </span>
             </Field>
             <Field label={<T>Cost and provider quota</T>}>
               <T>Unknown</T>
             </Field>
             <Field label={<T>Session</T>}>
-              <code dir="ltr">{verification.session}</code>
-            </Field>
-            <Field label={<T>Limits digest</T>}>
-              <code dir="ltr">{verification.limitsDigest}</code>
+              <code dir="ltr">{bound.session}</code>
             </Field>
           </Fields>
           {pending && (
             <label className="flex cursor-pointer items-center gap-2 border-t border-info/20 pt-2 font-medium">
               <Checkbox
-                checked={limitsConfirmed}
+                checked={confirmed}
                 disabled={locked}
-                onCheckedChange={(value) => setLimitsConfirmed(Boolean(value))}
+                onCheckedChange={(value) => setConfirmed(Boolean(value))}
               />
               <span>
-                <T>Confirm exact proposed limits before deciding</T>
+                {settings ? (
+                  <T>I reviewed the proposed settings and any session limits</T>
+                ) : (
+                  <T>Confirm exact proposed limits before deciding</T>
+                )}
               </span>
             </label>
           )}

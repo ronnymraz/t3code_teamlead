@@ -1,5 +1,6 @@
 import "~/index.css";
 
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { useState } from "react";
 import {
   readTeamDashboard,
@@ -334,7 +335,7 @@ it("keeps a proposal revision draft through a locked refresh without turning it 
   );
 });
 
-it("requires visible confirmation of exact proposed limits before bounded decisions and fails closed when unverifiable", async () => {
+it("requires fresh confirmation when proposed limits or settings change and blocks unverifiable decisions", async () => {
   const send = vi.fn();
   const tasks = [
     {
@@ -440,6 +441,45 @@ it("requires visible confirmation of exact proposed limits before bounded decisi
     ),
   );
 
+  function withSettings(unattended: boolean) {
+    const settings = {
+      policy: { mode: "supervised", concurrency: 2, maxAssignments: 4 },
+      exclude: { models: ["excluded-model"] },
+      deliveryMode: "pr-only",
+      unattended,
+      upgrade: false,
+    };
+    const settingsDigest = fileContentRevision(
+      JSON.stringify([
+        board.environment,
+        board.project,
+        board.lead,
+        board.history[0].at,
+        proposal.key,
+        digest,
+        settings,
+      ]),
+    ).split(":")[1]!;
+    return { ...proposal, settings, settingsDigest };
+  }
+  const attended = withSettings(false);
+  await screen.rerender(<View current={attended} />);
+  expect(visible()).toContain("excluded-model");
+  expect(visible()).toContain("pr-only");
+  expect(visible()).toContain("supervised");
+  expect(visible()).toContain(attended.settingsDigest);
+  await screen.getByRole("checkbox", { name: /reviewed the proposed settings/ }).click();
+  await expect.element(approve).toBeEnabled();
+  const unattended = withSettings(true);
+  await screen.rerender(<View current={unattended} />);
+  await expect.element(approve).toBeDisabled();
+  await expect.element(reject).toBeDisabled();
+  await screen.getByRole("checkbox", { name: /reviewed the proposed settings/ }).click();
+  await approve.click();
+  expect(send).toHaveBeenLastCalledWith(
+    expect.stringContaining(`settingsDigest "${unattended.settingsDigest}"`),
+  );
+
   send.mockClear();
   await screen.rerender(<View current={{ ...proposal, limitsDigest: "tampered" }} />);
   expect(visible()).toContain("Proposed session limits could not be verified");
@@ -510,7 +550,7 @@ it("surfaces blocked dependencies, advisory recovery snapshots, and unknown limi
   function View({ summary }: { summary: TeamSupervisionSummary | null }) {
     return (
       <TeamLeadSupervision
-        board={boundedBoard}
+        board={{ ...boundedBoard, cap: summary?.budget?.seatCap ?? boundedBoard.cap }}
         summary={summary}
         catalog={catalog}
         compact
@@ -606,6 +646,18 @@ it("surfaces blocked dependencies, advisory recovery snapshots, and unknown limi
   expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
   expect(visible()).toContain("Unattributed waits: 2");
   expect(visible()).not.toContain("Waiting: ");
+
+  await screen.rerender(
+    <View
+      summary={{
+        ...baseSummary,
+        budget: { ...baseSummary.budget!, seatCap: "unlimited", seatsFree: null },
+      }}
+    />,
+  );
+  expect(visible()).toContain("Seats in use: 2 (no cap)");
+  expect(visible()).not.toContain(" free)");
+  expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
 
   // Absent or unverifiable budget summary on a bounded board shows Unknown, never unlimited.
   for (const degraded of [
