@@ -1041,10 +1041,15 @@ function matchesResult(
   task: TeamTask,
   value: { id?: string | undefined; attempt: string; commit: string; rev?: number | undefined },
 ) {
+  return !task.stale && task.state !== "stale" && matchesAttempt(task, value);
+}
+
+function matchesAttempt(
+  task: TeamTask,
+  value: { id?: string | undefined; attempt: string; commit: string; rev?: number | undefined },
+) {
   const a = task.attempts.at(-1);
   return (
-    !task.stale &&
-    task.state !== "stale" &&
     a?.state === "completed" &&
     (value.id === undefined || value.id === task.id) &&
     value.attempt === a.key &&
@@ -1235,6 +1240,12 @@ const parseEvaluation = Schema.decodeUnknownOption(
     status: Schema.Literals(["pending", "complete", "unavailable"]),
     commit: Schema.String,
     reviewerAttempt: identifier,
+    worker: maybe,
+    attempt: maybe,
+    resultRev: Schema.optional(Schema.Number),
+    reviewerRev: Schema.optional(Schema.Number),
+    review: maybe,
+    task: maybe,
     evaluatorAttempt: Schema.optional(identifier),
     decisions: Schema.optional(Schema.Array(decision)),
   }),
@@ -1279,25 +1290,43 @@ export function teamEvaluation(review: TeamTask, tasks: readonly TeamTask[]) {
   );
   const evaluator = candidates.length === 1 ? candidates[0] : undefined;
   const incomplete = { status: "unavailable", decisions: [], evaluator } as const;
-  if (
-    review.stale ||
-    review.state === "stale" ||
-    review.hold ||
-    evaluator?.stale ||
-    evaluator?.state === "stale"
-  )
-    return incomplete;
+  if (review.hold || evaluator?.hold) return incomplete;
+  const staleReview = review.stale || review.state === "stale";
+  const staleEvaluator = evaluator?.stale || evaluator?.state === "stale";
+  if (review.evaluation === undefined && (staleReview || staleEvaluator)) return incomplete;
   if (review.evaluation === undefined)
     return evaluator ? { ...incomplete, status: "pending" as const } : incomplete;
   const parsed = parseEvaluation(review.evaluation);
   if (parsed._tag === "None") return incomplete;
   const { commit, reviewerAttempt, evaluatorAttempt, decisions, status } = parsed.value;
   const reviewer = review.attempts.at(-1);
+  // A rejection blocks the worker and invalidates the reviewer for scheduling.
+  // Its evaluation still describes this exact objection until the worker changes.
+  const q = parsed.value;
+  const worker = tasks.find((t) => t.id === q.worker);
+  const blockedReport =
+    worker?.state === "blocked" &&
+    q.attempt !== undefined &&
+    matchesResult(worker, { attempt: q.attempt, commit }) &&
+    worker.attempts.at(-1)?.resultRev === q.resultRev &&
+    reviewer?.resultRev === q.reviewerRev &&
+    review.pins?.[worker.id] === commit &&
+    review.deps.includes(worker.id) &&
+    worker.reviews.some(
+      (v) =>
+        v.key === q.review &&
+        v.reject &&
+        v.reviewerAttempt === reviewerAttempt &&
+        matchesResult(worker, v),
+    );
   if (
-    !matchesResult(review, { commit, attempt: reviewerAttempt }) ||
+    !matchesAttempt(review, { commit, attempt: reviewerAttempt }) ||
     !reviewer ||
-    !["completed", "accepted"].includes(review.state)
+    (staleReview ? !blockedReport : !["completed", "accepted"].includes(review.state))
   )
+    return incomplete;
+  if (q.task !== undefined && q.task !== evaluator?.id) return incomplete;
+  if (staleEvaluator && !(status === "pending" && !evaluatorAttempt && q.task === evaluator?.id))
     return incomplete;
   if (status !== "complete") return { ...incomplete, status };
   const evaluated = evaluator?.attempts.at(-1);
@@ -1305,7 +1334,6 @@ export function teamEvaluation(review: TeamTask, tasks: readonly TeamTask[]) {
     !evaluator ||
     !evaluatorAttempt ||
     !decisions ||
-    evaluator.hold ||
     !matchesResult(evaluator, { commit, attempt: evaluatorAttempt }) ||
     !["accepted", "completed"].includes(evaluator.state) ||
     evaluator.pins?.[review.id] !== commit ||
@@ -1337,7 +1365,7 @@ export function teamEvaluation(review: TeamTask, tasks: readonly TeamTask[]) {
           matchesResult(task, item),
       )
       .sort((a, b) => (b.rev ?? 0) - (a.rev ?? 0))[0];
-    return verdict ? [verdict] : [];
+    return verdict && (q.review === undefined || q.review === verdict.key) ? [verdict] : [];
   });
   if (!verdicts.length) return incomplete;
   const ids = new Set(decisions.map((item) => item.id));

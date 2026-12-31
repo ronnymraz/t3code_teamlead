@@ -1008,6 +1008,45 @@ it("displays only complete evaluation decisions for the current independent atte
       status: "unavailable",
       decisions: [],
     });
+  // Core invalidates the review for scheduling as soon as the worker is blocked.
+  const blocked = (changes: object = {}) => {
+    const data = decodeBoard(
+      JSON.stringify({
+        ...board,
+        revision: 7,
+        tasks: [
+          { ...author, state: "blocked" },
+          {
+            ...review,
+            state: "stale",
+            stale: true,
+            evaluation: {
+              ...complete,
+              worker: "build",
+              attempt: "build-1",
+              resultRev: 2,
+              review: "verdict",
+              reviewerRev: 4,
+              task: "weigh",
+              ...changes,
+            },
+          },
+          evaluator,
+        ],
+      }),
+    );
+    return teamEvaluation(data.tasks[1]!, data.tasks);
+  };
+  expect(blocked()).toMatchObject({ status: "complete", decisions });
+  expect(blocked({ status: "pending" })).toMatchObject({ status: "pending", decisions: [] });
+  for (const changed of [
+    { review: "prior" },
+    { attempt: "old" },
+    { resultRev: 1 },
+    { reviewerRev: 3 },
+    { task: "other" },
+  ])
+    expect(blocked(changed)?.status).toBe("unavailable");
   expect(result(complete, { stale: true })?.status).toBe("unavailable");
   expect(result(complete, { pins: { check: "b".repeat(40) } })?.status).toBe("unavailable");
   expect(
