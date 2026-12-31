@@ -1111,7 +1111,7 @@ function matchesAttempt(
   );
 }
 
-export function currentDelivery(task: TeamTask) {
+function currentDelivery(task: TeamTask) {
   const d = task.delivery;
   if (
     !d ||
