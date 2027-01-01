@@ -1,3 +1,4 @@
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import {
   scopeProjectRef,
@@ -17,7 +18,9 @@ import {
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import { textDirection } from "@t3tools/shared/textDirection";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT } from "gt-react";
 import {
   ArrowUpRightIcon,
@@ -26,7 +29,7 @@ import {
   FolderIcon,
   NetworkIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { teamLeadDraft } from "~/lib/teamLeadDraft";
@@ -158,13 +161,19 @@ async function readProjectFile(p: EnvironmentProject, id: string) {
   return result.value.contents;
 }
 
-type Snapshot = { run: TeamRun; contents: string };
+// The dialog can close while the lead is still processing a decision. Keep only the file revision.
+type Delivery = { revision: string; state: "sending" | "decision" | "message" };
+const deliveryAtom = Atom.family((_runKey: string) =>
+  Atom.make<Delivery | null>(null).pipe(Atom.keepAlive),
+);
+
+type Snapshot = { run: TeamRun; contents: string; revision: string };
 async function loadRun(p: EnvironmentProject, id: string, previous?: Snapshot) {
   const contents = await readProjectFile(p, id);
   if (previous?.run.id === id && contents === previous.contents) return previous;
   const run = readRun(contents, id);
   if (!run) throw Error("version");
-  return { run, contents };
+  return { run, contents, revision: fileContentRevision(contents) };
 }
 
 function ProjectPanel({ project: p, close }: { project: EnvironmentProject; close: () => void }) {
@@ -181,10 +190,14 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
   const [snapshot, show] = useState<Snapshot>();
   const [failure, fail] = useState("");
   const [notice, report] = useState("");
-  const [sentAction, setSentAction] = useState<Snapshot>();
+  const registry = useContext(RegistryContext);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState("");
   const run = snapshot?.run;
+  const delivery = deliveryAtom(JSON.stringify([p.environmentId, p.id, p.workspaceRoot, run?.id]));
+  const receipt = useAtomValue(delivery);
+  const state = receipt?.revision === snapshot?.revision ? receipt?.state : undefined;
+  const feedback = notice || (state && state !== "sending" && gt`Sent to the lead.`);
   const lead = useQuietThreadShell(run?.lead ? scopeThreadRef(p.environmentId, run.lead) : null);
   const unavailable =
     !lead ||
@@ -197,7 +210,7 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
     : !canRead
       ? gt`Project read access required`
       : failure;
-  const disabled = !!problem || unavailable || busy || !operate;
+  const disabled = !!problem || unavailable || busy || !operate || state === "sending";
   const action =
     run?.phase === "draft"
       ? gt`Approve plan`
@@ -284,7 +297,7 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
   }, [connected, canRead, operate, unavailable, run?.lead]);
   const currentLead = useStableCallback(() => lead);
   async function send(message?: string) {
-    if (!snapshot || !run || disabled || (!message && sentAction === snapshot)) return;
+    if (!snapshot || !run || disabled || (!message && state === "decision")) return;
     const token = access.current;
     setBusy(true);
     report("");
@@ -316,6 +329,14 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
     }
     const text = message ?? leadMessage(run.goal, run.phase);
     if (text) {
+      const prior = registry.get(delivery);
+      const previous = prior?.revision === next.revision ? prior : null;
+      if (previous?.state === "sending" || (!message && previous?.state === "decision")) {
+        setBusy(false);
+        return;
+      }
+      const pending = { revision: next.revision, state: "sending" } as const;
+      registry.set(delivery, pending);
       const result = await turn({
         environmentId: p.environmentId,
         input: {
@@ -326,11 +347,18 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
           dispatchMode: target.runtime?.status === "running" ? "steer" : "queue",
         },
       }).catch(() => null);
-      if (result?._tag === "Success") {
-        report(gt`Sent to the lead.`);
-        if (message) setDraft("");
-        else setSentAction(next);
-      } else report(gt`Could not send the message.`);
+      const success = result?._tag === "Success";
+      if (registry.get(delivery) === pending) {
+        const decision = !message || previous?.state === "decision";
+        registry.set(
+          delivery,
+          success
+            ? { revision: next.revision, state: decision ? "decision" : "message" }
+            : previous,
+        );
+      }
+      if (!success) report(gt`Could not send the message.`);
+      else if (message) setDraft("");
     }
     setBusy(false);
   }
@@ -432,7 +460,7 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
                     <Button
                       size="sm"
                       variant={run.phase === "active" ? "outline" : "default"}
-                      disabled={disabled || sentAction === snapshot}
+                      disabled={disabled || state === "decision"}
                       onClick={() => void send()}
                     >
                       {action}
@@ -467,9 +495,9 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
       {run && (
         <DialogFooter>
           <div className="w-full space-y-2">
-            {notice && (
+            {feedback && (
               <p className="text-sm" role="status">
-                {notice}
+                {feedback}
               </p>
             )}
             <form
@@ -484,7 +512,8 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
                 placeholder={gt`Message to the lead`}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
-                disabled={disabled}
+                readOnly={busy}
+                disabled={unavailable || !operate}
               />
               <Button type="submit" disabled={disabled || !draft.trim()}>{gt`Send`}</Button>
             </form>
@@ -535,7 +564,7 @@ function ChangeRow({
           <span className="text-xs text-muted-foreground" dir="auto">
             {c.next}
           </span>
-          <span className="flex flex-wrap items-center gap-2 text-xs sm:justify-end">
+          <span className="flex flex-wrap items-center gap-2 text-xs sm:justify-end max-sm:has-[button]:-ms-2">
             {link(c.worker, gt`Worker`)}
             {c.pr && (
               <a

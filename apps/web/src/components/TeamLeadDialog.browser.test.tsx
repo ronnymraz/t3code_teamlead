@@ -197,3 +197,45 @@ it("steers a busy lead, waits for the file to show a stop and keeps a failed mes
     message: { text: "Use 15%." },
   });
 });
+
+it("remembers a decision across run and project switches and reopening until the file changes", async () => {
+  const finished = {
+    id: "0101-improve-app-bc67",
+    goal: "Improve the app",
+    phase: "done",
+    label: "Finished",
+  };
+  const files = {
+    ".teamlead/runs/index.json": JSON.stringify([plan, finished]),
+    [runPath]: JSON.stringify(plan),
+    [`.teamlead/runs/${finished.id}.json`]: JSON.stringify({ ...plan, ...finished }),
+  };
+  using test = setup(files);
+  await using screen = await render(test.dialog);
+  const approve = page.getByRole("button", { name: "Approve plan" });
+  const confirmation = page.getByText("Sent to the lead.");
+  await approve.click();
+  await expect.element(confirmation).toBeVisible();
+  await page.getByText("Switch run").click();
+  await page.getByRole("option", { name: /Improve the app/ }).click();
+  await expect.element(page.getByRole("heading", { name: finished.goal })).toBeVisible();
+  await expect.element(confirmation).not.toBeInTheDocument();
+  await page.getByText("Switch run").click();
+  await page.getByRole("option", { name: /Make the website/ }).click();
+  await expect.element(approve).toBeVisible();
+  expect(approve.element()).toBeDisabled();
+  await expect.element(confirmation).toBeVisible();
+  await page.getByRole("button", { name: project.title }).click();
+  await page.getByText(project.workspaceRoot).click();
+  await expect.element(confirmation).toBeVisible();
+  await expect.element(approve).toBeDisabled();
+  await screen.unmount();
+  await using _reopened = await render(test.dialog);
+  await expect.element(confirmation).toBeVisible();
+  await expect.element(approve).toBeDisabled();
+  expect(test.turn).toHaveBeenCalledTimes(1);
+  files[runPath] = JSON.stringify({ ...plan, updatedAt: "2027-01-01T07:40:00.000Z" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  await expect.element(approve).toBeEnabled();
+  await expect.element(confirmation).not.toBeInTheDocument();
+});
