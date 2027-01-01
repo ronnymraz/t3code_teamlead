@@ -231,7 +231,10 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
       const contents = await readProjectFile(p, "index");
       if (!current()) return;
       const runs = index?.contents === contents ? index.runs : readRunIndex(contents);
-      if (!runs.length && snapshot) throw Error("missing");
+      if (!runs.length && snapshot) {
+        fail(gt`The run file is missing.`);
+        return snapshot.run.phase;
+      }
       if (index?.contents !== contents) setIndex({ contents, runs });
       const selected = selectRun(runs, selectedId ?? run?.id);
       const next = selected ? await loadRun(p, selected.id, snapshot) : undefined;
