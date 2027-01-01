@@ -632,35 +632,3 @@ export class ProjectWriteFileError extends Schema.TaggedError<ProjectWriteFileEr
     } as any);
   }
 }
-
-export const TeamLeadWorkflow = Schema.Literals(["project", "pull-request", "teamlead"]);
-export type TeamLeadWorkflow = typeof TeamLeadWorkflow.Type;
-
-export const ReadTeamLeadReview = Schema.Struct({
-  projectId: ProjectId,
-  expectedRoot: NonBlankString,
-});
-export type ReadTeamLeadReview = typeof ReadTeamLeadReview.Type;
-
-export const SaveTeamLeadReview = Schema.Struct({
-  ...ReadTeamLeadReview.fields,
-  revision: NonBlankString,
-  scope: Schema.Literals(["local", "global"]),
-  value: Schema.NullOr(TeamLeadWorkflow),
-});
-export type SaveTeamLeadReview = typeof SaveTeamLeadReview.Type;
-
-export const TeamLeadReviewSettings = Schema.Struct({
-  revision: NonBlankString,
-  local: Schema.NullOr(TeamLeadWorkflow),
-  global: Schema.NullOr(TeamLeadWorkflow),
-  effective: TeamLeadWorkflow,
-  source: Schema.Literals(["default", "system", "global", "local", "worktree", "command"]),
-  readOnly: Schema.Boolean,
-});
-export type TeamLeadReviewSettings = typeof TeamLeadReviewSettings.Type;
-
-export class TeamLeadReviewError extends Schema.TaggedError<TeamLeadReviewError>()(
-  "TeamLeadReviewError",
-  { reason: Schema.Literals(["stale", "unavailable", "read-only"]) },
-) {}

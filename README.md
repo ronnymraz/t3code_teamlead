@@ -23,9 +23,9 @@ vp build
 
 ## Follow a team
 
-Open **TeamLead board** to switch sessions, inspect results, or return to the lead. Pause and stop requests can take time to reach a busy provider. Check the lead and worker threads for confirmation. See the [Core guide](https://github.com/ronnymraz/teamlead-core#optional-custom-web-client) for details.
+Open **TeamLead board** to switch runs, review a plan, or see what needs your attention. Expand a change to inspect its review and findings. You can open the lead and worker chats or follow a pull request.
 
-Keep project memory, board state, and backups local. Installing a new frontend leaves that data in place.
+Approving a plan, stopping a run, and continuing it send messages to the lead. You can also write your own message. The board shows what changed when the lead updates the run.
 
 ## License and attribution
 

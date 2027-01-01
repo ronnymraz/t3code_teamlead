@@ -314,8 +314,6 @@ import * as ReviewService from "./review/ReviewService.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
-import * as ProcessRunner from "./processRunner.ts";
-import * as TeamLeadReview from "./project/TeamLeadReview.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
 import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
@@ -3445,7 +3443,6 @@ const layerWsRpc = (
         const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
         const projectStore = yield* ProjectStore.ProjectStoreV2;
         const projectService = yield* ProjectService.ProjectService;
-        const teamLeadReview = yield* TeamLeadReview.TeamLeadReview;
         const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
         const threadWorkspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
         const threadSearch = yield* ThreadSearch.ThreadSearch;
@@ -4655,8 +4652,6 @@ const layerWsRpc = (
                 (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
               ),
             ),
-          [WS_METHODS.projectsReadTeamLeadReview]: teamLeadReview.read,
-          [WS_METHODS.projectsSaveTeamLeadReview]: teamLeadReview.save,
           [WS_METHODS.projectsCreateNew]: (input) =>
             managedFolders
               .createNamedProject(input)
@@ -5277,7 +5272,6 @@ export const makeWsRoute = <E, R>(
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
-    const reviews = yield* TeamLeadReview.TeamLeadReview;
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
     const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
@@ -5312,7 +5306,6 @@ export const layer = Layer.unwrap(
             ).pipe(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
-              Layer.provide(Layer.succeed(TeamLeadReview.TeamLeadReview, reviews)),
               Layer.provide(AcpRegistrySessions.layer),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
               // Installs outlive the connection that started them and lock across clients.
@@ -5362,7 +5355,4 @@ export const layer = Layer.unwrap(
       ),
     );
   }),
-).pipe(
-  Layer.provide(NpmRelease.layer),
-  Layer.provide(TeamLeadReview.layer.pipe(Layer.provide(ProcessRunner.layer))),
-);
+).pipe(Layer.provide(NpmRelease.layer));

@@ -1657,7 +1657,7 @@ function OpenCommandPaletteDialog(props: {
         description: activeProjectTitle,
         icon: <NetworkIcon className={ITEM_ICON_CLASS} />,
         run: async () => {
-          await handleNewThread(contextualProjectRef, teamLeadDraft(contextualProjectRef));
+          await handleNewThread(contextualProjectRef, teamLeadDraft);
         },
       });
     }

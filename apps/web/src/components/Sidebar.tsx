@@ -3747,25 +3747,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopeGroups.length,
     projectGroups.length,
   );
-  const scopedProjectRef = resolveScopedNewThreadProjectRef({
-    shiftKey: false,
-    scopedProjectGroups:
-      hasEnvironmentFilter && scopeGroups.length === 1
-        ? scopeGroups
-        : boringSidebarEnabled
-          ? []
-          : scopedProjectGroups,
-    viewed,
-  });
-  const teamLeadProject = scopedProjectRef ?? viewed ?? newThreadContext.defaultProjectRef;
+  const scopedProjectFor = (event?: ReactMouseEvent) =>
+    resolveScopedNewThreadProjectRef({
+      shiftKey: event?.shiftKey ?? false,
+      scopedProjectGroups:
+        hasEnvironmentFilter && scopeGroups.length === 1
+          ? scopeGroups
+          : boringSidebarEnabled
+            ? []
+            : scopedProjectGroups,
+      viewed,
+    });
+  const teamLeadProject = scopedProjectFor() ?? viewed ?? newThreadContext.defaultProjectRef;
   const handleNewTeamLead = () => {
     if (!teamLeadProject) return;
     if (isMobile) setOpenMobile(false);
     const ref = scopeProjectRef(teamLeadProject.environmentId, teamLeadProject.projectId);
-    void handleNewThread(ref, teamLeadDraft(ref));
+    void handleNewThread(ref, teamLeadDraft);
   };
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
-    if (!event?.shiftKey && scopedProjectRef) {
+    const scopedProjectRef = scopedProjectFor(event);
+    if (scopedProjectRef) {
       if (isMobile) setOpenMobile(false);
       void handleNewThread(readNewThreadProjectRef(scopedProjectRef));
       return;
@@ -3793,6 +3795,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
     <SidebarFolderDrop>
+      {teamLeadBoardOpen && (
+        <TeamLeadDialog
+          initial={teamLeadProject}
+          projects={projects}
+          close={() => setTeamLeadBoardOpen(false)}
+        />
+      )}
       <SidebarChromeHeader isElectron={isElectron} />
       <SidebarContent
         ref={sidebarContentRef}
@@ -3821,53 +3830,44 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               if (showRecentSearches) clearSearchHighlight();
             }}
           >
-            <>
-              {teamLeadBoardOpen && (
-                <TeamLeadDialog
-                  initial={teamLeadProject}
-                  projects={projects}
-                  close={() => setTeamLeadBoardOpen(false)}
+            <SidebarThreadHeader
+              hasProjects={projects.length > 0 || excludedIds.length > 0}
+              projectScope={
+                <SidebarProjectScopeMenu
+                  triggerRef={projectScopeTriggerRef}
+                  environments={environments}
+                  excludedEnvironmentIds={excludedEnvironmentIds}
+                  onChangeEnvironmentFilter={changeEnvironmentFilter}
+                  scopeGroups={scopeGroups}
+                  scopedProjectGroups={scopedProjectGroups}
+                  projectScopeKeys={projectScopeKeys}
+                  showProjectEnvironments={showProjectEnvironments}
+                  primaryEnvironmentId={primaryEnvironmentId}
+                  environmentMachineById={environmentMachineById}
+                  keybindings={keybindings}
+                  onSetProjectScopeKeys={setProjectScopeKeys}
+                  onToggleProjectScopeKey={toggleProjectScopeKey}
+                  onOpenProjectSettings={openProjectSettings}
+                  onOpenAddProject={openAddProjectCommandPalette}
                 />
-              )}
-              <SidebarThreadHeader
-                hasProjects={projects.length > 0 || excludedIds.length > 0}
-                projectScope={
-                  <SidebarProjectScopeMenu
-                    triggerRef={projectScopeTriggerRef}
-                    environments={environments}
-                    excludedEnvironmentIds={excludedEnvironmentIds}
-                    onChangeEnvironmentFilter={changeEnvironmentFilter}
-                    scopeGroups={scopeGroups}
-                    scopedProjectGroups={scopedProjectGroups}
-                    projectScopeKeys={projectScopeKeys}
-                    showProjectEnvironments={showProjectEnvironments}
-                    primaryEnvironmentId={primaryEnvironmentId}
-                    environmentMachineById={environmentMachineById}
-                    keybindings={keybindings}
-                    onSetProjectScopeKeys={setProjectScopeKeys}
-                    onToggleProjectScopeKey={toggleProjectScopeKey}
-                    onOpenProjectSettings={openProjectSettings}
-                    onOpenAddProject={openAddProjectCommandPalette}
-                  />
-                }
-                onOpenTeamLeadBoard={() => setTeamLeadBoardOpen(true)}
-                onNewTeamLead={teamLeadProject ? handleNewTeamLead : null}
-                onNewThread={handleNewThreadClick}
-                newThreadDisabled={projects.length === 0}
-                newThreadShortcutLabel={newThreadShortcutLabel}
-                newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
-                showNewThreadInProjectHint={!canReuseCurrentProject}
-                searchInputRef={threadSearchInputRef}
-                searchQuery={threadSearchQuery}
-                onSearchQueryChange={changeThreadSearch}
-                onSearchFocus={() => setSearchFocused(true)}
-                onSearchKeyDown={handleThreadSearchKeyDown}
-                isSearching={isSearchingThreads}
-                searchResultKeys={searchResultKeys}
-                searchHighlight={searchHighlight}
-                onClearSearch={clearThreadSearch}
-              />
-            </>
+              }
+              onOpenTeamLeadBoard={() => setTeamLeadBoardOpen(true)}
+              onNewTeamLead={teamLeadProject ? handleNewTeamLead : null}
+              onNewThread={handleNewThreadClick}
+              newThreadDisabled={projects.length === 0}
+              newThreadShortcutLabel={newThreadShortcutLabel}
+              newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
+              showNewThreadInProjectHint={!canReuseCurrentProject}
+              searchInputRef={threadSearchInputRef}
+              searchQuery={threadSearchQuery}
+              onSearchQueryChange={changeThreadSearch}
+              onSearchFocus={() => setSearchFocused(true)}
+              onSearchKeyDown={handleThreadSearchKeyDown}
+              isSearching={isSearchingThreads}
+              searchResultKeys={searchResultKeys}
+              searchHighlight={searchHighlight}
+              onClearSearch={clearThreadSearch}
+            />
             {scopedProjectGroups.length > 0 && !showEmptyState ? (
               <div className="mt-1 flex px-2">
                 <SharedTooltipTrigger

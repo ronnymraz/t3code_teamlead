@@ -332,10 +332,6 @@ import {
   ProjectListEntriesResult,
   ProjectListIgnoredFilesInput,
   ProjectListIgnoredFilesResult,
-  ReadTeamLeadReview,
-  SaveTeamLeadReview,
-  TeamLeadReviewSettings,
-  TeamLeadReviewError,
   ProjectReadFileError,
   ProjectReadFileInput,
   ProjectReadFileResult,
@@ -550,8 +546,6 @@ import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
-  projectsReadTeamLeadReview: "projects.readTeamLeadReview",
-  projectsSaveTeamLeadReview: "projects.saveTeamLeadReview",
   projectsReadFile: "projects.readFile",
   projectsSearchContents: "projects.searchContents",
   projectsSearchEntries: "projects.searchEntries",
@@ -1870,18 +1864,6 @@ const WsProjectsListIgnoredFilesRpc = Rpc.make(WS_METHODS.projectsListIgnoredFil
   error: Schema.Union([ProjectListEntriesError, EnvironmentAuthorizationError]),
 });
 
-const WsReadTeamLeadReviewRpc = Rpc.make(WS_METHODS.projectsReadTeamLeadReview, {
-  payload: ReadTeamLeadReview,
-  success: TeamLeadReviewSettings,
-  error: Schema.Union([TeamLeadReviewError, EnvironmentAuthorizationError]),
-});
-
-const WsSaveTeamLeadReviewRpc = Rpc.make(WS_METHODS.projectsSaveTeamLeadReview, {
-  payload: SaveTeamLeadReview,
-  success: TeamLeadReviewSettings,
-  error: Schema.Union([TeamLeadReviewError, EnvironmentAuthorizationError]),
-});
-
 const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   payload: ProjectReadFileInput,
   success: ProjectReadFileResult,
@@ -2993,8 +2975,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeProjectClonesRpc,
   WsProjectsListEntriesRpc,
   WsProjectsListIgnoredFilesRpc,
-  WsReadTeamLeadReviewRpc,
-  WsSaveTeamLeadReviewRpc,
   WsProjectsReadFileRpc,
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
