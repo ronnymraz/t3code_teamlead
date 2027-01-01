@@ -13,6 +13,7 @@ import {
   readRunIndex,
   selectRun,
   type TeamChange,
+  type TeamDecision,
   type TeamRun,
 } from "@t3tools/client-runtime/teamlead";
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
@@ -162,7 +163,7 @@ async function readProjectFile(p: EnvironmentProject, id: string) {
 }
 
 // The dialog can close while the lead is still processing a decision. Keep only the file revision.
-type Delivery = { revision: string; state: "sending" | "decision" | "message" };
+type Delivery = { revision: string; state: "sending" | TeamDecision | "message" };
 const deliveryAtom = Atom.family((_runKey: string) =>
   Atom.make<Delivery | null>(null).pipe(Atom.keepAlive),
 );
@@ -211,14 +212,20 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
       ? gt`Project read access required`
       : failure;
   const disabled = !!problem || unavailable || busy || !operate || state === "sending";
-  const action =
-    run?.phase === "draft"
-      ? gt`Approve plan`
-      : run?.phase === "active"
-        ? gt`Stop`
-        : run?.phase === "stopped"
-          ? gt`Continue`
-          : null;
+  function landingText({ land, target }: TeamRun["places"][number]) {
+    switch (land) {
+      case "pr":
+        return gt`Opens a pull request into ${{ target }} and merges it once everything passes.`;
+      case "ask":
+        return gt`Opens a pull request into ${{ target }} and waits for your OK to merge.`;
+      case "push":
+        return gt`Pushes to ${{ target }} once everything passes.`;
+      case "local":
+        return gt`Merges into the local branch ${{ target }}. Nothing is pushed.`;
+      default:
+        return [land, target].filter(Boolean).join(" · ");
+    }
+  }
   const headings = {
     owner: gt`Needs you`,
     working: gt`In progress`,
@@ -296,8 +303,8 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
     };
   }, [connected, canRead, operate, unavailable, run?.lead]);
   const currentLead = useStableCallback(() => lead);
-  async function send(message?: string) {
-    if (!snapshot || !run || disabled || (!message && state === "decision")) return;
+  async function send(action: TeamDecision | "message") {
+    if (!snapshot || !run || disabled) return;
     const token = access.current;
     setBusy(true);
     report("");
@@ -319,19 +326,21 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
     if (
       next.run.lead !== run.lead ||
       next.run.goal !== run.goal ||
-      (!message &&
-        (next.run.phase !== run.phase ||
-          (run.phase === "draft" && next.run.updatedAt !== run.updatedAt)))
+      (action !== "message" && next.run.phase !== run.phase) ||
+      (action === "approve" && (!next.run.needsApproval || next.run.updatedAt !== run.updatedAt))
     ) {
       report(gt`The plan changed. Review it again.`);
       setBusy(false);
       return;
     }
-    const text = message ?? leadMessage(run.goal, run.phase);
+    const text = action === "message" ? draft : leadMessage(run.goal, action);
     if (text) {
       const prior = registry.get(delivery);
       const previous = prior?.revision === next.revision ? prior : null;
-      if (previous?.state === "sending" || (!message && previous?.state === "decision")) {
+      if (
+        previous?.state === "sending" ||
+        (action !== "message" && (previous?.state === action || previous?.state === "stop"))
+      ) {
         setBusy(false);
         return;
       }
@@ -349,16 +358,11 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
       }).catch(() => null);
       const success = result?._tag === "Success";
       if (registry.get(delivery) === pending) {
-        const decision = !message || previous?.state === "decision";
-        registry.set(
-          delivery,
-          success
-            ? { revision: next.revision, state: decision ? "decision" : "message" }
-            : previous,
-        );
+        const sent = action === "message" ? (previous?.state ?? "message") : action;
+        registry.set(delivery, success ? { revision: next.revision, state: sent } : previous);
       }
       if (!success) report(gt`Could not send the message.`);
-      else if (message) setDraft("");
+      else if (action === "message") setDraft("");
     }
     setBusy(false);
   }
@@ -401,12 +405,12 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
                 setDraft("");
               }}
             >
-              <SelectTrigger size="compact" variant="ghost">{gt`Switch run`}</SelectTrigger>
+              <SelectTrigger className="-ms-3" variant="ghost">{gt`Switch run`}</SelectTrigger>
               <SelectPopup>
                 {index.runs.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
                     <span className="block max-w-[min(32rem,75vw)] wrap-anywhere">
-                      <bdi>{r.goal}</bdi> · {r.phase}
+                      <bdi>{r.goal}</bdi> · {r.label}
                     </span>
                   </SelectItem>
                 ))}
@@ -456,18 +460,53 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
                     {gt`Open lead`}
                     <ArrowUpRightIcon />
                   </Button>
-                  {action && (
+                  {run.phase === "active" && (
                     <Button
                       size="sm"
-                      variant={run.phase === "active" ? "outline" : "default"}
-                      disabled={disabled || state === "decision"}
-                      onClick={() => void send()}
+                      variant="outline"
+                      disabled={disabled || state === "stop"}
+                      onClick={() => void send("stop")}
                     >
-                      {action}
+                      {gt`Stop`}
+                    </Button>
+                  )}
+                  {run.needsApproval && (
+                    <Button
+                      size="sm"
+                      disabled={disabled || state === "approve" || state === "stop"}
+                      onClick={() => void send("approve")}
+                    >
+                      {gt`Approve plan`}
+                    </Button>
+                  )}
+                  {run.phase === "stopped" && (
+                    <Button
+                      size="sm"
+                      disabled={disabled || state === "continue"}
+                      onClick={() => void send("continue")}
+                    >
+                      {gt`Continue`}
                     </Button>
                   )}
                 </div>
               </div>
+              {run.needsApproval && run.places.length > 0 && (
+                <div className="space-y-1">
+                  {run.places.map((place) => (
+                    <p key={place.path}>
+                      {run.places.length > 1 && (
+                        <>
+                          <strong>
+                            <bdi>{place.folder}</bdi>
+                          </strong>{" "}
+                          ·{" "}
+                        </>
+                      )}
+                      {landingText(place)}
+                    </p>
+                  ))}
+                </div>
+              )}
               {unavailable ? (
                 <p role="alert">{gt`The lead’s chat is archived or unavailable.`}</p>
               ) : (
@@ -504,7 +543,7 @@ function ProjectPanel({ project: p, close }: { project: EnvironmentProject; clos
               className="flex w-full items-center gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (draft.trim()) void send(draft);
+                if (draft.trim()) void send("message");
               }}
             >
               <Input
@@ -561,10 +600,10 @@ function ChangeRow({
           >
             {c.label}
           </span>
-          <span className="text-xs text-muted-foreground" dir="auto">
+          <span className="text-xs text-muted-foreground sm:not-empty:py-1" dir="auto">
             {c.next}
           </span>
-          <span className="flex flex-wrap items-center gap-2 text-xs sm:justify-end max-sm:has-[button]:-ms-2">
+          <span className="flex flex-wrap items-center gap-2 text-xs sm:justify-end max-sm:has-[button]:-ms-2 sm:has-[button:last-child]:-me-2">
             {link(c.worker, gt`Worker`)}
             {c.pr && (
               <a

@@ -1,3 +1,4 @@
+import { fileBasename } from "@t3tools/shared/path";
 import { parseUrl } from "@t3tools/shared/url";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Predicate from "effect/Predicate";
@@ -29,10 +30,11 @@ export function readRunIndex(contents: string) {
   const data: unknown = JSON.parse(contents);
   if (!Array.isArray(data)) throw new SyntaxError();
   const runs = rows(data)
-    .map(({ id, goal, phase }) => ({
+    .map(({ id, goal, phase, label }) => ({
       id: text(id),
       goal: text(goal) || text(id),
       phase: text(phase),
+      label: text(label) || text(phase),
     }))
     .filter(({ id }) => /^[\w-]+$/.test(id) && id !== "index");
   if (data.length && !runs.length) throw new SyntaxError();
@@ -56,6 +58,16 @@ export function readRun(contents: string, id: string) {
   if (run.version !== 3) return null;
   if (!Array.isArray(run.changes) || (run.id !== undefined && run.id !== id))
     throw new SyntaxError();
+  const places = Object.entries(Predicate.isObject(run.places) ? run.places : {}).flatMap(
+    ([path, place]) => {
+      if (!Predicate.isObject(place)) return [];
+      const land = text(place.land);
+      const base = text(place.base);
+      const remote = text(place.remote);
+      const target = land === "local" || !remote ? base : `${remote}/${base}`;
+      return [{ path, folder: fileBasename(path), land, target }];
+    },
+  );
   const open = new Map<string, string>();
   for (const landing of rows(run.landings)) {
     if (landing.state !== "open") continue;
@@ -67,6 +79,7 @@ export function readRun(contents: string, id: string) {
   const changes = items.map((c) => {
     const state = text(c.state);
     const label = text(c.label) || state;
+    const pr = c.pr ?? open.get(text(c.id));
     const judge = Predicate.isObject(c.judge) ? c.judge : {};
     return {
       id: text(c.id),
@@ -76,9 +89,9 @@ export function readRun(contents: string, id: string) {
       after: strings(c.after).map((key) => titles.get(key) || key),
       state,
       label,
-      next: text(c.next),
+      next: c.next === pr ? "" : text(c.next),
       group: group(label, state),
-      pr: pullRequest(c.pr ?? open.get(text(c.id))),
+      pr: pullRequest(pr),
       worker: thread(c.thread),
       leadBuilds: Predicate.isObject(c.builder) && c.builder.provider === "lead",
       builder: agent(c.builder),
@@ -115,6 +128,8 @@ export function readRun(contents: string, id: string) {
     id,
     goal: text(run.goal) || id,
     phase: text(run.phase),
+    needsApproval: run.phase === "draft" || (run.phase === "active" && run.asks === true),
+    places,
     label: text(run.label) || text(run.phase),
     lead: thread(run.lead),
     updatedAt: text(run.updatedAt),
@@ -128,17 +143,17 @@ export function readRun(contents: string, id: string) {
 export type TeamRun = NonNullable<ReturnType<typeof readRun>>;
 export type TeamChange = TeamRun["groups"][number]["changes"][number];
 
-export function leadMessage(goal: string, phase: string) {
-  switch (phase) {
-    case "draft":
+export type TeamDecision = "approve" | "stop" | "continue";
+
+export function leadMessage(goal: string, decision: TeamDecision) {
+  switch (decision) {
+    case "approve":
       return `I approve the plan for ${goal}.`;
-    case "active":
+    case "stop":
       // oxlint-disable-next-line t3code/no-untranslated-copy -- This is a prompt for the lead.
       return `Stop the TeamLead run ${goal}. Start and land nothing more until I continue it.`;
-    case "stopped":
+    case "continue":
       // oxlint-disable-next-line t3code/no-untranslated-copy -- This is a prompt for the lead.
       return `Continue the TeamLead run ${goal}.`;
-    default:
-      return null;
   }
 }

@@ -10,7 +10,7 @@ it("opens the newest unfinished run and keeps an explicit choice through index u
       { id: "old", phase: "active" },
     ]),
   );
-  expect(selectRun(index)?.id).toBe("paused");
+  expect(selectRun(index)).toMatchObject({ id: "paused", label: "stopped" });
   expect(selectRun(index, "latest")?.id).toBe("latest");
   expect(selectRun(index.filter((r) => r.phase === "done"))?.id).toBe("latest");
 });
@@ -39,6 +39,7 @@ it("keeps the open landing and delegated thread visible alongside unfamiliar cha
           state: "passed",
           label: "Waiting for you",
           thread,
+          next: pr,
           builder: { model: "gpt-6.3-astra", options: { reasoningEffort: "high" } },
           after: ["discount"],
           judge: { agent: { model: "gemini-4-neon", options: { thought_level: "high" } } },
@@ -57,6 +58,7 @@ it("keeps the open landing and delegated thread visible alongside unfamiliar cha
     {
       id: "theme",
       worker: thread,
+      next: "",
       pr,
       builder: "gpt-6.3-astra high",
       judge: "gemini-4-neon high",

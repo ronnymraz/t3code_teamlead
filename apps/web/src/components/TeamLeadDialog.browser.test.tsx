@@ -38,6 +38,7 @@ const plan = {
   updatedAt: "2027-01-01T07:38:45.005Z",
   phase: "draft",
   label: "Waiting for your approval",
+  places: { "/workspace/app": { remote: "origin", base: "main", land: "ask" } },
   changes: [
     {
       id: "rss-feed",
@@ -49,7 +50,7 @@ const plan = {
   ],
 };
 function filesFor(phase: string) {
-  const run = { ...plan, phase };
+  const run = { ...plan, phase, label: phase === "active" ? "Working" : plan.label };
   return {
     ".teamlead/runs/index.json": JSON.stringify([
       { id: run.id, goal: run.goal, lead: run.lead, phase },
@@ -128,6 +129,11 @@ it("shows the revised plan before permitting a fresh approval", async () => {
   await using _screen = await render(test.dialog);
   await expect.element(page.getByRole("heading", { name: plan.goal })).toBeVisible();
   await expect.element(page.getByText("rss-feed.txt exists")).toBeVisible();
+  await expect
+    .element(
+      page.getByText("Opens a pull request into origin/main and waits for your OK to merge."),
+    )
+    .toBeVisible();
   const approve = page.getByRole("button", { name: "Approve plan" });
   files[runPath] = JSON.stringify({
     ...plan,
@@ -155,6 +161,8 @@ it("steers a busy lead, waits for the file to show a stop and keeps a failed mes
   const { turn } = test;
   await using _screen = await render(test.dialog);
   const stop = page.getByRole("button", { name: "Stop" });
+  await expect.element(stop).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Approve plan" })).not.toBeInTheDocument();
   await stop.click();
   await expect.element(page.getByText("Sent to the lead.")).toBeVisible();
   expect(turn.mock.calls[0]?.[1].input).toMatchObject({
@@ -217,7 +225,7 @@ it("remembers a decision across run and project switches and reopening until the
   await approve.click();
   await expect.element(confirmation).toBeVisible();
   await page.getByText("Switch run").click();
-  await page.getByRole("option", { name: /Improve the app/ }).click();
+  await page.getByRole("option", { name: /Improve the app · Finished/ }).click();
   await expect.element(page.getByRole("heading", { name: finished.goal })).toBeVisible();
   await expect.element(confirmation).not.toBeInTheDocument();
   await page.getByText("Switch run").click();
@@ -238,4 +246,43 @@ it("remembers a decision across run and project switches and reopening until the
   document.dispatchEvent(new Event("visibilitychange"));
   await expect.element(approve).toBeEnabled();
   await expect.element(confirmation).not.toBeInTheDocument();
+});
+
+it("checks revised landing targets before approving an active run and still allows stopping it", async () => {
+  const files = filesFor("active");
+  const proposal = {
+    ...plan,
+    phase: "active",
+    asks: true,
+    places: { ...plan.places, "/workspace/docs": { remote: null, base: "trunk", land: "local" } },
+  };
+  files[runPath] = JSON.stringify(proposal);
+  using test = setup(files);
+  await using _screen = await render(test.dialog);
+  const approve = page.getByRole("button", { name: "Approve plan" });
+  const stop = page.getByRole("button", { name: "Stop" });
+  await expect.element(stop).toBeVisible();
+  await expect.element(approve).toBeEnabled();
+  await expect
+    .element(page.getByText("docs · Merges into the local branch trunk. Nothing is pushed."))
+    .toBeVisible();
+  files[runPath] = JSON.stringify({
+    ...proposal,
+    updatedAt: "2027-01-01T07:40:00.000Z",
+    places: { "/workspace/app": { remote: "upstream", base: "stable", land: "push" } },
+  });
+  await approve.click();
+  await expect
+    .element(page.getByText("Pushes to upstream/stable once everything passes."))
+    .toBeVisible();
+  expect(test.turn).not.toHaveBeenCalled();
+  await approve.click();
+  await expect.element(page.getByText("Sent to the lead.")).toBeVisible();
+  expect(test.turn.mock.calls[0]?.[1].input.message.text).toBe(
+    `I approve the plan for ${plan.goal}.`,
+  );
+  await expect.element(approve).toBeDisabled();
+  await stop.click();
+  await expect.element(stop).toBeDisabled();
+  expect(test.turn.mock.calls[1]?.[1].input.message.text).toContain("Stop the TeamLead run");
 });
